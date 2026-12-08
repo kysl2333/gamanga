@@ -67,10 +67,12 @@ import app.gamanga.desktop.ui.settings.AboutSettingsSection
 import app.gamanga.desktop.ui.settings.BackupRestoreSection
 import app.gamanga.desktop.ui.settings.CacheSettingsSection
 import app.gamanga.desktop.ui.settings.ChapterRefreshSection
+import app.gamanga.desktop.ui.settings.GeneralSettingsSection
 import app.gamanga.desktop.ui.settings.ProxySettingsSection
 import app.gamanga.desktop.ui.settings.SettingsConfirm
 import app.gamanga.desktop.ui.settings.SettingsContentFrame
 import app.gamanga.desktop.ui.settings.SettingsToast
+import app.gamanga.desktop.ui.settings.ShortcutSettingsSection
 import app.gamanga.desktop.ui.settings.SourceConfigSection
 import app.gamanga.desktop.ui.settings.primaryPress
 import app.gamanga.desktop.ui.settings.warmUpCacheStats
@@ -88,7 +90,7 @@ fun SettingsScreen(
     backupManager: BackupManager,
     downloadManager: DownloadManager = AppGraph.downloadManager,
 ) {
-    var category by remember { mutableStateOf("备份与恢复") }
+    var category by remember { mutableStateOf("通用") }
     var query by remember { mutableStateOf("") }
     var notice by remember { mutableStateOf("") }
     var noticeError by remember { mutableStateOf(false) }
@@ -127,6 +129,7 @@ fun SettingsScreen(
                 val scroll = rememberScrollState()
                 SettingsContentFrame(scroll) {
                     when (category) {
+                        "通用" -> GeneralSettingsSection(repository = repository, say = ::say)
                         "备份与恢复" -> BackupRestoreSection(
                             repository = repository,
                             backupManager = backupManager,
@@ -141,6 +144,7 @@ fun SettingsScreen(
                             say = ::say,
                         )
                         "网络代理" -> ProxySettingsSection(repository = repository, say = ::say)
+                        "快捷键" -> ShortcutSettingsSection(repository = repository, say = ::say)
                         else -> AboutSettingsSection(repository = repository, onNotice = ::say)
                     }
                     Spacer(Modifier.height(28.dp))
@@ -176,16 +180,18 @@ fun SettingsScreen(
 }
 
 private val SettingsGroups = listOf(
-    "设置" to listOf("备份与恢复"),
-    "功能" to listOf("源站更换", "书架刷新", "网络代理"),
+    "设置" to listOf("通用", "备份与恢复"),
+    "功能" to listOf("源站更换", "书架刷新", "网络代理", "快捷键"),
     "数据与安全" to listOf("缓存与清理", "应用信息"),
 )
 
 private val SettingsIcons = mapOf(
+    "通用" to DockIcons.Settings,
     "备份与恢复" to DockIcons.Shelf,
     "源站更换" to DockIcons.Globe,
     "书架刷新" to DockIcons.Refresh,
     "网络代理" to DockIcons.External,
+    "快捷键" to DockIcons.Keyboard,
     "缓存与清理" to DockIcons.Trash,
     "应用信息" to DockIcons.Settings,
 )

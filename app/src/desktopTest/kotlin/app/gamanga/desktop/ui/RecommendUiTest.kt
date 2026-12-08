@@ -359,4 +359,76 @@ class RecommendUiTest {
             assertNull(BangumiCredential.read(prefs))
         } finally { prefs.removeNode() }
     }
+
+    @Test fun detailCoverLeftClickOpensImagePreviewWhileRightClickKeepsMenu() {
+        assertEquals(
+            "https://lain.bgm.tv/pic/cover/l/a.jpg",
+            RecommendImageRouting.original("https://lain.bgm.tv/r/400/pic/cover/l/a.jpg"),
+        )
+        val prefs = java.util.prefs.Preferences.userRoot().node("Gamanga/tests/preview-${java.util.UUID.randomUUID()}")
+        val job = SupervisorJob()
+        val state = RecommendState(CoroutineScope(job + Dispatchers.Main), prefs)
+        state.setReducedMotion(true)
+        val entry = RecommendState.Detail(
+            BangumiClient.Item(12345, "预览测试", "http://127.0.0.1:1/pic/cover/l/test.jpg", 8.5, 10)
+        )
+        entry.loading = false
+        state.stack.add(entry)
+        var preview by mutableStateOf<Pair<String, String>?>(null)
+        try {
+            rule.setContent {
+                MaterialTheme {
+                    Box(Modifier.fillMaxSize()) {
+                        DetailPanel(state, entry, onPreviewImage = { url, title -> preview = url to title }, onPick = {})
+                        preview?.let { (url, title) ->
+                            RecommendImagePreview(url, title) { preview = null }
+                        }
+                    }
+                }
+            }
+            rule.onNodeWithTag("recommend-cover").performMouseInput { click(button = MouseButton.Primary) }
+            rule.onNodeWithTag("recommend-image-preview").assertExists()
+
+            rule.onNodeWithContentDescription("关闭图片预览").performMouseInput { click() }
+            rule.onNodeWithTag("recommend-image-preview").assertDoesNotExist()
+
+            rule.onNodeWithTag("recommend-cover").performMouseInput { click(button = MouseButton.Secondary) }
+            rule.onNodeWithText("复制图片链接").assertExists()
+            rule.onNodeWithText("保存图片").assertExists()
+            rule.onNodeWithTag("recommend-image-preview").assertDoesNotExist()
+        } finally {
+            job.cancel()
+            prefs.removeNode()
+        }
+    }
+
+    @Test fun recommendScreenDelegatesPreviewToExternalHost() {
+        val prefs = java.util.prefs.Preferences.userRoot().node("Gamanga/tests/recommend-host-${java.util.UUID.randomUUID()}")
+        val job = SupervisorJob()
+        val state = RecommendState(CoroutineScope(job + Dispatchers.Main), prefs)
+        state.setReducedMotion(true)
+        val entry = RecommendState.Detail(
+            BangumiClient.Item(54321, "顶层预览", "http://127.0.0.1:1/pic/cover/l/host.jpg", 9.0, 1)
+        )
+        entry.loading = false
+        state.stack.add(entry)
+        var delegated: Pair<String, String>? = null
+        try {
+            rule.setContent {
+                RecommendScreen(
+                    state = state,
+                    onPick = {},
+                    onPreviewImage = { url, title -> delegated = url to title },
+                )
+            }
+            rule.onNodeWithTag("recommend-cover").performMouseInput { click(button = MouseButton.Primary) }
+            rule.runOnIdle {
+                assertEquals("http://127.0.0.1:1/pic/cover/l/host.jpg" to "顶层预览", delegated)
+            }
+            rule.onNodeWithTag("recommend-image-preview").assertDoesNotExist()
+        } finally {
+            job.cancel()
+            prefs.removeNode()
+        }
+    }
 }

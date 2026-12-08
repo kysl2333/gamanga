@@ -49,10 +49,11 @@ internal fun ChapterRefreshSection(repository: LibraryRepository, say: (String, 
     var refreshing by remember { mutableStateOf(false) }
     var lastRun by remember { mutableStateOf(ChapterRefresh.lastRun(repository)) }
     var result by remember { mutableStateOf<String?>(null) }
+    var allowCopymangaDownload by remember { mutableStateOf(repository.isCopymangaDownloadAllowed()) }
     val scope = rememberCoroutineScope()
     val pending by ChapterRefresh.pending.collectAsState()
 
-    SettingsPageHeader("书架刷新", "检查书架里每本漫画的章节数，有新章节就在封面右上角标一个绿点。")
+    SettingsPageHeader("书架刷新", "检查书架里每本漫画的章节数，有新章节就在封面右上角标一个绿点；默认自动跳过拷贝漫画防风控。")
 
     SettingsGroup("刷新时机") {
         SettingsCard {
@@ -121,6 +122,28 @@ internal fun ChapterRefreshSection(repository: LibraryRepository, say: (String, 
                 SettingsRow("待看的新章节", "进入对应漫画的详情页后绿点会消失。") {
                     MixText("${pending.values.sum()} 话", color = Tokens.Color.TextSecondary, fontSize = 12.5.sp)
                 }
+            }
+        }
+    }
+
+    SettingsGroup("风控保护") {
+        SettingsCard {
+            SettingsRow(
+                "允许拷贝漫画离线下载",
+                "默认关闭；拷贝源对批量抓图风控极严，下载整本极易触发账号或同 IP 限制。",
+            ) {
+                SettingsSwitch(
+                    checked = allowCopymangaDownload,
+                    onCheckedChange = { checked ->
+                        allowCopymangaDownload = checked
+                        repository.setCopymangaDownloadAllowed(checked)
+                        say(
+                            if (checked) "已允许拷贝漫画离线下载（注意风控）"
+                            else "已关闭拷贝漫画离线下载",
+                            false,
+                        )
+                    },
+                )
             }
         }
     }

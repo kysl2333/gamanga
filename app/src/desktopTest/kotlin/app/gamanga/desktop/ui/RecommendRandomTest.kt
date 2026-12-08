@@ -114,4 +114,42 @@ class RecommendRandomTest {
             assertEquals(listOf(99), state.items.map { it.id })
         } finally { release.complete(Unit); prefs.removeNode() }
     }
+
+    @Test fun `large empty high pages in random batch fall back to populated low pages on first tap`() = runTest {
+        val prefs = Preferences.userRoot().node("Gamanga/tests/random-empty-${UUID.randomUUID()}")
+        val state = RecommendState(backgroundScope, prefs, { _, _, _, offset, _ ->
+            if (offset == 0 || offset == 30) BangumiClient.Page((1..30).map { item(it + offset) }, 6000)
+            else BangumiClient.Page(emptyList(), 6000)
+        }, Random(7))
+        try {
+            state.setRandomMode(true)
+            testScheduler.runCurrent()
+            assertTrue(state.items.isNotEmpty(), "高位偏移为空时应自动回退低位并返回漫画")
+            assertNull(state.message, "成功取到漫画后不应弹出无新漫画提示")
+        } finally { prefs.removeNode() }
+    }
+
+    @Test fun `category pagination keeps items beyond 120 without dropping head and duplicate tap is ignored`() = runTest {
+        val prefs = Preferences.userRoot().node("Gamanga/tests/cat-scroll-${UUID.randomUUID()}")
+        var calls = 0
+        val state = RecommendState(backgroundScope, prefs, { _, _, _, offset, _ ->
+            calls++
+            BangumiClient.Page((offset + 1..offset + 30).map(::item), 300)
+        })
+        try {
+            state.selectCategory("恋爱")
+            testScheduler.runCurrent()
+            repeat(5) {
+                state.search(more = true)
+                testScheduler.runCurrent()
+            }
+            assertEquals(180, state.items.size, "分页超过 120 项不应裁掉头部造成回弹")
+            assertEquals(1, state.items.first().id)
+
+            val callsBefore = calls
+            state.selectCategory("恋爱")
+            testScheduler.runCurrent()
+            assertEquals(callsBefore, calls, "重复点击当前已选中标签不应重置刷新")
+        } finally { prefs.removeNode() }
+    }
 }

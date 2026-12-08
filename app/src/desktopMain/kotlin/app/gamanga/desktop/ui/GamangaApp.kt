@@ -78,6 +78,10 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
     var browseNavClick by remember { mutableIntStateOf(0) }
     val scope = rememberCoroutineScope()
     val recommendState = remember { app.gamanga.desktop.ui.recommend.RecommendState(scope) }
+    var recommendPreview by remember { mutableStateOf<Pair<String, String>?>(null) }
+    LaunchedEffect(selected, recommendState.stack.size) {
+        if (selected != NavItem.RECOMMEND || recommendState.stack.isEmpty()) recommendPreview = null
+    }
     LaunchedEffect(recommendState) { recommendState.initialize() }
     val snackbar = remember { SnackbarHostState() }
 
@@ -139,7 +143,8 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
                             browseAutoSearch = true
                             browseKeyword = title
                             selected = NavItem.BROWSE
-                        }
+                        },
+                        onPreviewImage = { url, title -> recommendPreview = url to title },
                     )
                     // 书架页。
                     NavItem.LIBRARY -> BookshelfScreen(
@@ -244,6 +249,13 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
         // 由 `main()` 里的 `ReaderWindowLayer` 渲染，主界面可以同时开多个。
         // 内嵌浏览器覆盖层仍然留在主窗口里，阅读器里的「用浏览器查看」通过
         // `openReader` 传下去的回调把地址送回这里。
+        recommendPreview?.let { (imgUrl, imgTitle) ->
+            app.gamanga.desktop.ui.recommend.RecommendImagePreview(
+                url = imgUrl,
+                title = imgTitle,
+                onDismiss = { recommendPreview = null },
+            )
+        }
         browserTarget?.let { (url, domain) ->
             // 把上次 ✕ 关闭时导出的登录态解析回 map，建浏览器前灌进 CEF——
             // 否则浏览器自己永远是空会话，用户每次都要重新登录（cache_path 之外的

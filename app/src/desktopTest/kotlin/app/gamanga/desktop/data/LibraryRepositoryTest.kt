@@ -184,7 +184,7 @@ class LibraryRepositoryTest {
         db.mangaQueries.upsertProgress("k:1", "k:1#c1", 4, 20, 1_000L)
         db.mangaQueries.upsertProgress("g:2", "g:2#c9", 0, 0, 2_000L)
 
-        val list = r.history.first { it.isNotEmpty() }
+        val list = r.history.first { it.size == 2 }
         assertEquals(2, list.size)
         assertEquals("乙", list[0].title, "2000 > 1000，新的在前")
         assertEquals("甲", list[1].title)

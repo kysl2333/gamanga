@@ -48,6 +48,7 @@ import androidx.compose.ui.unit.dp
 import app.gamanga.desktop.data.CoverCache
 import app.gamanga.desktop.data.CustomCoverStore
 import app.gamanga.desktop.data.LibraryRepository
+import app.gamanga.desktop.source.sourceNameOf
 import app.gamanga.desktop.ui.ImageCache
 import app.gamanga.desktop.ui.RemoteImage
 import app.gamanga.desktop.ui.shell.DockIcons
@@ -277,6 +278,15 @@ internal fun ShelfCard(
                 )
             }
         }
+        Spacer(Modifier.height(2.dp))
+        MixText(
+            text = sourceNameOf(item.entry.source),
+            color = Tokens.Color.TextTertiary,
+            fontSize = Tokens.Type.Micro.size,
+            style = Tokens.Type.Micro.toTextStyle(),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 

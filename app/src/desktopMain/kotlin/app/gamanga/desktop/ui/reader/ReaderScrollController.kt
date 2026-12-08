@@ -6,6 +6,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
@@ -14,6 +15,7 @@ import androidx.compose.ui.composed
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.isCtrlPressed
+import androidx.compose.ui.input.pointer.isSecondaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import app.gamanga.desktop.core.AppLog
@@ -41,6 +43,26 @@ import kotlinx.coroutines.launch
 import kotlin.math.abs
 
 /**
+ * 自动滚动帧间隔 EMA 平滑：抚平 Windows DWM / VSync 帧抖动，并在真实掉帧时追赶而不污染基准帧率。
+ * 返回 `(本帧有效时间增量秒, 下一帧平滑均值秒)`。
+ */
+internal fun smoothAutoScrollDt(rawDtSec: Double, avgDtSec: Double): Pair<Double, Double> {
+    if (avgDtSec <= 0.0) {
+        val base = rawDtSec.coerceIn(1.0 / 240.0, 1.0 / 30.0)
+        return base to base
+    }
+    if (rawDtSec > avgDtSec * 1.5) {
+        return rawDtSec.coerceAtMost(0.05) to avgDtSec
+    }
+    if (rawDtSec < avgDtSec * 0.6) {
+        return (avgDtSec * 0.75) to avgDtSec
+    }
+    val nextAvg = avgDtSec * 0.9 + rawDtSec * 0.1
+    val effective = nextAvg * 0.75 + rawDtSec * 0.25
+    return effective to nextAvg
+}
+
+/**
  * 条漫与页模式共用的阅读器滚动控制器。
  *
  * CONSTRAINT: 持有全局唯一的 [LazyListState]，所有拖拽、滚轮与惯性增量由唯一常驻协程
@@ -52,10 +74,50 @@ internal class ReaderScrollController(
     private val smoothWheel: () -> Boolean = { true },
     private val onScrollUp: () -> Unit = {},
     private val onJumpChapter: (delta: Int, edge: ChapterEdge) -> Unit = { _, _ -> },
+    private val onAutoScrollReachEnd: () -> Boolean = { false },
+    private val instantNextEdge: () -> Boolean = { false },
+    private val suppressNextEdge: () -> Boolean = { false },
     private val log: (String) -> Unit = {},
 ) {
+    companion object {
+        const val AUTO_SCROLL_MIN_PX = 40f
+        const val AUTO_SCROLL_MAX_PX = 600f
+        const val AUTO_SCROLL_DEFAULT_PX = 160f
+        const val AUTO_SCROLL_STEP_PX = 40f
+    }
+
     /** 章节边界蓄力像素（负=上一话，正=下一话），供 UI 展示提示并在超时后归零。 */
     var edgeAccum by mutableFloatStateOf(0f)
+
+    var autoScrollEnabled by mutableStateOf(false)
+    var autoScrollPaused by mutableStateOf(false)
+    var autoScrollSpeedPx by mutableFloatStateOf(AUTO_SCROLL_DEFAULT_PX)
+
+    fun startAutoScroll(speedPx: Float = autoScrollSpeedPx) {
+        setAutoScrollSpeed(speedPx)
+        autoScrollPaused = false
+        autoScrollEnabled = true
+        wakeup.trySend(Unit)
+    }
+
+    fun toggleAutoScrollPause() {
+        if (!autoScrollEnabled) return
+        autoScrollPaused = !autoScrollPaused
+        if (!autoScrollPaused) wakeup.trySend(Unit)
+    }
+
+    fun stopAutoScroll() {
+        autoScrollEnabled = false
+        autoScrollPaused = false
+    }
+
+    fun setAutoScrollSpeed(speedPx: Float) {
+        autoScrollSpeedPx = speedPx.coerceIn(AUTO_SCROLL_MIN_PX, AUTO_SCROLL_MAX_PX)
+    }
+
+    fun notifyContentReady() {
+        if (autoScrollEnabled && !autoScrollPaused) wakeup.trySend(Unit)
+    }
 
     private var pendingDragX = 0f
     private var pendingDragY = 0f
@@ -87,6 +149,9 @@ internal class ReaderScrollController(
     /** 合批入队拖拽增量（屏幕坐标位移），零分配唤醒消费循环。 */
     fun enqueueDrag(dx: Float, dy: Float, hScroll: ScrollState? = null) {
         interruptMotion()
+        if (autoScrollEnabled && !autoScrollPaused) {
+            autoScrollPaused = true
+        }
         pendingDragX += dx
         pendingDragY += dy
         activeHScroll = hScroll
@@ -102,7 +167,12 @@ internal class ReaderScrollController(
         flingElapsedMs = 0f
         jumpAnimJob?.cancel()
         jumpAnimJob = null
-        if (requestedPx < 0f) onScrollUp()
+        if (requestedPx < 0f) {
+            onScrollUp()
+            if (autoScrollEnabled && !autoScrollPaused) {
+                autoScrollPaused = true
+            }
+        }
         if (pendingWheelPx != 0f && (pendingWheelPx > 0f) != (requestedPx > 0f)) {
             pendingWheelPx = 0f
         }
@@ -172,9 +242,18 @@ internal class ReaderScrollController(
                 if (isEmpty()) {
                     pendingWheelPx = 0f
                     flingVelocity = 0f
+                    wakeup.receive()
                     continue
                 }
                 runMotionFrames()
+                continue
+            }
+            if (autoScrollEnabled && !autoScrollPaused) {
+                if (isEmpty()) {
+                    wakeup.receive()
+                    continue
+                }
+                runAutoScrollSession()
                 continue
             }
             wakeup.receive()
@@ -267,7 +346,68 @@ internal class ReaderScrollController(
                     return
                 }
                 flingVelocity = if (abs(frame.nextVelocity) <= FLING_STOP_VELOCITY) 0f else frame.nextVelocity
+                continue
             }
+        }
+    }
+
+    /** 保持单一 scroll 会话，以 EMA 帧间平滑与整数像素精确累加推进，杜绝亚像素采样振荡。 */
+    private suspend fun runAutoScrollSession() {
+        var carryPx = 0.0
+        var lastNanos = 0L
+        var avgDt = 0.0
+        var reachedEnd = false
+        try {
+            listState.scroll {
+                while (currentCoroutineContext().isActive) {
+                    if (pendingDragX != 0f || pendingDragY != 0f) break
+                    if (pendingWheelPx != 0f || flingVelocity != 0f) break
+                    if (!autoScrollEnabled || autoScrollPaused || isEmpty()) break
+
+                    val now = withFrameNanos { it }
+                    if (pendingDragX != 0f || pendingDragY != 0f) break
+                    if (pendingWheelPx != 0f || flingVelocity != 0f) break
+                    if (!autoScrollEnabled || autoScrollPaused || isEmpty()) break
+
+                    if (listState.layoutInfo.totalItemsCount == 0) {
+                        lastNanos = now
+                        continue
+                    }
+
+                    val rawDt = if (lastNanos == 0L) {
+                        avgDt = 1.0 / 60.0
+                        avgDt
+                    } else {
+                        ((now - lastNanos) / 1_000_000_000.0).coerceIn(0.001, 0.05)
+                    }
+                    lastNanos = now
+                    val (effectiveDt, nextAvg) = smoothAutoScrollDt(rawDt, avgDt)
+                    avgDt = nextAvg
+
+                    carryPx += autoScrollSpeedPx.toDouble() * effectiveDt
+                    val intStep = kotlin.math.floor(carryPx + 1e-6).toFloat()
+                    if (intStep >= 1f) {
+                        val consumed = scrollBy(intStep)
+                        carryPx = (carryPx - consumed.toDouble()).coerceAtLeast(0.0)
+                        if (!listState.canScrollForward && consumed < 0.5f) {
+                            reachedEnd = true
+                            break
+                        }
+                    }
+                }
+            }
+        } catch (e: CancellationException) {
+            // CONSTRAINT: MutatorMutex 被外部 scroll/animateScrollToItem 抢占时会抛出 CancellationException，
+            // 仅当当前协程本身失活时重抛，避免杀死常驻 runLoop。
+            if (!currentCoroutineContext().isActive) throw e
+            return
+        } catch (e: Throwable) {
+            AppLog.w("Reader", "auto scroll failed", e)
+            return
+        }
+        if (reachedEnd && autoScrollEnabled && !autoScrollPaused) {
+            val continued = onAutoScrollReachEnd()
+            if (!continued) stopAutoScroll()
         }
     }
 
@@ -296,6 +436,10 @@ internal class ReaderScrollController(
     }
 
     private fun recordEdge(edge: ChapterEdge, requested: Float, consumed: Float, tag: String) {
+        if (edge == ChapterEdge.NEXT && suppressNextEdge()) {
+            if (edgeAccum > 0f) edgeAccum = 0f
+            return
+        }
         edgeAccum = edgeOverscroll(edgeAccum, requested, edge)
         if (edge != ChapterEdge.NONE) {
             log(
@@ -312,7 +456,7 @@ internal class ReaderScrollController(
                 edgeAccum = 0f
                 onJumpChapter(-1, ChapterEdge.PREV)
             }
-            ChapterEdge.NEXT -> if (edgeAccum >= EDGE_JUMP_ACCUM_PX) {
+            ChapterEdge.NEXT -> if (instantNextEdge() || edgeAccum >= EDGE_JUMP_ACCUM_PX) {
                 edgeAccum = 0f
                 onJumpChapter(+1, ChapterEdge.NEXT)
             }
@@ -392,6 +536,7 @@ internal fun Modifier.readerVerticalDragAndTap(
         val touchSlop = viewConfiguration.touchSlop
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            if (down.isConsumed || currentEvent.buttons.isSecondaryPressed) return@awaitEachGesture
             controller.interruptMotion()
             var last = down.position
             var dragged = false

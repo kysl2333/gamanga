@@ -34,13 +34,14 @@ enum class ReaderDirection(val label: String) {
  * 阅读器显示设置。
  *
  * [zoom] 是「适应高度」基准宽度的倍率：1.0 = 页面按视口高度完整显示（默认
- * 显示方式）。竖向连续模式下表现为列宽；单页/双页模式下经 graphicsLayer 直接
+ * 显示方式）。竖向连续模式下表现为列宽；单页/双页模式下经布局尺寸直接
  * 缩放图片本体。0.4×~2.0× 两种模式通用。
  */
 data class ReaderSettings(
     val mode: ReaderMode = ReaderMode.VERTICAL,
     val zoom: Float = 1.0f,
-    val direction: ReaderDirection = ReaderDirection.LTR
+    val direction: ReaderDirection = ReaderDirection.LTR,
+    val coverOffset: Boolean = false
 ) {
     fun zoomIn() = copy(zoom = (zoom + ZOOM_STEP).coerceAtMost(ZOOM_MAX))
     fun zoomOut() = copy(zoom = (zoom - ZOOM_STEP).coerceAtLeast(ZOOM_MIN))
@@ -54,5 +55,6 @@ data class ReaderSettings(
         const val KEY_MODE = "reader.mode"
         const val KEY_ZOOM = "reader.zoom"
         const val KEY_DIRECTION = "reader.direction"
+        const val KEY_COVER_OFFSET = "reader.coverOffset"
     }
 }

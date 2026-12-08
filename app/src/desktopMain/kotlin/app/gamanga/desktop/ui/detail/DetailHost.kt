@@ -15,6 +15,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
@@ -148,6 +152,10 @@ class DetailHostState internal constructor(
     var migrateTarget by mutableStateOf<MangaEntry?>(null)
         private set
 
+    /** 拷贝漫画下载风险二次确认回调（非 null 时弹风险警告弹窗）。 */
+    var copymangaDownloadPrompt by mutableStateOf<(() -> Unit)?>(null)
+        internal set
+
     /** 面板是否展开（调用方用它判断要不要吃掉「点一级菜单收回」这类手势）。 */
     val isOpen: Boolean get() = selected != null
 
@@ -252,6 +260,7 @@ class DetailHostState internal constructor(
         chapters = emptyList()
         cachedPageCounts = emptyMap()
         migrateTarget = null
+        copymangaDownloadPrompt = null
     }
 
     /** 点 dock 上同一个一级菜单项时由页面转发进来（等价于「点一级菜单收回二级页」）。 */
@@ -265,9 +274,21 @@ class DetailHostState internal constructor(
         chapterDesc = !chapterDesc
     }
 
-    fun enterDownloadMode() {
-        val id = localId ?: return
-        val manga = selected ?: return
+    private fun guardCopymangaDownload(proceed: () -> Unit) {
+        if (sourceType == SourceType.COPYMANGA && !repository.isCopymangaDownloadAllowed()) {
+            copymangaDownloadPrompt = {
+                repository.setCopymangaDownloadAllowed(true)
+                copymangaDownloadPrompt = null
+                proceed()
+            }
+            return
+        }
+        proceed()
+    }
+
+    fun enterDownloadMode() = guardCopymangaDownload {
+        val id = localId ?: return@guardCopymangaDownload
+        val manga = selected ?: return@guardCopymangaDownload
         if (repository.libraryItems.value.none { it.entry.id == id }) {
             // 下载有 manga 外键，没入书架先自动导入（移出书架会连带清掉下载）
             scope.launch {
@@ -364,10 +385,10 @@ class DetailHostState internal constructor(
         )
     }
 
-    fun startDownload() {
-        val id = localId ?: return
-        val manga = selected ?: return
-        if (downloadSelected.isEmpty()) return
+    fun startDownload() = guardCopymangaDownload {
+        val id = localId ?: return@guardCopymangaDownload
+        val manga = selected ?: return@guardCopymangaDownload
+        if (downloadSelected.isEmpty()) return@guardCopymangaDownload
         val chosen = chapters.filter { it.id in downloadSelected }
         downloadManager.enqueue(id, chosen, manga.title)
         downloadMode = false
@@ -375,9 +396,9 @@ class DetailHostState internal constructor(
         showHint("已加入下载队列（${chosen.size} 话）——左侧「下载」页查看进度")
     }
 
-    fun enqueueChapter(chapter: SourceChapter) {
-        val id = localId ?: return
-        val manga = selected ?: return
+    fun enqueueChapter(chapter: SourceChapter) = guardCopymangaDownload {
+        val id = localId ?: return@guardCopymangaDownload
+        val manga = selected ?: return@guardCopymangaDownload
         downloadManager.enqueue(id, listOf(chapter), manga.title)
     }
 
@@ -601,6 +622,32 @@ fun DetailHost(
                 repository = repository,
                 onDismiss = { state.dismissMigrate() },
                 onMigrated = { newLocalId -> state.onMigrated(newLocalId) },
+            )
+        }
+
+        state.copymangaDownloadPrompt?.let { confirmDownload ->
+            AlertDialog(
+                onDismissRequest = { state.copymangaDownloadPrompt = null },
+                containerColor = Tokens.Color.BgElevatedSolid,
+                titleContentColor = Tokens.Color.TextPrimary,
+                textContentColor = Tokens.Color.TextSecondary,
+                title = { Text("拷贝漫画下载风控提示") },
+                text = {
+                    Text(
+                        "拷贝漫画对批量抓图与下载有严格风控，下载整本或连续章节极易触发账号封禁或同 IP 1 小时限制，建议仅在线阅读。\n\n" +
+                            "确认要开启拷贝漫画离线下载吗？（可在设置页「书架与风控」中随时关闭）"
+                    )
+                },
+                confirmButton = {
+                    Button(onClick = { state.copymangaDownloadPrompt = null }) {
+                        Text("保持禁用（推荐）")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = confirmDownload) {
+                        Text("仍要开启下载", color = Tokens.Color.Danger)
+                    }
+                },
             )
         }
     }

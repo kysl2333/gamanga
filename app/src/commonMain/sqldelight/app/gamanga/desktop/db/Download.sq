@@ -24,6 +24,7 @@ CREATE TABLE downloadChapter (
   FOREIGN KEY (mangaId) REFERENCES manga(id) ON DELETE CASCADE
 );
 CREATE INDEX downloadChapter_mangaId ON downloadChapter(mangaId);
+CREATE INDEX downloadChapter_status_createdAt ON downloadChapter(status, createdAt);
 
 -- 下载管理页：按漫画分组要书名，join manga 拿 title（不冗余存标题）。
 -- 排序按 createdAt（入队序）——updatedAt 每页进度都变，按它排任务会来回跳

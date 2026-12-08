@@ -19,7 +19,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.test.MouseButton
 import androidx.compose.ui.test.MouseInjectionScope
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performMouseInput
@@ -28,12 +30,14 @@ import app.gamanga.desktop.model.ChapterEdge
 import app.gamanga.desktop.model.ReaderMode
 import app.gamanga.desktop.source.PageImage
 import app.gamanga.desktop.ui.reader.PageSpread
+import app.gamanga.desktop.ui.reader.ReaderMagnifierHost
 import app.gamanga.desktop.ui.reader.ReaderScrollController
 import app.gamanga.desktop.ui.reader.readerVerticalDragAndTap
 import app.gamanga.desktop.ui.reader.readerWheelInput
 import org.junit.Rule
 import org.junit.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 /**
@@ -49,6 +53,15 @@ class ReaderDragScrollTest {
     private val jumps = mutableListOf<Pair<Int, ChapterEdge>>()
     private var emptyFlag by mutableStateOf(false)
 
+    private fun rawProgressNow(): Int {
+        var p = 0
+        rule.runOnUiThread {
+            val s = listStateRef ?: return@runOnUiThread
+            p = s.firstVisibleItemIndex * 300 + s.firstVisibleItemScrollOffset
+        }
+        return p
+    }
+
     private fun progressNow(): Int {
         var p = 0
         rule.runOnIdle {
@@ -59,7 +72,12 @@ class ReaderDragScrollTest {
     }
 
     @Composable
-    private fun StripBed(smoothWheel: Boolean = true, itemCount: Int = 50) {
+    private fun StripBed(
+        smoothWheel: Boolean = true,
+        itemCount: Int = 50,
+        suppressNextEdge: Boolean = false,
+        onAutoScrollReachEnd: () -> Boolean = { false },
+    ) {
         val listState = remember { LazyListState() }
         val hScroll = rememberScrollState()
         listStateRef = listState
@@ -69,6 +87,8 @@ class ReaderDragScrollTest {
                 isEmpty = { emptyFlag },
                 smoothWheel = { smoothWheel },
                 onJumpChapter = { delta, edge -> jumps += delta to edge },
+                onAutoScrollReachEnd = onAutoScrollReachEnd,
+                suppressNextEdge = { suppressNextEdge },
             )
         }
         controllerRef = controller
@@ -330,5 +350,239 @@ class ReaderDragScrollTest {
         assertEquals(0, nextCount, "放大态慢拖不应误触发下一页")
         assertEquals(0, prevCount, "放大态慢拖不应误触发上一页")
         assertEquals(0, centerCount, "放大态慢拖不应误触发中心沉浸切换")
+    }
+
+    @Test
+    fun `page spread tap and swipe obey LTR and RTL direction`() {
+        var nextCount = 0
+        var prevCount = 0
+        var rtl by mutableStateOf(false)
+        val dummyPages = List(2) { i -> PageImage("file:///nonexistent-$i.png", width = 800, height = 1200) }
+
+        rule.setContent {
+            Box(Modifier.fillMaxSize().testTag("spreadDir")) {
+                PageSpread(
+                    pages = dummyPages,
+                    startIndex = 0,
+                    count = 1,
+                    rtl = rtl,
+                    zoom = 1f,
+                    onTapNext = { nextCount++ },
+                    onTapPrev = { prevCount++ },
+                    onTapCenter = {},
+                )
+            }
+        }
+        rule.waitForIdle()
+
+        // LTR: 右侧点=下一页，左侧点=上一页
+        rule.onNodeWithTag("spreadDir").performMouseInput {
+            click(Offset(width * 0.85f, height * 0.5f))
+        }
+        rule.runOnIdle { assertEquals(1, nextCount); assertEquals(0, prevCount) }
+        rule.onNodeWithTag("spreadDir").performMouseInput {
+            click(Offset(width * 0.15f, height * 0.5f))
+        }
+        rule.runOnIdle { assertEquals(1, nextCount); assertEquals(1, prevCount) }
+
+        // 切到 RTL: 左侧点=下一页，右侧点=上一页，右滑=下一页
+        rule.runOnIdle { rtl = true; nextCount = 0; prevCount = 0 }
+        rule.waitForIdle()
+        rule.onNodeWithTag("spreadDir").performMouseInput {
+            click(Offset(width * 0.15f, height * 0.5f))
+        }
+        rule.runOnIdle { assertEquals(1, nextCount); assertEquals(0, prevCount) }
+        rule.onNodeWithTag("spreadDir").performMouseInput {
+            click(Offset(width * 0.85f, height * 0.5f))
+        }
+        rule.runOnIdle { assertEquals(1, nextCount); assertEquals(1, prevCount) }
+        rule.onNodeWithTag("spreadDir").performMouseInput {
+            moveTo(center)
+            press()
+            moveBy(Offset(100f, 0f))
+            release()
+        }
+        rule.runOnIdle { assertEquals(2, nextCount); assertEquals(1, prevCount) }
+    }
+
+    @Test
+    fun `strip tap wheel scrolls to bottom and triggers next chapter edge`() {
+        emptyFlag = false
+        jumps.clear()
+        rule.setContent { StripBed(smoothWheel = true, itemCount = 3) }
+        rule.waitForIdle()
+
+        // 连续多次向下翻页（模拟条漫右侧点击 enqueueWheel）：先滚到底，再蓄力触发下一话
+        repeat(6) {
+            rule.runOnIdle { controllerRef!!.enqueueWheel(600f) }
+            waitStable()
+        }
+        rule.waitUntil(3_000) { jumps.contains(1 to ChapterEdge.NEXT) }
+        assertTrue(jumps.contains(1 to ChapterEdge.NEXT))
+    }
+
+    @Test
+    fun `auto scroll advances strip progress and pauses on drag or upward wheel`() {
+        emptyFlag = false
+        jumps.clear()
+        rule.setContent { StripBed(smoothWheel = true, itemCount = 30) }
+        rule.waitForIdle()
+
+        rule.mainClock.autoAdvance = false
+        try {
+            val initial = rawProgressNow()
+            rule.runOnUiThread { controllerRef!!.startAutoScroll(speedPx = 360f) }
+            repeat(15) {
+                rule.mainClock.advanceTimeByFrame()
+                if (rawProgressNow() > initial + 40) return@repeat
+            }
+            assertTrue(rawProgressNow() > initial + 40)
+            assertTrue(controllerRef!!.autoScrollEnabled)
+            assertFalse(controllerRef!!.autoScrollPaused)
+
+            rule.onNodeWithTag("strip").performMouseInput {
+                moveTo(center)
+                press()
+                dragSteps(dy = -60f, steps = 6)
+                release()
+            }
+            rule.mainClock.advanceTimeByFrame()
+            assertTrue(controllerRef!!.autoScrollEnabled)
+            assertTrue(controllerRef!!.autoScrollPaused)
+
+            rule.runOnUiThread { controllerRef!!.toggleAutoScrollPause() }
+            val afterResume = rawProgressNow()
+            repeat(15) {
+                rule.mainClock.advanceTimeByFrame()
+                if (rawProgressNow() > afterResume + 30) return@repeat
+            }
+            assertTrue(rawProgressNow() > afterResume + 30)
+
+            rule.runOnUiThread { controllerRef!!.enqueueWheel(-120f) }
+            assertTrue(controllerRef!!.autoScrollPaused)
+        } finally {
+            rule.mainClock.autoAdvance = true
+        }
+    }
+
+    @Test
+    fun `auto scroll stays idle on empty chapter and resumes on content ready`() {
+        emptyFlag = true
+        jumps.clear()
+        rule.setContent { StripBed(smoothWheel = true, itemCount = 20) }
+        rule.waitForIdle()
+
+        rule.runOnIdle { controllerRef!!.startAutoScroll(speedPx = 360f) }
+        rule.waitForIdle()
+        assertEquals(0, progressNow())
+        assertTrue(controllerRef!!.autoScrollEnabled)
+
+        rule.runOnUiThread {
+            emptyFlag = false
+            controllerRef!!.notifyContentReady()
+        }
+        rule.waitUntil(3_000) { rawProgressNow() > 30 }
+        assertTrue(rawProgressNow() > 30)
+    }
+
+    @Test
+    fun `auto scroll stops cleanly at end when callback declines continue`() {
+        emptyFlag = false
+        jumps.clear()
+        var endReached = 0
+        rule.setContent {
+            StripBed(
+                smoothWheel = true,
+                itemCount = 3,
+                onAutoScrollReachEnd = {
+                    endReached++
+                    false
+                },
+            )
+        }
+        rule.waitForIdle()
+
+        rule.runOnIdle { controllerRef!!.startAutoScroll(speedPx = 600f) }
+        rule.waitUntil(4_000) { endReached > 0 && !controllerRef!!.autoScrollEnabled }
+        assertEquals(1, endReached)
+        assertFalse(controllerRef!!.autoScrollEnabled)
+        assertTrue(jumps.isEmpty())
+    }
+
+    @Test
+    fun `secondary button press under magnifier host does not trigger page turn`() {
+        var taps = 0
+        val dummyPages = List(2) { i -> PageImage("file:///nonexistent-$i.png", width = 800, height = 1200) }
+        rule.setContent {
+            ReaderMagnifierHost(modifier = Modifier.fillMaxSize().testTag("magSpread")) {
+                PageSpread(
+                    pages = dummyPages,
+                    startIndex = 0,
+                    count = 1,
+                    rtl = false,
+                    zoom = 1f,
+                    onTapNext = { taps++ },
+                    onTapPrev = { taps++ },
+                    onTapCenter = { taps++ },
+                )
+            }
+        }
+        rule.waitForIdle()
+
+        rule.onNodeWithTag("magSpread").performMouseInput {
+            moveTo(Offset(width * 0.85f, height * 0.5f))
+            press(MouseButton.Secondary)
+            moveBy(Offset(40f, 20f))
+            release(MouseButton.Secondary)
+        }
+        rule.runOnIdle { assertEquals(0, taps) }
+    }
+
+    @Test
+    fun `suppressNextEdge blocks next chapter overscroll hint while keeping prev edge`() {
+        emptyFlag = false
+        jumps.clear()
+        rule.setContent { StripBed(smoothWheel = true, itemCount = 3, suppressNextEdge = true) }
+        rule.waitForIdle()
+
+        // 顶部上滚仍正常蓄力并切上一话
+        rule.runOnIdle { controllerRef!!.enqueueWheel(-300f) }
+        rule.waitUntil(2_000) { controllerRef!!.edgeAccum <= -299f }
+        rule.runOnIdle { controllerRef!!.enqueueWheel(-300f) }
+        rule.waitUntil(2_000) { jumps.contains(-1 to ChapterEdge.PREV) }
+
+        // 清零后滚到底部再继续下滚：应抑制下一话蓄力与切话
+        jumps.clear()
+        rule.runOnIdle { controllerRef!!.stopAll(clearEdge = true) }
+        repeat(6) {
+            rule.runOnIdle { controllerRef!!.enqueueWheel(600f) }
+            waitStable()
+        }
+        rule.runOnIdle {
+            assertEquals(0f, controllerRef!!.edgeAccum)
+            assertFalse(jumps.any { it.second == ChapterEdge.NEXT })
+        }
+    }
+
+    @Test
+    fun `low speed auto scroll accumulates subpixel carry without losing speed`() {
+        emptyFlag = false
+        jumps.clear()
+        rule.setContent { StripBed(smoothWheel = true, itemCount = 30) }
+        rule.waitForIdle()
+
+        rule.mainClock.autoAdvance = false
+        try {
+            val initial = rawProgressNow()
+            rule.runOnUiThread { controllerRef!!.startAutoScroll(speedPx = 40f) }
+            repeat(60) {
+                rule.mainClock.advanceTimeByFrame()
+            }
+            val advanced = rawProgressNow() - initial
+            assertTrue(advanced > 30, "低速自动滚动小数余数应累计推进：advanced=$advanced")
+            rule.runOnUiThread { controllerRef!!.stopAutoScroll() }
+        } finally {
+            rule.mainClock.autoAdvance = true
+        }
     }
 }

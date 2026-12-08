@@ -268,6 +268,12 @@ class DownloadManager(
      * 调用方需保证 manga 已在书架（FK）——详情页「下载」对未入架漫画会先导入。
      */
     fun enqueue(mangaId: String, chapters: List<SourceChapter>, mangaTitle: String = "") {
+        if (mangaId.startsWith("copymanga:", ignoreCase = true) &&
+            db.mangaQueries.selectPref(LibraryRepository.PREF_ALLOW_COPYMANGA_DOWNLOAD).executeAsOneOrNull() != "1"
+        ) {
+            AppLog.w("Download", "blocked copymanga enqueue without opt-in: $mangaId")
+            return
+        }
         // 入队序号：取「当前时间」与「库里最大值」的较大者再递增——保证严格
         // 递增。同一次 enqueue 的多章若共用同一毫秒时间戳，ORDER BY createdAt
         // 会并列，并列行顺序不定，列表又会抖（要的是"永不稳定"）。

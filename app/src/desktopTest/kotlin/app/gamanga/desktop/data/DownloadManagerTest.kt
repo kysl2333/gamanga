@@ -944,4 +944,22 @@ class DownloadManagerTest {
         assertEquals(0.5f, base.copy(pageCount = 4, downloadedPages = 2).progress)
         assertEquals(1f, base.copy(pageCount = 3, downloadedPages = 9).progress)
     }
+
+    @Test
+    fun `copymanga download enqueue is blocked by default and allowed after opt-in`() = runBlocking {
+        repository.importFromSource(
+            SourceType.COPYMANGA,
+            SourceManga(sourceId = "cp1", title = "拷贝测试"),
+            listOf(SourceChapter("c1", "第1话", 0)),
+        )
+        val m = manager()
+        m.enqueue("copymanga:cp1", listOf(SourceChapter("c1", "第1话", 0)), "拷贝测试")
+        assertTrue(m.tasks.value.isEmpty(), "未解锁风控开关前不应允许拷贝漫画入队")
+
+        repository.setCopymangaDownloadAllowed(true)
+        assertTrue(repository.isCopymangaDownloadAllowed())
+        m.enqueue("copymanga:cp1", listOf(SourceChapter("c1", "第1话", 0)), "拷贝测试")
+        awaitIdle(m)
+        assertEquals(DownloadStatus.COMPLETED, m.tasks.value["copymanga:cp1#c1"]?.status)
+    }
 }

@@ -26,6 +26,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.input.pointer.isSecondaryPressed
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -60,10 +61,17 @@ internal fun PageSpread(
     onTapPrev: () -> Unit,
     onTapCenter: () -> Unit,
     loadDelayMillis: Long = 0,
+    knownRatios: Map<Int, Float> = emptyMap(),
+    onPageRatioKnown: (pageIndex: Int, ratio: Float) -> Unit = { _, _ -> },
+    colorFilter: androidx.compose.ui.graphics.ColorFilter? = null,
 ) {
-    val slice = (0 until count).mapNotNull { pages.getOrNull(startIndex + it) }
-    if (slice.isEmpty()) return
-    val ordered = if (rtl) slice.reversed() else slice
+    val indices = (0 until count).mapNotNull { offset ->
+        val idx = startIndex + offset
+        if (idx in pages.indices) idx else null
+    }
+    if (indices.isEmpty()) return
+    val orderedIndices = if (rtl) indices.reversed() else indices
+    val ordered = orderedIndices.map { pages[it] }
 
     var pan by remember { mutableStateOf(Offset.Zero) }
     LaunchedEffect(startIndex, pages) {
@@ -76,8 +84,10 @@ internal fun PageSpread(
         label = "readerPageZoom",
     )
 
-    val ratios = ordered.map { p ->
-        if (p.width > 0 && p.height > 0) p.width.toFloat() / p.height else 0.7f
+    val ratios = orderedIndices.map { idx ->
+        val p = pages[idx]
+        if (p.width > 0 && p.height > 0) p.width.toFloat() / p.height
+        else knownRatios[idx] ?: 0.7f
     }
     val totalRatio = ratios.sum()
     val gapTotal = if (ordered.size > 1) PAGE_GAP_DP * (ordered.size - 1) else 0f
@@ -106,6 +116,7 @@ internal fun PageSpread(
 
         val limitXState by rememberUpdatedState(limitX)
         val limitYState by rememberUpdatedState(limitY)
+        val rtlState by rememberUpdatedState(rtl)
         val onTapNextState by rememberUpdatedState(onTapNext)
         val onTapPrevState by rememberUpdatedState(onTapPrev)
         val onTapCenterState by rememberUpdatedState(onTapCenter)
@@ -123,6 +134,7 @@ internal fun PageSpread(
                     val touchSlop = viewConfiguration.touchSlop
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
+                        if (currentEvent.buttons.isSecondaryPressed) return@awaitEachGesture
                         var moved = false
                         var last = down.position
                         var totalDx = 0f
@@ -155,13 +167,14 @@ internal fun PageSpread(
                                 if (inCenterTapBand(down.position.x, size.width.toFloat())) {
                                     onTapCenterState()
                                 } else if (down.position.x < size.width / 2f) {
-                                    onTapPrevState()
+                                    if (rtlState) onTapNextState() else onTapPrevState()
                                 } else {
-                                    onTapNextState()
+                                    if (rtlState) onTapPrevState() else onTapNextState()
                                 }
                             }
                             lx <= 0f && ly <= 0f && abs(swipeX) > SWIPE_TURN_PX -> {
-                                if (swipeX < 0f) onTapNextState() else onTapPrevState()
+                                val forward = if (rtlState) swipeX > 0f else swipeX < 0f
+                                if (forward) onTapNextState() else onTapPrevState()
                             }
                         }
                     }
@@ -181,11 +194,11 @@ internal fun PageSpread(
                 },
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                ordered.forEachIndexed { i, page ->
+                orderedIndices.forEachIndexed { i, actualIdx ->
+                    val page = pages[actualIdx]
                     RemoteImage(
                         url = page.url,
-                        contentDescription =
-                            "第 ${startIndex + (if (rtl) slice.lastIndex - i else i) + 1} 页",
+                        contentDescription = "第 ${actualIdx + 1} 页",
                         modifier = Modifier
                             .height(cellHeight.dp)
                             .aspectRatio(ratios[i], matchHeightConstraintsFirst = true),
@@ -193,6 +206,8 @@ internal fun PageSpread(
                         filterQuality = FilterQuality.Medium,
                         headers = page.requestHeaders(),
                         loadDelayMillis = loadDelayMillis,
+                        colorFilter = colorFilter,
+                        onRatioKnown = { r -> onPageRatioKnown(actualIdx, r) },
                     )
                 }
             }

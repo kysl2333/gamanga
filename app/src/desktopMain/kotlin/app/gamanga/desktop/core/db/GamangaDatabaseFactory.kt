@@ -40,10 +40,26 @@ object GamangaDatabaseFactory {
         Files.createDirectories(dbFile.parent)
 
         val driver = JdbcSqliteDriver("jdbc:sqlite:${dbFile.toAbsolutePath()}")
+        configurePragmas(driver)
         ensureSchema(driver)
         // JdbcSqliteDriver 复用同一连接，建连时打开外键级联（deleteManga → chapter/progress 级联删）
         driver.execute(null, "PRAGMA foreign_keys = ON", 0)
         return GamangaDatabase(driver)
+    }
+
+    /**
+     * 建连时开启 SQLite WAL 与连接级约束，防止后台写库阻塞 UI 读盘。
+     *
+     * CONSTRAINT: `PRAGMA journal_mode = WAL` 与 `busy_timeout` 在 SQLite 会返回结果集，
+     * 必须通过 JDBC `Statement.execute`（允许返回 ResultSet）执行。
+     */
+    private fun configurePragmas(driver: JdbcSqliteDriver) {
+        driver.getConnection().createStatement().use { st ->
+            st.execute("PRAGMA journal_mode = WAL")
+            st.execute("PRAGMA synchronous = NORMAL")
+            st.execute("PRAGMA busy_timeout = 5000")
+            st.execute("PRAGMA temp_store = MEMORY")
+        }
     }
 
     /** 迁移 + 校验。见类文档：先补迁移，补完还残才清场。 */
@@ -179,6 +195,47 @@ object GamangaDatabaseFactory {
         // DEFAULT 1 = **老库里的行全部视为书架内**（这正是它们原本的含义），零数据变更。
         Step(7) { driver ->
             addColumnIfMissing(driver, "manga", "inLibrary INTEGER NOT NULL DEFAULT 1")
+        },
+        Step(8) { driver ->
+            driver.execute(
+                null,
+                "CREATE INDEX IF NOT EXISTS chapter_mangaId_chapterIndex ON chapter(mangaId, chapterIndex)",
+                0
+            )
+            driver.execute(
+                null,
+                "CREATE INDEX IF NOT EXISTS readingProgress_updatedAt ON readingProgress(updatedAt DESC)",
+                0
+            )
+            driver.execute(
+                null,
+                "CREATE INDEX IF NOT EXISTS downloadChapter_status_createdAt ON downloadChapter(status, createdAt)",
+                0
+            )
+        },
+        Step(9) { driver ->
+            driver.execute(
+                null,
+                "CREATE TABLE IF NOT EXISTS mangaReaderPref (" +
+                    "mangaId TEXT NOT NULL PRIMARY KEY, mode TEXT NOT NULL, direction TEXT NOT NULL, " +
+                    "zoom REAL NOT NULL, coverOffset INTEGER NOT NULL DEFAULT 0, updatedAt INTEGER NOT NULL DEFAULT 0)",
+                0
+            )
+        },
+        Step(10) { driver ->
+            driver.execute(
+                null,
+                "CREATE TABLE IF NOT EXISTS bookmark (" +
+                    "id TEXT NOT NULL PRIMARY KEY, mangaId TEXT NOT NULL, chapterId TEXT NOT NULL, " +
+                    "chapterName TEXT NOT NULL, page INTEGER NOT NULL, note TEXT NOT NULL DEFAULT '', " +
+                    "createdAt INTEGER NOT NULL DEFAULT 0)",
+                0
+            )
+            driver.execute(
+                null,
+                "CREATE INDEX IF NOT EXISTS bookmark_mangaId_createdAt ON bookmark(mangaId, createdAt DESC)",
+                0
+            )
         }
     )
 

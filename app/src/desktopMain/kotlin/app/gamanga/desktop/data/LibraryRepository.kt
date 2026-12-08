@@ -11,6 +11,9 @@ import app.gamanga.desktop.source.SourceChapter
 import app.gamanga.desktop.model.Chapter
 import app.gamanga.desktop.model.HistoryEntry
 import app.gamanga.desktop.model.MangaEntry
+import app.gamanga.desktop.model.ReaderDirection
+import app.gamanga.desktop.model.ReaderMode
+import app.gamanga.desktop.model.ReaderSettings
 import app.gamanga.desktop.model.ReadingProgress
 import app.gamanga.desktop.model.SourceType
 import kotlinx.coroutines.CoroutineScope
@@ -296,6 +299,7 @@ class LibraryRepository(private val db: GamangaDatabase) {
             queries.deleteProgressByManga(mangaId)
             queries.deleteChaptersByManga(mangaId)
             queries.deleteManga(mangaId)
+            queries.deleteBookmarksByManga(mangaId)
         }
         // 置顶列表里清掉这条：否则以后有同 id 的书入架会被"借尸还魂"顶到最前。
         if (pinnedIds.value.contains(mangaId)) {
@@ -665,6 +669,11 @@ class LibraryRepository(private val db: GamangaDatabase) {
         queries.addReadingSecondsOfDay(seconds.toLong(), day)
     }
 
+    fun addReadingSecondsAsync(seconds: Int, day: String = java.time.LocalDate.now().toString()) {
+        if (seconds <= 0) return
+        writeScope.launch { addReadingSeconds(seconds, day) }
+    }
+
     /** 统计快照（数据层；UI 在阶段 4 做）。 */
     fun readingStats(today: String = java.time.LocalDate.now().toString()): ReadingStats =
         ReadingStats(
@@ -747,6 +756,8 @@ class LibraryRepository(private val db: GamangaDatabase) {
             // 保留下来的书退回幽灵行：书架清空，下载页仍能 join 到书名
             queries.clearLibraryFlags()
             queries.clearContentPrefs()
+            queries.clearAllMangaReaderPrefs()
+            queries.clearAllBookmarks()
         }
         // 内存里的派生状态也要跟着归零，否则界面要等重启才干净
         pinnedIds.value = emptyList()
@@ -857,6 +868,30 @@ class LibraryRepository(private val db: GamangaDatabase) {
         )
     }
 
+    fun ensureReadingRowsAsync(
+        mangaId: String,
+        title: String,
+        source: SourceType,
+        sourceMangaId: String,
+        coverUrl: String?,
+        chapterId: String,
+        chapterName: String,
+        chapterIndex: Int,
+    ) {
+        writeScope.launch {
+            ensureReadingRows(
+                mangaId = mangaId,
+                title = title,
+                source = source,
+                sourceMangaId = sourceMangaId,
+                coverUrl = coverUrl,
+                chapterId = chapterId,
+                chapterName = chapterName,
+                chapterIndex = chapterIndex,
+            )
+        }
+    }
+
     fun saveProgress(progress: ReadingProgress) {
         queries.upsertProgress(
             mangaId = progress.mangaId,
@@ -945,6 +980,93 @@ class LibraryRepository(private val db: GamangaDatabase) {
         writeScope.launch { queries.upsertPref(key, value) }
     }
 
+    fun isCopymangaDownloadAllowed(): Boolean = getPref(PREF_ALLOW_COPYMANGA_DOWNLOAD) == "1"
+
+    fun setCopymangaDownloadAllowed(allow: Boolean) {
+        setPref(PREF_ALLOW_COPYMANGA_DOWNLOAD, if (allow) "1" else "0")
+    }
+
+    fun readerPrefOf(mangaId: String): ReaderSettings? =
+        queries.selectMangaReaderPref(mangaId).executeAsOneOrNull()?.let { row ->
+            ReaderSettings(
+                mode = ReaderMode.of(row.mode),
+                zoom = row.zoom.toFloat().coerceIn(ReaderSettings.ZOOM_MIN, ReaderSettings.ZOOM_MAX),
+                direction = ReaderDirection.of(row.direction),
+                coverOffset = row.coverOffset != 0L,
+            )
+        }
+
+    fun saveMangaReaderPref(mangaId: String, settings: ReaderSettings) {
+        queries.upsertMangaReaderPref(
+            mangaId = mangaId,
+            mode = settings.mode.name,
+            direction = settings.direction.name,
+            zoom = settings.zoom.toDouble(),
+            coverOffset = if (settings.coverOffset) 1L else 0L,
+            updatedAt = System.currentTimeMillis(),
+        )
+    }
+
+    fun saveMangaReaderPrefAsync(mangaId: String, settings: ReaderSettings) {
+        writeScope.launch { saveMangaReaderPref(mangaId, settings) }
+    }
+
+    fun deleteMangaReaderPrefAsync(mangaId: String) {
+        writeScope.launch { queries.deleteMangaReaderPref(mangaId) }
+    }
+
+    data class BookmarkEntry(
+        val id: String,
+        val mangaId: String,
+        val chapterId: String,
+        val chapterName: String,
+        val page: Int,
+        val note: String,
+        val createdAt: Long,
+    )
+
+    fun bookmarksOf(mangaId: String): List<BookmarkEntry> =
+        queries.selectBookmarksByManga(mangaId).executeAsList().map { row ->
+            BookmarkEntry(
+                id = row.id,
+                mangaId = row.mangaId,
+                chapterId = row.chapterId,
+                chapterName = row.chapterName,
+                page = row.page.toInt(),
+                note = row.note,
+                createdAt = row.createdAt,
+            )
+        }
+
+    fun toggleBookmark(
+        mangaId: String,
+        chapterId: String,
+        chapterName: String,
+        page: Int,
+        note: String = "",
+    ): Boolean {
+        val existing = queries.selectBookmarkAt(mangaId, chapterId, page.toLong()).executeAsOneOrNull()
+        if (existing != null) {
+            queries.deleteBookmarkById(existing.id)
+            return false
+        }
+        val id = "$mangaId|$chapterId|$page"
+        queries.upsertBookmark(
+            id = id,
+            mangaId = mangaId,
+            chapterId = chapterId,
+            chapterName = chapterName,
+            page = page.toLong(),
+            note = note,
+            createdAt = System.currentTimeMillis(),
+        )
+        return true
+    }
+
+    fun deleteBookmark(id: String) {
+        queries.deleteBookmarkById(id)
+    }
+
     /**
      * 异步落阅读进度（阅读器滚动停稳时每页都调，理由同 [setPrefAsync]）。
      * [markChapterRead] 顺带把该话标记已读——和进度写同一个写线程，不会半套。
@@ -966,6 +1088,9 @@ class LibraryRepository(private val db: GamangaDatabase) {
 
     companion object {
         const val PREF_WINDOW_SIZE = "window.size"
+
+        /** 关闭主窗口时是否隐藏到系统托盘而非退出（"1" 隐藏，其余退出）。 */
+        const val PREF_CLOSE_TO_TRAY = "window.closeToTray"
 
         /** 置顶 id 列表（逗号分隔，按置顶先后）。。 */
         const val PREF_PINNED = "library.pinned"
@@ -999,6 +1124,9 @@ class LibraryRepository(private val db: GamangaDatabase) {
 
         /** 下载章节间并发数（1~8，默认 2）。。 */
         const val PREF_DOWNLOAD_CONCURRENCY = "download.concurrency"
+
+        /** 拷贝漫画下载开关（"1" 允许，其余禁止）。 */
+        const val PREF_ALLOW_COPYMANGA_DOWNLOAD = "download.allowCopymanga"
 
         /** 源站导出的 cookie 持久化 key（M3/M4 原生适配器读取）。 */
         fun cookiePrefKey(domain: String) = "cookies.$domain"

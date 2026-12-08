@@ -13,11 +13,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.unit.dp
+import app.gamanga.desktop.core.BossKeyTray
+import app.gamanga.desktop.core.db.GamangaDatabaseFactory
+import app.gamanga.desktop.data.LibraryRepository
+import app.gamanga.desktop.ui.settings.GeneralSettingsSection
 import app.gamanga.desktop.ui.settings.SettingsContentFrame
 import app.gamanga.desktop.ui.settings.SettingsRow
 import org.junit.Rule
 import org.junit.Test
+import java.nio.file.Files
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 /**
@@ -140,5 +146,56 @@ class SettingsUiTest {
         val title = rule.onNodeWithText("备份子目录").fetchSemanticsNode().boundsInRoot
         val control = rule.onNodeWithText("控件").fetchSemanticsNode().boundsInRoot
         assert(control.left > title.right) { "控件应在标题右侧" }
+    }
+
+    @Test
+    fun sidebarIncludesGeneralAndToggleCloseToTrayUpdatesPref() {
+        var picked by mutableStateOf("通用")
+        rule.setContent {
+            MaterialTheme {
+                Box(Modifier.size(900.dp, 720.dp)) {
+                    SettingsSidebar(
+                        category = picked,
+                        query = "",
+                        onQuery = {},
+                        onSelect = { picked = it },
+                        showHealth = false,
+                    )
+                }
+            }
+        }
+        rule.onNodeWithText("通用").assertExists().assertIsSelected()
+        rule.onNodeWithText("快捷键").performMouseInput { click() }
+        rule.runOnIdle { assertEquals("快捷键", picked) }
+
+        if (!BossKeyTray.canUseTray()) return
+        val dir = Files.createTempDirectory("gamanga-general-settings")
+        val prevCloseToTray = BossKeyTray.closeToTray
+        try {
+            val db = GamangaDatabaseFactory.create(dir.resolve("test.db"))
+            val repo = LibraryRepository(db)
+            BossKeyTray.closeToTray = false
+            rule.setContent {
+                MaterialTheme {
+                    Box(Modifier.size(900.dp, 720.dp)) {
+                        androidx.compose.foundation.layout.Column {
+                            GeneralSettingsSection(repository = repo, say = { _, _ -> })
+                        }
+                    }
+                }
+            }
+            rule.onNodeWithText("关闭窗口时隐藏到系统托盘").assertExists()
+            rule.onNode(isToggleable()).performClick()
+            rule.waitForIdle()
+            assertTrue(BossKeyTray.closeToTray)
+            rule.waitUntil(2_000) { repo.getPref(LibraryRepository.PREF_CLOSE_TO_TRAY) == "1" }
+            rule.onNode(isToggleable()).performClick()
+            rule.waitForIdle()
+            assertFalse(BossKeyTray.closeToTray)
+            rule.waitUntil(2_000) { repo.getPref(LibraryRepository.PREF_CLOSE_TO_TRAY) == "0" }
+        } finally {
+            BossKeyTray.closeToTray = prevCloseToTray
+            dir.toFile().deleteRecursively()
+        }
     }
 }

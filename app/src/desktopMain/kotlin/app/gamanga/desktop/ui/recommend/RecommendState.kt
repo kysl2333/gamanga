@@ -54,7 +54,17 @@ class RecommendState(
     fun nextRandomBatch() {
         if (loading && searchJob?.isActive == true) return
         keyword = ""; category = "全部"
+        message = null
         search(newRandomBatch = true)
+    }
+    fun selectCategory(value: String) {
+        if (value == category && !randomBrowse) return
+        category = value
+        if (value != "全部" && random) {
+            random = false
+            prefs.putBoolean("randomMode", false)
+        }
+        search()
     }
     fun refresh() { search(forceRefresh = true) }
     fun browseTag(tag: String) {
@@ -71,6 +81,7 @@ class RecommendState(
     fun consumeSyncNotice(version: Int) { if (syncNoticeVersion == version) syncNotice = null }
     var items by mutableStateOf<List<BangumiClient.Item>>(emptyList())
     var loading by mutableStateOf(false)
+    var loadingMore by mutableStateOf(false)
     var error by mutableStateOf<String?>(null)
     var message by mutableStateOf<String?>(null)
     var offset by mutableIntStateOf(0)
@@ -157,6 +168,7 @@ class RecommendState(
     private val credentialGate = Mutex()
     private var accountGeneration = 0
     private var randomTotal = 0
+    private var randomEffectivePages = Int.MAX_VALUE
     private val randomOffsets = linkedSetOf<Int>()
     private var currentBatchOffsets = emptyList<Int>()
     private var currentRandomItems = emptyList<BangumiClient.Item>()
@@ -253,13 +265,13 @@ class RecommendState(
     fun switchTab(value: String) { tab = value }
     fun search(more: Boolean = false, forceRefresh: Boolean = false, newRandomBatch: Boolean = false) {
         if (more && randomBrowse) return
-        if (more && (loading || offset >= total || error != null)) return
+        if (more && (loading || offset >= total || error != null || items.size >= MAX_DISCOVERY_ITEMS)) return
         searchJob?.cancel()
         val requestKeyword = keyword; val requestCategory = category; val requestSort = sort
         val randomBatch = randomBrowse
         val generation = ++searchGeneration
         val requestGrid = grids.getOrPut("发现") { LazyGridState() }
-        loading = true; error = null
+        loading = true; loadingMore = more; error = null
         searchJob = scope.launch {
             try {
                 if (randomBatch) {
@@ -269,9 +281,11 @@ class RecommendState(
                 }
                 if (!more) { offset = 0; requestGrid.requestScrollToItem(0); items = emptyList() }
                 var page = searchPage(requestKeyword, requestCategory, requestSort, offset, forceRefresh)
+                var emptyHops = 0
                 // A filtered API page may contain only novels. Keep advancing until comics or the end.
-                while (page.items.isEmpty() && offset + 30 < page.total) {
+                while (page.items.isEmpty() && offset + 30 < page.total && emptyHops < 3) {
                     offset += 30
+                    emptyHops++
                     page = searchPage(requestKeyword, requestCategory, requestSort, offset, forceRefresh)
                 }
                 ensureActive()
@@ -280,14 +294,11 @@ class RecommendState(
                 val incoming = page.items
                 // Only slim list metadata is retained; images remain in the shared budgeted LRU.
                 val slim = incoming.map { it.copy(summary = "", info = emptyList(), votes = emptyMap(), collections = emptyMap(), tags = it.tags.take(8)) }
-                items = (if (more) items + slim else slim).distinctBy { it.id }
-                total = page.total; offset += 30
-                if (items.size > 120) {
-                    val remove = items.size - 90
-                    val newIndex = (requestGrid.firstVisibleItemIndex - remove).coerceAtLeast(0)
-                    val pixel = requestGrid.firstVisibleItemScrollOffset
-                    items = items.drop(remove); requestGrid.scrollToItem(newIndex, pixel)
-                }
+                val prevSize = items.size
+                val merged = (if (more) items + slim else slim).distinctBy { it.id }
+                items = merged
+                total = page.total
+                offset = if (more && merged.size <= prevSize) page.total else offset + 30
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 // 官方线路在部分网络下整条不可达（本机实测全部超时）。首次失败时自动探一遍候选，
@@ -299,7 +310,7 @@ class RecommendState(
                     autoFallback()
                 } else error = "加载失败，请检查网络后重试"
             }
-            finally { if (generation == searchGeneration) loading = false }
+            finally { if (generation == searchGeneration) { loading = false; loadingMore = false } }
         }
     }
 
@@ -324,16 +335,35 @@ class RecommendState(
             currentCoroutineContext().ensureActive()
             initial.total
         }
-        val pageCount = ((count + RANDOM_BATCH_SIZE - 1) / RANDOM_BATCH_SIZE).coerceAtLeast(1)
+        val rawPageCount = ((count + RANDOM_BATCH_SIZE - 1) / RANDOM_BATCH_SIZE).coerceAtLeast(1)
+        val pageCount = minOf(rawPageCount, RANDOM_MAX_POOL_PAGES, randomEffectivePages).coerceAtLeast(1)
         val candidates = (0 until pageCount).map { it * RANDOM_BATCH_SIZE }.shuffled(randomizer)
         val fresh = candidates.filter { it !in randomOffsets }
         val starts = (fresh + candidates.filter { it in randomOffsets }).take(RANDOM_MAX_PAGES)
+        var sawEmptyPage = false
         for (start in starts) {
             val page = if (start == 0 && first != null) first else searchPage("", "全部", sort, start, refresh)
             currentCoroutineContext().ensureActive()
             requested += start
+            if (page.items.isEmpty() && start > 0) {
+                sawEmptyPage = true
+                val upperPages = (start / RANDOM_BATCH_SIZE).coerceAtLeast(1)
+                if (upperPages < randomEffectivePages) randomEffectivePages = upperPages
+            }
             page.items.filter { it.id !in recentRandomIds }.forEach { incoming.putIfAbsent(it.id, it) }
             if (incoming.size >= RANDOM_BATCH_SIZE) break
+        }
+        if (incoming.isEmpty() && sawEmptyPage && pageCount > 1) {
+            val fallbackStarts = (0 until minOf(pageCount, RANDOM_MAX_PAGES))
+                .map { it * RANDOM_BATCH_SIZE }
+                .filter { it !in requested }
+            for (start in fallbackStarts) {
+                val page = if (start == 0 && first != null) first else searchPage("", "全部", sort, start, refresh)
+                currentCoroutineContext().ensureActive()
+                requested += start
+                page.items.filter { it.id !in recentRandomIds }.forEach { incoming.putIfAbsent(it.id, it) }
+                if (incoming.size >= RANDOM_BATCH_SIZE) break
+            }
         }
         if (generation != searchGeneration) return
         randomTotal = count
@@ -359,7 +389,9 @@ class RecommendState(
     private companion object {
         const val RANDOM_BATCH_SIZE = 30
         const val RANDOM_MAX_PAGES = 4
+        const val RANDOM_MAX_POOL_PAGES = 40
         const val RANDOM_RECENT_LIMIT = 300
+        const val MAX_DISCOVERY_ITEMS = 600
     }
 
     /**

@@ -1,13 +1,37 @@
+@file:OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 package app.gamanga.desktop.ui.recommend
 
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.*
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import java.awt.Toolkit
 import java.awt.datatransfer.StringSelection
 import app.gamanga.desktop.ui.shell.WindowMenu
@@ -68,6 +92,15 @@ internal object RecommendImageRouting {
         val target = targetHost
         if (source.host.equals(target, ignoreCase = true)) return url
         return "https://$target" + source.rawPath + (source.rawQuery?.let { "?$it" } ?: "")
+    }
+
+    /** 剥离 `/r/{宽}/` 缩略图前缀以还原 Bangumi 原图路径。 */
+    fun original(url: String): String {
+        val resolved = resolve(url)
+        val uri = runCatching { java.net.URI(resolved) }.getOrNull() ?: return resolved
+        if (!isBangumiImage(uri)) return resolved
+        val path = uri.rawPath.replace(Regex("^/r/\\d+/"), "/")
+        return "${uri.scheme}://${uri.rawAuthority}$path" + (uri.rawQuery?.let { "?$it" } ?: "")
     }
 }
 
@@ -212,5 +245,192 @@ internal fun RecommendImage(url: String?, description: String?, modifier: Modifi
         } }
         message?.let { androidx.compose.material3.Text(it, color = Tokens.Color.TextPrimary,
             modifier = Modifier.align(Alignment.BottomCenter).background(androidx.compose.ui.graphics.Color.White)) }
+    }
+}
+
+private fun decodeScaledBitmap(data: ByteArray, maxSide: Int): ImageBitmap {
+    val stream = ImageIO.createImageInputStream(ByteArrayInputStream(data))
+    val sampled = stream?.use { input ->
+        val readers = ImageIO.getImageReaders(input)
+        if (!readers.hasNext()) null else {
+            val reader = readers.next()
+            try {
+                reader.input = input
+                val factor = (maxOf(reader.getWidth(0), reader.getHeight(0)) / maxSide).coerceAtLeast(1)
+                if (factor == 1) return@use null
+                val param = reader.defaultReadParam.apply { setSourceSubsampling(factor, factor, 0, 0) }
+                val image = reader.read(0, param)
+                try { ByteArrayOutputStream().use { out -> ImageIO.write(image, "png", out); out.toByteArray() } }
+                finally { image.flush() }
+            } finally { reader.dispose() }
+        }
+    }
+    return org.jetbrains.skia.Image.makeFromEncoded(sampled ?: data).use { image ->
+        val scale = minOf(1f, maxSide.toFloat() / maxOf(image.width, image.height))
+        val targetW = (image.width * scale).toInt().coerceAtLeast(1)
+        val targetH = (image.height * scale).toInt().coerceAtLeast(1)
+        if (targetW == image.width && targetH == image.height) image.toComposeImageBitmap()
+        else org.jetbrains.skia.Surface.makeRasterN32Premul(targetW, targetH).use { surface ->
+            surface.canvas.drawImageRect(
+                image,
+                org.jetbrains.skia.Rect.makeWH(image.width.toFloat(), image.height.toFloat()),
+                org.jetbrains.skia.Rect.makeWH(targetW.toFloat(), targetH.toFloat()),
+                org.jetbrains.skia.SamplingMode.LINEAR,
+                null,
+                true,
+            )
+            surface.makeImageSnapshot().use { it.toComposeImageBitmap() }
+        }
+    }
+}
+
+internal suspend fun loadRecommendPreviewImage(url: String, maxSide: Int = 1600): ImageBitmap? {
+    val targetUrl = RecommendImageRouting.original(url)
+    return try {
+        val data = Http.getThumbnailBytes(targetUrl)
+        withContext(Dispatchers.Default) { decodeScaledBitmap(data, maxSide) }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        null
+    }
+}
+
+@Composable
+internal fun RecommendImagePreview(url: String, title: String, onDismiss: () -> Unit) {
+    val thumbUrl = remember(url) { RecommendImageRouting.resolve(RecommendImageRouting.thumbnail(url)) }
+    val origUrl = remember(url) { RecommendImageRouting.original(url) }
+    var image by remember(url) { mutableStateOf(RecommendImageCache.peek(thumbUrl)) }
+    var loading by remember(url) { mutableStateOf(true) }
+    LaunchedEffect(url) {
+        loading = true
+        loadRecommendPreviewImage(url)?.let { image = it }
+        loading = false
+    }
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { focus.requestFocus() }
+    val scope = rememberCoroutineScope()
+    var origin by remember { mutableStateOf(Offset.Zero) }
+    var menu by remember { mutableStateOf<Offset?>(null) }
+    var message by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(message) { if (message != null) { delay(3000); message = null } }
+
+    Box(
+        Modifier
+            .fillMaxSize()
+            .testTag("recommend-image-preview")
+            .background(Color(0xCC000000))
+            .focusRequester(focus)
+            .focusable()
+            .onPreviewKeyEvent { event ->
+                if (event.type == KeyEventType.KeyDown && event.key == Key.Escape) {
+                    if (menu != null) menu = null else onDismiss()
+                    true
+                } else {
+                    false
+                }
+            }
+            .primaryPress { onDismiss() },
+    ) {
+        Box(
+            Modifier
+                .align(Alignment.Center)
+                .padding(horizontal = 48.dp, vertical = 56.dp)
+                .onGloballyPositioned { origin = it.localToWindow(Offset.Zero) }
+                .onPointerEvent(PointerEventType.Press) { event ->
+                    when {
+                        event.buttons.isSecondaryPressed -> {
+                            menu = origin + event.changes.first().position
+                            event.changes.forEach { it.consume() }
+                        }
+                        event.buttons.isPrimaryPressed -> {
+                            event.changes.forEach { it.consume() }
+                        }
+                    }
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            image?.let { bmp ->
+                Image(
+                    bmp,
+                    title,
+                    Modifier
+                        .shadow(20.dp, RoundedCornerShape(12.dp))
+                        .clip(RoundedCornerShape(12.dp)),
+                    contentScale = ContentScale.Fit,
+                )
+            }
+            if (loading) {
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = Color(0x99000000),
+                    modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp),
+                ) {
+                    CircularProgressIndicator(
+                        Modifier.padding(8.dp).size(18.dp),
+                        color = Color.White,
+                        strokeWidth = 2.dp,
+                    )
+                }
+            }
+            menu?.let { anchor ->
+                WindowMenu(anchor, onDismiss = { menu = null }) {
+                    MenuItemRow("复制图片链接", DockIcons.Picture, false) {
+                        menu = null
+                        runCatching {
+                            Toolkit.getDefaultToolkit().systemClipboard.setContents(StringSelection(origUrl), null)
+                        }
+                        message = "已复制图片链接"
+                    }
+                    MenuItemRow("保存图片", DockIcons.Picture, false) {
+                        menu = null
+                        val target = chooseCoverSaveFile(defaultCoverFileName(title.ifBlank { "图片" }))
+                        if (target != null) scope.launch {
+                            try {
+                                val data = Http.getThumbnailBytes(origUrl)
+                                withContext(Dispatchers.IO) { target.writeBytes(data) }
+                                message = "图片已保存"
+                            } catch (e: CancellationException) { throw e }
+                            catch (_: Exception) { message = "保存失败，请重试" }
+                        }
+                    }
+                }
+            }
+        }
+        Box(Modifier.align(Alignment.TopEnd).padding(20.dp)) {
+            RoundAction(CloseIcon, "关闭图片预览") { onDismiss() }
+        }
+        Surface(
+            shape = RecommendTokens.Button,
+            color = Color(0xAA000000),
+            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 20.dp),
+        ) {
+            Row(
+                Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (title.isNotBlank()) {
+                    Text(
+                        title,
+                        color = Color.White,
+                        fontSize = 13.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Text("点击空白处或按 Esc 关闭", color = Color(0xCCFFFFFF), fontSize = 12.sp)
+            }
+        }
+        message?.let { text ->
+            Surface(
+                shape = RecommendTokens.Button,
+                color = Color.White,
+                shadowElevation = 4.dp,
+                modifier = Modifier.align(Alignment.TopCenter).padding(top = 20.dp),
+            ) {
+                Text(text, color = Tokens.Color.TextPrimary, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp))
+            }
+        }
     }
 }

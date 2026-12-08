@@ -54,7 +54,7 @@ class ChapterRefreshPolicyTest {
         val r = repo()
         r.importFromSource(SourceType.COPYMANGA, SourceManga("pw", "书"), emptyList())
         withTimeout(2_000) { r.shelfItems.first { it.size == 1 } }
-        assertEquals(0, ChapterRefresh.run(r, "test") { adapter { chapters(3) } }.updated)
+        assertEquals(0, ChapterRefresh.run(r, "test", skipSources = emptySet()) { adapter { chapters(3) } }.updated)
         assertTrue(ChapterRefresh.pending.value.isEmpty())
         assertEquals(3, r.chapterCountOf("copymanga:pw"))
         assertTrue(ChapterRefresh.lastRun(r) > 0)
@@ -66,16 +66,16 @@ class ChapterRefreshPolicyTest {
         val id = r.importFromSource(SourceType.COPYMANGA, SourceManga("pw", "书"), chapters(2))
         withTimeout(2_000) { r.shelfItems.first { it.size == 1 } }
         ChapterRefresh.clear(r, id)
-        assertEquals(1, ChapterRefresh.run(r, "test") { adapter { chapters(3) } }.updated)
+        assertEquals(1, ChapterRefresh.run(r, "test", skipSources = emptySet()) { adapter { chapters(3) } }.updated)
         val last = ChapterRefresh.lastRun(r)
         assertEquals(1, ChapterRefresh.pending.value[id])
-        val failed = ChapterRefresh.run(r, "test") { adapter { error("offline") } }
+        val failed = ChapterRefresh.run(r, "test", skipSources = emptySet()) { adapter { error("offline") } }
         assertEquals(1, failed.updated)
         assertEquals(1, failed.failed)
         assertTrue(failed.message.contains("未完成刷新"))
         assertEquals(1, ChapterRefresh.pending.value[id])
         assertEquals(last, ChapterRefresh.lastRun(r))
-        assertEquals(1, ChapterRefresh.run(r, "test") { adapter { chapters(3) } }.updated)
+        assertEquals(1, ChapterRefresh.run(r, "test", skipSources = emptySet()) { adapter { chapters(3) } }.updated)
     }
 
     @Test
@@ -84,7 +84,7 @@ class ChapterRefreshPolicyTest {
         val id = r.importFromSource(SourceType.COPYMANGA, SourceManga("pw", "书"), chapters(2))
         withTimeout(2_000) { r.shelfItems.first { it.size == 1 } }
         ChapterRefresh.clear(r, id)
-        assertEquals(0, ChapterRefresh.run(r, "test") { adapter {
+        assertEquals(0, ChapterRefresh.run(r, "test", skipSources = emptySet()) { adapter {
             r.syncChapters(id, chapters(3))
             ChapterRefresh.markLoaded(r, id)
             chapters(3)
@@ -101,7 +101,7 @@ class ChapterRefreshPolicyTest {
         assertEquals(0, r.chapterCountOf(id), "入架不能保存导航为真实目录")
         r.syncChapters(id, nav)
         assertEquals(0, r.chapterCountOf(id))
-        val result = ChapterRefresh.run(r, "test") { adapter { nav } }
+        val result = ChapterRefresh.run(r, "test", skipSources = emptySet()) { adapter { nav } }
         assertEquals(1, result.failed)
         assertEquals(0L, ChapterRefresh.lastRun(r))
         assertTrue(result.message.contains("未完成刷新"))
@@ -114,7 +114,7 @@ class ChapterRefreshPolicyTest {
         r.importFromSource(SourceType.COPYMANGA, SourceManga("pw", "书"), chapters(2))
         withTimeout(2_000) { r.shelfItems.first { it.size == 1 } }
         ChapterRefresh.setMode(r, ChapterRefresh.MODE_LAUNCH)
-        ChapterRefresh.run(r, "test") { adapter { emptyList() } }
+        ChapterRefresh.run(r, "test", skipSources = emptySet()) { adapter { emptyList() } }
         ChapterRefresh.resetForTest() // 模拟进程重启，尝试时间必须落库。
         assertEquals(0L, ChapterRefresh.lastRun(r))
         assertFalse(ChapterRefresh.dueOnLaunch(r), "失败后重启不应立即重刷整库")
@@ -126,7 +126,7 @@ class ChapterRefreshPolicyTest {
         repeat(6) { r.importFromSource(SourceType.COPYMANGA, SourceManga("pw$it", "书$it"), chapters(2)) }
         withTimeout(2_000) { r.shelfItems.first { it.size == 6 } }
         val calls = java.util.concurrent.atomic.AtomicInteger()
-        val result = ChapterRefresh.run(r, "test") { adapter { calls.incrementAndGet(); emptyList() } }
+        val result = ChapterRefresh.run(r, "test", skipSources = emptySet()) { adapter { calls.incrementAndGet(); emptyList() } }
         assertEquals(1, calls.get(), "首个拷贝目录不可用后应停止同源后续访问")
         assertEquals(6, result.failed)
         assertTrue(r.shelfItems.value.all { r.chapterCountOf(it.entry.id) == 2 })
@@ -138,7 +138,7 @@ class ChapterRefreshPolicyTest {
         repeat(3) { r.importFromSource(SourceType.COPYMANGA, SourceManga("pw$it", "书$it"), chapters(2)) }
         val other = r.importFromSource(SourceType.KOMGA, SourceManga("other", "其它"), chapters(2))
         withTimeout(2_000) { r.shelfItems.first { it.size == 4 } }
-        val result = ChapterRefresh.run(r, "test") { type ->
+        val result = ChapterRefresh.run(r, "test", skipSources = emptySet()) { type ->
             if (type == SourceType.COPYMANGA) adapter { error("offline") }
             else adapter { chapters(3) }
         }
@@ -222,5 +222,47 @@ class ChapterRefreshPolicyTest {
         assertEquals(120, seenAfterRefresh(current = null, local = 0, remoteSize = 120))
         assertEquals(100, seenAfterRefresh(current = null, local = 100, remoteSize = 120), "有本地就用本地")
         assertEquals(52, seenAfterRefresh(current = 52, local = 100, remoteSize = 120), "已有基线不动")
+    }
+
+    @Test
+    fun `default refresh skips copymanga completely to avoid account and IP risk`() = runBlocking {
+        val r = repo()
+        r.importFromSource(SourceType.COPYMANGA, SourceManga("cp1", "拷贝书"), chapters(2))
+        withTimeout(2_000) { r.shelfItems.first { it.size == 1 } }
+        val calls = java.util.concurrent.atomic.AtomicInteger()
+        val result = ChapterRefresh.run(r, "test") { adapter { calls.incrementAndGet(); chapters(5) } }
+        assertEquals(0, calls.get())
+        assertEquals(1, result.skipped)
+        assertEquals(0, result.failed)
+        assertTrue(result.message.contains("拷贝"))
+    }
+
+    @Test
+    fun `default refresh updates other sources while skipping copymanga`() = runBlocking {
+        val r = repo()
+        r.importFromSource(SourceType.COPYMANGA, SourceManga("cp1", "拷贝书"), chapters(2))
+        val komgaId = r.importFromSource(SourceType.KOMGA, SourceManga("kg1", "其他书"), chapters(2))
+        withTimeout(2_000) { r.shelfItems.first { it.size == 2 } }
+        ChapterRefresh.clear(r, komgaId)
+        val called = mutableListOf<SourceType>()
+        val result = ChapterRefresh.run(r, "test") { type ->
+            object : SourceAdapter {
+                override val type = type
+                override val displayName = "t"
+                override suspend fun search(keyword: String, page: Int, pageSize: Int) = emptyList<SourceManga>()
+                override suspend fun detail(mangaId: String): SourceManga? = null
+                override suspend fun chapters(mangaId: String) = emptyList<SourceChapter>()
+                override suspend fun refreshChapters(mangaId: String): List<SourceChapter> {
+                    called += type
+                    return chapters(4)
+                }
+                override suspend fun pages(chapterId: String) = emptyList<PageImage>()
+            }
+        }
+        assertEquals(listOf(SourceType.KOMGA), called)
+        assertEquals(1, result.skipped)
+        assertEquals(1, result.updated)
+        assertEquals(4, r.chapterCountOf(komgaId))
+        assertTrue(result.message.contains("已跳过 1 部拷贝漫画"))
     }
 }

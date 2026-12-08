@@ -251,6 +251,7 @@ private fun BrowserBody(
     onCookiesExported: (Map<String, String>) -> Unit,
 ) {
     val uiState by host.uiState.collectAsState()
+    val interceptedDownload by host.interceptedDownload.collectAsState()
     var address by remember { mutableStateOf(url) }
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
@@ -389,6 +390,31 @@ private fun BrowserBody(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 2.dp)
             )
+        }
+
+        interceptedDownload?.let { (dlUrl, dlName) ->
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.secondaryContainer)
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    "内置浏览器不支持直接下载「${dlName.ifBlank { "该文件" }}」",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(
+                    onClick = {
+                        runCatching { java.awt.Desktop.getDesktop().browse(java.net.URI.create(dlUrl)) }
+                        host.dismissInterceptedDownload()
+                    }
+                ) { Text("用系统浏览器下载", fontSize = 12.sp) }
+                TextButton(onClick = { host.dismissInterceptedDownload() }) { Text("关闭", fontSize = 12.sp) }
+            }
         }
 
         // ---- OSR 画面 + 输入转发 ----

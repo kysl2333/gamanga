@@ -24,6 +24,7 @@ import app.gamanga.desktop.data.CoverCache
 import app.gamanga.desktop.data.CustomCoverStore
 import app.gamanga.desktop.data.DownloadManager
 import app.gamanga.desktop.data.LibraryRepository
+import app.gamanga.desktop.data.PageDiskCache
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
 import kotlinx.coroutines.Dispatchers
@@ -46,6 +47,10 @@ private object CacheStatsSnapshot {
     @Volatile var coverLoaded: Boolean = false
     @Volatile var coverCount: Int = 0
     @Volatile var coverBytes: Long = 0L
+
+    @Volatile var pageCacheLoaded: Boolean = false
+    @Volatile var pageCacheCount: Int = 0
+    @Volatile var pageCacheBytes: Long = 0L
 
     @Volatile var cefLoaded: Boolean = false
     @Volatile var cefPath: String = ""
@@ -82,6 +87,11 @@ internal suspend fun warmUpCacheStats(downloadManager: DownloadManager) {
         CacheStatsSnapshot.coverCount = count
         CacheStatsSnapshot.coverBytes = bytes
         CacheStatsSnapshot.coverLoaded = true
+
+        val (pageCount, pageBytes) = PageDiskCache.usage()
+        CacheStatsSnapshot.pageCacheCount = pageCount
+        CacheStatsSnapshot.pageCacheBytes = pageBytes
+        CacheStatsSnapshot.pageCacheLoaded = true
 
         CacheStatsSnapshot.applyCefStats(CacheStatsSnapshot.fetchCefStats())
     }
@@ -282,6 +292,115 @@ internal fun CacheSettingsSection(
                     ) { MixText("刷新", color = Tokens.Color.TextSecondary, fontSize = 12.5.sp) }
                 }
             }
+
+            SettingsDivider()
+            var pageLoaded by remember { mutableStateOf(CacheStatsSnapshot.pageCacheLoaded) }
+            var pageCount by remember { mutableStateOf(CacheStatsSnapshot.pageCacheCount) }
+            var pageBytes by remember { mutableStateOf(CacheStatsSnapshot.pageCacheBytes) }
+            var pageBusy by remember { mutableStateOf(false) }
+            var pageLimitMb by remember {
+                mutableStateOf(
+                    repository.getPref(PageDiskCache.PREF_MAX_MB)?.toIntOrNull()
+                        ?.takeIf { it in PageDiskCache.MAX_MB_OPTIONS }
+                        ?: PageDiskCache.DEFAULT_MAX_MB
+                )
+            }
+
+            suspend fun loadPageUsage() {
+                val (c, b) = withContext(Dispatchers.IO) { PageDiskCache.usage() }
+                CacheStatsSnapshot.pageCacheCount = c
+                CacheStatsSnapshot.pageCacheBytes = b
+                CacheStatsSnapshot.pageCacheLoaded = true
+                pageCount = c
+                pageBytes = b
+                pageLoaded = true
+            }
+            LaunchedEffect(Unit) { loadPageUsage() }
+
+            SettingsRow(
+                "阅读临时缓存",
+                when {
+                    !pageLoaded -> "统计中…，重开章节时可直接读取本地缓存。"
+                    pageLimitMb <= 0 -> "$pageCount 张 · ${DownloadManager.formatBytes(pageBytes)}（已关闭自动写入）"
+                    else -> "$pageCount 张 · ${DownloadManager.formatBytes(pageBytes)}，重开章节可省流秒出图。"
+                },
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    SettingsButton(
+                        enabled = !pageBusy && pageBytes > 0L,
+                        onClick = {
+                            confirm("清理阅读临时缓存。书架、已下载章节与阅读进度不受影响。") {
+                                pageBusy = true
+                                scope.launch {
+                                    try {
+                                        val (n, freed) = withContext(Dispatchers.IO) { PageDiskCache.clearAll() }
+                                        loadPageUsage()
+                                        say("已清理阅读临时缓存（$n 张，释放 ${DownloadManager.formatBytes(freed)}）", false)
+                                    } finally {
+                                        pageBusy = false
+                                    }
+                                }
+                            }
+                        },
+                        danger = true,
+                    ) { MixText("清理", color = Tokens.Color.Danger, fontSize = 12.5.sp) }
+                    SettingsTextButton(
+                        enabled = !pageBusy,
+                        onClick = {
+                            pageBusy = true
+                            scope.launch {
+                                try {
+                                    loadPageUsage()
+                                } finally {
+                                    pageBusy = false
+                                }
+                            }
+                        },
+                    ) { MixText("刷新", color = Tokens.Color.TextSecondary, fontSize = 12.5.sp) }
+                }
+            }
+            SettingsDivider()
+            SettingsRow("临时缓存上限", "超出上限按最久未读自动清理，减少磁盘膨胀。") {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    PageDiskCache.MAX_MB_OPTIONS.forEach { mb ->
+                        val label = when (mb) {
+                            0 -> "关闭"
+                            1024 -> "1G"
+                            2048 -> "2G"
+                            else -> "${mb}M"
+                        }
+                        SettingsSegmented(
+                            label = label,
+                            selected = pageLimitMb == mb,
+                            onClick = {
+                                if (pageBusy || pageLimitMb == mb) return@SettingsSegmented
+                                pageLimitMb = mb
+                                pageBusy = true
+                                scope.launch {
+                                    try {
+                                        repository.setPref(PageDiskCache.PREF_MAX_MB, mb.toString())
+                                        val freed = withContext(Dispatchers.IO) {
+                                            PageDiskCache.setMaxMb(mb)
+                                            if (mb > 0) PageDiskCache.trimToLimit() else 0L
+                                        }
+                                        loadPageUsage()
+                                        val tip = if (mb == 0) {
+                                            "已关闭阅读临时缓存"
+                                        } else if (freed > 0L) {
+                                            "上限已设为 $label（已清理 ${DownloadManager.formatBytes(freed)}）"
+                                        } else {
+                                            "阅读临时缓存上限已设为 $label"
+                                        }
+                                        say(tip, false)
+                                    } finally {
+                                        pageBusy = false
+                                    }
+                                }
+                            },
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -421,6 +540,9 @@ internal fun CacheSettingsSection(
                                         val r = repository.clearAllUserData()
                                         AppGraph.browseHistory.clear()
                                         val p = CustomCoverStore.purgeFiles()
+                                        PageDiskCache.clearAll()
+                                        CacheStatsSnapshot.pageCacheCount = 0
+                                        CacheStatsSnapshot.pageCacheBytes = 0L
                                         r to p
                                     }
                                     say(

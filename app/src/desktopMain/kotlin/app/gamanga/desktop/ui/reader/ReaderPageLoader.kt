@@ -16,6 +16,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
@@ -77,14 +78,14 @@ internal suspend fun loadChapterPages(
 /** 快速滑过的页不发新请求；缓存命中不等待。仅拷贝源启用。 */
 internal const val VISIBLE_IMAGE_SETTLE_MILLIS = 150L
 
-/** LazyColumn 可以提前组合离屏项；必须同时匹配当前页键和真实视口交集。 */
+/** LazyColumn 可以提前组合离屏项；必须同时匹配当前项键和真实视口交集。 */
 @Composable
-internal fun readerPageVisible(listState: LazyListState, index: Int, url: String): Boolean {
-    val visible by remember(listState, index, url) {
+internal fun readerPageVisible(listState: LazyListState, itemKey: Any): Boolean {
+    val visible by remember(listState, itemKey) {
         derivedStateOf {
             val layout = listState.layoutInfo
             layout.visibleItemsInfo.any { item ->
-                item.index == index && item.key == "$index:$url" &&
+                item.key == itemKey &&
                     item.size > 0 && item.offset < layout.viewportEndOffset &&
                     item.offset.toLong() + item.size > layout.viewportStartOffset
             }
@@ -92,6 +93,10 @@ internal fun readerPageVisible(listState: LazyListState, index: Int, url: String
     }
     return visible
 }
+
+@Composable
+internal fun readerPageVisible(listState: LazyListState, index: Int, url: String): Boolean =
+    readerPageVisible(listState, "$index:$url")
 
 /** 拷贝的小窗口：当前屏优先，补足三页；短页同屏超过三页时不牺牲可见内容。 */
 internal fun compactReaderWindow(visible: List<Int>, pageCount: Int): List<Int> {
@@ -112,34 +117,48 @@ private fun CompactReaderPrefetch(
     pages: List<PageImage>,
     mode: ReaderMode,
     listState: LazyListState,
+    pageKeys: List<Any>? = null,
     currentPage: () -> Int,
 ) {
-    LaunchedEffect(pages, mode, listState) {
+    LaunchedEffect(pages, mode, listState, pageKeys) {
         val list = pages
         if (list.isEmpty()) return@LaunchedEffect
+        val keyToPage = pageKeys?.takeIf { it.size == list.size }
+            ?.mapIndexed { idx, key -> key to idx }
+            ?.toMap()
         coroutineScope {
             val jobs = mutableMapOf<Int, kotlinx.coroutines.Job>()
             snapshotFlow {
                 val visible = if (mode == ReaderMode.VERTICAL) {
                     val layout = listState.layoutInfo
-                    layout.visibleItemsInfo.filter { item ->
-                        item.index in list.indices && item.key == "${item.index}:${list[item.index].url}" &&
-                            item.size > 0 && item.offset < layout.viewportEndOffset &&
-                            item.offset.toLong() + item.size > layout.viewportStartOffset
-                    }.map { it.index }
+                    layout.visibleItemsInfo.mapNotNull { item ->
+                        if (item.size <= 0 ||
+                            item.offset >= layout.viewportEndOffset ||
+                            item.offset.toLong() + item.size <= layout.viewportStartOffset
+                        ) {
+                            return@mapNotNull null
+                        }
+                        if (keyToPage != null) {
+                            keyToPage[item.key]
+                        } else if (item.index in list.indices && item.key == "${item.index}:${list[item.index].url}") {
+                            item.index
+                        } else {
+                            null
+                        }
+                    }
                 } else {
                     val start = currentPage().coerceIn(0, list.lastIndex)
                     (start until minOf(list.size, start + if (mode == ReaderMode.DOUBLE) 2 else 1)).toList()
                 }
                 compactReaderWindow(visible, list.size)
-            }.collect { window ->
+            }.distinctUntilChanged().collect { window ->
                 (jobs.keys - window.toSet()).forEach { jobs.remove(it)?.cancel() }
                 window.forEach { i ->
                     if (i !in jobs) jobs[i] = launch {
                         val page = list[i]
                         val headers = page.requestHeaders()
-                        if (!ImageCache.has(page.url, headers)) delay(VISIBLE_IMAGE_SETTLE_MILLIS)
-                        ImageCache.load(page.url, headers)
+                        if (!ImageCache.hasTiles(page.url, headers, allowVerticalTiling = mode == ReaderMode.VERTICAL)) delay(VISIBLE_IMAGE_SETTLE_MILLIS)
+                        ImageCache.loadTiles(page.url, headers, allowVerticalTiling = mode == ReaderMode.VERTICAL)
                     }
                 }
             }
@@ -168,11 +187,12 @@ internal fun ReaderPrefetch(
     mode: ReaderMode,
     listState: LazyListState,
     visibleOnly: Boolean = false,
+    pageKeys: List<Any>? = null,
     currentPage: () -> Int,
 ) {
     // 只补足三页，不恢复前3后8/12的大窗口；退出窗口取消本等待者。
     if (visibleOnly) {
-        CompactReaderPrefetch(pages, mode, listState, currentPage)
+        CompactReaderPrefetch(pages, mode, listState, pageKeys, currentPage)
         return
     }
     val prefetchStart = remember { MutableStateFlow(0) }
@@ -205,7 +225,7 @@ internal fun ReaderPrefetch(
             // 是因为同一屏里多个 RemoteImage 各自并发。这里补上同样的并发度。
             // 先往回（近的优先），再往后
             val batch = (backCandidates + window.toList()).filterNot {
-                ImageCache.has(list[it].url, list[it].requestHeaders())
+                ImageCache.hasTiles(list[it].url, list[it].requestHeaders(), allowVerticalTiling = mode == ReaderMode.VERTICAL)
             }.filter {
                 ImageCache.canPrefetch(list[it].url, list[it].requestHeaders())
             }.take(PREFETCH_PARALLEL)
@@ -221,7 +241,7 @@ internal fun ReaderPrefetch(
             }
             coroutineScope {
                 batch.forEach { i ->
-                    launch { ImageCache.load(list[i].url, list[i].requestHeaders()) }
+                    launch { ImageCache.loadTiles(list[i].url, list[i].requestHeaders(), allowVerticalTiling = mode == ReaderMode.VERTICAL) }
                 }
             }
         }

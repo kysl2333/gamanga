@@ -234,8 +234,92 @@ class GamangaDatabaseFactoryTest {
         val stillShelf = db.mangaQueries.selectLibraryWithUnread().executeAsList().single()
         assertEquals("老书架里的书", stillShelf.title, "书名不能被幽灵行覆盖")
         assertEquals(1L, stillShelf.inLibrary, "已在架的书不能被降级")
+        assertIndexesPresent(f)
 
         assertEquals(GamangaDatabaseFactory.latestMigrationVersion(), userVersionOf(f))
+    }
+
+    @Test
+    fun `new database enables WAL, busy_timeout and composite indexes`() {
+        val f = dbFile()
+        GamangaDatabaseFactory.create(f)
+        val d = JdbcSqliteDriver("jdbc:sqlite:${f.toAbsolutePath()}")
+        try {
+            d.getConnection().createStatement().use { st ->
+                st.executeQuery("PRAGMA journal_mode").use { rs ->
+                    assertTrue(rs.next())
+                    assertEquals("wal", rs.getString(1).lowercase())
+                }
+                st.executeQuery("PRAGMA busy_timeout").use { rs ->
+                    assertTrue(rs.next())
+                    assertTrue(rs.getInt(1) >= 0)
+                }
+            }
+        } finally {
+            d.close()
+        }
+        assertIndexesPresent(f)
+    }
+
+    @Test
+    fun `v9 mangaReaderPref persists per-manga settings and clears on reset`() {
+        val db = GamangaDatabaseFactory.create(dbFile())
+        val repo = app.gamanga.desktop.data.LibraryRepository(db)
+        assertEquals(null, repo.readerPrefOf("m1"))
+        val custom = app.gamanga.desktop.model.ReaderSettings(
+            mode = app.gamanga.desktop.model.ReaderMode.DOUBLE,
+            zoom = 1.3f,
+            direction = app.gamanga.desktop.model.ReaderDirection.RTL,
+            coverOffset = true,
+        )
+        repo.saveMangaReaderPref("m1", custom)
+        assertEquals(custom, repo.readerPrefOf("m1"))
+        repo.clearAllUserData()
+        assertEquals(null, repo.readerPrefOf("m1"))
+    }
+
+    @Test
+    fun `v10 bookmark table persists toggles queries and clears with user data`() {
+        val f = dbFile()
+        val db = GamangaDatabaseFactory.create(f)
+        val repo = app.gamanga.desktop.data.LibraryRepository(db)
+        assertTrue(repo.toggleBookmark("m-bm", "ch-1", "第 1 话", 4))
+        val list = repo.bookmarksOf("m-bm")
+        assertEquals(1, list.size)
+        assertEquals(4, list.single().page)
+        assertEquals("第 1 话", list.single().chapterName)
+
+        // 再次 toggle 同一页应移除书签
+        assertEquals(false, repo.toggleBookmark("m-bm", "ch-1", "第 1 话", 4))
+        assertEquals(0, repo.bookmarksOf("m-bm").size)
+
+        // 再次添加并随 clearAllUserData 清除
+        assertTrue(repo.toggleBookmark("m-bm", "ch-2", "第 2 话", 8))
+        assertEquals(1, repo.bookmarksOf("m-bm").size)
+        assertIndexesPresent(f)
+        repo.clearAllUserData()
+        assertEquals(0, repo.bookmarksOf("m-bm").size)
+    }
+
+    private fun assertIndexesPresent(f: Path) {
+        val expected = setOf(
+            "chapter_mangaId_chapterIndex",
+            "readingProgress_updatedAt",
+            "downloadChapter_status_createdAt",
+            "bookmark_mangaId_createdAt",
+        )
+        val found = mutableSetOf<String>()
+        val d = JdbcSqliteDriver("jdbc:sqlite:${f.toAbsolutePath()}")
+        try {
+            d.getConnection().createStatement().use { st ->
+                st.executeQuery("SELECT name FROM sqlite_master WHERE type = 'index'").use { rs ->
+                    while (rs.next()) found += rs.getString(1)
+                }
+            }
+        } finally {
+            d.close()
+        }
+        assertTrue(found.containsAll(expected), "缺少索引：${expected - found}")
     }
 
     private fun createV2Schema(d: JdbcSqliteDriver) {

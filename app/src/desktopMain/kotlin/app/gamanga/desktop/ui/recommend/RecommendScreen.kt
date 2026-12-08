@@ -124,9 +124,11 @@ internal fun RoundAction(icon: ImageVector, label: String, selected: Boolean = f
 private fun external(url: String, state: RecommendState) { try { Desktop.getDesktop().browse(URI.create(url)) } catch (_: Exception) { state.message = "无法打开系统浏览器" } }
 
 @Composable
-fun RecommendScreen(state: RecommendState, onPick: (String) -> Unit) {
+fun RecommendScreen(state: RecommendState, onPick: (String) -> Unit, onPreviewImage: ((url: String, title: String) -> Unit)? = null) {
     var account by remember { mutableStateOf(false) }; var access by remember { mutableStateOf("") }; var confirmClear by remember { mutableStateOf(false) }
     var mirror by remember { mutableStateOf(false) }
+    var previewImage by remember { mutableStateOf<Pair<String, String>?>(null) }
+    LaunchedEffect(state.stack.size) { if (state.stack.isEmpty()) previewImage = null }
     LaunchedEffect(Unit) { state.initialize() }
     val visible = when(state.tab) {
         "我的漫画" -> state.accountItems.values.filter { state.collectionType == 0 || state.records[it.id]?.type == state.collectionType }.filter { state.keyword.isBlank() || it.title.contains(state.keyword, true) || it.original.contains(state.keyword, true) }
@@ -182,7 +184,7 @@ fun RecommendScreen(state: RecommendState, onPick: (String) -> Unit) {
                     if (state.tab != "最近浏览") Row(Modifier.fillMaxWidth().padding(horizontal = RecommendTokens.Pad).horizontalScroll(rememberScrollState()).padding(bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                         if (state.tab == "发现") {
                              (categories + listOf(state.category).filter { it !in categories }).forEach { c ->
-                                 Box(Modifier.padding(end = Tokens.Space.Xs)) { Chip(c, state.category == c) { state.category = c; state.search() } }
+                                 Box(Modifier.padding(end = Tokens.Space.Xs)) { Chip(c, state.category == c) { state.selectCategory(c) } }
                              }
                             if (!state.random) RoundAction(SortIcon, if (state.sort == "rank") "排名优先，点击切换评分" else "评分优先，点击切换排名") { state.sort = if (state.sort == "rank") "score" else "rank"; state.search() }
                         } else {
@@ -192,7 +194,7 @@ fun RecommendScreen(state: RecommendState, onPick: (String) -> Unit) {
                     }
                     if (state.stack.isEmpty()) state.message?.let { text -> Row(Modifier.padding(horizontal = RecommendTokens.Pad), verticalAlignment = Alignment.CenterVertically) { Copy(text, Modifier.weight(1f), small = true, color = RecommendTokens.Pink); RoundAction(CloseIcon, "关闭提示") { state.message = null } } }
                     state.error?.let { text -> Row(Modifier.padding(horizontal = RecommendTokens.Pad), verticalAlignment = Alignment.CenterVertically) { Copy(text, Modifier.weight(1f), small = true); Chip("重试") { state.retry() } } }
-                    if (state.loading || state.showSyncProgress) LinearProgressIndicator(Modifier.fillMaxWidth(), color = RecommendTokens.Bright, trackColor = RecommendTokens.Soft)
+                    if ((state.loading && !state.loadingMore) || state.showSyncProgress) LinearProgressIndicator(Modifier.fillMaxWidth(), color = RecommendTokens.Bright, trackColor = RecommendTokens.Soft)
                     if (visible.isEmpty() && !state.loading) Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                         Copy(when(state.tab) { "我的漫画" -> if (state.showSyncProgress) "正在同步账号漫画…" else if (state.token.isBlank()) "连接 Bangumi 账号，查看我的漫画" else "这个收藏状态下暂无漫画"; "最近浏览" -> "最近浏览会显示在这里"; else -> "没有找到漫画，试试其他分类或关键词" }, color = RecommendTokens.Muted)
                     } else LazyVerticalGrid(GridCells.Adaptive(135.dp), state = grid, modifier = Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(20.dp), verticalArrangement = Arrangement.spacedBy(22.dp), contentPadding = PaddingValues(start = RecommendTokens.Pad, end = RecommendTokens.Pad, top = 12.dp, bottom = RecommendTokens.Bottom)) {
@@ -209,7 +211,24 @@ fun RecommendScreen(state: RecommendState, onPick: (String) -> Unit) {
                 if (detail != null) Box(Modifier.fillMaxSize().primaryPress { state.clearDetails() })
                 AnimatedVisibility(detail != null, enter = slideInVertically(tween(if (state.reduceMotion) 0 else DetailEnterMs, easing = DetailEasing)) { it } + fadeIn(tween(if (state.reduceMotion) 0 else DetailFadeInMs, delayMillis = if (state.reduceMotion) 0 else DetailFadeInDelayMs)), exit = slideOutVertically(tween(if (state.reduceMotion) 0 else DetailExitMs, easing = DetailEasing)) { it } + fadeOut(tween(if (state.reduceMotion) 0 else DetailFadeOutMs)), modifier = Modifier.align(Alignment.BottomCenter)) {
                     var retained by remember { mutableStateOf(detail) }; if (detail != null) retained = detail
-                    retained?.let { DetailPanel(state, it, onPick) }
+                    retained?.let {
+                        DetailPanel(
+                            state,
+                            it,
+                            onPreviewImage = { url, title ->
+                                if (onPreviewImage != null) onPreviewImage(url, title) else previewImage = url to title
+                            },
+                            onPick = onPick,
+                        )
+                    }
+                }
+                val showLocalPreview = if (onPreviewImage == null) previewImage else null
+                showLocalPreview?.let { (imgUrl, imgTitle) ->
+                    RecommendImagePreview(
+                        url = imgUrl,
+                        title = imgTitle,
+                        onDismiss = { previewImage = null },
+                    )
                 }
             }
             SyncBubble(state)
@@ -347,7 +366,7 @@ internal fun RatingBlock(item: BangumiClient.Item, modifier: Modifier = Modifier
     }
 }
 @Composable
-internal fun DetailPanel(state: RecommendState, entry: RecommendState.Detail, onPick: (String) -> Unit) {
+internal fun DetailPanel(state: RecommendState, entry: RecommendState.Detail, onPreviewImage: (url: String, title: String) -> Unit = { _, _ -> }, onPick: (String) -> Unit) {
     val item = entry.content; val scope = rememberCoroutineScope(); val record = state.records[item.id] ?: RecommendState.Record()
     CompositionLocalProvider(LocalRecommendImageMenu provides true) {
     Box(Modifier.fillMaxWidth(RecommendTokens.DetailWidth).fillMaxHeight(.96f).shadow(18.dp, RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)).clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)).background(Color.White)) {
@@ -358,7 +377,16 @@ internal fun DetailPanel(state: RecommendState, entry: RecommendState.Detail, on
             }
             Column(Modifier.fillMaxSize().verticalScroll(entry.scroll).padding(horizontal = RecommendTokens.Pad).padding(bottom = RecommendTokens.Bottom), verticalArrangement = Arrangement.spacedBy(20.dp)) {
                 Row(horizontalArrangement = Arrangement.spacedBy(18.dp), verticalAlignment = Alignment.Top) {
-                    Box(Modifier.testTag("recommend-cover").width(RecommendTokens.Cover).aspectRatio(.75f).clip(RecommendTokens.Shape).background(Tokens.Color.BgSunken)) { item.coverUrl?.let { RecommendImage(it, item.title, Modifier.fillMaxSize()) } }
+                    val coverUrl = item.coverUrl
+                    Box(
+                        Modifier
+                            .testTag("recommend-cover")
+                            .width(RecommendTokens.Cover)
+                            .aspectRatio(.75f)
+                            .clip(RecommendTokens.Shape)
+                            .background(Tokens.Color.BgSunken)
+                            .then(if (coverUrl != null) Modifier.pointerHoverIcon(PointerIcon.Hand).primaryPress { onPreviewImage(coverUrl, item.title) } else Modifier)
+                    ) { coverUrl?.let { RecommendImage(it, item.title, Modifier.fillMaxSize()) } }
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             MixText(item.title, color = RecommendTokens.Ink, fontSize = Tokens.Type.Title.size, style = Tokens.Type.Title.toTextStyle())

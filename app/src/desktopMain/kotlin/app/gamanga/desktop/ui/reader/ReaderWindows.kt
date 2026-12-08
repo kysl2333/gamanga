@@ -18,7 +18,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.WindowPosition
 import androidx.compose.ui.window.rememberWindowState
+import app.gamanga.desktop.core.BossKeyTray
 import app.gamanga.desktop.data.LibraryRepository
+import app.gamanga.desktop.model.ShortcutAction
+import app.gamanga.desktop.model.ShortcutStore
 import app.gamanga.desktop.source.LoginUrls
 import app.gamanga.desktop.source.browserUrl
 import app.gamanga.desktop.source.domainOf
@@ -154,12 +157,21 @@ fun ReaderWindowHost(entry: ReaderWindowEntry, repository: LibraryRepository) {
     Window(
         onCloseRequest = { ReaderWindows.close(entry.id) },
         state = state,
+        visible = !BossKeyTray.hidden,
         title = "${entry.target.title} · Gaaa漫画",
         undecorated = true,
         transparent = true,
         // 任务栏/Alt+Tab 的窗口图标（实测）。
         // 与主窗口同一张 512 方图；不设的话 Windows 会给一个空白图标。
         icon = brandPainter("brand/logo-mark-512.png"),
+        onPreviewKeyEvent = { e ->
+            if (ShortcutStore.captureCallback == null && ShortcutStore.match(e) == ShortcutAction.BOSS_KEY) {
+                BossKeyTray.toggle()
+                true
+            } else {
+                false
+            }
+        },
     ) {
         LaunchedEffect(Unit) {
             // 透明底 + 最小尺寸：AWT 默认浅灰会在圆角外露出一圈

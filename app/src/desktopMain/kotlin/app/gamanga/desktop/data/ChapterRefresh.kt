@@ -25,14 +25,23 @@ data class ChapterRefreshResult(
     val failed: Int = 0,
     val total: Int = 0,
     val alreadyRunning: Boolean = false,
+    val skipped: Int = 0,
 ) {
-    val message: String get() = when {
-        alreadyRunning -> "正在刷新书架"
-        total == 0 -> "书架暂无漫画"
-        failed > 0 && updated > 0 -> "有 $updated 部漫画更新，$failed 部未完成刷新"
-        failed > 0 -> "$failed 部漫画未完成刷新，请稍后重试"
-        updated > 0 -> "有 $updated 部漫画更新了章节"
-        else -> "已是最新"
+    val message: String get() {
+        val base = when {
+            alreadyRunning -> "正在刷新书架"
+            total == 0 -> "书架暂无漫画"
+            skipped >= total -> "已跳过 $skipped 部拷贝漫画（防风控）"
+            failed > 0 && updated > 0 -> "有 $updated 部漫画更新，$failed 部未完成刷新"
+            failed > 0 -> "$failed 部漫画未完成刷新，请稍后重试"
+            updated > 0 -> "有 $updated 部漫画更新了章节"
+            else -> "已是最新"
+        }
+        return if (!alreadyRunning && skipped > 0 && skipped < total) {
+            "$base（已跳过 $skipped 部拷贝漫画）"
+        } else {
+            base
+        }
     }
 }
 
@@ -134,6 +143,7 @@ object ChapterRefresh {
     suspend fun run(
         repository: LibraryRepository,
         reason: String,
+        skipSources: Set<SourceType> = setOf(SourceType.COPYMANGA),
         adapterOf: (SourceType) -> SourceAdapter? = Sources::of,
     ): ChapterRefreshResult {
         if (!_running.compareAndSet(false, true)) return ChapterRefreshResult(_pending.value.size, alreadyRunning = true)
@@ -141,6 +151,16 @@ object ChapterRefresh {
         try {
             val items = repository.shelfItems.value
             if (items.isEmpty()) return ChapterRefreshResult(0)
+            val targets = items.filter { it.entry.source !in skipSources }
+            val skipped = items.size - targets.size
+            if (targets.isEmpty()) {
+                return ChapterRefreshResult(
+                    updated = _pending.value.size,
+                    failed = 0,
+                    total = items.size,
+                    skipped = skipped,
+                )
+            }
             // 在网络前落库：失败或中途退出后重启也不立即重刷整库；不冒充成功时间。
             repository.setPref(PREF_LAST_ATTEMPT, started.toString())
             val semaphore = Semaphore(CONCURRENCY)
@@ -168,7 +188,7 @@ object ChapterRefresh {
             val results = coroutineScope {
                 // 拷贝按源单队列：首个不完整/失败后停止同源剩余项，其他源照常。
                 // 不把导航缺失直接判成风控，也不删除既有目录或绿点。
-                items.groupBy { it.entry.source }.map { (source, group) ->
+                targets.groupBy { it.entry.source }.map { (source, group) ->
                     async(Dispatchers.IO) {
                         if (source == SourceType.COPYMANGA) {
                             var stopped = false
@@ -195,7 +215,7 @@ object ChapterRefresh {
                 "$reason 完成：${items.size} 本，有更新 ${found.size} 本，失败 ${results.count { !it }} 本，" +
                     "${System.currentTimeMillis() - started}ms",
             )
-            return ChapterRefreshResult(found.size, results.count { !it }, items.size)
+            return ChapterRefreshResult(found.size, results.count { !it }, items.size, skipped = skipped)
         } finally {
             _running.value = false
         }

@@ -222,6 +222,24 @@ internal object DockIcons {
         "M7.8 14.2a1.8 1.8 0 1 0 0 3.6a1.8 1.8 0 1 0 0-3.6",
     )
 
+    val Bookmark: ImageVector = strokeIcon(
+        "Bookmark",
+        "M6 4.5A1.5 1.5 0 0 1 7.5 3h9A1.5 1.5 0 0 1 18 4.5V21l-6-4-6 4Z",
+    )
+
+    val Camera: ImageVector = strokeIcon(
+        "Camera",
+        "M4 7.5h3l1.6-2.5h6.8L17 7.5h3A1.5 1.5 0 0 1 21.5 9v9.5A1.5 1.5 0 0 1 20 20H4a1.5 1.5 0 0 1-1.5-1.5V9A1.5 1.5 0 0 1 4 7.5z",
+        "M12 10.2a3.3 3.3 0 1 0 0 6.6a3.3 3.3 0 1 0 0-6.6",
+    )
+
+    val Keyboard: ImageVector = strokeIcon(
+        "Keyboard",
+        "M3.5 6.5h17a1.5 1.5 0 0 1 1.5 1.5v8a1.5 1.5 0 0 1-1.5 1.5h-17A1.5 1.5 0 0 1 2 16V8a1.5 1.5 0 0 1 1.5-1.5z",
+        "M6 10.5h.5", "M9.5 10.5h.5", "M13 10.5h.5", "M16.5 10.5h.5",
+        "M7.5 14h9",
+    )
+
     /**
      * 把若干段 SVG path 合成一个描边 [ImageVector]（24×24 视口）。
      *

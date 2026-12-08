@@ -7,6 +7,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -23,6 +25,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -35,13 +38,20 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.gamanga.desktop.core.AppLog
 import app.gamanga.desktop.core.AppVersion
+import app.gamanga.desktop.core.DiagnosticsContext
+import app.gamanga.desktop.core.DiagnosticsExporter
 import app.gamanga.desktop.core.RenderBackend
+import app.gamanga.desktop.data.CoverCache
+import app.gamanga.desktop.data.DownloadManager
 import app.gamanga.desktop.data.LibraryRepository
+import app.gamanga.desktop.data.PageDiskCache
+import app.gamanga.desktop.source.Http
 import app.gamanga.desktop.ui.shell.LocalComposeWindow
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
@@ -123,6 +133,66 @@ internal fun AboutSettingsSection(
                         onNotice("已复制版本信息", false)
                     }
                 ) { MixText("复制", fontSize = 12.5.sp) }
+            }
+            SettingsDivider()
+            val diagScope = rememberCoroutineScope()
+            var exportingDiag by remember { mutableStateOf(false) }
+            SettingsRow("导出诊断包", "打包脱敏日志、运行环境与源站结构为 ZIP，自动隐去登录态与本机路径。") {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    SettingsButton(
+                        enabled = !exportingDiag,
+                        onClick = {
+                            val stamp = java.time.LocalDateTime.now()
+                                .format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"))
+                            val picked = showFileDialog(
+                                java.awt.FileDialog.SAVE,
+                                "gamanga-diagnostics-$stamp.zip",
+                            ) { it.endsWith(".zip", ignoreCase = true) } ?: return@SettingsButton
+                            val destFile = if (picked.name.endsWith(".zip", ignoreCase = true)) {
+                                picked
+                            } else {
+                                File(picked.parentFile, "${picked.name}.zip")
+                            }
+                            exportingDiag = true
+                            diagScope.launch {
+                                try {
+                                    val res = withContext(Dispatchers.IO) {
+                                        val proxy = Http.currentProxy()
+                                        val (pageCount, pageBytes) = PageDiskCache.usage()
+                                        val (coverCount, coverBytes) = CoverCache.usage()
+                                        val stats = repository.readingStats()
+                                        val ctx = DiagnosticsContext(
+                                            version = version,
+                                            renderBackend = renderBackend,
+                                            proxyEnabled = proxy.enabled,
+                                            proxyProtocol = proxy.protocol,
+                                            shelfCount = stats.libraryCount,
+                                            downloadedChapters = stats.downloadedChapterCount,
+                                            pageCacheCount = pageCount,
+                                            pageCacheBytes = pageBytes,
+                                            coverCount = coverCount,
+                                            coverBytes = coverBytes,
+                                        )
+                                        DiagnosticsExporter.exportZip(destFile.toPath(), ctx)
+                                    }
+                                    onNotice(
+                                        "已导出诊断包（${DownloadManager.formatBytes(res.sizeBytes)}）：${res.path.fileName}",
+                                        false,
+                                    )
+                                } catch (e: kotlinx.coroutines.CancellationException) {
+                                    throw e
+                                } catch (t: Throwable) {
+                                    onNotice("导出诊断包失败：${t.message ?: "未知错误"}", true)
+                                } finally {
+                                    exportingDiag = false
+                                }
+                            }
+                        },
+                    ) { MixText("导出诊断包", fontSize = 12.5.sp) }
+                    if (exportingDiag) {
+                        CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Accent)
+                    }
+                }
             }
         }
     }

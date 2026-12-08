@@ -286,3 +286,21 @@ class PrefetchWindowAfterTest {
         assertEquals(11 until 19, prefetchWindowAfter(10, 20))
     }
 }
+
+class AutoScrollDtSmoothingTest {
+
+    @Test
+    fun `smoothAutoScrollDt stabilizes jitter and catches up frame drops without polluting avg`() {
+        val (firstEff, firstAvg) = app.gamanga.desktop.ui.reader.smoothAutoScrollDt(1.0 / 144.0, 0.0)
+        assertEquals(1.0 / 144.0, firstEff, 1e-6)
+        assertEquals(1.0 / 144.0, firstAvg, 1e-6)
+
+        val (jitterEff, jitterAvg) = app.gamanga.desktop.ui.reader.smoothAutoScrollDt(1.0 / 120.0, firstAvg)
+        assertTrue(jitterEff > firstAvg && jitterEff < 1.0 / 120.0)
+        assertTrue(jitterAvg > firstAvg && jitterAvg < 1.0 / 120.0)
+
+        val (dropEff, dropAvg) = app.gamanga.desktop.ui.reader.smoothAutoScrollDt(0.025, jitterAvg)
+        assertEquals(0.025, dropEff, 1e-6)
+        assertEquals(jitterAvg, dropAvg, 1e-9)
+    }
+}

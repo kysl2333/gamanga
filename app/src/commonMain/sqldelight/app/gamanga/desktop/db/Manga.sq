@@ -28,6 +28,7 @@ CREATE TABLE chapter (
   FOREIGN KEY (mangaId) REFERENCES manga(id) ON DELETE CASCADE
 );
 CREATE INDEX chapter_mangaId ON chapter(mangaId);
+CREATE INDEX chapter_mangaId_chapterIndex ON chapter(mangaId, chapterIndex);
 
 CREATE TABLE readingProgress (
   mangaId TEXT NOT NULL PRIMARY KEY,
@@ -37,6 +38,7 @@ CREATE TABLE readingProgress (
   updatedAt INTEGER NOT NULL DEFAULT 0,
   FOREIGN KEY (mangaId) REFERENCES manga(id) ON DELETE CASCADE
 );
+CREATE INDEX readingProgress_updatedAt ON readingProgress(updatedAt DESC);
 
 -- F-38 观看时长：按天累计秒数（不做精确审计，只统计「在阅读器里停留」的时间）。
 -- 规则：每页最多计 60 秒，翻页/切话重置（用户 2026-10-25 口径）。
@@ -49,6 +51,58 @@ CREATE TABLE appPrefs (
   key TEXT NOT NULL PRIMARY KEY,
   value TEXT NOT NULL
 );
+
+CREATE TABLE mangaReaderPref (
+  mangaId TEXT NOT NULL PRIMARY KEY,
+  mode TEXT NOT NULL,
+  direction TEXT NOT NULL,
+  zoom REAL NOT NULL,
+  coverOffset INTEGER NOT NULL DEFAULT 0,
+  updatedAt INTEGER NOT NULL DEFAULT 0
+);
+
+selectMangaReaderPref:
+SELECT * FROM mangaReaderPref WHERE mangaId = ?;
+
+upsertMangaReaderPref:
+INSERT OR REPLACE INTO mangaReaderPref (mangaId, mode, direction, zoom, coverOffset, updatedAt)
+VALUES (?, ?, ?, ?, ?, ?);
+
+deleteMangaReaderPref:
+DELETE FROM mangaReaderPref WHERE mangaId = ?;
+
+clearAllMangaReaderPrefs:
+DELETE FROM mangaReaderPref;
+
+CREATE TABLE bookmark (
+  id TEXT NOT NULL PRIMARY KEY,
+  mangaId TEXT NOT NULL,
+  chapterId TEXT NOT NULL,
+  chapterName TEXT NOT NULL,
+  page INTEGER NOT NULL,
+  note TEXT NOT NULL DEFAULT '',
+  createdAt INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX bookmark_mangaId_createdAt ON bookmark(mangaId, createdAt DESC);
+
+selectBookmarksByManga:
+SELECT * FROM bookmark WHERE mangaId = ? ORDER BY createdAt DESC;
+
+selectBookmarkAt:
+SELECT * FROM bookmark WHERE mangaId = ? AND chapterId = ? AND page = ? LIMIT 1;
+
+upsertBookmark:
+INSERT OR REPLACE INTO bookmark (id, mangaId, chapterId, chapterName, page, note, createdAt)
+VALUES (?, ?, ?, ?, ?, ?, ?);
+
+deleteBookmarkById:
+DELETE FROM bookmark WHERE id = ?;
+
+deleteBookmarksByManga:
+DELETE FROM bookmark WHERE mangaId = ?;
+
+clearAllBookmarks:
+DELETE FROM bookmark;
 
 -- 书架条目（含未读章节数）。**必须过滤 inLibrary**：R-123 之后书架上不再是「manga 表的全部」。
 selectMangaMetadata:

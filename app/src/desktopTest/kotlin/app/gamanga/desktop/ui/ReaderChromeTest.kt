@@ -10,6 +10,10 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.unit.dp
+import app.gamanga.desktop.data.LibraryRepository
+import app.gamanga.desktop.model.ReaderMode
+import app.gamanga.desktop.model.ReaderSettings
+import app.gamanga.desktop.source.PageImage
 import app.gamanga.desktop.ui.reader.*
 import app.gamanga.desktop.source.SourceChapter
 import org.junit.Rule
@@ -79,5 +83,79 @@ class ReaderChromeTest {
         rule.onNodeWithTag("reader-chapter-700").performSemanticsAction(SemanticsActions.OnClick) { it() }
         assertEquals(700, selected)
         rule.onAllNodesWithText("第1话").assertCountEquals(0)
+    }
+
+    @Test fun `settings panel hides mode-irrelevant options and avoids bottom gap`() {
+        var settings by mutableStateOf(ReaderSettings(mode = ReaderMode.VERTICAL))
+        rule.setContent {
+            MaterialTheme {
+                Box(Modifier.requiredSize(800.dp, 800.dp)) {
+                    ReaderSettingsPanel(settings = settings, onSettings = { settings = it })
+                }
+            }
+        }
+        rule.waitForIdle()
+        rule.onNodeWithText("条漫衔接").assertExists()
+        rule.onNodeWithText("自动滚动").assertExists()
+        rule.onNodeWithText("护眼灰").assertExists()
+        rule.onNodeWithText("纯黑").assertExists()
+        rule.onNodeWithText("暖纸").assertExists()
+        rule.onNodeWithText("白色").assertExists()
+        rule.onAllNodesWithText("翻页方向").assertCountEquals(0)
+        rule.onAllNodesWithText("首页单页").assertCountEquals(0)
+        rule.onAllNodesWithText("深灰").assertCountEquals(0)
+        val verticalHeight = rule.onNodeWithTag("reader-settings-panel").fetchSemanticsNode().boundsInRoot.height
+        val maxThreshold = with(rule.density) { 580.dp.toPx() }
+        assertTrue(verticalHeight < maxThreshold, "面板高度不应撑满空白上限：height=$verticalHeight max=$maxThreshold")
+
+        rule.runOnIdle { settings = settings.copy(mode = ReaderMode.SINGLE) }
+        rule.waitForIdle()
+        rule.onNodeWithText("翻页方向").assertExists()
+        rule.onAllNodesWithText("首页单页").assertCountEquals(0)
+        rule.onAllNodesWithText("条漫衔接").assertCountEquals(0)
+        rule.onAllNodesWithText("自动滚动").assertCountEquals(0)
+
+        rule.runOnIdle { settings = settings.copy(mode = ReaderMode.DOUBLE) }
+        rule.waitForIdle()
+        rule.onNodeWithText("翻页方向").assertExists()
+        rule.onNodeWithText("首页单页").assertExists()
+        rule.onAllNodesWithText("条漫衔接").assertCountEquals(0)
+        rule.onAllNodesWithText("自动滚动").assertCountEquals(0)
+    }
+
+    @Test fun `chapter panel switches to bookmarks tab and seek bar renders cached page count`() {
+        val chapters = listOf(SourceChapter("c1", "第 1 话", 0))
+        val bookmarks = listOf(
+            LibraryRepository.BookmarkEntry("b1", "m1", "c1", "第 1 话", 4, "", 100L)
+        )
+        val pages = List(10) { i -> PageImage("http://127.0.0.1:1/p$i.jpg") }
+        var jumpedBookmark: LibraryRepository.BookmarkEntry? = null
+        var soughtPage = -1
+
+        rule.setContent {
+            MaterialTheme {
+                Column(Modifier.width(500.dp)) {
+                    ReaderChapterPanel(
+                        chapters = chapters,
+                        currentIndex = 0,
+                        onSelect = {},
+                        bookmarks = bookmarks,
+                        onSelectBookmark = { jumpedBookmark = it },
+                    )
+                    ReaderSeekBar(
+                        currentPage = 2,
+                        pages = pages,
+                        mode = ReaderMode.SINGLE,
+                        onSeekPage = { soughtPage = it },
+                    )
+                }
+            }
+        }
+        rule.onNodeWithText("书签 (1)").performMouseInput { click() }
+        rule.onNodeWithTag("reader-bookmark-4").assertExists().performMouseInput { click() }
+        rule.runOnIdle { assertEquals("b1", jumpedBookmark?.id) }
+        rule.onNodeWithTag("reader-seek-bar").assertExists()
+        rule.onNodeWithText("3/10").assertExists()
+        assertEquals(-1, soughtPage)
     }
 }

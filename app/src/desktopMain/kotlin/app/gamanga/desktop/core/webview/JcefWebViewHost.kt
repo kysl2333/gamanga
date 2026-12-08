@@ -1,11 +1,16 @@
 package app.gamanga.desktop.core.webview
 
+import app.gamanga.desktop.core.AppLog
 import org.cef.CefApp
 import org.cef.CefClient
 import org.cef.browser.CefBrowser
 import org.cef.browser.OsrInputBridge
+import org.cef.callback.CefBeforeDownloadCallback
 import org.cef.callback.CefCookieVisitor
+import org.cef.callback.CefDownloadItem
+import org.cef.callback.CefDownloadItemCallback
 import org.cef.handler.CefDisplayHandlerAdapter
+import org.cef.handler.CefDownloadHandlerAdapter
 import org.cef.handler.CefFocusHandlerAdapter
 import org.cef.handler.CefLifeSpanHandlerAdapter
 import org.cef.handler.CefLoadHandlerAdapter
@@ -100,6 +105,13 @@ class JcefWebViewHost(
     private val _uiState = kotlinx.coroutines.flow.MutableStateFlow(BrowserUiState())
     val uiState: kotlinx.coroutines.flow.StateFlow<BrowserUiState> = _uiState
 
+    private val _interceptedDownload = kotlinx.coroutines.flow.MutableStateFlow<Pair<String, String>?>(null)
+    val interceptedDownload: kotlinx.coroutines.flow.StateFlow<Pair<String, String>?> = _interceptedDownload
+
+    fun dismissInterceptedDownload() {
+        _interceptedDownload.value = null
+    }
+
     /** 原生浏览器是否已创建完成（onAfterCreated 后置位；之前 loadURL 是静默 no-op）。 */
     private val created = java.util.concurrent.atomic.AtomicBoolean(false)
 
@@ -190,13 +202,15 @@ class JcefWebViewHost(
         //  - onBeforeBrowse 拦顶层导航，避免页面被脚本带去 tsyndicate.com 变成错误页；
         //  - getResourceRequestHandler 拦子资源，省流量并避免广告脚本改坏 DOM
         //    （隐藏浏览器跑站点解码器时，DOM 被改坏就取不到章节图）。
-        if (System.getProperty("gamanga.adblock") != "0") client.addRequestHandler(object : org.cef.handler.CefRequestHandlerAdapter() {
+        // 广告拦截与下载资源前置拦截：isDownload 在资源进入原生下载器前即阻断，双重避免 libcef.dll 崩溃。
+        val adblockEnabled = System.getProperty("gamanga.adblock") != "0"
+        client.addRequestHandler(object : org.cef.handler.CefRequestHandlerAdapter() {
             override fun onBeforeBrowse(
                 b: CefBrowser?, frame: org.cef.browser.CefFrame?,
                 request: org.cef.network.CefRequest?, userGesture: Boolean, isRedirect: Boolean
             ): Boolean {
                 val url = request?.getURL().orEmpty()
-                if (AdBlocker.isBlocked(url)) {
+                if (adblockEnabled && AdBlocker.isBlocked(url)) {
                     println("[adblock] 拦截导航：$url")
                     return true // 取消
                 }
@@ -209,7 +223,21 @@ class JcefWebViewHost(
                 requestInitiator: String?, disableJavascriptAccess: org.cef.misc.BoolRef?
             ): org.cef.handler.CefResourceRequestHandler? {
                 val url = request?.getURL().orEmpty()
-                if (!AdBlocker.isBlocked(url)) return null
+                if (isDownload) {
+                    val fileName = url.substringAfterLast('/').substringBefore('?').substringBefore('#')
+                    AppLog.w("Browser", "blocked resource download url=$url name=$fileName", null)
+                    if (url.startsWith("http://", ignoreCase = true) ||
+                        url.startsWith("https://", ignoreCase = true)
+                    ) {
+                        _interceptedDownload.value = url to fileName
+                    }
+                    return object : org.cef.handler.CefResourceRequestHandlerAdapter() {
+                        override fun onBeforeResourceLoad(
+                            b: CefBrowser?, frame: org.cef.browser.CefFrame?, request: org.cef.network.CefRequest?
+                        ) = true
+                    }
+                }
+                if (!adblockEnabled || !AdBlocker.isBlocked(url)) return null
                 return object : org.cef.handler.CefResourceRequestHandlerAdapter() {
                     override fun onBeforeResourceLoad(
                         b: CefBrowser?, frame: org.cef.browser.CefFrame?, request: org.cef.network.CefRequest?
@@ -261,6 +289,34 @@ class JcefWebViewHost(
                 // 隐藏探针（BrowserProbe）从不调 resize，所以之前必定踩这个坑。
                 val (vw, vh) = viewport ?: (DEFAULT_VIEWPORT_W to DEFAULT_VIEWPORT_H)
                 applyViewport(b, vw, vh)
+            }
+        })
+
+        // 拦截网页内的文件/APK 下载，防止离屏 CEF 因无弹窗路径或下载回调异常崩溃。
+        client.addDownloadHandler(object : CefDownloadHandlerAdapter() {
+            override fun onBeforeDownload(
+                browser: CefBrowser?,
+                downloadItem: CefDownloadItem?,
+                suggestedName: String?,
+                callback: CefBeforeDownloadCallback?,
+            ): Boolean {
+                val dlUrl = downloadItem?.getURL().orEmpty()
+                val name = suggestedName.orEmpty().ifBlank { downloadItem?.getSuggestedFileName().orEmpty() }
+                AppLog.w("Browser", "intercepted download url=$dlUrl name=$name", null)
+                if (dlUrl.startsWith("http://", ignoreCase = true) ||
+                    dlUrl.startsWith("https://", ignoreCase = true)
+                ) {
+                    _interceptedDownload.value = dlUrl to name
+                }
+                return true
+            }
+
+            override fun onDownloadUpdated(
+                browser: CefBrowser?,
+                downloadItem: CefDownloadItem?,
+                callback: CefDownloadItemCallback?,
+            ) {
+                runCatching { callback?.cancel() }
             }
         })
 

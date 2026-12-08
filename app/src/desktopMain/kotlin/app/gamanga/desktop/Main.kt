@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -42,13 +43,17 @@ import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.WindowPosition
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
+import app.gamanga.desktop.core.AppKeyDispatcher
 import app.gamanga.desktop.core.AppLog
 import app.gamanga.desktop.core.AppVersion
+import app.gamanga.desktop.core.BossKeyTray
 import app.gamanga.desktop.core.RenderBackend
 import app.gamanga.desktop.core.webview.CefRuntime
 import app.gamanga.desktop.data.AppGraph
 import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.data.SourceConfig
+import app.gamanga.desktop.model.ShortcutAction
+import app.gamanga.desktop.model.ShortcutStore
 import app.gamanga.desktop.source.Http
 import app.gamanga.desktop.source.Sources
 import app.gamanga.desktop.ui.GamangaApp
@@ -106,6 +111,10 @@ fun main() = application {
     // 适配器是惰性单例，第一次构造时就把 baseUrl / UA 读进去了，之后再改配置要重启。
     // remember：`application { }` 的内容会随重组再执行，不能每次重组都重读文件。
     remember { SourceConfig.loadOnce() }
+    remember { ShortcutStore.loadFrom(repository) }
+    remember {
+        BossKeyTray.closeToTray = repository.getPref(LibraryRepository.PREF_CLOSE_TO_TRAY) == "1"
+    }
     // 源适配器借内嵌浏览器导出的登录态（Komiic 图片配额按账号算，登录后额度才够用）。
     // 必须在任何 Sources.all() / of() 之前装好——适配器是惰性创建的。
     Sources.installCookieProvider { domain ->
@@ -124,6 +133,12 @@ fun main() = application {
     Http.proxyPolicy = { type ->
         repository.getPref(LibraryRepository.proxySourcePrefKey(type)) != "0"
     }
+
+    app.gamanga.desktop.data.PageDiskCache.setMaxMb(
+        repository.getPref(app.gamanga.desktop.data.PageDiskCache.PREF_MAX_MB)
+            ?.toIntOrNull()
+            ?: app.gamanga.desktop.data.PageDiskCache.DEFAULT_MAX_MB
+    )
 
     // 后台预热浏览器内核：原生库已下载过就直接起 CEF，第一次开内嵌浏览器不再等那 2 秒
     LaunchedEffect(Unit) {
@@ -150,8 +165,10 @@ fun main() = application {
         position = WindowPosition(Alignment.Center)
     )
 
-    /** 关窗统一走这里：存尺寸 → 退应用。右上角 X 与系统关闭都调它。 */
-    fun closeApp() {
+    /** 真正退出应用：卸载全局键监听、清托盘、存窗口尺寸并收起全部阅读器窗口。 */
+    fun exitApp() {
+        AppKeyDispatcher.uninstall()
+        BossKeyTray.dispose()
         runCatching {
             repository.setPref(
                 LibraryRepository.PREF_WINDOW_SIZE,
@@ -164,9 +181,35 @@ fun main() = application {
         exitApplication()
     }
 
+    var mainWindowRef by remember { mutableStateOf<java.awt.Window?>(null) }
+
+    /** 窗口关闭请求：若开启「关闭窗口时隐藏到系统托盘」则缩进托盘，否则退出应用。 */
+    fun onWindowCloseRequest() {
+        if (BossKeyTray.closeToTray && BossKeyTray.hide {
+                app.gamanga.desktop.ui.reader.ReaderWindows.activateWindow(mainWindowRef)
+            }
+        ) {
+            return
+        }
+        exitApp()
+    }
+
+    BossKeyTray.installExitHandler(::exitApp)
+    DisposableEffect(Unit) {
+        AppKeyDispatcher.install(
+            onBossKey = {
+                BossKeyTray.toggle {
+                    app.gamanga.desktop.ui.reader.ReaderWindows.activateWindow(mainWindowRef)
+                }
+            },
+        )
+        onDispose { AppKeyDispatcher.uninstall() }
+    }
+
     Window(
-        onCloseRequest = ::closeApp,
+        onCloseRequest = ::onWindowCloseRequest,
         state = windowState,
+        visible = !BossKeyTray.hidden,
         title = AppVersion.TITLE,
         // 无系统边框：标题栏、边框、系统按钮全部自绘
         undecorated = true,
@@ -174,9 +217,18 @@ fun main() = application {
         transparent = true,
         // 程序图标（logo-C，已去底裁成 512 方图）
         icon = brandPainter("brand/logo-mark-512.png"),
+        onPreviewKeyEvent = { e ->
+            if (ShortcutStore.captureCallback == null && ShortcutStore.match(e) == ShortcutAction.BOSS_KEY) {
+                BossKeyTray.toggle { app.gamanga.desktop.ui.reader.ReaderWindows.activateWindow(mainWindowRef) }
+                true
+            } else {
+                false
+            }
+        },
     ) {
         // 窗口自身背景刷透明（AWT 默认浅灰会在圆角外露出一圈）
         LaunchedEffect(window) {
+            mainWindowRef = window
             window.background = java.awt.Color(0, 0, 0, 0)
             window.minimumSize = Chrome.MinSize
             // CONSTRAINT: Windows 下从命令行或后台启动器拉起应用时，Foreground Lock 常将首窗口压在后台，
@@ -229,7 +281,7 @@ fun main() = application {
                 // 页面内容。**拖拽把手不再放在这里**——它现在属于壳层（`NormalShell`）和
                 // 阅读器顶栏各自的布局带里，见 `ui/shell/WindowDrag.kt` 的三轮方案说明。
                 // 放在这里（窗口层）会盖住阅读器顶栏按钮，且与滚动容器抢垂直拖拽。
-                LaunchGate { GamangaApp(repository, onClose = ::closeApp) }
+                LaunchGate { GamangaApp(repository, onClose = ::onWindowCloseRequest) }
             }
         }
         }

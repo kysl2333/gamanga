@@ -390,7 +390,8 @@ private fun ResultRow(manga: SourceManga, selected: Boolean, onClick: () -> Unit
             url = manga.coverUrl,
             contentDescription = manga.title,
             modifier = Modifier.width(84.dp).height(112.dp).background(Tokens.Color.ImagePlaceholder, RoundedCornerShape(6.dp)),
-            contentScale = androidx.compose.ui.layout.ContentScale.Crop
+            contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+            maxDecodeSide = ImageCache.COVER_MAX_SIDE,
         )
         Spacer(Modifier.width(10.dp))
         Column(Modifier.weight(1f)) {

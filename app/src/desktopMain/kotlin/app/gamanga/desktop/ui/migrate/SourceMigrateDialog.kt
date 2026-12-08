@@ -53,6 +53,7 @@ import app.gamanga.desktop.model.MangaEntry
 import app.gamanga.desktop.model.SourceType
 import app.gamanga.desktop.source.browserUrl
 import app.gamanga.desktop.source.sourceNameOf
+import app.gamanga.desktop.ui.ImageCache
 import app.gamanga.desktop.ui.RemoteImage
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
@@ -511,6 +512,7 @@ private fun CandidateRow(
             modifier = Modifier
                 .size(40.dp, 54.dp)
                 .clip(RoundedCornerShape(Tokens.Radius.Control)),
+            maxDecodeSide = ImageCache.COVER_MAX_SIDE,
         )
         // 标题 / 副标题的行距用 Xs，替掉原来的 2dp 碎值
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(Tokens.Space.Xs)) {

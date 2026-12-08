@@ -1,6 +1,8 @@
 package app.gamanga.desktop.ui
 
 import androidx.compose.runtime.mutableStateMapOf
+import app.gamanga.desktop.ui.settings.ProxySnapshot
+import app.gamanga.desktop.ui.settings.isProxyDirty
 import org.junit.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse

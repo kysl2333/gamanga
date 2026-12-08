@@ -55,9 +55,9 @@ class LibraryRepositoryTest {
         r.seedDemoData()
         r.seedDemoData()
         // StateFlow.first() 返回当前值（初始空表），需等上游发射收敛
-        val items = r.libraryItems.first { it.isNotEmpty() }
+        // CONSTRAINT: 单连接内存 SQLite 下 Eagerly 初始 SELECT 可能与 seedDemoData 事务中途交错，需等章节未读一起收敛。
+        val items = r.libraryItems.first { list -> list.size == 6 && list.any { it.unreadCount > 0 } }
         assertEquals(6, items.size)
-        // 未读合计 12（M1 验收值）
         assertEquals(12L, items.sumOf { it.unreadCount })
         // 章节总数 50
         assertEquals(50, items.sumOf { r.chaptersOf(it.entry.id).size })
@@ -132,8 +132,10 @@ class LibraryRepositoryTest {
     fun `unread filter semantics`() = runTest {
         val r = repo()
         r.seedDemoData()
-        val unreadOnly = r.libraryItems.first { it.isNotEmpty() }.filter { it.unreadCount > 0 }
-        assertEquals(4, unreadOnly.size) // 端脑/玄皓 已读完，其余 4 本有未读
+        // CONSTRAINT: 单连接内存 SQLite 下需等章节插入后未读统计收敛，避免抓到 Eagerly 初始 SELECT 的半截事务帧。
+        val items = r.libraryItems.first { list -> list.size == 6 && list.any { it.unreadCount > 0 } }
+        val unreadOnly = items.filter { it.unreadCount > 0 }
+        assertEquals(4, unreadOnly.size)
         assertEquals(12L, unreadOnly.sumOf { it.unreadCount })
     }
 
@@ -246,7 +248,7 @@ class LibraryRepositoryTest {
         val original = Locale.getDefault()
         try {
             // hi-IN 在 JVM 上会本地化十进制数字；%06X 的补零与十六进制不得被本地化
-            Locale.setDefault(Locale("hi", "IN"))
+            Locale.setDefault(Locale.forLanguageTag("hi-IN"))
             val r = repo()
             r.addToLibrary(
                 MangaEntry(id = "x2", title = "本地化", source = SourceType.GODA, sourceMangaId = "s2"),

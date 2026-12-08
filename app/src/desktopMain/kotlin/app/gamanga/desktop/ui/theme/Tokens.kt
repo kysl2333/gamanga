@@ -12,10 +12,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 /**
- * 设计令牌（阶段 3.1）。
+ * 设计令牌（颜色、圆角、字号、间距、材质与动效）。
  *
- * **唯一事实源**：`docs/ui/UI-SPEC.md` 第 4 节（颜色/圆角/字号/间距/材质）+ 第 5 节（动效）。
- * 规格改了先改规格文件，再改这里，最后才改组件。
+ * CONSTRAINT: 壳层（书架/浏览/历史/下载/设置）使用亮色语义令牌，阅读器保持独立深色值；
+ * 统一在令牌中维护样式，避免将字面色值散落到各组件。
  *
  * 为什么要有这个文件：阶段 4 要换苹果风 + 毛玻璃，如果颜色还散在 39 个 `Color(0x…)` 里，
  * 换皮就得逐文件改、且必然漏。收进令牌后，换皮 = 改本文件的值。
@@ -284,12 +284,6 @@ object Tokens {
 
         /** 抽屉曲线 `cubic-bezier(.32,.72,0,1)`——苹果式「快起慢收」。 */
         val DrawerEasing: Easing = CubicBezierEasing(0.32f, 0.72f, 0f, 1f)
-    }
-
-    /** 简洁模式窗口尺寸（UI-SPEC：440×640 固定、不可缩放）。阶段 4 窗口形态用。 */
-    object Window {
-        val SimpleWidth: Dp = 440.dp
-        val SimpleHeight: Dp = 640.dp
     }
 
     /**

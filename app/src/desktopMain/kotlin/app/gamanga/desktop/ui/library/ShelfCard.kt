@@ -48,6 +48,7 @@ import androidx.compose.ui.unit.dp
 import app.gamanga.desktop.data.CoverCache
 import app.gamanga.desktop.data.CustomCoverStore
 import app.gamanga.desktop.data.LibraryRepository
+import app.gamanga.desktop.ui.ImageCache
 import app.gamanga.desktop.ui.RemoteImage
 import app.gamanga.desktop.ui.shell.DockIcons
 import app.gamanga.desktop.ui.theme.MixText
@@ -57,17 +58,17 @@ import kotlin.math.roundToInt
 /**
  * 书架卡片（新书架页）。
  *
- * 视觉依据 `docs/ui/prototype/bookshelf-3x2.html` 的 `.card`：
+ * 书架卡片：
  * 封面 3:4 + 底部进度条 + 书名一行 + 「第 N 话　68%」一行。
  *
- * **刻意保留的两个细节**（原型 `bookshelf.md` 里写过的理由）：
+ * CONSTRAINT: 刻意保留的两个交互细节：
  * 1. 第二行**不用中点串**（「第 12 话 · 68%」），而是「第 12 话」+ 空白 + 百分比，
  *    百分比用更浅的 tertiary —— 否则一排卡片看过去会连成一行字。
  * 2. hover 只抬 3dp，不放大、不加发光。整墙几十张卡同时动会晕。
  *
  * 封面来源见 [CustomCoverStore]：用户设了自定义封面就用它（Crop 填满 3:4），
- * 否则走本地缓存的源站封面。**hover 规格（3dp / 5→18 / 170ms / 只动封面）一个字都没动**——
- * 那是用户已验收的，换图不该顺手动交互。
+ * 否则走本地缓存的源站封面。hover 规格固定为 3dp / 5→18 / 170ms / 只动封面。
+ * 换图时不要顺手改动卡片 hover 交互。
  *
  * 右键不在这里弹菜单：菜单是**一个**（页面级），这里只上报「按下的窗口坐标」。
  * 每张卡各持一个 Popup 会在滚动时残留（旧实现踩过）。
@@ -168,6 +169,7 @@ internal fun ShelfCard(
                     contentDescription = item.entry.title,
                     modifier = Modifier.fillMaxSize(),
                     contentScale = ContentScale.Crop,
+                    maxDecodeSide = ImageCache.COVER_MAX_SIDE,
                 )
             }
 

@@ -78,7 +78,7 @@ class JcefWebViewHost(
      * 主浏览器实例。**必须晚于 handler 注册**（见 init 注释）：
      * onAfterCreated 可能在 createImmediately 内同步到达，handler 后注册就永远收不到。
      */
-    private lateinit var browser: CefBrowser
+    private var browser: CefBrowser
 
     /**
      * realize JCEF 的隐藏 GLCanvas（OSR paint 帧的前置条件，见 [GlCanvasHost]）。

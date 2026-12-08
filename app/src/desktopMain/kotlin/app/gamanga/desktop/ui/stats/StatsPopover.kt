@@ -155,7 +155,7 @@ fun StatsButton(
 private val StatsButtonWidth = 44.dp
 private val StatsButtonHeight = 30.dp
 
-/** 小框宽度：320dp 刚好排下两列数字而不用压缩标签，也不会在 440 宽的简洁模式里顶满。 */
+/** 统计浮层宽度：320dp 刚好排下两列数字而不用压缩标签。 */
 private val PopoverWidth = 320.dp
 
 /**
@@ -206,14 +206,14 @@ private fun StatsPopover(stats: ReadingStats, onDismiss: () -> Unit) {
                 anchorBounds: IntRect,
                 windowSize: IntSize,
                 layoutDirection: LayoutDirection,
-                popupContentBounds: IntSize,
+                popupContentSize: IntSize,
             ): IntOffset = IntOffset(
                 x = anchorBounds.left.coerceIn(
                     0,
-                    (windowSize.width - popupContentBounds.width).coerceAtLeast(0),
+                    (windowSize.width - popupContentSize.width).coerceAtLeast(0),
                 ),
                 y = (anchorBounds.bottom + anchorGap).coerceAtMost(
-                    (windowSize.height - popupContentBounds.height).coerceAtLeast(0),
+                    (windowSize.height - popupContentSize.height).coerceAtLeast(0),
                 ),
             )
         }

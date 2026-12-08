@@ -58,10 +58,10 @@ import app.gamanga.desktop.ui.theme.Tokens
 import kotlinx.coroutines.delay
 
 /**
- * 正常模式外壳（阶段 4）。
+ * 正常模式外壳。
  *
- * 取代 [AppNavRail] 的左侧竖栏：底部浮空纯图标菜单 + 右上角窗口关闭键 + 全宽页面区。
- * 视觉依据是 `docs/ui/prototype/bookshelf-3x2.html`，交互细节按实测反馈调整过。
+ * 主界面外壳：底部浮空纯图标菜单 + 右上角窗口关闭键 + 全宽页面区。
+ * CONSTRAINT: 底部浮空纯图标 dock + 右上角常驻关窗键 + 全宽页面区。
  *
  * **硬约束**（改这个文件前先读）：
  * 1. **关窗键必须在壳层**，不放进页面——窗口无系统边框，这是唯一出口；放页面里会切页重建、新增页面漏掉。

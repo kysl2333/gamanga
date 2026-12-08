@@ -8,8 +8,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.*
 import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.text.AnnotatedString
+import java.awt.Toolkit
+import java.awt.datatransfer.StringSelection
 import app.gamanga.desktop.ui.shell.WindowMenu
 import app.gamanga.desktop.ui.shell.MenuItemRow
 import app.gamanga.desktop.ui.shell.DockIcons
@@ -133,14 +133,17 @@ internal object RecommendImageCache {
             app.gamanga.desktop.core.AppLog.i("RecommendImage", "host=${java.net.URI(url).host} networkMs=$networkMs decodeMs=${(System.nanoTime() - decodeStarted) / 1_000_000} bytes=${data.size}")
             currentCoroutineContext().ensureActive()
             synchronized(cache) {
-                cache.put(url, bitmap)?.let { bytes -= it.width.toLong() * it.height * 4 }
-                bytes += bitmap.width.toLong() * bitmap.height * 4
+                val incoming = bitmap.width.toLong() * bitmap.height * 4
+                val target = (BUDGET - incoming).coerceAtLeast(0L)
                 val iterator = cache.entries.iterator()
-                while (bytes > BUDGET && iterator.hasNext()) {
-                    val old = iterator.next().value
-                    bytes -= old.width.toLong() * old.height * 4
+                while (bytes > target && iterator.hasNext()) {
+                    val entry = iterator.next()
+                    if (entry.key == url) continue
+                    bytes -= entry.value.width.toLong() * entry.value.height * 4
                     iterator.remove()
                 }
+                cache.put(url, bitmap)?.let { bytes -= it.width.toLong() * it.height * 4 }
+                bytes += incoming
             }
             mine.complete(bitmap)
             return bitmap
@@ -167,7 +170,6 @@ internal fun RecommendImage(url: String?, description: String?, modifier: Modifi
     var image by remember(routed) { mutableStateOf(routed?.let(RecommendImageCache::peek)) }
     LaunchedEffect(routed) { if (routed != null) image = RecommendImageCache.load(routed) ?: image }
     val menuEnabled = LocalRecommendImageMenu.current && url != null
-    val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
     var origin by remember { mutableStateOf(Offset.Zero) }
     var menu by remember { mutableStateOf<Offset?>(null) }
@@ -190,7 +192,9 @@ internal fun RecommendImage(url: String?, description: String?, modifier: Modifi
         menu?.let { anchor -> WindowMenu(anchor, onDismiss = { menu = null }) {
             MenuItemRow("复制图片链接", DockIcons.Picture, false) {
                 menu = null
-                clipboard.setText(AnnotatedString(url.orEmpty()))
+                runCatching {
+                    Toolkit.getDefaultToolkit().systemClipboard.setContents(StringSelection(url.orEmpty()), null)
+                }
                 message = "已复制图片链接"
             }
             MenuItemRow("保存图片", DockIcons.Picture, false) {
@@ -198,7 +202,7 @@ internal fun RecommendImage(url: String?, description: String?, modifier: Modifi
                 val target = chooseCoverSaveFile(defaultCoverFileName(description ?: "图片"))
                 if (target != null && routed != null) scope.launch {
                     try {
-                        val data = Http.getThumbnailBytes(RecommendImageRouting.resolve(url!!))
+                        val data = Http.getThumbnailBytes(RecommendImageRouting.resolve(url.orEmpty()))
                         withContext(Dispatchers.IO) { target.writeBytes(data) }
                         message = "图片已保存"
                     } catch (e: CancellationException) { throw e }

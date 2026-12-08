@@ -582,40 +582,14 @@ fun DetailHost(
             val type = state.sourceType ?: lastType
             if (manga != null && type != null) {
                 DetailPanel(
+                    state = state,
                     manga = manga,
                     sourceType = type,
                     repository = repository,
-                    chapters = state.chapters,
-                    cachedPageCounts = state.cachedPageCounts,
                     downloadTasks = downloadManager.tasks.collectAsState().value,
-                    chapterDesc = state.chapterDesc,
-                    onToggleOrder = { state.toggleOrder() },
-                    downloadMode = state.downloadMode,
-                    downloadSelected = state.downloadSelected,
-                    hint = state.hint,
-                    chapterNotice = state.chapterNotice,
-                    onRefresh = { state.reload() },
-                    loading = state.loading,
-                    onClose = { state.close() },
-                    onRead = onRead,
-                    onAddToShelf = { state.addToShelf() },
-                    onRemoveFromShelf = { state.removeFromShelf() },
-                    onEnterDownloadMode = { state.enterDownloadMode() },
-                    onExitDownloadMode = { state.exitDownloadMode() },
-                    onToggleSelected = { state.toggleSelected(it) },
-                    onSelectAllUncached = { state.selectAllUncached() },
-                    // 实测/ 取消全选
-                    onSelectAll = { state.selectAll() },
-                    onClearSelection = { state.clearSelection() },
-                    // 实测多选 + 批量标记
-                    onEnterMultiSelect = { state.enterMultiSelect(it) },
-                    onMarkSelectedRead = { state.markSelectedRead(it) },
-                    onStartDownload = { state.startDownload() },
-                    onEnqueueChapter = { state.enqueueChapter(it) },
-                    onRetryDownload = { state.retryDownload(it) },
-                    onOpenBrowser = onOpenBrowser,
-                    onMigrate = { state.requestMigrate() },
                     panelWidth = panelWidth,
+                    onRead = onRead,
+                    onOpenBrowser = onOpenBrowser,
                 )
             }
         }

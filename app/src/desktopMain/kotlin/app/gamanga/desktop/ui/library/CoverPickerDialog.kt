@@ -46,13 +46,13 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.toComposeImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.gamanga.desktop.data.AppGraph
+import app.gamanga.desktop.core.suspendRunCatching
 import app.gamanga.desktop.ui.shell.DockIcons
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
@@ -545,12 +545,12 @@ private fun EntryRow(
 @Composable
 private fun PreviewPane(file: File?, modifier: Modifier = Modifier) {
     val bitmap by produceState<ImageBitmap?>(initialValue = null, file?.absolutePath) {
+        value = null
         value = withContext(Dispatchers.IO) {
             val f = file ?: return@withContext null
-            // 太大不解码：几百 MB 的图会把 UI 线程卡死
             if (!f.isFile || f.length() > 24L * 1024 * 1024) return@withContext null
-            runCatching {
-                org.jetbrains.skia.Image.makeFromEncoded(f.readBytes()).toComposeImageBitmap()
+            suspendRunCatching {
+                app.gamanga.desktop.ui.ImageCache.decodeDownscaled(f.readBytes(), maxSide = 720)
             }.getOrNull()
         }
     }

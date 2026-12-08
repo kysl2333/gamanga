@@ -863,7 +863,6 @@ internal fun parseCopymangaDecryptedPages(json: String): List<String> = runCatch
             is kotlinx.serialization.json.JsonPrimitive -> el.contentOrNull
                 ?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
                 ?.let { if (it !in out) out += it }
-            else -> Unit
         }
     }
     walk(Json.parseToJsonElement(json))

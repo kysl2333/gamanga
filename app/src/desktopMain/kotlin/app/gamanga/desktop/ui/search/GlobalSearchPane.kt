@@ -79,6 +79,7 @@ import app.gamanga.desktop.source.LoginUrls
 import app.gamanga.desktop.source.SourceManga
 import app.gamanga.desktop.source.domainOf
 import app.gamanga.desktop.source.sourceNameOf
+import app.gamanga.desktop.ui.ImageCache
 import app.gamanga.desktop.ui.RemoteImage
 import app.gamanga.desktop.ui.shell.DockIcons
 import app.gamanga.desktop.ui.shell.DragStripHeight
@@ -617,6 +618,7 @@ internal fun SearchCard(
                     contentDescription = title,
                     modifier = Modifier.fillMaxSize(),
                     contentScale = ContentScale.Crop,
+                    maxDecodeSide = ImageCache.COVER_MAX_SIDE,
                 )
             }
             if (multi) {

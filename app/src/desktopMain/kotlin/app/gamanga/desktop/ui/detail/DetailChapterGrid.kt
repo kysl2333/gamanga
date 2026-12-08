@@ -1,0 +1,395 @@
+package app.gamanga.desktop.ui.detail
+
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.hoverable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Icon
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.isSecondaryPressed
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import app.gamanga.desktop.data.DownloadStatus
+import app.gamanga.desktop.data.DownloadTask
+import app.gamanga.desktop.source.SourceChapter
+import app.gamanga.desktop.ui.shell.DockIcons
+import app.gamanga.desktop.ui.shell.TextAction
+import app.gamanga.desktop.ui.theme.MixText
+import app.gamanga.desktop.ui.theme.Tokens
+import kotlin.math.roundToInt
+
+private val ChapterCellHeight = 58.dp
+
+@Composable
+internal fun ChapterSkeleton() {
+    val transition = rememberInfiniteTransition(label = "chapterSkeleton")
+    val alpha by transition.animateFloat(
+        initialValue = 0.45f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(Tokens.Motion.SkeletonMs),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "chapterSkeletonAlpha",
+    )
+    Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.Sm)) {
+        repeat(3) {
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(Tokens.Space.Sm),
+            ) {
+                repeat(5) {
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .height(ChapterCellHeight)
+                            .clip(RoundedCornerShape(Tokens.Radius.Card))
+                            .background(Tokens.Color.BgSunken.copy(alpha = alpha)),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun DownloadToolbar(
+    selectedCount: Int,
+    onSelectAll: () -> Unit,
+    onClearSelection: () -> Unit,
+    onSelectAllUncached: () -> Unit,
+    onMarkRead: () -> Unit,
+    onMarkUnread: () -> Unit,
+    onStart: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    Column(Modifier.fillMaxWidth().padding(top = 6.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            TextAction(text = "全选", onClick = onSelectAll)
+            TextAction(text = "取消全选", onClick = onClearSelection)
+            TextAction(text = "全选未缓存", onClick = onSelectAllUncached)
+            Spacer(Modifier.weight(1f))
+            MixText(
+                text = "已选 $selectedCount 话",
+                style = Tokens.Type.Caption.toTextStyle().copy(fontFeatureSettings = "tnum"),
+                color = Tokens.Color.TextSecondary,
+            )
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Spacer(Modifier.weight(1f))
+            TextAction(text = "取消", onClick = onCancel)
+            TextAction(text = "标记未读", onClick = onMarkUnread)
+            TextAction(text = "标记已读", onClick = onMarkRead)
+            TextAction(text = "开始下载", onClick = onStart, idleColor = Tokens.Color.Accent)
+        }
+    }
+}
+
+@Composable
+internal fun ChapterKindSwitch(
+    showVolumes: Boolean,
+    onChange: (Boolean) -> Unit,
+) {
+    val trackWidth = 78.dp
+    val trackHeight = 26.dp
+    val inset = 2.dp
+    val thumbWidth = (trackWidth - inset * 2) / 2
+    val thumbOffset by animateDpAsState(
+        targetValue = if (showVolumes) thumbWidth else 0.dp,
+        animationSpec = tween(Tokens.Motion.HoverMs),
+        label = "chapterKindThumb",
+    )
+    val pill = RoundedCornerShape(percent = 50)
+    Box(
+        Modifier
+            .width(trackWidth)
+            .height(trackHeight)
+            .clip(pill)
+            .background(Tokens.Color.BgSunken),
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        Box(
+            Modifier
+                .align(Alignment.CenterStart)
+                .offset(x = inset + thumbOffset)
+                .width(thumbWidth)
+                .height(trackHeight - inset * 2)
+                .shadow(
+                    elevation = 2.dp,
+                    shape = pill,
+                    clip = false,
+                    ambientColor = Color(0x1A000000),
+                    spotColor = Color(0x26000000),
+                )
+                .background(Color.White, pill)
+                .border(1.dp, Color(0x0F000000), pill),
+        )
+        Row(Modifier.fillMaxSize()) {
+            Box(
+                Modifier.weight(1f).fillMaxHeight().clickable { onChange(false) },
+                contentAlignment = Alignment.Center,
+            ) { ChapterKindText("话", !showVolumes) }
+            Box(
+                Modifier.weight(1f).fillMaxHeight().clickable { onChange(true) },
+                contentAlignment = Alignment.Center,
+            ) { ChapterKindText("卷", showVolumes) }
+        }
+    }
+}
+
+@Composable
+private fun ChapterKindText(text: String, selected: Boolean) {
+    val color by animateColorAsState(
+        targetValue = if (selected) Tokens.Color.Accent else Tokens.Color.TextTertiary,
+        animationSpec = tween(Tokens.Motion.HoverMs),
+        label = "chapterKindText",
+    )
+    MixText(
+        text = text,
+        style = Tokens.Type.Caption.toTextStyle().copy(
+            fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal
+        ),
+        color = color,
+        maxLines = 1,
+    )
+}
+
+@Composable
+internal fun ChapterCell(
+    chapter: SourceChapter,
+    current: Boolean,
+    opened: Boolean,
+    read: Boolean,
+    dlTask: DownloadTask?,
+    pages: Int,
+    downloadMode: Boolean,
+    checked: Boolean,
+    onToggle: () -> Unit,
+    onOpen: () -> Unit,
+    onContext: (Offset) -> Unit,
+    onRetry: () -> Unit,
+    menu: @Composable () -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val shape = RoundedCornerShape(Tokens.Radius.Control)
+    var originInWindow by remember { mutableStateOf(IntOffset.Zero) }
+    val lift by animateDpAsState(
+        targetValue = if (hovered && !downloadMode) (-1).dp else 0.dp,
+        animationSpec = tween(Tokens.Motion.HoverMs),
+        label = "chapterLift",
+    )
+    val elevation by animateDpAsState(
+        targetValue = if (hovered && !downloadMode) 10.dp else 4.dp,
+        animationSpec = tween(Tokens.Motion.HoverMs),
+        label = "chapterElevation",
+    )
+    val outline by animateColorAsState(
+        targetValue = when {
+            current -> Tokens.Color.Accent.copy(alpha = 0.45f)
+            hovered && !downloadMode -> Tokens.Color.Accent.copy(alpha = 0.28f)
+            else -> Color(0x0A000000)
+        },
+        animationSpec = tween(Tokens.Motion.HoverMs),
+        label = "chapterOutline",
+    )
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .height(ChapterCellHeight)
+            .onGloballyPositioned { coords ->
+                val o = coords.localToWindow(Offset.Zero)
+                originInWindow = IntOffset(o.x.roundToInt(), o.y.roundToInt())
+            }
+            .offset(y = lift)
+            .shadow(
+                elevation = elevation,
+                shape = shape,
+                clip = false,
+                ambientColor = Color(0x1F000000),
+                spotColor = Color(0x42000000),
+            )
+            .clip(shape)
+            .background(Tokens.Color.BgElevatedSolid)
+            .border(1.dp, outline, shape)
+            .hoverable(interaction)
+            .clickable(interactionSource = interaction, indication = null) {
+                if (downloadMode) onToggle() else onOpen()
+            }
+            // CONSTRAINT: 右键监听必须挂在 clickable 内层并 consume，否则右键按住会同时触发左键打开。
+            .pointerInput(chapter.id) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val e = awaitPointerEvent()
+                        if (e.type != PointerEventType.Press || !e.buttons.isSecondaryPressed) continue
+                        val at = e.changes.first().position
+                        onContext(Offset(originInWindow.x + at.x, originInWindow.y + at.y))
+                        e.changes.forEach { it.consume() }
+                    }
+                }
+            }
+            .padding(horizontal = 10.dp, vertical = 7.dp),
+    ) {
+        Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.SpaceBetween) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                MixText(
+                    text = chapter.name,
+                    style = Tokens.Type.Body.toTextStyle().copy(
+                        fontWeight = if (current) FontWeight.Medium else FontWeight.Normal
+                    ),
+                    color = when {
+                        current -> Tokens.Color.Accent
+                        opened -> Tokens.Color.TextTertiary
+                        else -> Tokens.Color.TextPrimary
+                    },
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (read && !downloadMode) {
+                    Spacer(Modifier.width(Tokens.Space.Xs))
+                    ReadBadge()
+                }
+            }
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.End,
+            ) {
+                if (current && !downloadMode) {
+                    MixText(
+                        text = "读到这",
+                        style = Tokens.Type.Micro.toTextStyle(),
+                        color = Tokens.Color.Accent,
+                    )
+                    Spacer(Modifier.width(4.dp))
+                }
+                when (dlTask?.status) {
+                    DownloadStatus.COMPLETED -> MixText(
+                        text = "已缓存",
+                        style = Tokens.Type.Micro.toTextStyle(),
+                        color = Tokens.Color.TextSecondary,
+                    )
+                    DownloadStatus.DOWNLOADING -> MixText(
+                        text = "${dlTask.downloadedPages}/${dlTask.pageCount}",
+                        style = Tokens.Type.Micro.toTextStyle().copy(fontFeatureSettings = "tnum"),
+                        color = Tokens.Color.Accent,
+                    )
+                    DownloadStatus.QUEUED -> MixText(
+                        text = "等待中",
+                        style = Tokens.Type.Micro.toTextStyle(),
+                        color = Tokens.Color.TextTertiary,
+                    )
+                    DownloadStatus.FAILED -> MixText(
+                        text = "失败·重试",
+                        style = Tokens.Type.Micro.toTextStyle(),
+                        color = Tokens.Color.Danger,
+                        modifier = Modifier.clickable(onClick = onRetry),
+                    )
+                    null -> Unit
+                }
+                if (pages > 0) {
+                    if (dlTask != null) Spacer(Modifier.width(5.dp))
+                    MixText(
+                        text = "$pages 页",
+                        style = Tokens.Type.Micro.toTextStyle().copy(fontFeatureSettings = "tnum"),
+                        color = Tokens.Color.TextSecondary,
+                    )
+                }
+                if (downloadMode) {
+                    Spacer(Modifier.width(Tokens.Space.Sm))
+                    SelectRing(checked = checked)
+                }
+            }
+        }
+        menu()
+    }
+}
+
+@Composable
+private fun SelectRing(checked: Boolean) {
+    val fill by animateColorAsState(
+        targetValue = if (checked) Tokens.Color.Accent else Color.Transparent,
+        animationSpec = tween(Tokens.Motion.HoverMs),
+        label = "selectRingFill",
+    )
+    val stroke by animateColorAsState(
+        targetValue = if (checked) Tokens.Color.Accent else Tokens.Color.TextTertiary,
+        animationSpec = tween(Tokens.Motion.HoverMs),
+        label = "selectRingStroke",
+    )
+    Box(
+        Modifier
+            .size(16.dp)
+            .clip(CircleShape)
+            .background(fill)
+            .border(1.5.dp, stroke, CircleShape),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (checked) {
+            Icon(
+                imageVector = DockIcons.Check,
+                contentDescription = "已选中",
+                tint = Tokens.Color.OnAccent,
+                modifier = Modifier.size(10.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun ReadBadge() {
+    Box(
+        Modifier
+            .size(14.dp)
+            .clip(CircleShape)
+            .background(Tokens.Color.TextSecondary),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = DockIcons.Check,
+            contentDescription = "已读",
+            tint = Tokens.Color.OnAccent,
+            modifier = Modifier.size(9.dp),
+        )
+    }
+}

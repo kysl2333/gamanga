@@ -366,7 +366,7 @@ internal fun DownloadGroupHeader(title: String, coverUrl: String?, count: Int, e
         Box(Modifier.size(32.dp, 44.dp).clip(RoundedCornerShape(5.dp))
             .semantics { contentDescription = "查看详情：$title"; onClick { onOpenDetail(); true } }
             .primaryClick(onClick = onOpenDetail)) {
-            RemoteImage(localCover ?: coverUrl, null, Modifier.fillMaxSize())
+            RemoteImage(localCover ?: coverUrl, null, Modifier.fillMaxSize(), maxDecodeSide = ImageCache.COVER_MAX_SIDE)
         }
         Row(Modifier.weight(1f).semantics { contentDescription = "${if (expanded) "收起" else "展开"}下载：$title"; onClick { onToggle(); true } }
             .primaryClick(onClick = onToggle).padding(vertical = Tokens.Space.Sm), verticalAlignment = Alignment.CenterVertically) {

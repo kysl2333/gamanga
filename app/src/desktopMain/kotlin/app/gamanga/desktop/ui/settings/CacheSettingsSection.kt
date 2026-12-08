@@ -1,0 +1,445 @@
+package app.gamanga.desktop.ui.settings
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import app.gamanga.desktop.core.webview.CefRuntime
+import app.gamanga.desktop.data.AppGraph
+import app.gamanga.desktop.data.CacheUsage
+import app.gamanga.desktop.data.CoverCache
+import app.gamanga.desktop.data.CustomCoverStore
+import app.gamanga.desktop.data.DownloadManager
+import app.gamanga.desktop.data.LibraryRepository
+import app.gamanga.desktop.ui.theme.MixText
+import app.gamanga.desktop.ui.theme.Tokens
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+
+private data class CefStatsResult(
+    val path: String,
+    val installed: Boolean,
+    val runtimeBytes: Long,
+    val cacheBytes: Long,
+)
+
+private object CacheStatsSnapshot {
+    @Volatile var downloadRoot: String = ""
+    @Volatile var downloadLoaded: Boolean = false
+    @Volatile var cacheUsage: List<CacheUsage> = emptyList()
+
+    @Volatile var coverLoaded: Boolean = false
+    @Volatile var coverCount: Int = 0
+    @Volatile var coverBytes: Long = 0L
+
+    @Volatile var cefLoaded: Boolean = false
+    @Volatile var cefPath: String = ""
+    @Volatile var cefInstalled: Boolean = false
+    @Volatile var cefBytes: Long = 0L
+    @Volatile var cefCacheBytes: Long = 0L
+
+    fun fetchCefStats(): CefStatsResult {
+        val dir = CefRuntime.cefRootDir()
+        val rtBytes = CefRuntime.runtimeBytes()
+        val cacheBytes = CefRuntime.cacheBytes()
+        val hasRuntime = rtBytes > 0L || CefRuntime.hasNativeLib(dir)
+        return CefStatsResult(dir.absolutePath, hasRuntime, rtBytes, cacheBytes)
+    }
+
+    fun applyCefStats(stats: CefStatsResult) {
+        cefPath = stats.path
+        cefInstalled = stats.installed
+        cefBytes = stats.runtimeBytes
+        cefCacheBytes = stats.cacheBytes
+        cefLoaded = true
+    }
+}
+
+internal suspend fun warmUpCacheStats(downloadManager: DownloadManager) {
+    withContext(Dispatchers.IO) {
+        val root = downloadManager.rootDir().toAbsolutePath().toString()
+        val usage = downloadManager.cacheUsage()
+        CacheStatsSnapshot.downloadRoot = root
+        CacheStatsSnapshot.cacheUsage = usage
+        CacheStatsSnapshot.downloadLoaded = true
+
+        val (count, bytes) = CoverCache.usage()
+        CacheStatsSnapshot.coverCount = count
+        CacheStatsSnapshot.coverBytes = bytes
+        CacheStatsSnapshot.coverLoaded = true
+
+        CacheStatsSnapshot.applyCefStats(CacheStatsSnapshot.fetchCefStats())
+    }
+}
+
+@Composable
+internal fun CacheSettingsSection(
+    repository: LibraryRepository,
+    downloadManager: DownloadManager,
+    confirm: (String, () -> Unit) -> Unit,
+    say: (String, Boolean) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val dm = downloadManager
+    val currentRoot = dm.rootDir().toAbsolutePath().toString()
+    val hasDownloadSnapshot = CacheStatsSnapshot.downloadLoaded && CacheStatsSnapshot.downloadRoot == currentRoot
+    var downloadLoaded by remember { mutableStateOf(hasDownloadSnapshot) }
+    var cacheUsage by remember {
+        mutableStateOf(if (hasDownloadSnapshot) CacheStatsSnapshot.cacheUsage else emptyList())
+    }
+    var cacheBusy by remember { mutableStateOf(false) }
+
+    suspend fun loadDownloadUsage() {
+        val root = dm.rootDir().toAbsolutePath().toString()
+        val usage = withContext(Dispatchers.IO) { dm.cacheUsage() }
+        CacheStatsSnapshot.downloadRoot = root
+        CacheStatsSnapshot.cacheUsage = usage
+        CacheStatsSnapshot.downloadLoaded = true
+        cacheUsage = usage
+        downloadLoaded = true
+    }
+    LaunchedEffect(Unit) { loadDownloadUsage() }
+    val totalBytes = cacheUsage.sumOf { it.bytes }
+
+    SettingsPageHeader("缓存与清理", "查看本地占用，清理不需要的文件。删除前都会二次确认。")
+
+    SettingsGroup("下载缓存") {
+        SettingsCard {
+            SettingsRow("缓存位置", dm.rootDir().toAbsolutePath().toString()) {
+                SettingsButton(
+                    onClick = {
+                        val target = showDirectoryDialog("选择下载缓存位置") ?: return@SettingsButton
+                        cacheBusy = true
+                        scope.launch {
+                            try {
+                                val err = withContext(Dispatchers.IO) { dm.relocate(target.toPath()) }
+                                if (err == null) {
+                                    repository.setPref(LibraryRepository.PREF_DOWNLOAD_ROOT, target.absolutePath)
+                                    loadDownloadUsage()
+                                    say("缓存位置已更改，文件已搬到 ${target.absolutePath}", false)
+                                } else {
+                                    say(err, true)
+                                }
+                            } finally {
+                                cacheBusy = false
+                            }
+                        }
+                    },
+                    enabled = !cacheBusy,
+                ) { MixText("更改…", fontSize = 12.5.sp) }
+            }
+            SettingsDivider()
+            SettingsRow(
+                "已占用",
+                if (!downloadLoaded) "统计中…"
+                else "${DownloadManager.formatBytes(totalBytes)} · ${cacheUsage.size} 部漫画",
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    SettingsButton(
+                        onClick = {
+                            confirm("删除全部已下载章节图片。书架和阅读进度保留，离线阅读需重新下载。") {
+                                cacheBusy = true
+                                scope.launch {
+                                    try {
+                                        val freed = withContext(Dispatchers.IO) {
+                                            val bytes = dm.totalCacheBytes()
+                                            if (!dm.clearAllCache()) -1L else bytes
+                                        }
+                                        if (freed < 0) {
+                                            loadDownloadUsage()
+                                            say(
+                                                "已拒绝清理：当前位置不是 Gamanga 下载缓存目录（缺少归属标记）。" +
+                                                    "请先「更改…」到本应用管理的目录。",
+                                                true,
+                                            )
+                                        } else {
+                                            CacheStatsSnapshot.cacheUsage = emptyList()
+                                            CacheStatsSnapshot.downloadLoaded = true
+                                            cacheUsage = emptyList()
+                                            downloadLoaded = true
+                                            say("已清空全部下载缓存（释放 ${DownloadManager.formatBytes(freed)}）", false)
+                                        }
+                                    } finally {
+                                        cacheBusy = false
+                                    }
+                                }
+                            }
+                        },
+                        danger = true,
+                        enabled = !cacheBusy && cacheUsage.isNotEmpty(),
+                    ) { MixText("全部清理", color = Tokens.Color.Danger, fontSize = 12.5.sp) }
+                    if (cacheBusy) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Accent)
+                }
+            }
+            if (!downloadLoaded) {
+                // 首次统计期间不渲染空状态占位行，避免几十毫秒后内容撑开造成跳动。
+            } else if (cacheUsage.isEmpty()) {
+                SettingsDivider()
+                SettingsRow("还没有已下载的章节", "在浏览页详情里选章下载，之后可在这里管理。") {
+                    Spacer(Modifier.width(1.dp))
+                }
+            } else {
+                cacheUsage.forEach { entry ->
+                    SettingsDivider()
+                    SettingsRow(entry.mangaTitle.ifBlank { entry.mangaId }, DownloadManager.formatBytes(entry.bytes)) {
+                        SettingsTextButton(
+                            enabled = !cacheBusy,
+                            onClick = {
+                                val title = entry.mangaTitle.ifBlank { entry.mangaId }
+                                confirm("删除《$title》的下载图片，书架与进度保留。") {
+                                    cacheBusy = true
+                                    scope.launch {
+                                        try {
+                                            val freed = withContext(Dispatchers.IO) {
+                                                val bytes = entry.bytes
+                                                dm.deleteMangaDownloads(entry.mangaId)
+                                                bytes
+                                            }
+                                            loadDownloadUsage()
+                                            say("已清理《$title》（释放 ${DownloadManager.formatBytes(freed)}）", false)
+                                        } finally {
+                                            cacheBusy = false
+                                        }
+                                    }
+                                }
+                            },
+                        ) { MixText("清理", color = Tokens.Color.Danger, fontSize = 12.5.sp) }
+                    }
+                }
+            }
+        }
+    }
+
+    SettingsGroup("其他缓存") {
+        SettingsCard {
+            var coverLoaded by remember { mutableStateOf(CacheStatsSnapshot.coverLoaded) }
+            var coverCount by remember { mutableStateOf(CacheStatsSnapshot.coverCount) }
+            var coverBytes by remember { mutableStateOf(CacheStatsSnapshot.coverBytes) }
+            var coverBusy by remember { mutableStateOf(false) }
+
+            suspend fun loadCoverUsage() {
+                val (c, b) = withContext(Dispatchers.IO) { CoverCache.usage() }
+                CacheStatsSnapshot.coverCount = c
+                CacheStatsSnapshot.coverBytes = b
+                CacheStatsSnapshot.coverLoaded = true
+                coverCount = c
+                coverBytes = b
+                coverLoaded = true
+            }
+            LaunchedEffect(Unit) { loadCoverUsage() }
+
+            SettingsRow(
+                "封面缓存",
+                if (!coverLoaded) "统计中…，断网时书架靠它显示封面。"
+                else "$coverCount 张 · ${coverBytes / 1024 / 1024} MB，断网时书架靠它显示封面。",
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    SettingsButton(
+                        enabled = !coverBusy,
+                        onClick = {
+                            confirm("清理本地封面缓存。下次联网会重新下载封面，书架与阅读进度保留。") {
+                                coverBusy = true
+                                scope.launch {
+                                    try {
+                                        val n = withContext(Dispatchers.IO) { CoverCache.clearAll() }
+                                        loadCoverUsage()
+                                        say("已清理封面缓存（$n 张）", false)
+                                    } finally {
+                                        coverBusy = false
+                                    }
+                                }
+                            }
+                        },
+                        danger = true,
+                    ) { MixText("清理", color = Tokens.Color.Danger, fontSize = 12.5.sp) }
+                    SettingsTextButton(
+                        enabled = !coverBusy,
+                        onClick = {
+                            coverBusy = true
+                            scope.launch {
+                                try {
+                                    loadCoverUsage()
+                                } finally {
+                                    coverBusy = false
+                                }
+                            }
+                        },
+                    ) { MixText("刷新", color = Tokens.Color.TextSecondary, fontSize = 12.5.sp) }
+                }
+            }
+        }
+    }
+
+    SettingsGroup("浏览器内核") {
+        SettingsCard {
+            val dataDir = remember {
+                File(System.getenv("LOCALAPPDATA") ?: System.getProperty("user.home"), "Gamanga").absolutePath
+            }
+            var cefLoaded by remember { mutableStateOf(CacheStatsSnapshot.cefLoaded) }
+            var cefPath by remember { mutableStateOf(CacheStatsSnapshot.cefPath) }
+            var cefInstalled by remember { mutableStateOf(CacheStatsSnapshot.cefInstalled) }
+            var cefBytes by remember { mutableStateOf(CacheStatsSnapshot.cefBytes) }
+            var cefCacheBytes by remember { mutableStateOf(CacheStatsSnapshot.cefCacheBytes) }
+            var cefBusy by remember { mutableStateOf(false) }
+
+            suspend fun loadCefStats() {
+                val stats = withContext(Dispatchers.IO) { CacheStatsSnapshot.fetchCefStats() }
+                CacheStatsSnapshot.applyCefStats(stats)
+                cefPath = stats.path
+                cefInstalled = stats.installed
+                cefBytes = stats.runtimeBytes
+                cefCacheBytes = stats.cacheBytes
+                cefLoaded = true
+            }
+
+            fun refreshCef() {
+                cefBusy = true
+                scope.launch {
+                    try {
+                        loadCefStats()
+                    } finally {
+                        cefBusy = false
+                    }
+                }
+            }
+            // 进入页面时后台静默刷新，不置 cefBusy，避免首帧闪现「未安装 / 0 B / 转圈」再跳变。
+            LaunchedEffect(Unit) { loadCefStats() }
+
+            val cefLocationText = when {
+                !cefLoaded -> "统计中…"
+                cefInstalled && cefPath.isNotBlank() -> cefPath
+                else -> "未安装（首次使用浏览器功能时自动下载）"
+            }
+            val cefUsageText = if (!cefLoaded) {
+                "统计中…"
+            } else {
+                "${DownloadManager.formatBytes(cefBytes)} 内核 · ${DownloadManager.formatBytes(cefCacheBytes)} 缓存"
+            }
+
+            SettingsRow("内核位置", cefLocationText) {
+                SettingsTextButton(onClick = { refreshCef() }, enabled = !cefBusy) {
+                    MixText("刷新", color = Tokens.Color.TextSecondary, fontSize = 12.5.sp)
+                }
+            }
+            SettingsDivider()
+            SettingsRow("已占用", cefUsageText) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    SettingsButton(
+                        danger = true,
+                        enabled = !cefBusy && cefLoaded && (cefBytes > 0 || cefCacheBytes > 0),
+                        onClick = {
+                            confirm(
+                                "删除浏览器内核（约 ${DownloadManager.formatBytes(cefBytes + cefCacheBytes)}）。" +
+                                    "删掉后需要登录或需要执行脚本的源将无法使用，直到重新下载内核。" +
+                                    "书架、下载、阅读进度不受影响。",
+                            ) {
+                                cefBusy = true
+                                scope.launch {
+                                    try {
+                                        val result = withContext(Dispatchers.IO) { CefRuntime.removeRuntime() }
+                                        loadCefStats()
+                                        val (msg, isErr) = when {
+                                            result.runtimeSkipped ->
+                                                "已清理缓存（释放 ${DownloadManager.formatBytes(result.freedBytes)}），但跳过非受控的自定义内核目录；请手动确认后清理。" to true
+                                            result.remainingBytes > 0L ->
+                                                "已释放 ${DownloadManager.formatBytes(result.freedBytes)}，仍有 ${DownloadManager.formatBytes(result.remainingBytes)} 正被浏览器占用未能删除；请关闭并重启应用后再试。" to true
+                                            else ->
+                                                "已移除浏览器内核与缓存（释放 ${DownloadManager.formatBytes(result.freedBytes)}）。" to false
+                                        }
+                                        say(msg, isErr)
+                                    } finally {
+                                        cefBusy = false
+                                    }
+                                }
+                            }
+                        },
+                    ) { MixText("移除内核", color = Tokens.Color.Danger, fontSize = 12.5.sp) }
+                    if (cefBusy) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Accent)
+                }
+            }
+            SettingsDivider()
+            SettingsRow(
+                "卸载前请自行清理",
+                "本软件卸载时不会删除任何数据。配置目录 $dataDir 内含数据库、封面、下载与浏览器内核，" +
+                    "不再使用时请手动删除该目录。",
+            ) { Spacer(Modifier.width(1.dp)) }
+        }
+    }
+
+    SettingsGroup("阅读数据") {
+        SettingsCard {
+            SettingsRow("观看时长统计", "书架页统计小框记录今日与累计时长；清空后归零，书架与进度不受影响。") {
+                SettingsButton(
+                    danger = true,
+                    onClick = {
+                        confirm("只清除观看时长记录，书架与阅读进度不受影响。清空后无法恢复。") {
+                            repository.clearReadingTime()
+                            say("已清空观看时长统计", false)
+                        }
+                    },
+                ) { MixText("清空统计", color = Tokens.Color.Danger, fontSize = 12.5.sp) }
+            }
+        }
+    }
+
+    SettingsGroup("重置") {
+        SettingsCard {
+            SettingsRow("清除所有数据", "清空书架、进度、历史、统计与全部设置；已下载的漫画会保留，仍可离线阅读。") {
+                var confirmWipe by remember { mutableStateOf(false) }
+                var wiping by remember { mutableStateOf(false) }
+                SettingsButton(danger = true, enabled = !wiping, onClick = { confirmWipe = true }) {
+                    MixText("清除所有数据", color = Tokens.Color.Danger, fontSize = 12.5.sp)
+                }
+                if (confirmWipe) {
+                    SettingsConfirm(
+                        title = "清除所有数据？",
+                        message = "书架、阅读进度、已读标记、浏览历史、阅读统计和所有设置项都会被清空，无法恢复。\n" +
+                            "已下载的漫画与章节不会删除，之后仍能在下载页阅读。\n" +
+                            "只清理本软件自己的数据，不会碰电脑上的其它文件。建议先做一次本地备份。",
+                        confirmLabel = "全部清除",
+                        onConfirm = {
+                            confirmWipe = false
+                            wiping = true
+                            scope.launch {
+                                try {
+                                    val (result, purged) = withContext(Dispatchers.IO) {
+                                        val r = repository.clearAllUserData()
+                                        AppGraph.browseHistory.clear()
+                                        val p = CustomCoverStore.purgeFiles()
+                                        r to p
+                                    }
+                                    say(
+                                        buildString {
+                                            append("已恢复到初始状态")
+                                            if (result.keptForDownloads > 0) append("（保留 ${result.keptForDownloads} 部已下载漫画）")
+                                            if (purged > 0) append("，清理 $purged 个封面文件")
+                                        },
+                                        false,
+                                    )
+                                } finally {
+                                    wiping = false
+                                }
+                            }
+                        },
+                        onDismiss = { confirmWipe = false },
+                    )
+                }
+            }
+        }
+    }
+}

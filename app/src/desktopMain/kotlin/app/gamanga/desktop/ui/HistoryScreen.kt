@@ -58,6 +58,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import app.gamanga.desktop.core.suspendRunCatching
 import app.gamanga.desktop.data.AppGraph
 import app.gamanga.desktop.data.CoverCache
 import app.gamanga.desktop.data.DownloadManager
@@ -238,7 +239,7 @@ fun HistoryScreen(
                     val adapter = Sources.of(entry.source)
                         ?: error("源「${sourceNameOf(entry.source)}」暂不可用")
                     withContext(Dispatchers.IO) {
-                        runCatching { adapter.chapters(entry.sourceMangaId) }.getOrNull().orEmpty()
+                        suspendRunCatching { adapter.chapters(entry.sourceMangaId) }.getOrNull().orEmpty()
                     }
                 }
                 if (chapters.isEmpty()) {
@@ -652,6 +653,7 @@ private fun HistoryCover(entry: HistoryEntry, busy: Boolean, onClick: () -> Unit
                 contentDescription = entry.title,
                 modifier = Modifier.fillMaxSize(),
                 contentScale = ContentScale.Crop,
+                maxDecodeSide = ImageCache.COVER_MAX_SIDE,
             )
         }
 

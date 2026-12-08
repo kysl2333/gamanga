@@ -70,6 +70,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
+import app.gamanga.desktop.core.suspendRunCatching
 import app.gamanga.desktop.data.AppGraph
 import app.gamanga.desktop.data.ChapterRefresh
 import app.gamanga.desktop.data.CustomCoverStore
@@ -113,9 +114,9 @@ import kotlinx.coroutines.withContext
 import java.io.File
 
 /**
- * 书架页（正常模式，Compose 化）。
+ * 书架页（正常模式）。
  *
- * 视觉与交互依据 `docs/ui/prototype/bookshelf-3x2.html`（用户已验收原型），
+ * 视觉与交互遵循统一书架卡片规格，
  * 壳层（无边框窗口 / 底部 dock / 右上关窗键）由 `NormalShell` 提供，本文件只管页面内容。
  *
  * ## 页面结构
@@ -274,21 +275,23 @@ fun BookshelfScreen(
         coverBusy = true
         coverError = null
         scope.launch {
-            val result = runCatching { withContext(Dispatchers.IO) { Http.getBytes(url) } }
-            coverBusy = false
-            result.fold(
-                onSuccess = { bytes ->
-                    if (bytes.isEmpty()) {
-                        coverError = "这个链接没有返回图片内容"
-                    } else {
-                        applyCover(id, bytes)
-                    }
-                },
-                onFailure = { e ->
-                    if (e is CancellationException) throw e
-                    coverError = "下载失败：${e.message ?: "网络不可用"}"
-                },
-            )
+            try {
+                val result = suspendRunCatching { withContext(Dispatchers.IO) { Http.getBytes(url) } }
+                result.fold(
+                    onSuccess = { bytes ->
+                        if (bytes.isEmpty()) {
+                            coverError = "这个链接没有返回图片内容"
+                        } else {
+                            applyCover(id, bytes)
+                        }
+                    },
+                    onFailure = { e ->
+                        coverError = "下载失败：${e.message ?: "网络不可用"}"
+                    },
+                )
+            } finally {
+                coverBusy = false
+            }
         }
     }
 
@@ -429,14 +432,17 @@ fun BookshelfScreen(
                     // 读文件放到 IO 上：几 MB 的图在主线程读会卡一帧
                     scope.launch {
                         coverBusy = true
-                        val bytes = withContext(Dispatchers.IO) {
-                            runCatching { file.readBytes() }.getOrNull()
-                        }
-                        coverBusy = false
-                        if (bytes == null || bytes.isEmpty()) {
-                            coverError = "读不到这个文件（可能被占用或没有权限）"
-                        } else {
-                            applyCover(id, bytes)
+                        try {
+                            val bytes = withContext(Dispatchers.IO) {
+                                suspendRunCatching { file.readBytes() }.getOrNull()
+                            }
+                            if (bytes == null || bytes.isEmpty()) {
+                                coverError = "读不到这个文件（可能被占用或没有权限）"
+                            } else {
+                                applyCover(id, bytes)
+                            }
+                        } finally {
+                            coverBusy = false
                         }
                     }
                 },

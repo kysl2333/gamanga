@@ -1,6 +1,7 @@
 package app.gamanga.desktop.source
 
 import app.gamanga.desktop.core.AppVersion
+import app.gamanga.desktop.core.suspendRunCatching
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -174,7 +175,7 @@ object BangumiMirrors {
      */
     suspend fun discover(prefs: Preferences? = null, fallback: List<BangumiMirror> = loadCatalog(prefs)): List<BangumiMirror> =
         withContext(Dispatchers.IO) {
-            val remote = runCatching { fetchDirectory() }.getOrNull()
+            val remote = suspendRunCatching { fetchDirectory() }.getOrNull()
             val merged = merge(remote.orEmpty(), fallback)
             if (!remote.isNullOrEmpty()) saveCatalog(prefs, merged)
             merged
@@ -283,7 +284,7 @@ object BangumiMirrors {
     suspend fun probe(mirror: BangumiMirror): MirrorProbe = withContext(Dispatchers.IO) {
         val started = System.nanoTime()
         val result = withTimeoutOrNull(10_000) {
-            runCatching {
+            suspendRunCatching {
                 val request = HttpRequest.newBuilder(URI.create(mirror.api.trimEnd('/') + "/v0/subjects/2"))
                     .timeout(Duration.ofSeconds(8))
                     .header("User-Agent", "${AppVersion.UA_PRODUCT} (personal desktop comic reader)")
@@ -309,7 +310,7 @@ object BangumiMirrors {
     }
 
     private suspend fun imageReachable(url: String): Boolean = withTimeoutOrNull(8_000) {
-        runCatching {
+        suspendRunCatching {
             val request = HttpRequest.newBuilder(URI.create(url))
                 .timeout(Duration.ofSeconds(8))
                 .header("User-Agent", "${AppVersion.UA_PRODUCT} (personal desktop comic reader)")

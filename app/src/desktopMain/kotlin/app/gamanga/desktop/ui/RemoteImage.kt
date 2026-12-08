@@ -23,6 +23,8 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.toComposeImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import app.gamanga.desktop.core.AppLog
+import app.gamanga.desktop.model.DECODE_MAX_PIXELS
+import app.gamanga.desktop.model.DECODE_MAX_SIDE
 import app.gamanga.desktop.model.decodeTargetSize
 import app.gamanga.desktop.source.Http
 import kotlinx.coroutines.CoroutineScope
@@ -74,36 +76,35 @@ fun RemoteImage(
     loadEnabled: Boolean = true,
     /** 快速滑过时先等短暂稳定，再开始网络请求。 */
     loadDelayMillis: Long = 0,
+    /** 解码长边上限；默认原图预算，封面缩略图传入 [ImageCache.COVER_MAX_SIDE] 走独立小图池。 */
+    maxDecodeSide: Int = DECODE_MAX_SIDE,
 ) {
-    // 已预热好的图：首帧直接给出，且比例一次到位（不产生"布局后再变高"）
-    val cached = remember(url, headers) { ImageCache.peek(url, headers) }
-    // **state 必须按 url 重建**（线上 BUG 的教训）：
-    // `produceState` 内部的 state 是 `remember { mutableStateOf(initialValue) }`，
-    // **不随 key 重建**——换页后 value 还是上一页的位图，若再配 `if (value == null)` 守卫，
-    // 就永远不加载新图（现象：页码在动、画面不动）。
-    // 这里改成显式 `remember(url, headers)`：新页立刻拿到自己的初始值（缓存或 null），
-    // 不会出现"换页后短暂显示上一页"的闪帧。
-    val bitmapState = remember(url, headers) { mutableStateOf(cached) }
-    var finished by remember(url, headers) { mutableStateOf(cached != null) }
-    var retryKey by remember(url, headers) { androidx.compose.runtime.mutableIntStateOf(0) }
-    var consumedRetryKey by remember(url, headers) { androidx.compose.runtime.mutableIntStateOf(0) }
-    LaunchedEffect(url, headers, retryKey, loadEnabled, loadDelayMillis) {
+    // CONSTRAINT: state 必须按 (url, headers, maxDecodeSide) 重建，避免换页或切档位复用上一张位图。
+    val cached = remember(url, headers, maxDecodeSide) { ImageCache.peek(url, headers, maxDecodeSide) }
+    val bitmapState = remember(url, headers, maxDecodeSide) { mutableStateOf(cached) }
+    var finished by remember(url, headers, maxDecodeSide) { mutableStateOf(cached != null) }
+    var retryKey by remember(url, headers, maxDecodeSide) { androidx.compose.runtime.mutableIntStateOf(0) }
+    var consumedRetryKey by remember(url, headers, maxDecodeSide) { androidx.compose.runtime.mutableIntStateOf(0) }
+    LaunchedEffect(url, headers, maxDecodeSide, retryKey, loadEnabled, loadDelayMillis) {
         if (!loadEnabled) return@LaunchedEffect
-        // 重进视口时可能已由其它等待者填充缓存；命中不额外等候。
-        val hit = bitmapState.value ?: ImageCache.peek(url, headers)
+        val hit = bitmapState.value ?: ImageCache.peek(url, headers, maxDecodeSide)
         if (hit != null) {
             bitmapState.value = hit
             finished = true
             return@LaunchedEffect
         }
-        // 同一组件的失败态保持可重试提示；重进视口不重启失败加载。
         if (finished && consumedRetryKey == retryKey) return@LaunchedEffect
         finished = false
         if (loadDelayMillis > 0) kotlinx.coroutines.delay(loadDelayMillis)
-        // 点击只授权本次请求，不能让后续离屏/再显示隐式重试失败图。
         val retry = retryKey != consumedRetryKey
         consumedRetryKey = retryKey
-        bitmapState.value = ImageCache.load(url, headers, foreground = true, retryFailed = retry)
+        bitmapState.value = ImageCache.load(
+            url,
+            headers,
+            foreground = true,
+            retryFailed = retry,
+            maxSide = maxDecodeSide,
+        )
         finished = true
     }
     val bitmap by bitmapState
@@ -167,107 +168,144 @@ fun RemoteImage(
  */
 object ImageCache {
 
-    /** 缓存总预算（解码后字节）。超了就淘汰最久未用的。 */
-    private const val BUDGET_BYTES = 256L * 1024 * 1024
+    /** 书架/详情/历史/浏览等封面缩略图的统一解码长边上限（3:4 封面约 0.75MB，HiDPI 下仍清晰且跨页共享缓存）。 */
+    const val COVER_MAX_SIDE = 512
 
-    private val cache = object : LinkedHashMap<String, ImageBitmap>(64, 0.75f, true) {}
-    private var cachedBytes = 0L
+    /** 阅读器原图池预算（解码后字节）。 */
+    private const val PAGE_BUDGET_BYTES = 180L * 1024 * 1024
+
+    /** 封面缩略图池预算（独立分账，避免被阅读器原图挤出，可装 60+ 张常用封面）。 */
+    private const val COVER_BUDGET_BYTES = 48L * 1024 * 1024
+
+    private class Pool(val budgetBytes: Long) {
+        val entries = object : LinkedHashMap<String, ImageBitmap>(64, 0.75f, true) {}
+        var cachedBytes = 0L
+
+        fun trimToLocked(target: Long, keep: String? = null) {
+            val safeTarget = target.coerceAtLeast(0L)
+            val it = entries.entries.iterator()
+            while (cachedBytes > safeTarget && it.hasNext()) {
+                val e = it.next()
+                if (e.key == keep) continue
+                cachedBytes -= bytesOf(e.value)
+                it.remove()
+            }
+        }
+
+        fun putLocked(key: String, bmp: ImageBitmap) {
+            val incoming = bytesOf(bmp)
+            // CONSTRAINT: 先腾空间再写入，避免峰值达到「预算 + 新图」。
+            trimToLocked(budgetBytes - incoming, keep = key)
+            entries.put(key, bmp)?.let { cachedBytes -= bytesOf(it) }
+            cachedBytes += incoming
+        }
+
+        fun clearLocked() {
+            entries.clear()
+            cachedBytes = 0L
+        }
+    }
+
+    private val pagePool = Pool(PAGE_BUDGET_BYTES)
+    private val coverPool = Pool(COVER_BUDGET_BYTES)
 
     /** 请求由所有等待者共同持有：一个页面离开不影响其他页面，最后一个离开才取消。 */
     private class Flight(val job: Deferred<ImageBitmap?>, var waiters: Int = 0)
     private val inFlight = HashMap<String, Flight>()
     private val failedAt = ConcurrentHashMap<String, Long>()
 
-    /** 解码任务的作用域：与调用方协程解耦，后到的请求也能共享同一次解码。 */
     private val decodeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    /** 同时解码的图片数上限：解码是内存大户，下载才是 IO 大户，两者分开限。 */
-    private val decodePermits = Semaphore(2)
+    /** 阅读器原图与封面小图分开限流：大图限 2 防瞬时内存峰值，小图限 4 保证列表快速出图且不阻塞阅读器。 */
+    private val pageDecodePermits = Semaphore(2)
+    private val coverDecodePermits = Semaphore(4)
+
+    private fun isCoverRequest(maxSide: Int): Boolean = maxSide < DECODE_MAX_SIDE
+
+    private fun poolFor(maxSide: Int): Pool = if (isCoverRequest(maxSide)) coverPool else pagePool
 
     private fun bytesOf(bmp: ImageBitmap): Long =
         bmp.width.toLong() * bmp.height.toLong() * 4L
 
-    /** 淘汰最久未用的，直到剩余预算 ≤ [target]（**必须持锁调用**）。 */
-    private fun trimToLocked(target: Long, keep: String? = null) {
-        val it = cache.entries.iterator()
-        while (cachedBytes > target && it.hasNext()) {
-            val e = it.next()
-            if (e.key == keep) continue // 刚放进去/正要放的那张别淘汰
-            cachedBytes -= bytesOf(e.value)
-            it.remove()
-        }
+    private fun keyOf(url: String, headers: Map<String, String>, maxSide: Int = DECODE_MAX_SIDE): String {
+        val base = url + '|' + headers.entries.joinToString { "${it.key}=${it.value}" }
+        return if (maxSide == DECODE_MAX_SIDE) base else "$base|s=$maxSide"
     }
 
-    /** 放进缓存并按预算淘汰（**必须持锁调用**）。 */
-    private fun putLocked(key: String, bmp: ImageBitmap) {
-        val incoming = bytesOf(bmp)
-        // **先腾地方再放**：旧实现是"放进去之后再淘汰"，峰值 = 预算 + 新图，
-        // 一张 48MB 的图就能把 1.5G 的堆推到 OOM 边缘。
-        trimToLocked(BUDGET_BYTES - incoming, keep = key)
-        cache.put(key, bmp)?.let { cachedBytes -= bytesOf(it) }
-        cachedBytes += incoming
-    }
-
-    private fun keyOf(url: String, headers: Map<String, String>): String =
-        url + '|' + headers.entries.joinToString { "${it.key}=${it.value}" }
-
-    /**
-     * **同步**取缓存（不下载、不解码）。
-     *
-     * 十一轮：往上滑时新进入视口的项在**顶部**，它一改高度，下面全部内容就整体位移——
-     * 这就是"只有往上回弹"的原因。如果这张图已经预热好了，就应该在**第一帧**就用真实比例
-     * 布局（高度一次到位、永不变化），而不是先按猜的比例摆一次再改。
-     */
-    fun peek(url: String?, headers: Map<String, String> = emptyMap()): ImageBitmap? {
+    fun peek(
+        url: String?,
+        headers: Map<String, String> = emptyMap(),
+        maxSide: Int = DECODE_MAX_SIDE,
+    ): ImageBitmap? {
         if (url == null) return null
-        return synchronized(cache) { cache[keyOf(url, headers)] }
+        val pool = poolFor(maxSide)
+        return synchronized(pool) { pool.entries[keyOf(url, headers, maxSide)] }
     }
 
-    /** 这张图是否已在缓存里（预加载 worker 用它跳过已烘好的页，避免重复请求）。 */
-    fun has(url: String?, headers: Map<String, String> = emptyMap()): Boolean {
+    fun has(
+        url: String?,
+        headers: Map<String, String> = emptyMap(),
+        maxSide: Int = DECODE_MAX_SIDE,
+    ): Boolean {
         if (url == null) return false
-        return synchronized(cache) { cache.containsKey(keyOf(url, headers)) }
+        val pool = poolFor(maxSide)
+        return synchronized(pool) { pool.entries.containsKey(keyOf(url, headers, maxSide)) }
     }
 
-    /**
-     * 正在加载的「前台」请求数（可见页 / 当前屏）。
-     *
-     * 单页、双页模式每次翻页都要现下两张图；如果预加载 worker 正占着连接下 3MB 的扫描图，
-     * 可见页就得排队——用户体感是「翻页卡、像在等图加载完才能动」（反馈）。
-     * 所以：可见页标记 foreground，预加载在**有前台请求在飞时主动让路**。
-     */
+    /** 所有阅读器窗口关闭后释放阅读器原图池，保留书架/详情封面缓存避免返回主界面重新加载。 */
+    fun trimPagesForIdle() {
+        synchronized(pagePool) { pagePool.clearLocked() }
+    }
+
+    internal fun pageCachedBytesForTest(): Long = synchronized(pagePool) { pagePool.cachedBytes }
+
+    internal fun coverCachedBytesForTest(): Long = synchronized(coverPool) { coverPool.cachedBytes }
+
+    internal fun clearAllForTest() {
+        synchronized(pagePool) { pagePool.clearLocked() }
+        synchronized(coverPool) { coverPool.clearLocked() }
+        failedAt.clear()
+    }
+
     private val foregroundLoads = java.util.concurrent.atomic.AtomicInteger(0)
 
     fun isForegroundBusy(): Boolean = foregroundLoads.get() > 0
 
-    /** 本会话失败页不自动再探；仅点击单图重试时重新请求。 */
     internal fun canPrefetch(url: String, headers: Map<String, String>): Boolean =
         !failedAt.containsKey(keyOf(url, headers))
 
     /**
-     * 解码；尺寸超过预算时按 `decodeTargetSize` 等比降采样。
+     * 解码并在超限时等比降采样。
      *
-     * 缩图失败一律退回原图——绝不能因为省内存把页面搞没。
+     * CONSTRAINT: Skia Image / Surface / Snapshot 均持有 C++ Native 像素缓冲，必须用 `.use {}` 立即释放，
+     * 否则临时原生缓冲会滞留至老年代 GC 才回收，导致堆外内存成倍膨胀。
      */
-    private fun decodeDownscaled(bytes: ByteArray): ImageBitmap {
-        val img = org.jetbrains.skia.Image.makeFromEncoded(bytes)
-        val target = decodeTargetSize(img.width, img.height)
-        if (target.width == img.width && target.height == img.height) {
-            return img.toComposeImageBitmap()
-        }
-        return try {
-            val surface = org.jetbrains.skia.Surface.makeRasterN32Premul(target.width, target.height)
-            surface.canvas.drawImageRect(
-                img,
-                org.jetbrains.skia.Rect.makeWH(img.width.toFloat(), img.height.toFloat()),
-                org.jetbrains.skia.Rect.makeWH(target.width.toFloat(), target.height.toFloat()),
-                org.jetbrains.skia.SamplingMode.LINEAR,
-                null,
-                true
-            )
-            surface.makeImageSnapshot().toComposeImageBitmap()
-        } catch (t: Throwable) {
-            img.toComposeImageBitmap()
+    internal fun decodeDownscaled(
+        bytes: ByteArray,
+        maxSide: Int = DECODE_MAX_SIDE,
+        maxPixels: Long = DECODE_MAX_PIXELS,
+    ): ImageBitmap {
+        return org.jetbrains.skia.Image.makeFromEncoded(bytes).use { img ->
+            val target = decodeTargetSize(img.width, img.height, maxSide = maxSide, maxPixels = maxPixels)
+            if (target.width == img.width && target.height == img.height) {
+                img.toComposeImageBitmap()
+            } else {
+                try {
+                    org.jetbrains.skia.Surface.makeRasterN32Premul(target.width, target.height).use { surface ->
+                        surface.canvas.drawImageRect(
+                            img,
+                            org.jetbrains.skia.Rect.makeWH(img.width.toFloat(), img.height.toFloat()),
+                            org.jetbrains.skia.Rect.makeWH(target.width.toFloat(), target.height.toFloat()),
+                            org.jetbrains.skia.SamplingMode.LINEAR,
+                            null,
+                            true
+                        )
+                        surface.makeImageSnapshot().use { it.toComposeImageBitmap() }
+                    }
+                } catch (t: Throwable) {
+                    img.toComposeImageBitmap()
+                }
+            }
         }
     }
 
@@ -276,18 +314,17 @@ object ImageCache {
         headers: Map<String, String> = emptyMap(),
         foreground: Boolean = false,
         retryFailed: Boolean = false,
+        maxSide: Int = DECODE_MAX_SIDE,
     ): ImageBitmap? {
         if (url == null) return null
-        val key = keyOf(url, headers)
-        synchronized(cache) { cache[key] }?.let { return it }
+        val key = keyOf(url, headers, maxSide)
+        val pool = poolFor(maxSide)
+        synchronized(pool) { pool.entries[key] }?.let { return it }
 
-        // **同一张图只解一次**：预加载 worker 与可见页经常同时要同一张，
-        // 旧实现各下一份、各解一份（48MB×2），是快速翻页时内存冲高的主因之一。
         if (!retryFailed && failedAt.containsKey(key)) return null
         val flight = synchronized(inFlight) {
             val active = inFlight[key] ?: Flight(decodeScope.async(start = CoroutineStart.LAZY) {
-                // 锁内外缓存检查之间可能已有一次加载完成。
-                peek(url, headers) ?: downloadAndDecode(url, headers, key)
+                peek(url, headers, maxSide) ?: downloadAndDecode(url, headers, key, maxSide, pool)
             }).also { created ->
                 inFlight[key] = created
                 created.job.invokeOnCompletion {
@@ -297,12 +334,13 @@ object ImageCache {
             active.waiters++
             active
         }
-        if (foreground) foregroundLoads.incrementAndGet()
+        val trackForeground = foreground && !isCoverRequest(maxSide)
+        if (trackForeground) foregroundLoads.incrementAndGet()
         try {
             flight.job.start()
             return flight.job.await()
         } finally {
-            if (foreground) foregroundLoads.decrementAndGet()
+            if (trackForeground) foregroundLoads.decrementAndGet()
             synchronized(inFlight) {
                 flight.waiters--
                 if (flight.waiters == 0 && !flight.job.isCompleted) {
@@ -316,41 +354,32 @@ object ImageCache {
     private suspend fun downloadAndDecode(
         url: String,
         headers: Map<String, String>,
-        key: String
+        key: String,
+        maxSide: Int,
+        pool: Pool,
     ): ImageBitmap? {
         return try {
-            // **下载与解码都放 IO**：旧实现只把下载放 IO，
-            // `Image.makeFromEncoded` 仍在调用方线程（Compose 主线程）解码——
-            // 大图解码几十毫秒，快速滚动时连续触发就会卡帧（用户实测
-            // 「滚动太快图片没加载出来时卡了几秒，以为程序卡死了」）。
             val bitmap = withContext(Dispatchers.IO) {
-                // 下载：已落盘章节的页面走 file://（阅读不再调源站，不烧配额）。
-                // Skia 按魔术数字识别真实格式，本地文件扩展名不影响解码。
-                // 前缀匹配 "file:" 而非 "file://"：Path.toUri() 给 file:///，
-                // 个别手搓 URI 可能是 file:/ 单斜杠形态，都放行。
                 val bytes = if (url.startsWith("file:")) {
                     java.nio.file.Files.readAllBytes(java.nio.file.Paths.get(java.net.URI(url)))
                 } else {
                     fetchImageBytes(url, headers)
                 }
-                decodeGuarded(bytes)
+                decodeGuarded(bytes, maxSide, pool)
             }
             failedAt.remove(key)
-            synchronized(cache) { putLocked(key, bitmap) }
+            synchronized(pool) { pool.putLocked(key, bitmap) }
             bitmap
         } catch (e: kotlinx.coroutines.CancellationException) {
-            // **取消必须原样抛出**（教训）：快速滚动时上一张图的加载会被取消，
-            // 吞掉它会让上层 LaunchedEffect 以为「加载完了但没图」，白占一个槽位。
+            // CONSTRAINT: 取消异常必须原样抛出，避免上层把取消误判为加载完成但无图。
             throw e
         } catch (t: Throwable) {
-            // 有界淘汰最老记录，不整表清空，避免一批失败页一起重新被预加载。
             synchronized(failedAt) {
                 if (failedAt.size >= 2048 && !failedAt.containsKey(key)) {
                     failedAt.minByOrNull { it.value }?.key?.let { failedAt.remove(it) }
                 }
                 failedAt[key] = System.currentTimeMillis()
             }
-            // HttpException.message含原URL及响应正文，不能直接写堆栈。
             val host = runCatching { java.net.URI(url).host }.getOrNull() ?: "local"
             val category = if (t is app.gamanga.desktop.source.HttpException) "http-${t.status}" else t.javaClass.simpleName
             AppLog.w("ImageCache", "image failed host=$host image=${Integer.toHexString(url.hashCode())} category=$category")
@@ -369,25 +398,19 @@ object ImageCache {
         return bytes
     }
 
-    /**
-     * 带内存兜底的解码：OOM 时砍掉一半缓存再试一次。
-     *
-     * 这条路径存在的意义是**别让 `OutOfMemoryError` 冒到绘制回调里**——
-     * 那种崩法在 Windows 上表现为 `awt.dll` 访问违例，用户看到的就是"闪退"，
-     * 日志里连一行 Java 异常都没有。这里把它收敛成"这张图暂时没出来"。
-     */
-    private suspend fun decodeGuarded(bytes: ByteArray): ImageBitmap {
+    private suspend fun decodeGuarded(bytes: ByteArray, maxSide: Int, pool: Pool): ImageBitmap {
+        val permits = if (isCoverRequest(maxSide)) coverDecodePermits else pageDecodePermits
         return try {
-            decodePermits.withPermit { decodeDownscaled(bytes) }
+            permits.withPermit { decodeDownscaled(bytes, maxSide = maxSide) }
         } catch (e: OutOfMemoryError) {
             AppLog.w(
                 "ImageCache",
                 "decode OOM (${bytes.size} bytes), trimming half cache and retrying once",
                 e,
             )
-            synchronized(cache) { trimToLocked(BUDGET_BYTES / 2) }
+            synchronized(pool) { pool.trimToLocked(pool.budgetBytes / 2) }
             try {
-                decodePermits.withPermit { decodeDownscaled(bytes) }
+                permits.withPermit { decodeDownscaled(bytes, maxSide = maxSide) }
             } catch (again: OutOfMemoryError) {
                 AppLog.w("ImageCache", "decode OOM retry failed", again)
                 throw again

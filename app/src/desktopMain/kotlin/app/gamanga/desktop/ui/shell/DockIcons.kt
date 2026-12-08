@@ -9,12 +9,12 @@ import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.unit.dp
 
 /**
- * 壳层图标（阶段 4）。
+ * 壳层矢量图标。
  *
  * **为什么自己写而不引 `material-icons-extended`**：那一套约 10MB，而我们只需要 7 个图标；
  * 且 Material 图标是 2px 实心/描边混合风，与 UI-SPEC 要求的「统一 1.6~1.8px 描边、20px 网格」
- * 不一致。这里把 `docs/ui/prototype/bookshelf-3x2.html` 里已经定稿的 SVG path 原样搬过来，
- * 用 [PathParser] 解析成 [ImageVector]——**原型与 Compose 共用同一份路径数据**，
+ * 不一致。这里内联了统一 20px 网格与 1.6~1.8px 描边的 SVG path，
+ * 用 [PathParser] 解析成 [ImageVector]，调图标只需修改此处路径数据。
  * 以后调图标只改这一处字符串，不用重新对图。
  *
  * 用法：`Icon(DockIcons.Shelf, contentDescription = "书架", tint = ...)`。

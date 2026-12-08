@@ -2,47 +2,43 @@ package app.gamanga.desktop.core.webview
 
 import app.gamanga.desktop.core.AppLog
 import me.friwi.jcefmaven.CefAppBuilder
-import me.friwi.jcefmaven.EnumProgress
 import org.cef.CefApp
+import java.io.File
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.BasicFileAttributes
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.swing.SwingUtilities
 import javax.swing.Timer
 
 /**
- * CEF 运行时引导（M2）。
+ * CEF 运行时引导与生命周期管理。
  *
- * - jcefmaven 的 [CefAppBuilder] 负责首次运行时下载平台原生库（~150MB，缓存于用户目录），
- *   之后启动秒开。
- * - CEF 单线程消息循环模式：启动后在 EDT 上用 Swing Timer 周期泵 [CefApp.doMessageLoopWork]。
+ * CONSTRAINT:
+ * - 单线程消息循环模式：启动后必须在 EDT 上用 Swing Timer 周期泵 [CefApp.doMessageLoopWork]。
  * - OSR（离屏渲染）：`windowless_rendering_enabled = true`，画面经 paint 事件交给 Compose 绘制。
- *
- * 线程约定：本方法可在任意线程调用（下载期间会阻塞该线程，UI 侧请放 IO 调度）；
- * 消息泵固定跑 EDT——Compose desktop 的主循环即 EDT，天然满足。
+ * - [ensureStarted] 可在任意线程调用（首次下载会阻塞调用线程，UI 侧应放 IO 调度）。
  */
 object CefRuntime {
+
+    data class RemoveResult(
+        val freedBytes: Long,
+        val remainingBytes: Long,
+        val runtimeSkipped: Boolean,
+        val fullyRemoved: Boolean,
+    )
 
     private val started = AtomicBoolean(false)
     private var pump: Timer? = null
 
-    /**
-     * 启动互斥（修「点浏览器卡在准备中、无法操作」）。
-     *
-     * 旧实现只用 `started` 一个 CAS 标志：第一个线程进入后立刻把它置 true，
-     * **在 `builder.build()` 还没返回时**，第二个调用者就认为「已经启动」直接返回，
-     * 于是 UI 立刻去 `CefApp.getInstance()` 造浏览器——此时原生库根本没起来，
-     * 调用会阻塞或抛错，表现为「准备中卡死」。现在拆成 starting/started 两态：
-     * 后来者等在 [readyLatch] 上（带超时），拿到明确结论再继续。
-     */
+    // CONSTRAINT: 必须拆分为 starting/started 两态并用 readyLatch 同步；
+    // 若仅用单个 started 标志在 build() 返回前就置 true，并发调用方会提前调 CefApp.getInstance() 导致卡死或抛错。
     private val starting = AtomicBoolean(false)
     private val readyLatch = java.util.concurrent.CountDownLatch(1)
 
-    /**
-     * 内核搬迁状态（A5b）。
-     *
-     * `migrateBundledRuntimeOnStartup()` 在启动的后台线程里搬 372MB，而用户可能几秒内就点开浏览器。
-     * 如果不让 [ensureStarted] 等搬迁结束，CEF 会拿**旧的（中文）路径**去初始化原生库，
-     * 直接触发那个只有 `hs_err_pid` 的原生崩溃。这里用一个 latch 把两者串起来。
-     */
+    // CONSTRAINT: ensureStarted 必须等待启动期内核搬迁结束，否则会用未搬完或非 ASCII 路径初始化原生库导致原生崩溃。
     private val migrationStarted = AtomicBoolean(false)
     private val migrationDone = java.util.concurrent.CountDownLatch(1)
 
@@ -55,13 +51,10 @@ object CefRuntime {
     /** 幂等启动。首次调用会阻塞下载原生库；[progress] 收到阶段名（供 UI 展示）。 */
     fun ensureStarted(progress: (String) -> Unit = {}) {
         if (started.get()) return
-        // 启动时的内核搬迁还没结束就先等它（最多 60s）：否则会用旧的中文路径初始化原生库，
-        // 触发只有 hs_err_pid 的原生崩溃（审查发现的竞态）。
         if (migrationStarted.get()) {
             runCatching { migrationDone.await(60, java.util.concurrent.TimeUnit.SECONDS) }
         }
         if (!starting.compareAndSet(false, true)) {
-            // 另一个线程正在启动：等它出结论（最长 3 分钟），不要重复 build
             readyLatch.await(180, java.util.concurrent.TimeUnit.SECONDS)
             if (!started.get()) error("浏览器引擎启动失败：$startupStage")
             return
@@ -70,39 +63,15 @@ object CefRuntime {
             startupStage = "启动中"
             val builder = CefAppBuilder()
             builder.setProgressHandler { stage, _ -> progress(stage.name) }
-            // **只在显式指定时覆盖 CEF 运行时目录**。
-            // 不能无条件调 setInstallDir：它会走「创建安装目录」逻辑，遇到已存在的
-            // jcef-bundle（预置的或 junction）就抛
-            // `IOException: Could not create installation directory`（6 个 WebView 测试全挂）。
-            // 默认（无属性）保持 jcefmaven 原生行为：installDir = cwd，找 cwd/jcef-bundle。
-            // **改为统一走 [cefRootDir]**，不再只在显式属性时覆盖：
-            //   · 程序目录是纯 ASCII 且已有内核  → 用它（完整版随包分发，零拷贝）
-            //   · 程序目录含中文 / 没有内核      → 回退 LOCALAPPDATA → ProgramData 的纯 ASCII 目录
-            //   · 轻量版该目录为空               → jcefmaven 首次点击时自行下载到那里
-            // 仍然用 runCatching：`setInstallDir` 遇到已存在的目录会抛
-            // `IOException: Could not create installation directory`（实测 6 个 WebView
-            // 测试全挂）。真抛了就退回 jcefmaven 默认行为，不至于起不来。
+            // CONSTRAINT: setInstallDir 遇到部分已存在目录/联结形态时可能抛 IOException，保留 runCatching 回退原生默认行为。
             val cefDir = cefRootDir()
             AppLog.i("Cef", "CEF 目录=${cefDir.absolutePath}（存在=${cefDir.isDirectory}，非ASCII=${containsNonAscii(cefDir.absolutePath)}）")
             runCatching { builder.setInstallDir(cefDir) }
                 .onFailure { AppLog.w("Cef", "setInstallDir 失败，回退 jcefmaven 默认（cwd/jcef-bundle）", it) }
-            // **关掉隐藏窗口的节流与冻结**（真正原因）：
-            // 我们的 OSR 宿主是一个移到屏幕外 (-10000,-10000) 的 JFrame。Windows 的
-            // native window occlusion 计算会判定这个窗口"被完全遮挡"，Chromium 随后把整个
-            // 页面**冻结**——实测症状极其误导：
-            //   同步 JS 能执行（executeJavaScript 立刻返回）、document.visibilityState 仍报
-            //   "visible"、`document.timeline.currentTime` 也在推进（tl=1508），
-            //   但 **setTimeout(...,0) 与 setInterval 一次都不跑、requestAnimationFrame 永不回调**。
-            // 结果：G社/包子章节页（服务端只给转圈占位、图片靠客户端 JS 异步插入）永远是转圈，
-            // 表现为「该话没有图片」。
-            // CalculateNativeWinOcclusion 是这条链路的总闸，关掉它页面才不会被判遮挡。
+            // CONSTRAINT: OSR 宿主是移到屏幕外的隐藏 JFrame，必须关闭 CalculateNativeWinOcclusion 及后台节流，
+            // 否则 Windows 会将其判为遮挡，导致 setTimeout/rAF 冻结、异步渲染漫画页永远转圈。
+            // 不要启用 --enable-logging，否则 Windows 上 Chromium 会为子进程弹出黑色控制台窗口。
             builder.addJcefArgs(
-                // **不要用 `--enable-logging`**：Windows 上它会让 Chromium
-                // 给子进程**分配一个控制台窗口**——用户实测「搜索拷贝漫画时弹出一个黑框终端」，
-                // 里面是 CEF 的日志。改为把日志写文件（见下方 CefSettings.log_file）。
-                // 顺带关掉扩展：CEF 有独立的 user-data-dir，这条**不会影响系统 Chrome/Edge**，
-                // 只是不再去扫注册表里第三方浏览器注册的扩展（那条 quark-cloud-drive 的
-                // `external_registry_loader_win.cc` ERROR 就是扫出来的）。
                 "--disable-extensions",
                 "--disable-background-timer-throttling",
                 "--disable-backgrounding-occluded-windows",
@@ -112,42 +81,28 @@ object CefRuntime {
             )
             builder.getCefSettings().apply {
                 windowless_rendering_enabled = true
-                // ColorType 是 CefSettings 的内部类，构造参数序为 (alpha, red, green, blue)
+                // ColorType 构造参数顺序为 (alpha, red, green, blue)
                 background_color = ColorType(255, 255, 255, 255)
-                // **cookie 持久化**：不设 cache_path 时 CEF 的 cookie store 只在内存，
-                // 每次重启应用内嵌浏览器都是未登录状态——实测"每次都要重新登录"。
-                // 目录和本地库放一起（%LOCALAPPDATA%\Gamanga\），应用卸载/重置时一起清。
-                cache_path = java.io.File(
-                    System.getenv("LOCALAPPDATA") ?: System.getProperty("user.home"),
-                    "Gamanga/cef-cache"
-                ).apply { mkdirs() }.absolutePath
-                // 登录态 cookie 多数是 session cookie（无 expires），不置这个它们不落盘
+                // CONSTRAINT: 必须显式设置 cache_path 与 persist_session_cookies，否则登录态 cookie 仅存内存、重启即丢失。
+                cache_path = cacheDir().apply { mkdirs() }.absolutePath
                 persist_session_cookies = true
-                // 日志落文件（替代 --enable-logging 的控制台输出）：native crash 排查仍然有据可查，
-                // 但不会再弹黑框。位置和 AppLog 放一起。
                 runCatching {
-                    val logDir = java.io.File(
+                    val logDir = File(
                         System.getenv("LOCALAPPDATA") ?: System.getProperty("user.home"),
                         "Gamanga/logs"
                     ).apply { mkdirs() }
-                    val cefLog = java.io.File(logDir, "cef.log")
-                    // Chromium 自己不做轮转：超过 5MB 就删掉重来，避免无限增长
+                    val cefLog = File(logDir, "cef.log")
                     if (cefLog.length() > 5L * 1024 * 1024) cefLog.delete()
                     log_file = cefLog.absolutePath
                     log_severity = org.cef.CefSettings.LogSeverity.LOGSEVERITY_WARNING
                 }
             }
-            // 兼容模式（-Dgamanga.compat=1 或 GAMANGA_COMPAT=1）：
-            // G-Sync/VRR 显示器上，OSR 的独立 GPU 合成链在部分驱动组合下会让整屏
-            // 明暗闪烁（figcraft#953 同现象：静止不闪、一动就闪）。关掉 GPU 合成改为
-            // 软件合成即可消除；漫画页多为静态图，性能代价可忽略。
+            // CONSTRAINT: G-Sync/VRR 设备上 OSR GPU 合成可能引起明暗闪烁，允许通过兼容开关切为软件合成。
             if (System.getProperty("gamanga.compat") == "1" || System.getenv("GAMANGA_COMPAT") == "1") {
                 builder.addJcefArgs("--disable-gpu-compositing")
                 startupStage = "兼容模式"
             }
-            // HTTP 代理：代理开启时内嵌浏览器也走——CEF 的网络栈
-            // 独立于原生 HttpClient，只在启动参数里能注（CefApp 是进程级单例，
-            // 运行中改协议/地址要重启应用生效，设置页有文案说明）。
+            // CONSTRAINT: CEF 网络栈独立于原生 HttpClient，代理只能在 CefApp 启动参数注入（修改后需重启生效）。
             val proxy = app.gamanga.desktop.source.Http.currentProxy()
             if (proxy.enabled && !proxy.host.isNullOrBlank() && proxy.port in 1..65535) {
                 val scheme = if (proxy.protocol == "SOCKS5") "socks5" else "http"
@@ -163,10 +118,6 @@ object CefRuntime {
             startMessagePump()
         } catch (t: Throwable) {
             startupStage = "失败：${t.message ?: t::class.simpleName}"
-            // **必须落日志**（实测失败」却查不到原因）：
-            // 这条失败原来只在界面上显示一行红字，日志里一片空白，
-            // 只能靠 cef.log 里 libcef 自己的 `ContentMainRun failed with exit code 21`
-            // 反推是「cache_path 被另一个进程占用」。
             AppLog.w("Cef", "CEF 启动失败：stage=$startupStage", t)
             throw t
         } finally {
@@ -179,173 +130,253 @@ object CefRuntime {
         val start = Runnable {
             var timer: Timer? = null
             timer = Timer(8) {
-                // **CefApp 可能在退出时先被终止**（日志：`E/Uncaught:
-                // IllegalStateException: CefApp was terminated` 在 EDT 上刷屏）。
-                // 这里自己兜住：终止就把表停掉，不再每秒 125 次往 EDT 抛异常。
+                // CONSTRAINT: 退出阶段 CefApp 可能早于 Swing Timer 终止，捕获 IllegalStateException 后立即停泵避免 EDT 刷屏。
                 try {
                     CefApp.getInstance().doMessageLoopWork(0L)
                 } catch (e: IllegalStateException) {
                     AppLog.i("Cef", "CefApp 已终止，停止消息泵")
-                    timer?.stop()  // javax.swing.Timer 用 stop()
+                    timer?.stop()
                     pump = null
                 } catch (e: Throwable) {
                     AppLog.w("Cef", "消息泵异常", e)
                 }
             }
             pump = timer
-            timer?.start()
+            timer.start()
         }
         if (SwingUtilities.isEventDispatchThread()) start.run() else SwingUtilities.invokeLater(start)
     }
 
     /**
-     * 预热：原生库**已经下载过**就在后台把 CEF 起起来，这样第一次点「浏览器查看」不用再干等
-     * 约 2 秒的初始化（用户看到的就是那个 `INITIALIZED` 屏）。
-     * 没下载过则什么都不做——不能因为用户没点浏览器就偷偷下 150MB。
-     */
-    /**
-     * CEF 运行时根目录（其下应有 `jcef-bundle/`）。
-     *
-     * **默认是 cwd**。但 cwd 可能是中文路径（例如 `D:/我的漫画库/Gamanga/app`），而 CEF 的
-     * Windows 实现对非 ASCII 路径支持很差——用户实测「点拷贝漫画源过几秒闪退」，
-     * 且崩溃只有 `hs_err_pid*.log`（native crash，无 Java 堆栈），首要嫌疑就是路径。
-     *
-     * **不要用 `CefAppBuilder.setInstallDir()` 来做这件事**（实测）：
-     * 它会走「创建安装目录」逻辑，和预置好的 `jcef-bundle` 冲突，
-     * 直接抛 `IOException: Could not create installation directory`（6 个 WebView 集成测试全挂）。
-     * 正确做法是**改 cwd**：启动脚本先 `cd` 到纯英文目录（里面有 `jcef-bundle` 的目录联结），
-     * jcefmaven 默认 installDir 就是 cwd，自然走英文路径。
-     */
-    /**
      * 程序根目录。
      *
-     * **不能用 `user.dir` 当程序目录**（打包冒烟抓到的真 bug）：
-     * jpackage 的 exe 双击启动时，`user.dir` 是启动器继承来的当前目录，**不是 exe 所在目录**。
-     * 实测完整版解压到 `D:\我的软件\Gamanga` 后双击，搬迁逻辑找不到 `jcef-bundle`，
-     * 包里的 372MB 内核白带，程序回退去联网重下。
-     *
-     * jpackage 启动器会设置 `jpackage.app-path` 系统属性（exe 的绝对路径），用它反推才可靠。
-     * 开发态（bat 启动）没有这个属性，退回 `user.dir`（bat 里已 cd 到 app 目录）。
+     * CONSTRAINT: jpackage 打包后的 exe 双击启动时 `user.dir` 是继承来的工作目录而非 exe 目录，
+     * 必须优先读取 `jpackage.app-path` 反推；开发态无此属性时退回 `user.dir`。
      */
-    private fun appHomeDir(): java.io.File {
+    private fun appHomeDir(): File {
         System.getProperty("jpackage.app-path")?.takeIf { it.isNotBlank() }?.let { path ->
-            java.io.File(path).parentFile?.let { return it }
+            File(path).parentFile?.let { return it }
         }
-        return java.io.File(System.getProperty("user.dir"))
+        return File(System.getProperty("user.dir"))
     }
 
-    fun cefRootDir(): java.io.File {
-        // ① 显式指定优先级最高（开发期 bat / 高级用户手动指定）
-        System.getProperty("gamanga.cef.dir")?.takeIf { it.isNotBlank() }?.let {
-            return java.io.File(it)
-        }
+    private fun defaultAsciiCandidates(): List<File> = listOfNotNull(
+        System.getenv("LOCALAPPDATA")?.takeIf { it.isNotBlank() }?.let { File(it, "Gamanga/cef-root") },
+        System.getenv("ProgramData")?.takeIf { it.isNotBlank() }?.let { File(it, "Gamanga/cef-root") },
+    )
 
-        // ② 程序自己的目录（完整版把内核随包放的默认位置）
-        val bundled = java.io.File(appHomeDir(), "jcef-bundle")
-        if (bundled.isDirectory && !containsNonAscii(bundled.absolutePath)) return bundled
+    fun cefRootDir(): File = resolveCefRootDir(
+        explicitDir = System.getProperty("gamanga.cef.dir"),
+        appHome = appHomeDir(),
+        envCandidates = defaultAsciiCandidates(),
+    )
 
-        // ③ 回退到纯 ASCII 的用户目录 / 公共目录（新增）
-        //
-        // 为什么必须回退：CEF 的 Windows 实现在**非 ASCII 路径**下会原生崩溃（无 Java 堆栈，
-        // 只有 hs_err_pid）。中文用户常见的 `C:\Users\张三\`、`D:\我的软件\` 全部中招。
-        // 顺序：LOCALAPPDATA（每用户可写，正常安装不需要提权）→ ProgramData（公共可写）。
-        val candidates = listOfNotNull(
-            System.getenv("LOCALAPPDATA")?.let { java.io.File(it, "Gamanga/cef-root") },
-            System.getenv("ProgramData")?.let { java.io.File(it, "Gamanga/cef-root") },
-        )
-        return candidates.firstOrNull { !containsNonAscii(it.absolutePath) } ?: bundled
+    /**
+     * 选择 CEF 运行时目录。
+     *
+     * CONSTRAINT: Windows 上 CEF 对非 ASCII 路径易原生崩溃（无 Java 堆栈）。
+     * 优先级：显式属性 > 程序目录纯 ASCII 且已有有效内核 > 已存在有效内核的纯 ASCII 候选 > 首个可写纯 ASCII 候选 > 兜底。
+     */
+    internal fun resolveCefRootDir(
+        explicitDir: String?,
+        appHome: File,
+        envCandidates: List<File>,
+        canWrite: (File) -> Boolean = ::isWritableDirCandidate,
+    ): File {
+        explicitDir?.takeIf { it.isNotBlank() }?.let { return File(it) }
+
+        val bundled = File(appHome, "jcef-bundle")
+        if (hasNativeLib(bundled) && !containsNonAscii(bundled.absolutePath)) return bundled
+
+        val asciiCandidates = envCandidates.filter { !containsNonAscii(it.absolutePath) }
+        asciiCandidates.firstOrNull { hasNativeLib(it) }?.let { return it }
+        asciiCandidates.firstOrNull { canWrite(it) }?.let { return it }
+        return asciiCandidates.firstOrNull() ?: bundled
     }
 
-    /** CEF 对非 ASCII 路径支持极差（实测原生崩溃）。判断字符串里有没有非 ASCII 字符。 */
+    /** 判断路径是否包含非 ASCII 字符。 */
     internal fun containsNonAscii(path: String): Boolean = path.any { it.code > 0x7F }
 
     /**
-     * CEF 运行时实际所在目录。
+     * 判断路径是否为符号链接或 Windows NTFS 目录联结（Junction）。
      *
-     * 注意 `CefAppBuilder.setInstallDir(x)` 的语义是 **x 本身就是 bundle 目录**
-     * （实测：setInstallDir(cefRoot) 之后文件直接落在 cefRoot/ 下，
-     * 不是 cefRoot/jcef-bundle/）。所以这里返回的是「含 libcef.dll 的那个目录」。
+     * CONSTRAINT: Windows 上 `mklink /J` 创建的目录联结在 JDK 中 `isSymbolicLink` 可能返回 false，
+     * 必须联合检查 `BasicFileAttributes.isOther` 与 `toRealPath()` 规范路径差异，防止搬迁或删除误伤开发联结。
      */
-    fun bundleDir(): java.io.File = cefRootDir()
+    internal fun isLinkOrJunction(dir: File): Boolean {
+        val path = dir.toPath()
+        if (runCatching { Files.isSymbolicLink(path) }.getOrDefault(false)) return true
+        val attrs = runCatching {
+            Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        }.getOrNull()
+        if (attrs != null && (attrs.isSymbolicLink || attrs.isOther)) return true
+        if (dir.exists()) {
+            val normalized = runCatching { path.toAbsolutePath().normalize().toString() }.getOrNull()
+            val real = runCatching { path.toRealPath().toString() }.getOrNull()
+            if (normalized != null && real != null && !normalized.equals(real, ignoreCase = true)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /** 检查候选目录或其首个已存在祖先目录是否具备写权限（通过真实探针文件验证）。 */
+    internal fun isWritableDirCandidate(dir: File): Boolean {
+        var probeParent: File? = dir.absoluteFile
+        while (probeParent != null && !probeParent.exists()) {
+            probeParent = probeParent.parentFile
+        }
+        if (probeParent == null || !probeParent.isDirectory) return false
+        val probe = File(probeParent, ".gamanga-write-probe-${UUID.randomUUID()}")
+        return try {
+            if (!probe.createNewFile()) false
+            else {
+                probe.delete()
+                true
+            }
+        } catch (_: Throwable) {
+            false
+        } finally {
+            runCatching { if (probe.exists()) probe.delete() }
+        }
+    }
+
+    /** CEF 运行时实际所在目录（含 libcef.dll 的目录本身）。 */
+    fun bundleDir(): File = cefRootDir()
 
     /** CEF 的磁盘缓存目录（cookie / GPU cache 等运行时数据）。 */
-    fun cacheDir(): java.io.File = java.io.File(
+    fun cacheDir(): File = File(
         System.getenv("LOCALAPPDATA") ?: System.getProperty("user.home"),
         "Gamanga/cef-cache",
     )
 
     /**
-     * 完整版启动时把**随包的内核**搬到纯 ASCII 目录。
+     * 完整版处于非 ASCII 目录时，启动即把随包内核搬迁到纯 ASCII 目录。
      *
-     * 实测订）：「直接挪，下完整版就说明需要浏览器，看本地的用另一个不带浏览器的。」
-     * 所以不等到第一次点浏览器，**启动就搬**。
-     *
-     * 只在以下条件全部成立时才动手，任何一条不满足都直接返回：
-     * 1. 程序目录下确实有 `jcef-bundle/` 且里面有 `libcef.dll`；
-     * 2. 程序目录路径**含非 ASCII**（纯英文路径直接用，零拷贝）；
-     * 3. `jcef-bundle` **不是符号链接**——开发期它就是指向 `%LOCALAPPDATA%` 的链接，
-     *    搬它会把链接本身搬走，直接毁掉开发环境（这条是硬保护，不要为了"统一逻辑"去掉）；
-     * 4. 目标目录没有已有的内核（有就沿用，别覆盖用户已经跑起来的那份）。
-     *
-     * 跨盘 `ATOMIC_MOVE` 会抛异常，此时退化为「复制 + 删源」，不会留半份。
-     *
-     * @return true 表示这次真的搬了（调用方可以据此提示"首次启动稍慢"）。
+     * @return true 表示本次实际完成了内核搬迁。
      */
     fun migrateBundledRuntimeOnStartup(): Boolean {
         if (!migrationStarted.compareAndSet(false, true)) {
-            // 已经有人在搬：等它出结论再返回，绝不让两个线程同时动同一批文件
             runCatching { migrationDone.await(60, java.util.concurrent.TimeUnit.SECONDS) }
             return false
         }
         try {
-            return doMigrateBundledRuntime()
+            val bundled = File(appHomeDir(), "jcef-bundle")
+            val target = cefRootDir()
+            return migrateBundledRuntime(bundled, target)
         } finally {
             migrationDone.countDown()
         }
     }
 
-    private fun doMigrateBundledRuntime(): Boolean {
-        val bundled = java.io.File(appHomeDir(), "jcef-bundle")
+    /**
+     * 安全搬迁内核：同盘优先原子移动；跨盘/原子移动失败时先复制到同级临时目录并校验文件完整，
+     * 再切换为目标目录，仅在目标完整就位后才清理源目录。中途失败会清理临时目录，保证可重试。
+     */
+    internal fun migrateBundledRuntime(
+        bundled: File,
+        target: File,
+        forceCopyFallback: Boolean = false,
+    ): Boolean {
         if (!hasNativeLib(bundled)) return false
         if (!containsNonAscii(bundled.absolutePath)) return false
-        if (runCatching { java.nio.file.Files.isSymbolicLink(bundled.toPath()) }.getOrDefault(false)) {
-            AppLog.i("Cef", "内核是符号链接，跳过搬迁：${bundled.absolutePath}")
+        if (isLinkOrJunction(bundled)) {
+            AppLog.i("Cef", "内核是符号链接或目录联结，跳过搬迁：${bundled.absolutePath}")
+            return false
+        }
+        if (target.absolutePath.equals(bundled.absolutePath, ignoreCase = true)) return false
+        if (containsNonAscii(target.absolutePath)) {
+            AppLog.w("Cef", "目标目录仍含非 ASCII 字符，跳过搬迁：${target.absolutePath}")
+            return false
+        }
+        if (hasNativeLib(target)) return false
+        if (target.exists() && target.listFiles()?.isNotEmpty() == true) {
+            AppLog.w("Cef", "目标目录非空且不含有效内核，跳过搬迁以保护现有文件：${target.absolutePath}")
+            return false
+        }
+        if (!isWritableDirCandidate(target)) {
+            AppLog.w("Cef", "目标目录不可写，跳过搬迁：${target.absolutePath}")
             return false
         }
 
-        val target = cefRootDir()
-        if (target.absolutePath.equals(bundled.absolutePath, ignoreCase = true)) return false
-        if (hasNativeLib(target)) return false
-        // 目标存在但不是空目录 → 不碰它
-        if (target.exists() && target.listFiles()?.isNotEmpty() == true) return false
-
+        val targetParent = target.absoluteFile.parentFile ?: return false
+        val staging = File(targetParent, "${target.name}.migrating")
         return runCatching {
             AppLog.i("Cef", "内核搬迁开始：${bundled.absolutePath} → ${target.absolutePath}")
-            target.parentFile?.mkdirs()
-            if (target.exists()) target.deleteRecursively()
-            try {
-                java.nio.file.Files.move(
-                    bundled.toPath(), target.toPath(),
-                    java.nio.file.StandardCopyOption.ATOMIC_MOVE,
-                )
-            } catch (t: Throwable) {
-                AppLog.w("Cef", "原子移动失败，改为复制后删源", t)
-                bundled.copyRecursively(target, overwrite = true)
-                bundled.deleteRecursively()
+            targetParent.mkdirs()
+            if (target.exists() && target.listFiles()?.isEmpty() == true) {
+                target.delete()
             }
+
+            var movedAtomically = false
+            if (!forceCopyFallback) {
+                movedAtomically = runCatching {
+                    Files.move(bundled.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE)
+                    hasNativeLib(target)
+                }.onFailure {
+                    AppLog.w("Cef", "原子移动失败，改用暂存复制并校验后切换", it)
+                }.getOrDefault(false)
+            }
+
+            if (!movedAtomically) {
+                if (staging.exists()) staging.deleteRecursively()
+                try {
+                    val copied = bundled.copyRecursively(staging, overwrite = true)
+                    if (!copied || !verifyCopiedTree(bundled, staging)) {
+                        error("内核复制到暂存目录后完整性校验未通过")
+                    }
+                    try {
+                        Files.move(staging.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE)
+                    } catch (_: Throwable) {
+                        Files.move(staging.toPath(), target.toPath())
+                    }
+                    if (!hasNativeLib(target)) {
+                        error("切换后目标目录缺少 CEF 原生库")
+                    }
+                } finally {
+                    if (staging.exists()) {
+                        runCatching { staging.deleteRecursively() }
+                    }
+                }
+                val cleanedSource = runCatching { bundled.deleteRecursively() }.getOrDefault(false)
+                if (!cleanedSource && bundled.exists()) {
+                    AppLog.w("Cef", "目标内核已就位，但原内核目录未能完全清理：${bundled.absolutePath}")
+                }
+            }
+
             AppLog.i("Cef", "内核搬迁完成：${target.absolutePath}")
             true
-        }.onFailure { AppLog.w("Cef", "内核搬迁失败，继续用原位置", it) }.getOrDefault(false)
+        }.onFailure {
+            AppLog.w("Cef", "内核搬迁失败，保留原内核并保持可重试状态", it)
+        }.getOrDefault(false)
     }
 
-    /** 目录里有没有 CEF 的原生库（判断"这份内核是不是真的能用"）。 */
-    private fun hasNativeLib(dir: java.io.File): Boolean =
+    /** 校验目标目录完整包含源目录的全部常规文件且字节数一致，并存在 CEF 原生库。 */
+    internal fun verifyCopiedTree(source: File, copied: File): Boolean {
+        if (!hasNativeLib(copied)) return false
+        val sourceRoot = source.toPath().toAbsolutePath().normalize()
+        for (srcFile in source.walkTopDown().filter { it.isFile }) {
+            val rel = sourceRoot.relativize(srcFile.toPath().toAbsolutePath().normalize())
+            val dstFile = copied.toPath().resolve(rel).toFile()
+            if (!dstFile.isFile || dstFile.length() != srcFile.length()) {
+                return false
+            }
+        }
+        return true
+    }
+
+    /** 判断目录内是否包含 CEF 核心原生库。 */
+    internal fun hasNativeLib(dir: File): Boolean =
         dir.isDirectory && dir.walkTopDown().any {
-            it.name.equals("libcef.dll", true) || it.name == "libcef.so"
+            it.isFile && it.length() > 0L && (
+                it.name.equals("libcef.dll", true) ||
+                    it.name == "libcef.so" ||
+                    it.name == "Chromium Embedded Framework"
+                )
         }
 
     /** 递归统计目录占用；目录不存在返回 0。 */
-    private fun directoryBytes(dir: java.io.File): Long =
+    internal fun directoryBytes(dir: File): Long =
         if (!dir.isDirectory) 0L else dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
 
     fun runtimeBytes(): Long = directoryBytes(cefRootDir())
@@ -353,34 +384,87 @@ object CefRuntime {
     fun cacheBytes(): Long = directoryBytes(cacheDir())
 
     /**
+     * 校验待移除的内核目录归属，避免显式 `-Dgamanga.cef.dir` 误指普通目录或联结导致误删用户文件。
+     */
+    internal fun isOwnedRuntimeDir(dir: File, managedDefaultRoots: List<File>): Boolean {
+        val abs = dir.absoluteFile
+        if (abs.parentFile == null) return false // 拒绝任何盘符根目录
+        if (isLinkOrJunction(abs)) return false // 拒绝递归删除符号链接或目录联结
+        val norm = abs.toPath().normalize().toString()
+        if (managedDefaultRoots.any { it.absoluteFile.toPath().normalize().toString().equals(norm, ignoreCase = true) }) {
+            return true
+        }
+        return hasNativeLib(abs)
+    }
+
+    /**
      * 移除浏览器内核与运行时缓存（设置页「移除内核」调用）。
      *
-     * 只删 [cefRootDir] 与 [cacheDir] 两处，**不碰**数据库、封面、下载。
-     * CEF 正在运行时删不干净（dll 被占用），调用方应先确认应用重启后再删，或接受部分失败。
-     *
-     * @return 实际释放的字节数（按删除前的统计值）
+     * 只删归属受控的 [cefRootDir] 与 [cacheDir]，不碰数据库、封面、下载。
+     * 返回真实磁盘差值与残留量；运行中 DLL 被占用导致删除不全时如实上报。
      */
-    fun removeRuntime(): Long {
-        val freed = runtimeBytes() + cacheBytes()
-        runCatching { cefRootDir().deleteRecursively() }
-            .onFailure { AppLog.w("Cef", "删除内核目录失败", it) }
-        runCatching { cacheDir().deleteRecursively() }
-            .onFailure { AppLog.w("Cef", "删除内核缓存失败", it) }
-        AppLog.i("Cef", "已移除内核，释放约 ${freed / 1024 / 1024} MB")
-        return freed
+    fun removeRuntime(): RemoveResult {
+        val runtimeDir = cefRootDir()
+        val managedDefaults = defaultAsciiCandidates() + File(appHomeDir(), "jcef-bundle")
+        val owned = isOwnedRuntimeDir(runtimeDir, managedDefaults)
+        return removeRuntimeDirs(runtimeDir, cacheDir(), runtimeOwned = owned)
+    }
+
+    internal fun removeRuntimeDirs(
+        runtimeDir: File,
+        cacheDir: File,
+        runtimeOwned: Boolean,
+    ): RemoveResult {
+        val runtimeBefore = if (runtimeOwned) directoryBytes(runtimeDir) else 0L
+        val cacheBefore = directoryBytes(cacheDir)
+        var runtimeSkipped = false
+
+        if (runtimeDir.exists()) {
+            if (runtimeOwned) {
+                val ok = runCatching { runtimeDir.deleteRecursively() }
+                    .onFailure { AppLog.w("Cef", "删除内核目录异常", it) }
+                    .getOrDefault(false)
+                if (!ok && runtimeDir.exists()) {
+                    AppLog.w("Cef", "内核目录未能完全删除（可能正被进程占用）：${runtimeDir.absolutePath}")
+                }
+            } else {
+                runtimeSkipped = true
+                AppLog.w("Cef", "跳过非受控或联结形态的内核目录删除：${runtimeDir.absolutePath}")
+            }
+        }
+
+        if (cacheDir.exists()) {
+            val ok = runCatching { cacheDir.deleteRecursively() }
+                .onFailure { AppLog.w("Cef", "删除内核缓存异常", it) }
+                .getOrDefault(false)
+            if (!ok && cacheDir.exists()) {
+                AppLog.w("Cef", "内核缓存未能完全删除（可能正被进程占用）：${cacheDir.absolutePath}")
+            }
+        }
+
+        val runtimeAfter = if (runtimeOwned) directoryBytes(runtimeDir) else 0L
+        val cacheAfter = directoryBytes(cacheDir)
+        val freed = ((runtimeBefore + cacheBefore) - (runtimeAfter + cacheAfter)).coerceAtLeast(0L)
+        val remaining = runtimeAfter + cacheAfter
+        val fullyRemoved = !runtimeSkipped && remaining == 0L && !runtimeDir.exists() && !cacheDir.exists()
+
+        AppLog.i(
+            "Cef",
+            "移除内核结束：释放=${freed / 1024 / 1024}MB，残留=${remaining / 1024 / 1024}MB，跳过内核=$runtimeSkipped，完全移除=$fullyRemoved",
+        )
+        return RemoveResult(
+            freedBytes = freed,
+            remainingBytes = remaining,
+            runtimeSkipped = runtimeSkipped,
+            fullyRemoved = fullyRemoved,
+        )
     }
 
     fun warmUpIfDownloaded() {
         if (isStarted) return
         val dir = bundleDir()
-        if (!dir.isDirectory) return
-        val hasNativeLib = dir.walkTopDown().any {
-            it.name.equals("libcef.dll", true) || it.name == "libcef.so" || it.name == "Chromium Embedded Framework"
-        }
-        if (!hasNativeLib) return
+        if (!hasNativeLib(dir)) return
         println("[cef] 预热：${dir.absolutePath} 内核已存在，后台启动")
-        // 预热失败不能吞掉：原来 `runCatching` 把异常丢掉，日志里连一行
-        // 都没有，用户点开浏览器只看到「创建失败」，事后完全查不到根因。
         runCatching { ensureStarted() }
             .onFailure { AppLog.w("Cef", "预热失败（点开浏览器时会重试一次）", it) }
     }

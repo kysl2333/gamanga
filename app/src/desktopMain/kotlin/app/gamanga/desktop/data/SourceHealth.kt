@@ -1,6 +1,8 @@
 package app.gamanga.desktop.data
 
 import app.gamanga.desktop.core.AppLog
+import app.gamanga.desktop.core.suspendRunCatching
+import app.gamanga.desktop.core.suspendRunCatchingAllowTimeout
 import app.gamanga.desktop.model.SourceType
 import app.gamanga.desktop.source.Sources
 import kotlinx.coroutines.async
@@ -81,7 +83,7 @@ object SourceHealth {
 
     /** 启动时静默自检（不阻塞界面、不受 composition 生命周期影响）。 */
     fun checkAllInBackground() {
-        appScope.launch { runCatching { checkAll() } }
+        appScope.launch { suspendRunCatching { checkAll() } }
     }
 
     /** 全部源并发自检，结果写回 [reports]。 */
@@ -89,7 +91,7 @@ object SourceHealth {
         val list = Sources.all().map { adapter ->
             async {
                 val started = System.currentTimeMillis()
-                val report = runCatching {
+                val report = suspendRunCatchingAllowTimeout {
                     withTimeout(timeoutFor(adapter.type)) { adapter.probe() }
                 }.fold(
                     onSuccess = { n ->
@@ -151,7 +153,7 @@ object SourceHealth {
     suspend fun checkOne(type: SourceType): SourceHealthReport? {
         val adapter = Sources.of(type) ?: return null
         val started = System.currentTimeMillis()
-        val report = runCatching {
+        val report = suspendRunCatchingAllowTimeout {
             withTimeout(timeoutFor(type)) { adapter.probe() }
         }.fold(
             onSuccess = { n ->

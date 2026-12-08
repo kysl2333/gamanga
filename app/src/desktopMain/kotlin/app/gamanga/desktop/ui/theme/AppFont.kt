@@ -7,16 +7,16 @@ import androidx.compose.ui.text.platform.Font as platformFont
 import app.gamanga.desktop.core.AppLog
 
 /**
- * 界面字体（实测er + MiSans**）。
+ * 界面字体加载器（拉丁/数字使用 Inter，中文使用 MiSans）。
  *
- * 「2K-4K 先按你推荐的来适配，用 Inter + MiSans 来看整体效果」。
+ * CONSTRAINT: Compose Desktop 会按字重优先选单一 typeface，缺字直接回落系统字体，不会在同一 FontFamily 内回落到第二字体；
  *
  * | 字体 | 角色 | 授权 | 随包分发 |
  * |---|---|---|---|
  * | **Inter** | 拉丁字母、数字、标点 | SIL OFL 1.1 | ✅（许可证 `Inter-OFL.txt` 随包） |
  * | **MiSans** | 中文 | 小米免费商用 | ✅ 可商用；⚠️ 需在软件内注明「本软件使用了 MiSans 字体」 |
  *
- * 两者都是几何无衬线 + 大 x-height，观感最接近苹方 + SF 的苹果风组合。
+ * 因此中英混排必须由 [MixedText] 按字符分段指定，不能合并为单一 FontFamily。
  * 许可证原文都在 `app/src/desktopMain/resources/fonts/`，**发版时必须一起带出去**。
  *
  * ## 为什么不用「一个 FontFamily 装两个家族」

@@ -121,7 +121,7 @@ class LibraryRepository(private val db: GamangaDatabase) {
                             coverUrl = row.coverUrl,
                             author = row.author
                         ),
-                        unreadCount = row.unreadCount ?: 0L,
+                        unreadCount = row.unreadCount,
                         coverColorArgb = row.coverColorHex?.toLongOrNull(16)
                             ?: DEFAULT_COVER_COLOR,
                         pinned = pinned.contains(row.id)
@@ -144,12 +144,7 @@ class LibraryRepository(private val db: GamangaDatabase) {
             }
             .stateIn(scope, SharingStarted.Eagerly, null)
 
-    /**
-     * 新书架页的条目：在 [LibraryItem] 基础上带**阅读进度**。
-     *
-     * 为什么要新模型而不是给 [LibraryItem] 加字段：老书架页（旧 `LibraryScreen`）
-     * 和浏览页都在用 [LibraryItem]，改它会牵动三处。新页用新模型，等旧页退役再合并。
-     */
+    /** 书架条目：在 [LibraryItem] 基础上附加阅读进度。 */
     data class ShelfItem(
         val entry: MangaEntry,
         val unreadCount: Long,
@@ -190,7 +185,7 @@ class LibraryRepository(private val db: GamangaDatabase) {
                             coverUrl = row.coverUrl,
                             author = row.author,
                         ),
-                        unreadCount = row.unreadCount ?: 0L,
+                        unreadCount = row.unreadCount,
                         coverColorArgb = row.coverColorHex?.toLongOrNull(16) ?: DEFAULT_COVER_COLOR,
                         pinned = pinned.contains(row.id),
                         chapterIndex = row.progressChapterIndex?.toInt(),

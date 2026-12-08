@@ -1,0 +1,280 @@
+package app.gamanga.desktop.ui.settings
+
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.LocalTextStyle
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.toComposeImageBitmap
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import app.gamanga.desktop.core.AppLog
+import app.gamanga.desktop.core.AppVersion
+import app.gamanga.desktop.core.RenderBackend
+import app.gamanga.desktop.data.LibraryRepository
+import app.gamanga.desktop.ui.shell.LocalComposeWindow
+import app.gamanga.desktop.ui.theme.MixText
+import app.gamanga.desktop.ui.theme.Tokens
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import java.io.File
+
+@Composable
+internal fun AboutSettingsSection(
+    repository: LibraryRepository,
+    onNotice: (String, Boolean) -> Unit,
+) {
+    val version = AppVersion.VERSION
+    val dataDir = remember {
+        File(System.getenv("LOCALAPPDATA") ?: System.getProperty("user.home"), "Gamanga")
+    }
+    val logFile = remember { runCatching { File(AppLog.logPath()) }.getOrNull() }
+    var showLicense by remember { mutableStateOf(false) }
+    var licenseText by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(showLicense) {
+        if (showLicense && licenseText == null) {
+            licenseText = withContext(Dispatchers.IO) {
+                runCatching {
+                    javaClass.getResourceAsStream("/LICENSE")?.bufferedReader()?.use { it.readText() }
+                }.getOrNull() ?: "没有找到许可文件。"
+            }
+        }
+    }
+    val javaVersion = System.getProperty("java.version") ?: "未知"
+    val osName = System.getProperty("os.name") ?: "未知"
+    val osArch = System.getProperty("os.arch") ?: ""
+    val buildInfo = "${AppVersion.NAME_ZH} $version (${AppVersion.NAME_EN})\nJava $javaVersion\n$osName $osArch\n数据目录：${dataDir.absolutePath}"
+
+    val mainWindow = LocalComposeWindow.current
+    var hwAccel by remember { mutableStateOf(repository.getPref(RenderBackend.PREF_HW_ACCEL) != "0") }
+    var renderBackend by remember { mutableStateOf(RenderBackend.describe(mainWindow)) }
+    var hardware by remember { mutableStateOf(RenderBackend.isHardware(mainWindow)) }
+    LaunchedEffect(mainWindow) {
+        delay(300)
+        renderBackend = RenderBackend.describe(mainWindow)
+        hardware = RenderBackend.isHardware(mainWindow)
+    }
+
+    fun openPath(target: File?) {
+        if (target == null) {
+            onNotice("路径不可用", true)
+            return
+        }
+        runCatching {
+            target.mkdirs()
+            if (java.awt.Desktop.isDesktopSupported()) {
+                java.awt.Desktop.getDesktop().open(target)
+            } else {
+                error("当前系统不支持打开目录")
+            }
+        }.onFailure { onNotice("打开失败：${it.message ?: "未知错误"}", true) }
+    }
+
+    SettingsPageHeader("应用信息", "版本、运行环境、数据位置与许可说明。")
+
+    SettingsGroup("关于") {
+        SettingsCard {
+            AboutIdentity(version)
+            SettingsDivider()
+            SettingsRow("运行环境", "Java $javaVersion · $osName $osArch") { Spacer(Modifier.width(1.dp)) }
+            SettingsDivider()
+            SettingsRow("数据目录", dataDir.absolutePath) {
+                SettingsButton(onClick = { openPath(dataDir) }) { MixText("打开", fontSize = 12.5.sp) }
+            }
+            SettingsDivider()
+            SettingsRow("运行日志", logFile?.absolutePath ?: "不可用") {
+                SettingsButton(onClick = { openPath(logFile?.parentFile) }) { MixText("打开", fontSize = 12.5.sp) }
+            }
+            SettingsDivider()
+            SettingsRow("反馈问题时", "复制版本信息，附在问题描述里。") {
+                SettingsButton(
+                    onClick = {
+                        runCatching {
+                            java.awt.Toolkit.getDefaultToolkit().systemClipboard.setContents(
+                                java.awt.datatransfer.StringSelection(buildInfo), null
+                            )
+                        }
+                        onNotice("已复制版本信息", false)
+                    }
+                ) { MixText("复制", fontSize = 12.5.sp) }
+            }
+        }
+    }
+
+    SettingsGroup("渲染与性能") {
+        SettingsCard {
+            SettingsRow("当前后端", renderBackend) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        Modifier.size(7.dp).background(
+                            when (hardware) {
+                                true -> Tokens.Color.Success
+                                false -> Tokens.Color.Warning
+                                null -> Tokens.Color.TextTertiary
+                            },
+                            CircleShape,
+                        )
+                    )
+                    Spacer(Modifier.width(7.dp))
+                    MixText(
+                        when (hardware) {
+                            true -> "GPU"
+                            false -> "CPU"
+                            null -> "识别中"
+                        },
+                        color = Tokens.Color.TextSecondary,
+                        fontSize = 12.sp,
+                    )
+                }
+            }
+            SettingsDivider()
+            SettingsRow(
+                "硬件加速",
+                "默认开启（Direct3D）。关掉后改用 CPU 光栅：画面一样，但滚动和翻页更吃 CPU。改动需重启程序生效。",
+            ) {
+                SettingsSwitch(
+                    checked = hwAccel,
+                    onCheckedChange = { on ->
+                        hwAccel = on
+                        repository.setPref(RenderBackend.PREF_HW_ACCEL, if (on) "1" else "0")
+                        onNotice(
+                            if (on) "已开启硬件加速 · 重启程序后生效" else "已关闭硬件加速（软件渲染）· 重启程序后生效",
+                            false,
+                        )
+                    },
+                )
+            }
+        }
+    }
+
+    SettingsGroup("许可与声明") {
+        SettingsCard {
+            SettingsRow("开源许可", "Apache License 2.0 · 允许修改与再分发") {
+                SettingsButton(onClick = { showLicense = true }) { MixText("查看", fontSize = 12.5.sp) }
+            }
+            SettingsDivider()
+            SettingsRow("内容声明", "本程序不提供、不托管、不分发任何漫画内容，仅作为本地阅读与管理工具。") {
+                Spacer(Modifier.width(1.dp))
+            }
+            SettingsDivider()
+            SettingsRow("备份建议", "备份前暂停下载；恢复后检查源站地址与代理配置。") {
+                Spacer(Modifier.width(1.dp))
+            }
+        }
+    }
+
+    SettingsGroup("第三方组件") {
+        SettingsCard {
+            AboutComponent("Compose Multiplatform", "Apache License 2.0 · 界面框架")
+            SettingsDivider()
+            AboutComponent("Kotlin / kotlinx.coroutines", "Apache License 2.0 · 语言与协程")
+            SettingsDivider()
+            AboutComponent("SQLDelight", "Apache License 2.0 · 本地数据库")
+            SettingsDivider()
+            AboutComponent("JCEF / jcefmaven", "BSD 3-Clause · 内嵌 Chromium")
+            SettingsDivider()
+            AboutComponent("JNA", "Apache License 2.0 / LGPL 2.1 · 系统调用")
+            SettingsDivider()
+            AboutComponent("MiSans", "本软件使用了 MiSans 字体（小米免费商用许可）")
+            SettingsDivider()
+            AboutComponent("Inter", "SIL OFL 1.1 · 拉丁与数字字体")
+            SettingsDivider()
+            AboutComponent("得意黑 Smiley Sans", "SIL OFL 1.1 · 标题签名体")
+        }
+    }
+
+    if (showLicense) {
+        AlertDialog(
+            onDismissRequest = { showLicense = false },
+            shape = RoundedCornerShape(20.dp),
+            containerColor = Color.White,
+            tonalElevation = 0.dp,
+            title = { MixText("Apache License 2.0", style = Tokens.Type.Subtitle.toTextStyle().copy(fontWeight = FontWeight.SemiBold)) },
+            text = {
+                Column(Modifier.heightIn(max = 380.dp).verticalScroll(rememberScrollState())) {
+                    MixText(licenseText ?: "读取中…", color = Tokens.Color.TextSecondary, fontSize = 11.sp)
+                }
+            },
+            confirmButton = {
+                SettingsButton(onClick = { showLicense = false }) { MixText("关闭", fontSize = 12.5.sp) }
+            },
+        )
+    }
+}
+
+@Composable
+private fun AboutIdentity(version: String) {
+    val icon = remember { brandImage("brand/logo-badge-512.png") }
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (icon != null) {
+            Image(
+                bitmap = icon,
+                contentDescription = null,
+                modifier = Modifier.size(56.dp).clip(RoundedCornerShape(14.dp)),
+            )
+            Spacer(Modifier.width(14.dp))
+        }
+        Column(Modifier.weight(1f)) {
+            MixText(
+                AppVersion.NAME_ZH,
+                fontSize = 17.sp,
+                color = Tokens.Color.TextPrimary,
+                style = LocalTextStyle.current.copy(fontWeight = FontWeight.SemiBold),
+            )
+            Spacer(Modifier.height(3.dp))
+            MixText("Gamanga · 桌面漫画阅读器", fontSize = 12.sp, color = Tokens.Color.TextSecondary)
+        }
+        Box(
+            Modifier.clip(RoundedCornerShape(6.dp)).background(Tokens.Color.AccentSoft)
+                .padding(horizontal = 8.dp, vertical = 3.dp)
+        ) {
+            MixText(version, color = Tokens.Color.Accent, fontSize = 11.sp)
+        }
+    }
+}
+
+@Composable
+private fun AboutComponent(name: String, license: String) {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        MixText(name, fontSize = 13.sp, color = Tokens.Color.TextPrimary, modifier = Modifier.weight(1f))
+        MixText(license, fontSize = 11.5.sp, color = Tokens.Color.TextTertiary)
+    }
+}
+
+private fun brandImage(path: String): ImageBitmap? = runCatching {
+    val stream = object {}.javaClass.classLoader?.getResourceAsStream(path) ?: return null
+    val bytes = stream.use { it.readBytes() }
+    org.jetbrains.skia.Image.makeFromEncoded(bytes).use { it.toComposeImageBitmap() }
+}.getOrNull()

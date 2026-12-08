@@ -23,12 +23,15 @@ import app.gamanga.desktop.source.LoginUrls
 import app.gamanga.desktop.source.browserUrl
 import app.gamanga.desktop.source.domainOf
 import app.gamanga.desktop.brandPainter
+import app.gamanga.desktop.ui.ImageCache
 import app.gamanga.desktop.ui.ReaderScreen
 import app.gamanga.desktop.ui.ReaderTarget
 import app.gamanga.desktop.ui.shell.LocalComposeWindow
 import app.gamanga.desktop.ui.theme.AppTheme
 import app.gamanga.desktop.ui.theme.Tokens
 import java.awt.Dimension
+import java.awt.Frame
+import javax.swing.SwingUtilities
 
 /**
  * 阅读器**独立窗口**管理（实测）。
@@ -60,23 +63,22 @@ import java.awt.Dimension
 class ReaderWindowEntry internal constructor(
     val id: Long,
     val target: ReaderTarget,
-    /** 把内嵌浏览器开到**主窗口**上（阅读器窗口自己不带浏览器层）。 */
     val onOpenBrowser: (url: String, domain: String) -> Unit,
+    val onReturnToShelf: () -> Unit = {},
 )
 
 object ReaderWindows {
 
-    /** 当前打开着的阅读器窗口（顺序 = 打开顺序，用于窗口错位叠放）。 */
     val open = mutableStateListOf<ReaderWindowEntry>()
 
     private var nextId = 1L
 
-    /** 新开一个阅读器窗口。返回它的 id（关窗时用）。 */
     fun launch(
         target: ReaderTarget,
+        onReturnToShelf: () -> Unit = {},
         onOpenBrowser: (url: String, domain: String) -> Unit,
     ): Long {
-        val entry = ReaderWindowEntry(nextId++, target, onOpenBrowser)
+        val entry = ReaderWindowEntry(nextId++, target, onOpenBrowser, onReturnToShelf)
         open += entry
         return entry.id
     }
@@ -84,11 +86,50 @@ object ReaderWindows {
     fun close(id: Long) {
         val idx = open.indexOfFirst { it.id == id }
         if (idx >= 0) open.removeAt(idx)
+        if (open.isEmpty()) ImageCache.trimPagesForIdle()
     }
 
-    /** 关掉所有阅读器（主窗口退出时用，避免留一堆孤儿窗口）。 */
     fun closeAll() {
         open.clear()
+        ImageCache.trimPagesForIdle()
+    }
+
+    /**
+     * 还原最小化并将目标窗口激活置前。
+     *
+     * CONSTRAINT: Windows 下单纯 `toFront()` 常被 Foreground Lock 拦在任务栏闪烁而不置顶；
+     * 在当前同进程窗口仍持前台焦点时先解除 ICONIFIED 并短暂切 `isAlwaysOnTop` 再恢复，可稳定拉至最前。
+     */
+    fun activateWindow(window: java.awt.Window?) {
+        if (window == null) return
+        val bringToFront = Runnable {
+            runCatching {
+                if (window is Frame && (window.extendedState and Frame.ICONIFIED) != 0) {
+                    window.extendedState = window.extendedState and Frame.ICONIFIED.inv()
+                }
+                if (!window.isVisible) window.isVisible = true
+                val prevTop = window.isAlwaysOnTop
+                if (!prevTop) {
+                    window.isAlwaysOnTop = true
+                    window.toFront()
+                    window.isAlwaysOnTop = false
+                } else {
+                    window.toFront()
+                }
+                window.requestFocus()
+            }
+        }
+        if (SwingUtilities.isEventDispatchThread()) {
+            bringToFront.run()
+            SwingUtilities.invokeLater {
+                runCatching {
+                    window.toFront()
+                    window.requestFocus()
+                }
+            }
+        } else {
+            SwingUtilities.invokeLater(bringToFront)
+        }
     }
 }
 
@@ -184,6 +225,11 @@ private fun ReaderWindowSurface(
             target = entry.target,
             repository = repository,
             onClose = { ReaderWindows.close(entry.id) },
+            onReturnToShelf = {
+                // CONSTRAINT: 先激活主窗口再关闭阅读器窗口，避免关窗瞬间系统把前台焦点转给其他应用。
+                entry.onReturnToShelf()
+                ReaderWindows.close(entry.id)
+            },
             onOpenBrowser = {
                 entry.onOpenBrowser(
                     browserUrl(entry.target.type, entry.target.sourceMangaId),

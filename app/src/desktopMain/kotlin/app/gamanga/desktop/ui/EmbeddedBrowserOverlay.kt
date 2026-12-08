@@ -60,8 +60,10 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.gamanga.desktop.core.AppLog
+import app.gamanga.desktop.core.suspendRunCatching
 import app.gamanga.desktop.core.webview.CefRuntime
 import app.gamanga.desktop.core.webview.JcefWebViewHost
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -98,12 +100,11 @@ fun EmbeddedBrowserOverlay(
     var ready by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
-        try {
+        suspendRunCatching {
             withContext(Dispatchers.IO) { CefRuntime.ensureStarted { s -> stage = s } }
+        }.onSuccess {
             ready = true
-        } catch (t: Throwable) {
-            // 记日志：用户报「浏览器创建失败」时，日志里必须有这条，
-            // 否则只能靠 cef.log 里 libcef 的原生错误码反推。
+        }.onFailure { t ->
             AppLog.w("Browser", "CEF 引擎启动失败", t)
             cefError = t.message ?: t::class.simpleName
         }
@@ -181,13 +182,20 @@ private fun BrowserContent(
     LaunchedEffect(url, attempt) {
         host = null
         buildError = null
-        val built = withContext(Dispatchers.IO) {
-            runCatching { JcefWebViewHost(url, initialCookies = initialCookies) }
+        // CONSTRAINT: JcefWebViewHost 构造是阻塞 JNI 调用；若在创建期间覆盖层关闭触发协程取消，
+        // 必须在 IO 线程返回时立即 close 释放原生实例，否则会泄漏 CEF 浏览器上下文。
+        val built = suspendRunCatching {
+            withContext(Dispatchers.IO) {
+                val created = JcefWebViewHost(url, initialCookies = initialCookies)
+                if (!isActive) {
+                    runCatching { created.close() }
+                    throw CancellationException("browser overlay closed before host ready")
+                }
+                created
+            }
         }
         built.onSuccess { host = it }
             .onFailure {
-                // 同样必须落日志：这条路是「引擎起来了但浏览器没建出来」，
-                // 实测界面上只有一行"浏览器创建失败"）。
                 AppLog.w("Browser", "创建 WebView 失败 url=$url", it)
                 buildError = it.message ?: it::class.simpleName ?: "未知错误"
             }

@@ -61,6 +61,7 @@ import androidx.compose.ui.unit.sp
 import app.gamanga.desktop.model.ReaderDirection
 import app.gamanga.desktop.model.ReaderMode
 import app.gamanga.desktop.model.ReaderSettings
+import app.gamanga.desktop.ui.ImageCache
 import app.gamanga.desktop.ui.RemoteImage
 import app.gamanga.desktop.ui.shell.DockIcons
 import app.gamanga.desktop.ui.shell.WindowDragHandle
@@ -151,6 +152,7 @@ internal fun ReaderBar(
                 contentDescription = "打开详情",
                 modifier = Modifier.fillMaxSize(),
                 contentScale = ContentScale.Crop,
+                maxDecodeSide = ImageCache.COVER_MAX_SIDE,
             )
         }
         Column(Modifier.width(230.dp)) {

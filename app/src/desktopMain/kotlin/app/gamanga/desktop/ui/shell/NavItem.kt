@@ -1,0 +1,11 @@
+package app.gamanga.desktop.ui.shell
+
+/** 主界面一级导航项。 */
+internal enum class NavItem(val label: String) {
+    RECOMMEND("推荐"),
+    LIBRARY("书架"),
+    BROWSE("浏览"),
+    HISTORY("历史"),
+    DOWNLOADS("下载"),
+    SETTINGS("设置"),
+}

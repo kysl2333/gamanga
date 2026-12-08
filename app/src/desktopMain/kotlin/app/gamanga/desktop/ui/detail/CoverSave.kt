@@ -1,5 +1,6 @@
 package app.gamanga.desktop.ui.detail
 
+import app.gamanga.desktop.core.suspendRunCatching
 import app.gamanga.desktop.data.CoverCache
 import app.gamanga.desktop.source.Http
 import app.gamanga.desktop.model.SourceType
@@ -77,9 +78,7 @@ internal suspend fun writeCoverTo(
     coverUrl: String?,
     type: SourceType,
     target: File,
-): Result<Unit> = runCatching {
-    // 用 error() 而不是 require()：isNullOrBlank 没有 smart-cast 契约，
-    // require 之后 coverUrl 仍是 String?，传给 Http 会编译不过
+): Result<Unit> = suspendRunCatching {
     val url = coverUrl?.takeIf { it.isNotBlank() } ?: error("这本书没有封面地址")
     target.parentFile?.mkdirs()
     val local = CoverCache.localUri(url)
@@ -90,9 +89,7 @@ internal suspend fun writeCoverTo(
         if (bytes.isEmpty()) error("源站返回了空图片")
         target.writeBytes(bytes)
     }
-    // 两个分支的返回值类型不同（copyTo 返回 Long），这里显式收敛成 Unit，
-    // 否则 runCatching 会推成 Result<Any>，与声明的 Result<Unit> 不符
-    Unit
+    return@suspendRunCatching Unit
 }
 
 /**

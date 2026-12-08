@@ -70,11 +70,10 @@ internal fun WindowMenu(
                 anchorBounds: IntRect,
                 windowSize: IntSize,
                 layoutDirection: LayoutDirection,
-                popupContentBounds: IntSize,
+                popupContentSize: IntSize,
             ): IntOffset = IntOffset(
-                // 贴边时把菜单推回窗口内，否则会有一半在屏幕外点不到
-                point.x.coerceIn(0, (windowSize.width - popupContentBounds.width).coerceAtLeast(0)),
-                point.y.coerceIn(0, (windowSize.height - popupContentBounds.height).coerceAtLeast(0)),
+                point.x.coerceIn(0, (windowSize.width - popupContentSize.width).coerceAtLeast(0)),
+                point.y.coerceIn(0, (windowSize.height - popupContentSize.height).coerceAtLeast(0)),
             )
         }
     }

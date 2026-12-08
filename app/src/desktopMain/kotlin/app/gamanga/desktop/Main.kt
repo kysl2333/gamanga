@@ -179,6 +179,13 @@ fun main() = application {
         LaunchedEffect(window) {
             window.background = java.awt.Color(0, 0, 0, 0)
             window.minimumSize = Chrome.MinSize
+            // CONSTRAINT: Windows 下从命令行或后台启动器拉起应用时，Foreground Lock 常将首窗口压在后台，
+            // 仅在任务栏闪烁；首次显示后短暂切置顶再恢复可将窗口拉至前台（测试可用 -Dgamanga.noAutoFocus=1 关闭）。
+            if (System.getProperty("gamanga.noAutoFocus") != "1") {
+                app.gamanga.desktop.ui.reader.ReaderWindows.activateWindow(window)
+                delay(120)
+                app.gamanga.desktop.ui.reader.ReaderWindows.activateWindow(window)
+            }
             // 把**实际**跑起来的渲染后端写进日志：
             // skiko 的回退是静默的，驱动不支持时会自己掉到 CPU 光栅而界面照开，
             // 用户只会觉得"卡"。日志里有这一行，"卡"到底是 GPU 没起来还是别的原因，
@@ -250,7 +257,7 @@ fun main() = application {
 private fun decodeBrand(path: String): ImageBitmap? = runCatching {
     val stream = object {}.javaClass.classLoader?.getResourceAsStream(path) ?: return null
     val bytes = stream.use { it.readBytes() }
-    org.jetbrains.skia.Image.makeFromEncoded(bytes).toComposeImageBitmap()
+    org.jetbrains.skia.Image.makeFromEncoded(bytes).use { it.toComposeImageBitmap() }
 }.getOrNull()
 
 internal fun brandPainter(path: String, quality: FilterQuality = FilterQuality.High): Painter? =

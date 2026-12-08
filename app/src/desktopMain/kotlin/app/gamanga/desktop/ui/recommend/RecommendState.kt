@@ -3,6 +3,7 @@ package app.gamanga.desktop.ui.recommend
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.runtime.*
+import app.gamanga.desktop.core.MotionPrefs
 import app.gamanga.desktop.source.BangumiClient
 import app.gamanga.desktop.source.BangumiMirror
 import app.gamanga.desktop.source.BangumiMirrors
@@ -16,7 +17,7 @@ import java.util.prefs.Preferences
 
 class RecommendState(
     private val scope: CoroutineScope,
-    private val prefs: Preferences = Preferences.userRoot().node("Gamanga/recommend"),
+    private val prefs: Preferences = MotionPrefs.defaultNode(),
     private val searchPage: suspend (String, String, String, Int, Boolean) -> BangumiClient.Page = { keyword, category, sort, offset, refresh ->
         BangumiClient.search(keyword, category, sort, offset, refresh)
     },
@@ -35,8 +36,8 @@ class RecommendState(
     }
     private val grids = mutableMapOf<String, LazyGridState>()
     val grid: LazyGridState get() = grids.getOrPut(tab) { LazyGridState() }
-    var reduceMotion by mutableStateOf(prefs.getBoolean("reduceMotion", false))
-    fun setReducedMotion(value: Boolean) { reduceMotion = value; prefs.putBoolean("reduceMotion", value) }
+    var reduceMotion by mutableStateOf(MotionPrefs.isReduced(prefs))
+    fun setReducedMotion(value: Boolean) { reduceMotion = value; MotionPrefs.setReduced(value, prefs) }
     var keyword by mutableStateOf("")
     var category by mutableStateOf("全部")
     var collectionType by mutableIntStateOf(0)

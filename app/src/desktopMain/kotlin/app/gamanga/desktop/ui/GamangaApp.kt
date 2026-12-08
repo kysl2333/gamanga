@@ -52,11 +52,15 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
      * 主窗口的 `browserTarget` 闭包传下去。
      */
     val openReader: (ReaderTarget) -> Unit = { target ->
-        ReaderWindows.launch(target) { url, domain ->
+        ReaderWindows.launch(
+            target = target,
+            onReturnToShelf = {
+                selected = NavItem.LIBRARY
+                ReaderWindows.activateWindow(mainWindow)
+            },
+        ) { url, domain ->
             browserTarget = url to domain
-            // 浏览器是开在**主窗口**里的；阅读器现在是独立窗口，很可能盖在它上面，
-            // 不把主窗口提到前面，用户会以为「用浏览器查看」点了没反应。
-            runCatching { mainWindow?.toFront() }
+            ReaderWindows.activateWindow(mainWindow)
         }
     }
     /** 书架点进来的漫画：切到「浏览」并直接打开它的详细页。 */
@@ -137,9 +141,7 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
                             selected = NavItem.BROWSE
                         }
                     )
-                    // 换成新书架页（原型 bookshelf-3x2 落地）。
-                    // 旧 LibraryScreen 保留不删——简洁模式还要用它那套卡片，
-                    // 且它的右键菜单/置顶逻辑是回滚参照。
+                    // 书架页。
                     NavItem.LIBRARY -> BookshelfScreen(
                         repository = repository,
                         // 「在书架页点击漫画封面时，

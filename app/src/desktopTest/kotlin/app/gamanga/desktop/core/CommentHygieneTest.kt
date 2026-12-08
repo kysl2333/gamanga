@@ -5,65 +5,66 @@ import kotlin.test.Test
 import kotlin.test.assertTrue
 
 /**
- * 注释卫生门禁。
+ * 源码与构建脚本的注释卫生门禁（源头纯净）。
  *
- * 公开仓库里的注释只保留技术信息：为什么这样写、踩过什么坑、有什么约束。
- * 内部台账编号、开发批次号、带日期的实测、内部文档路径都属于开发过程，
- * 不应该出现在公开代码里。
- *
- * 存量已用 `tools/clean_comments.py` 批量清洗；本测试负责**防止回潮** ——
- * 以后写代码时手滑带上这些痕迹，`desktopTest` 会直接失败。
+ * 注释只保留关键技术约束与防错原因（平台/依赖约束、时序耦合、外部协议契约、兼容性语义）；
+ * 内部台账编号、开发批次/轮次、过程日期、需求原话与内部文档路径不应进入源码。
  */
 class CommentHygieneTest {
 
-    /**
-     * 违规模式与说明。
-     *
-     * 注意规则要**精确**：单说「批次」是技术术语（分页批次、asHx 批次数），只有
-     * 「批次 + 数字」才是开发批次号；`UTF-8` 里的 `` 也不是台账编号，代码里显式排除。
-     */
     private val rules = listOf(
-        Regex("""[（(]\s*[RFTP]-\d+""") to "内部台账编号",
+        Regex("""(?<![A-Za-z0-9])[RFTP]-\d+""") to "内部台账编号",
         Regex("""批次\s*\d+""") to "开发批次号",
         Regex("""第[一二三四五六七八九十\d]{1,3}轮""") to "开发轮次编号",
-        Regex("""\d{4}-\d{2}-\d{2}""") to "开发日期记录",
-        Regex("""用户\s*20\d{2}-\d{2}-\d{2}""") to "开发日期记录",
+        Regex("""\b20\d{2}-\d{2}-\d{2}\b""") to "开发日期记录",
         Regex("""用户\s*(要求|说|反馈|口径|指出|明确|希望|觉得|认为)""") to "开发过程叙述",
         Regex("""原话""") to "需求原话引用",
-        Regex("""docs/(plan|sources|agents)/""") to "内部文档引用",
+        Regex("""docs/(plan|sources|agents|engineering|ui|archive)/""") to "内部文档引用",
     )
 
-    private fun isComment(line: String): Boolean {
-        val t = line.trimStart()
-        return t.startsWith("//") || t.startsWith("*") || t.startsWith("/*")
+    private val trailingComment = Regex("""\s//(.*)$""")
+
+    private fun extractComment(line: String): String? {
+        val trimmed = line.trimStart()
+        if (trimmed.startsWith("//") || trimmed.startsWith("*") || trimmed.startsWith("/*")) {
+            return trimmed
+        }
+        return trailingComment.find(line)?.let { "//" + it.groupValues[1] }
     }
 
     @Test
-    fun `注释里没有内部开发痕迹`() {
-        val src = listOf(File("src"), File("../app/src"), File("app/src"))
-            .firstOrNull { it.isDirectory }
-        assertTrue(src != null, "找不到源码目录（工作目录=${File(".").absolutePath}）")
+    fun `源码与构建脚本注释不含内部开发痕迹`() {
+        val appDir = listOf(File("."), File("app"))
+            .firstOrNull { File(it, "src").isDirectory }
+        assertTrue(appDir != null, "找不到 app 目录（工作目录=${File(".").absolutePath}）")
+
+        val targets = buildList {
+            val buildScript = File(appDir, "build.gradle.kts")
+            if (buildScript.isFile) add(buildScript)
+            File(appDir, "src").walkTopDown()
+                .filter { it.isFile && it.extension.lowercase() in setOf("kt", "kts") }
+                .filter { it.name != "CommentHygieneTest.kt" }
+                .forEach { add(it) }
+        }
 
         val violations = mutableListOf<String>()
-        src!!.walkTopDown()
-            .filter { it.isFile && it.extension in setOf("kt", "kts") }
-            // 规则词以明文写在本文件里，扫自己必然误报
-            .filter { it.name != "CommentHygieneTest.kt" }
-            .forEach { file ->
-                file.readLines().forEachIndexed { index, line ->
-                    if (!isComment(line)) return@forEachIndexed
-                    if (line.contains("UTF-8")) return@forEachIndexed
-                    rules.forEach { (regex, why) ->
-                        if (regex.containsMatchIn(line)) {
-                            violations += "${file.path}:${index + 1} 含$why：${line.trim().take(80)}"
-                        }
+        targets.forEach { file ->
+            file.readLines(Charsets.UTF_8).forEachIndexed { index, line ->
+                val comment = extractComment(line) ?: return@forEachIndexed
+                // 仅精确排除 UTF-8 避免误匹配 F-8，不跳过整行其他内容
+                val commentForTag = comment.replace("UTF-8", "UTF_8")
+                rules.forEach { (regex, why) ->
+                    val target = if (why == "内部台账编号") commentForTag else comment
+                    if (regex.containsMatchIn(target)) {
+                        violations += "${file.path}:${index + 1} 含$why：${comment.take(80)}"
                     }
                 }
             }
+        }
 
         assertTrue(
             violations.isEmpty(),
-            "注释里有内部开发痕迹（公开前必须清理，或用 tools/clean_comments.py）：\n" +
+            "注释中包含内部开发痕迹（请保留纯技术约束，过程信息移至提交记录或内部文档）：\n" +
                 violations.joinToString("\n"),
         )
     }

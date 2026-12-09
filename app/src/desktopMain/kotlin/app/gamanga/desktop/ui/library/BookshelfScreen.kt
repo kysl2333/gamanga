@@ -374,7 +374,9 @@ fun BookshelfScreen(
                 },
                 onClear = { repository.clearUpdateFeed() },
                 onOpenDetail = { feedItem ->
-                    ChapterRefresh.clear(repository, feedItem.mangaId)
+                    scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                        ChapterRefresh.clear(repository, feedItem.mangaId)
+                    }
                     detail.open(
                         SourceManga(
                             sourceId = feedItem.sourceMangaId,
@@ -386,7 +388,9 @@ fun BookshelfScreen(
                     )
                 },
                 onRead = { feedItem ->
-                    ChapterRefresh.clear(repository, feedItem.mangaId)
+                    scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                        ChapterRefresh.clear(repository, feedItem.mangaId)
+                    }
                     val matchedShelf = all.firstOrNull { it.entry.id == feedItem.mangaId }
                     if (matchedShelf != null) {
                         onResume(matchedShelf)
@@ -476,7 +480,9 @@ fun BookshelfScreen(
                             else picked + item.entry.id
                         } else {
                             // 「进入该漫画详情页后（绿点）消失」——点开即视为看过
-                            ChapterRefresh.clear(repository, item.entry.id)
+                            scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                                ChapterRefresh.clear(repository, item.entry.id)
+                            }
                             // **留在书架页**弹出二级详情页，不跳浏览页。
                             // 封面/作者从书架条目带上，面板第一帧就有内容（不必等网络）。
                             detail.open(

@@ -294,6 +294,7 @@ object Http {
 
     /** 拷贝API专用：可取消、短超时，只接受标准200，210不得被当作成功JSON吞掉。 */
     internal suspend fun getCopyApiText(url: String, headers: Map<String, String>): String {
+        CopyGuard.shared.checkOrThrow()
         RateLimiterRegistry.acquire(SourceType.COPYMANGA)
         return kotlinx.coroutines.suspendCancellableCoroutine { continuation ->
             val request = buildRequest(url, headers, null, SourceType.COPYMANGA, Duration.ofSeconds(8))
@@ -301,9 +302,16 @@ object Http {
             continuation.invokeOnCancellation { future.cancel(true) }
             future.whenComplete { response, error ->
                 if (error != null) continuation.resumeWith(Result.failure(error.cause ?: error))
-                else if (response.statusCode() != 200)
-                    continuation.resumeWith(Result.failure(HttpException("copy-api", response.statusCode(), "")))
-                else continuation.resumeWith(Result.success(response.body()))
+                else if (response.statusCode() != 200) {
+                    val status = response.statusCode()
+                    val snippet = response.body().orEmpty().take(300)
+                    if (status in setOf(210, 429)) {
+                        classifyCopyRestriction(snippet, status)?.let { (kind, sec) ->
+                            CopyGuard.shared.report(kind, sec)
+                        }
+                    }
+                    continuation.resumeWith(Result.failure(HttpException("copy-api", status, snippet)))
+                } else continuation.resumeWith(Result.success(response.body()))
             }
         }
     }
@@ -418,6 +426,9 @@ object Http {
         timeoutMillis: Long = 30_000,
     ): ByteArray {
         val resolvedType = type ?: inferSourceType(url, headers)
+        if (resolvedType == SourceType.COPYMANGA) {
+            CopyGuard.shared.checkOrThrow()
+        }
         RateLimiterRegistry.acquire(resolvedType)
         return withTransferDeadline(timeoutMillis) {
             kotlinx.coroutines.suspendCancellableCoroutine { continuation ->
@@ -427,8 +438,15 @@ object Http {
                 future.whenComplete { response, error ->
                     if (error != null) continuation.resumeWith(Result.failure(error.cause ?: error))
                     else if (response.statusCode() !in 200..299 || response.statusCode() == 210) {
+                        val status = response.statusCode()
+                        val snippet = response.body().decodeToString().take(300)
+                        if (resolvedType == SourceType.COPYMANGA && status in setOf(210, 429)) {
+                            classifyCopyRestriction(snippet, status)?.let { (kind, sec) ->
+                                CopyGuard.shared.report(kind, sec)
+                            }
+                        }
                         continuation.resumeWith(Result.failure(
-                            HttpException(url, response.statusCode(), response.body().decodeToString().take(200))
+                            HttpException(url, status, snippet)
                         ))
                     } else continuation.resumeWith(Result.success(response.body()))
                 }

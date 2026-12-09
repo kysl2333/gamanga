@@ -2,6 +2,7 @@ package app.gamanga.desktop.data
 
 import app.gamanga.desktop.core.AppLog
 import app.gamanga.desktop.model.SourceType
+import app.gamanga.desktop.source.CopyRestrictedException
 import app.gamanga.desktop.source.SourceAdapter
 import app.gamanga.desktop.source.SourceManga
 import app.gamanga.desktop.source.Sources
@@ -81,11 +82,18 @@ object SearchAll {
         currentCoroutineContext().ensureActive()
         if (first.isNotEmpty()) return first
         if (!SearchKeywords.needsFallback(keyword)) return first
-        for (alt in SearchKeywords.fallbacks(keyword)) {
+        val fallbacks = if (adapter.type == SourceType.COPYMANGA) {
+            SearchKeywords.fallbacks(keyword).take(1)
+        } else {
+            SearchKeywords.fallbacks(keyword)
+        }
+        for (alt in fallbacks) {
             currentCoroutineContext().ensureActive()
             val hit = try {
                 adapter.search(alt)
             } catch (e: CancellationException) {
+                throw e
+            } catch (e: CopyRestrictedException) {
                 throw e
             } catch (_: Exception) {
                 emptyList()

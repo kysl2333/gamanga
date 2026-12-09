@@ -1450,8 +1450,8 @@ private fun LocalLibraryCard(
             val customCover = remember(coverVersion, entry.id) { CustomCoverStore.localUri(entry.id) }
             val remoteCover = entry.coverUrl
             var coverUri by remember(remoteCover) { mutableStateOf(CoverCache.localUri(remoteCover)) }
-            LaunchedEffect(remoteCover) {
-                if (remoteCover != null) coverUri = CoverCache.resolve(remoteCover)
+            LaunchedEffect(remoteCover, entry.source) {
+                if (remoteCover != null) coverUri = CoverCache.resolve(remoteCover, entry.source)
             }
             val cover = customCover ?: coverUri ?: remoteCover
             if (cover != null) {

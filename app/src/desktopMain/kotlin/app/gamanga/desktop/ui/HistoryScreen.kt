@@ -645,8 +645,8 @@ private fun HistoryCover(entry: HistoryEntry, busy: Boolean, onClick: () -> Unit
             var coverUri by remember(entry.coverUrl) {
                 mutableStateOf(CoverCache.localUri(entry.coverUrl))
             }
-            LaunchedEffect(entry.coverUrl) {
-                coverUri = CoverCache.resolve(entry.coverUrl)
+            LaunchedEffect(entry.coverUrl, entry.source) {
+                coverUri = CoverCache.resolve(entry.coverUrl, entry.source)
             }
             RemoteImage(
                 url = coverUri ?: entry.coverUrl,

@@ -240,6 +240,9 @@ object Sources {
             CopymangaSource(
                 webBase = SourceConfig.baseUrl(SourceType.COPYMANGA),
                 apiBases = SourceConfig.apiBaseUrls(SourceType.COPYMANGA),
+                nativeApiEnabled = { System.getProperty("gamanga.copy.nativeApi") == "1" },
+                guard = CopyGuard.shared,
+                pacer = CopyPacer.shared,
             )
         ),
     )

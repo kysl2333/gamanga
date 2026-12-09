@@ -1,6 +1,7 @@
 package app.gamanga.desktop.data
 
 import app.gamanga.desktop.core.AppLog
+import app.gamanga.desktop.model.SourceType
 import app.gamanga.desktop.source.Http
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -47,12 +48,17 @@ object CoverCache {
      * 返回 `file:` URI 时 [app.gamanga.desktop.ui.RemoteImage] 会走本地读取，**不再联网**——
      * 这就是断网时书架仍有图的机制。
      */
-    suspend fun resolve(url: String?): String? = withContext(Dispatchers.IO) {
+    suspend fun resolve(url: String?, sourceType: SourceType? = null): String? = withContext(Dispatchers.IO) {
         if (url.isNullOrBlank()) return@withContext url
         if (url.startsWith("file:") || url.startsWith("cbz:")) return@withContext url
         localUri(url)?.let { return@withContext it }
         runCatching {
-            val bytes = Http.getBytes(url, emptyMap())
+            val headers = if (sourceType == SourceType.COPYMANGA) {
+                mapOf("Referer" to "${SourceConfig.baseUrl(SourceType.COPYMANGA).trimEnd('/')}/")
+            } else {
+                emptyMap()
+            }
+            val bytes = Http.getBytes(url, headers, sourceType = sourceType)
             if (bytes.isEmpty()) return@runCatching null
             val f = fileFor(url)
             // 先写临时文件再原子改名：避免半截文件被下次当成"已缓存"

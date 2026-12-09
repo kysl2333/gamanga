@@ -11,6 +11,8 @@ class KomiicQuotaTest {
 
     @Test
     fun `computeQuotaLevel warns at 80 percent and exhausts at 100 percent or server signal`() {
+        assertEquals(300, defaultKomiicDailyLimit(loggedIn = false))
+        assertEquals(800, defaultKomiicDailyLimit(loggedIn = true))
         assertEquals(KomiicQuotaLevel.NORMAL, computeQuotaLevel(100, 300, serverExhausted = false))
         assertEquals(KomiicQuotaLevel.NORMAL, computeQuotaLevel(239, 300, serverExhausted = false))
         assertEquals(KomiicQuotaLevel.WARNING, computeQuotaLevel(240, 300, serverExhausted = false))

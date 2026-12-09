@@ -25,20 +25,17 @@ import kotlinx.serialization.json.jsonObject
  * - 旧 `api.copymanga.com`：大陆 DNS 污染不可达，弃用
  * 连接类失败（超时/拒连/DNS）自动切备用域名重试一次；两个都挂才报错。
  *
- * ⚠️ **实测：接口可达但数据为空**（不是代码问题）：
- * `search/comic` 与 `comics?ordering=-popular` 都返回 `{code:200, results:{total:0, list:[]}}`，
-     * 换 Dart/浏览器 UA、加 region/version/platform/Referer 均无效；网页搜索页同样显示
- * 「漫畫（0）」。这些历史响应不能确定IP/账号绑定或解除时长；当前失败回落网页，
- * 明确210/429后逐步减少API再探，不自动换账号或业务端点绕过拒绝。
+ * **通道策略**：默认仅走网页（内嵌浏览器）通道；App 原生 `/api/v3/` 接口默认关闭，
+ * 仅开发调试时通过 `-Dgamanga.copy.nativeApi=1` 开启。用桌面浏览器 UA 访问 App 专用接口
+ * 属于异常流量，容易直接触发站点限制，因此常规运行不再主动试探原生接口。
+ * 若在网页内容、图片请求或开发期原生接口观测到 210/429 或限制提示，由 [CopyGuard]
+ * 统一暂停后续自动请求（已缓存内容与内嵌浏览器不受影响）。
  *
- * **接口形态**：v3 JSON API（`/api/v3/...`），公开资料与实测一致：
+ * **接口形态**：v3 JSON API（`/api/v3/...`，仅开发期显式启用）：
  * - 搜索：`/api/v3/search/comic?limit=N&q=KW`
  * - 详情：`/api/v3/comic/<path_word>`
  * - 章节：`/api/v3/comic/<path_word>/group/default/chapters?limit=N`
  * - 图片：`/api/v3/comic/<path_word>/chapter2/<uuid>`
- *
- * **请求头**：UA 由 Http 读取源配置，默认桌面 Chrome；另带 region 和网页 Referer。
- * 搜索、详情、取图共用失败冷却。网页取数共享 CEF 会话，原生 API 不等同于网页登录。
  *
  * **章节 id 复合编码**：图片接口要 `<path_word>` + `<uuid>` 两个信息，
  * [SourceChapter.id] 编成 `"<path_word>#<uuid>"`（uuid 与 path_word 都不含 #）。
@@ -58,6 +55,9 @@ class CopymangaSource(
     private val detailReader: (suspend (String) -> String?)? = null,
     private val clock: () -> Long = System::currentTimeMillis,
     private val searchReader: (suspend (String) -> String?)? = null,
+    private val nativeApiEnabled: () -> Boolean = { true },
+    private val guard: CopyGuard = CopyGuard(clock),
+    private val pacer: CopyPacer? = null,
 ) : SourceAdapter {
 
     private val paths: Map<String, String> = COPY_DEFAULT_PATHS + paths
@@ -110,6 +110,11 @@ class CopymangaSource(
                 ?: throw CopyApiFailure("format")
             val code = root.int("code")
             if (code != null && code != 200) {
+                if (code in setOf(210, 429)) {
+                    classifyCopyRestriction(root.str("message"), code)?.let { (kind, sec) ->
+                        guard.report(kind, sec)
+                    }
+                }
                 throw CopyApiFailure(if (code in setOf(210, 429)) "restricted" else "business", code)
             }
             return text
@@ -118,7 +123,14 @@ class CopymangaSource(
         } catch (e: Exception) {
             val failure = when (e) {
                 is CopyApiFailure -> e
-                is HttpException -> CopyApiFailure(if (e.status in setOf(210, 429)) "restricted" else "http", e.status)
+                is HttpException -> {
+                    if (e.status in setOf(210, 429)) {
+                        classifyCopyRestriction(e.snippet, e.status)?.let { (kind, sec) ->
+                            guard.report(kind, sec)
+                        }
+                    }
+                    CopyApiFailure(if (e.status in setOf(210, 429)) "restricted" else "http", e.status)
+                }
                 else -> CopyApiFailure(if (isConnectionFailure(e)) "network" else "parse")
             }
             // 仅记录分类和数字码，不带URL/query、响应正文、cookie或令牌。
@@ -154,34 +166,37 @@ class CopymangaSource(
     private val detailRevision = mutableMapOf<String, Long>()
 
     /** API 失败在搜索/详情/取图间共用冷却；锁内复查避免并发重复探测。 */
-    private suspend fun <T> tryApi(read: suspend () -> T?): T? = apiLock.withLock {
-        currentCoroutineContext().ensureActive()
-        if (!apiWorthTrying()) return@withLock null
-        var restricted = false
-        val result = try {
-            read()
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            restricted = e is CopyApiFailure && e.category == "restricted"
-            if (e is CopyApiFailure && e.category.startsWith("directory-")) {
-                AppLog.w("Copy", "API stage=directory category=${e.category}")
+    private suspend fun <T> tryApi(read: suspend () -> T?): T? {
+        if (!nativeApiEnabled()) return null
+        return apiLock.withLock {
+            currentCoroutineContext().ensureActive()
+            if (!apiWorthTrying()) return@withLock null
+            var restricted = false
+            val result = try {
+                read()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                restricted = e is CopyApiFailure && e.category == "restricted"
+                if (e is CopyApiFailure && e.category.startsWith("directory-")) {
+                    AppLog.w("Copy", "API stage=directory category=${e.category}")
+                }
+                null
             }
-            null
+            currentCoroutineContext().ensureActive()
+            apiUsable = result != null
+            if (result == null) {
+                if (restricted) restrictionCount = (restrictionCount + 1).coerceAtMost(4)
+                val multiplier = if (restricted) 1L shl (restrictionCount - 1) else 1L
+                val cooldown = (API_RETRY_MS * multiplier).coerceAtMost(60 * 60_000L)
+                apiRetryAt = clock() + cooldown
+                AppLog.i("Copy", "API fallback category=${if (restricted) "restricted" else "unavailable"} cooldown=${cooldown / 60_000}min (client retry interval, not server unlock)")
+            } else {
+                restrictionCount = 0
+                apiRetryAt = 0L
+            }
+            result
         }
-        currentCoroutineContext().ensureActive()
-        apiUsable = result != null
-        if (result == null) {
-            if (restricted) restrictionCount = (restrictionCount + 1).coerceAtMost(4)
-            val multiplier = if (restricted) 1L shl (restrictionCount - 1) else 1L
-            val cooldown = (API_RETRY_MS * multiplier).coerceAtMost(60 * 60_000L)
-            apiRetryAt = clock() + cooldown
-            AppLog.i("Copy", "API fallback category=${if (restricted) "restricted" else "unavailable"} cooldown=${cooldown / 60_000}min (client retry interval, not server unlock)")
-        } else {
-            restrictionCount = 0
-            apiRetryAt = 0L
-        }
-        result
     }
 
     /** 最近一次API可用性；失败在客户端冷却后由下一次真实调用再探，null表示未探测。 */
@@ -251,6 +266,7 @@ class CopymangaSource(
             return gate.mutex.withLock {
                 currentCoroutineContext().ensureActive()
                 cachedSearch(cacheKey)?.let { return@withLock it }
+                guard.checkOrThrow()
                 val native = tryApi {
                     val path = "/api/v3/search/comic?limit=$pageSize&offset=${page * pageSize}&q=${pathEncode(keyword)}"
                     parseCopymangaSearch(getWithFallback(path)).takeIf { it.isNotEmpty() }
@@ -304,6 +320,7 @@ class CopymangaSource(
             if (cached != null && ((!forceRefresh && clock() - at < ttl) || (detailRevision[mangaId] ?: 0L) > requestedRevision)) {
                 return@withLock cached
             }
+            guard.checkOrThrow()
             val native = tryApi {
                 val detailJson = getWithFallback("/api/v3/comic/${pathEncode(mangaId)}")
                 val manga = parseCopymangaDetail(detailJson)
@@ -314,15 +331,25 @@ class CopymangaSource(
             }
             val result = native ?: run {
                 val started = clock()
-                val json = sourceOrNull {
-                    if (detailReader != null) detailReader.invoke(mangaId) else BrowserProbe.evalJson(
-                        url = webBase + path("detail", "id" to pathEncode(mangaId)),
-                        expression = COPYMANGA_DETAIL_DOM_JS,
-                        timeoutMs = 40_000,
-                        expectHost = webHost,
-                        settleMs = 3_500,
-                        stableRoundsRequired = 3,
-                    )
+                val json = if (detailReader != null) {
+                    sourceOrNull { detailReader.invoke(mangaId) }
+                } else {
+                    pacer?.acquire()
+                    guard.checkOrThrow()
+                    sourceOrNull {
+                        BrowserProbe.evalJson(
+                            url = webBase + path("detail", "id" to pathEncode(mangaId)),
+                            expression = COPYMANGA_DETAIL_DOM_JS,
+                            timeoutMs = 40_000,
+                            expectHost = webHost,
+                            settleMs = 3_500,
+                            stableRoundsRequired = 3,
+                        )
+                    }
+                }
+                json?.let(::copyBlockedSignal)?.let { (kind, sec) ->
+                    guard.report(kind, sec)
+                    guard.checkOrThrow()
                 }
                 val parsed = json?.let { parseCopymangaDetailDom(it, mangaId) }
                 AppLog.i("Copy", "detail single load (${clock() - started}ms) $mangaId chapters=${parsed?.second?.size ?: 0} named=${parsed?.second?.count { !it.navigationOnly } ?: 0}")
@@ -383,6 +410,7 @@ class CopymangaSource(
         // 自查发现）。正常 id 的契约见类注释。
         val parts = chapterId.split("#")
         if (parts.size != 2 || parts[0].isBlank() || parts[1].isBlank()) return emptyList()
+        guard.checkOrThrow()
         val (pathWord, uuid) = parts
         val native = tryApi {
             val path = "/api/v3/comic/${pathEncode(pathWord)}/chapter2/${pathEncode(uuid)}"
@@ -396,6 +424,8 @@ class CopymangaSource(
 
         // **先试直接解密**：页面把整章图片列表放在全局 contentKey 里（AES-CBC），
         // 一次就能拿全，不用滚动、不用等逐张解密。
+        pacer?.acquire()
+        guard.checkOrThrow()
         val decrypted = sourceOrNull {
             BrowserProbe.evalJson(
                 url = chapterUrl,
@@ -406,6 +436,10 @@ class CopymangaSource(
                 settleMs = 1_200,
                 lane = 1, // 后台通道：取图/下载不占用交互通道（搜索/详情）
             )
+        }
+        decrypted?.let(::copyBlockedSignal)?.let { (kind, sec) ->
+            guard.report(kind, sec)
+            guard.checkOrThrow()
         }
         if (decrypted != null) {
             val fromKey = parseCopymangaDecryptedPages(decrypted)
@@ -430,6 +464,10 @@ class CopymangaSource(
                 reusePage = true,
             )
         }
+        json?.let(::copyBlockedSignal)?.let { (kind, sec) ->
+            guard.report(kind, sec)
+            guard.checkOrThrow()
+        }
         val cost = System.currentTimeMillis() - started
         if (json == null) {
             AppLog.w("Copy", "pages via DOM failed (${cost}ms) $chapterId")
@@ -451,21 +489,31 @@ class CopymangaSource(
      */
     private suspend fun searchViaDom(keyword: String, limit: Int): List<SourceManga> {
         val started = System.currentTimeMillis()
-        val json = sourceOrNull {
-            if (searchReader != null) searchReader.invoke(keyword) else BrowserProbe.evalJson(
-                url = webBase + path("search", "kw" to pathEncode(keyword)),
-                expression = COPYMANGA_SEARCH_DOM_JS,
-                timeoutMs = 35_000,
-                // 反复求值直到结果长度稳定：搜索结果是 JS 异步渲染的
-                evaluateOnce = false,
-                expectHost = webHost,
-                // 实测」：日志里出现 `search via DOM ok hits=0`
-                // 而页面明明已经渲染出结果卡 —— 根因是 600ms 的 settle 太短，
-                // 首两次求值都还是空数组（长度一样 → 判「稳定」→ 提前返回 []）。
-                // 现在等 1.2s 起评、并且要连续 3 轮一样才收工。
-                settleMs = 1_200,
-                stableRoundsRequired = 3,
-            )
+        val json = if (searchReader != null) {
+            sourceOrNull { searchReader.invoke(keyword) }
+        } else {
+            pacer?.acquire()
+            guard.checkOrThrow()
+            sourceOrNull {
+                BrowserProbe.evalJson(
+                    url = webBase + path("search", "kw" to pathEncode(keyword)),
+                    expression = COPYMANGA_SEARCH_DOM_JS,
+                    timeoutMs = 35_000,
+                    // 反复求值直到结果长度稳定：搜索结果是 JS 异步渲染的
+                    evaluateOnce = false,
+                    expectHost = webHost,
+                    // 实测」：日志里出现 `search via DOM ok hits=0`
+                    // 而页面明明已经渲染出结果卡 —— 根因是 600ms 的 settle 太短，
+                    // 首两次求值都还是空数组（长度一样 → 判「稳定」→ 提前返回 []）。
+                    // 现在等 1.2s 起评、并且要连续 3 轮一样才收工。
+                    settleMs = 1_200,
+                    stableRoundsRequired = 3,
+                )
+            }
+        }
+        json?.let(::copyBlockedSignal)?.let { (kind, sec) ->
+            guard.report(kind, sec)
+            guard.checkOrThrow()
         }
         val cost = System.currentTimeMillis() - started
         if (json == null) {
@@ -499,8 +547,25 @@ private val COPY_DEFAULT_PATHS: Map<String, String> = mapOf(
     "chapter" to "/comic/{id}/chapter/{chapter}",
 )
 
+private const val COPY_DOM_BLOCK_HELPER_JS = """
+  function gaCopyBlocked() {
+    try {
+      var t = (document.body && document.body.innerText || '').slice(0, 4000);
+      if (!t) return null;
+      if (t.indexOf('評論') >= 0 || t.indexOf('评论') >= 0) return null;
+      if (t.indexOf('破解版') >= 0 || t.indexOf('破解版本') >= 0 ||
+          t.indexOf('限制會自動解除') >= 0 || t.indexOf('限制会自动解除') >= 0 ||
+          t.indexOf('等待1小時') >= 0 || t.indexOf('等待1小时') >= 0) return 'long';
+      var m = /Expected available in\s+(\d+)/i.exec(t);
+      if (m) return 'short:' + m[1];
+    } catch (e) {}
+    return null;
+  }
+"""
+
 private const val COPYMANGA_SEARCH_DOM_JS = """
 (function(){
+$COPY_DOM_BLOCK_HELPER_JS
   function textOf(el){ return el ? (el.textContent || '').replace(/\s+/g, ' ').trim() : ''; }
   function titleOf(a){
     var t = (a.getAttribute('title') || '').trim();
@@ -536,6 +601,10 @@ private const val COPYMANGA_SEARCH_DOM_JS = """
     seen[pw] = 1;
     out.push({sourceId: pw, title: t, coverUrl: cover || null});
   }
+  if (out.length === 0) {
+    var b = gaCopyBlocked();
+    if (b) return {blocked: b};
+  }
   return out;
 })()
 """
@@ -550,6 +619,7 @@ private const val COPYMANGA_SEARCH_DOM_JS = """
  */
 private const val COPYMANGA_DETAIL_DOM_JS = """
 (function(){
+$COPY_DOM_BLOCK_HELPER_JS
   // **先滚到底**：章节列表在详情页下方且懒加载，不滚动时 DOM 里只有「開始閱讀」
   // 这一个 chapter 链接（实测还是不对，显示的开始阅读」）。
   try { window.scrollTo(0, document.body.scrollHeight); } catch (e) {}
@@ -600,6 +670,10 @@ private const val COPYMANGA_DETAIL_DOM_JS = """
   // 结果整页空白（日志：detail via DOM failed (38680ms)）。
   // 现在改成「有多少给多少」：拿不到章节也要让标题/封面显示出来，
   // 章节不足由 UI 提示 + 浏览器兜底，而不是整页失败。
+  if (!title && out.length === 0) {
+    var b = gaCopyBlocked();
+    if (b) return {blocked: b};
+  }
   return {title: title, cover: cover, author: author, chapters: out};
 })()
 """
@@ -626,6 +700,7 @@ private const val COPYMANGA_DETAIL_DOM_JS = """
  */
 private const val COPYMANGA_DECRYPT_JS = """
 (async function(){
+$COPY_DOM_BLOCK_HELPER_JS
   // **自动发现密文与密钥，不写死变量名**：
   // 站点一旦把 contentKey/cct 改名，写死名字的版本就会失效、又得逆向一遍。
   // 这里改成：已知名优先 → 扫描 window 上所有符合「16 字符 + 长 hex」的字符串当密文、
@@ -678,12 +753,15 @@ private const val COPYMANGA_DECRYPT_JS = """
       } catch (e) { /* 组合不对，继续试 */ }
     }
   }
-  return {
+  var res = {
     ok: false,
     ckCandidates: cks.map(function(x){ return x.name + ':' + x.value.length; }),
     keyCandidates: keys.map(function(x){ return x.name + ':' + x.value.length; }),
     globals: names.length
   };
+  var b = gaCopyBlocked();
+  if (b) res.blocked = b;
+  return res;
 })()
 """
 
@@ -696,6 +774,7 @@ private const val COPYMANGA_DECRYPT_JS = """
  */
 private const val COPYMANGA_PAGES_DOM_JS = """
 (function(){
+$COPY_DOM_BLOCK_HELPER_JS
   function ok(s){
     if (!s) return false;
     if (s.indexOf('data:') === 0) return false;
@@ -753,6 +832,10 @@ private const val COPYMANGA_PAGES_DOM_JS = """
   } catch (e) {}
   // 同理：0 张也照实返回空数组，让上层显示「没有图片 / 去浏览器看」，
   // 不要靠 null 死等（40 秒超时对用户毫无意义）。
+  if (out.length === 0) {
+    var b = gaCopyBlocked();
+    if (b) return {blocked: b};
+  }
   return out;
 })()
 """
@@ -980,5 +1063,22 @@ internal fun parseCopymangaPages(json: String): List<PageImage> = runCatching {
     if (order.size != pages.size || order.toSet() != pages.indices.toSet()) return emptyList()
     pages.indices.sortedBy { order[it] }.map { pages[it] }
 }.getOrDefault(emptyList())
+
+/** 提取 DOM 抓取结果中携带的站点限制信号；普通数组或正常数据对象返回 null。 */
+internal fun copyBlockedSignal(json: String): Pair<CopyRestrictionKind, Long?>? {
+    val obj = runCatching { Json.parseToJsonElement(json) as? JsonObject }.getOrNull() ?: return null
+    val raw = obj.str("blocked")?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    if (raw.equals("long", ignoreCase = true)) {
+        return CopyRestrictionKind.LONG to null
+    }
+    if (raw.equals("short", ignoreCase = true)) {
+        return CopyRestrictionKind.SHORT to null
+    }
+    if (raw.startsWith("short:", ignoreCase = true)) {
+        val sec = raw.substringAfter(':').trim().toLongOrNull()?.coerceIn(10L, 600L)
+        return CopyRestrictionKind.SHORT to sec
+    }
+    return null
+}
 
 private class CopyApiFailure(val category: String, val code: Int? = null) : RuntimeException("Copy API $category")

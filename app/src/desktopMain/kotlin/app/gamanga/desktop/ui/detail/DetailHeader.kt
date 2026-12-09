@@ -189,7 +189,7 @@ internal fun DetailCover(
     val scope = rememberCoroutineScope()
     val fileDialog = LocalFileDialogState.current
     var coverUri by remember(manga.coverUrl) { mutableStateOf(CoverCache.localUri(manga.coverUrl)) }
-    LaunchedEffect(manga.coverUrl) { coverUri = CoverCache.resolve(manga.coverUrl) }
+    LaunchedEffect(manga.coverUrl, sourceType) { coverUri = CoverCache.resolve(manga.coverUrl, sourceType) }
 
     var menuOpen by remember { mutableStateOf(false) }
     var menuAnchor by remember { mutableStateOf(Offset.Zero) }

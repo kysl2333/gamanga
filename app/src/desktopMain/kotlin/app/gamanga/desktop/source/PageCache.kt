@@ -91,7 +91,8 @@ val Throwable.isQuotaError: Boolean
 
 /** 明确的业务拒绝不自动重试；HTTP 408和5xx仍保留原有瞬时重试。 */
 internal val Throwable.isNonRetryableSourceError: Boolean
-    get() = isQuotaError || (this is HttpException && (status == 210 || status in 400..499 && status != 408))
+    get() = this is CopyRestrictedException || isQuotaError ||
+        (this is HttpException && (status == 210 || status in 400..499 && status != 408))
 
 /**
  * 瞬时失败重试一次（网络抖动、源站 5xx）。

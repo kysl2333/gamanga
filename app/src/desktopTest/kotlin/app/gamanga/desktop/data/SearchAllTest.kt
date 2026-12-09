@@ -114,6 +114,40 @@ class SearchAllTest {
     }
 
     @Test
+    fun `copymanga fallback caps at one fallback keyword`() = runTest {
+        val words = mutableListOf<String>()
+        val adapter = object : SourceAdapter by fake(SourceType.COPYMANGA) {
+            override suspend fun search(keyword: String, page: Int, pageSize: Int): List<SourceManga> {
+                words += keyword
+                return emptyList()
+            }
+        }
+        SearchAll.searchWithFallback(adapter, "很长的主要标题『副标题』第二季！")
+        assertEquals(2, words.size, "拷贝漫画最多只允许 1 次主搜 + 1 次降级，实际=$words")
+    }
+
+    @Test
+    fun `fallback stops immediately on CopyRestrictedException`() = runTest {
+        val words = mutableListOf<String>()
+        val adapter = object : SourceAdapter by fake(SourceType.COPYMANGA) {
+            override suspend fun search(keyword: String, page: Int, pageSize: Int): List<SourceManga> {
+                words += keyword
+                throw app.gamanga.desktop.source.CopyRestrictedException(
+                    app.gamanga.desktop.source.CopyRestriction(
+                        app.gamanga.desktop.source.CopyRestrictionKind.SHORT,
+                        60_000L,
+                    ),
+                    "拷贝漫画已暂停自动请求",
+                )
+            }
+        }
+        assertFailsWith<app.gamanga.desktop.source.CopyRestrictedException> {
+            SearchAll.searchWithFallback(adapter, "很长的主要标题『副标题』！")
+        }
+        assertEquals(1, words.size, "命中 CopyRestrictedException 后不得继续降级搜索")
+    }
+
+    @Test
     fun `blank keyword emits nothing`() = runTest {
         val events = SearchAll.search("   ", listOf(SourceType.GODA)) {
             fake(SourceType.GODA, listOf(SourceManga("1", "A")))

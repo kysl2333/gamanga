@@ -1,6 +1,11 @@
 package app.gamanga.desktop.data
 
 import app.gamanga.desktop.model.SourceType
+import app.gamanga.desktop.source.PageImage
+import app.gamanga.desktop.source.SourceAdapter
+import app.gamanga.desktop.source.SourceChapter
+import app.gamanga.desktop.source.SourceManga
+import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -43,5 +48,34 @@ class SourceHealthTest {
         // UI-SPEC §7.1：不出现「可能/大概/建议」
         val detail = SourceHealth.report(SourceType.MANGABZ, 0, 1).detail
         assertFalse(detail.contains("可能"), "自检文案不能用「可能」：$detail")
+    }
+
+    @Test
+    fun `checkAll skip avoids probing skipped source and preserves prior report`() = runBlocking {
+        var copyProbes = 0
+        var godaProbes = 0
+        fun fakeAdapter(type: SourceType, onProbe: () -> Int) = object : SourceAdapter {
+            override val type = type
+            override val displayName = type.name
+            override suspend fun search(keyword: String, page: Int, pageSize: Int) = emptyList<SourceManga>()
+            override suspend fun detail(mangaId: String): SourceManga? = null
+            override suspend fun chapters(mangaId: String) = emptyList<SourceChapter>()
+            override suspend fun pages(chapterId: String) = emptyList<PageImage>()
+            override suspend fun probe(): Int = onProbe()
+        }
+        val adapters = listOf(
+            fakeAdapter(SourceType.COPYMANGA) { copyProbes++; 2 },
+            fakeAdapter(SourceType.GODA) { godaProbes++; 3 },
+        )
+
+        val first = SourceHealth.checkAll(adapters = adapters)
+        assertEquals(1, copyProbes)
+        assertEquals(1, godaProbes)
+        assertEquals(SourceStatus.OK, first[SourceType.COPYMANGA]?.status)
+
+        val second = SourceHealth.checkAll(skip = setOf(SourceType.COPYMANGA), adapters = adapters)
+        assertEquals(1, copyProbes, "被跳过的源不得再次调用 probe")
+        assertEquals(2, godaProbes)
+        assertEquals(SourceStatus.OK, second[SourceType.COPYMANGA]?.status, "被跳过的源应保留上次报告")
     }
 }

@@ -4,6 +4,7 @@ import app.gamanga.desktop.core.AppLog
 import app.gamanga.desktop.core.suspendRunCatching
 import app.gamanga.desktop.core.suspendRunCatchingAllowTimeout
 import app.gamanga.desktop.model.SourceType
+import app.gamanga.desktop.source.SourceAdapter
 import app.gamanga.desktop.source.Sources
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -53,8 +54,8 @@ data class SourceHealthReport(
  * 源健康自检。
  *
  * 站点改版要能**自己亮红灯**，而不是等用户搜不到才发现。设计：
- * - 启动后**静默跑一次**（不阻塞界面），也可在设置页手动「全部检测」；
- * - 并发跑，**拷贝漫画给 10s**（它的搜索要走隐藏浏览器），其它源 3s；
+ * - 启动后**静默跑一次**（不阻塞界面，默认跳过拷贝漫画以免无操作发请求），也可在设置页手动「全部检测」；
+ * - 并发跑，**拷贝漫画给 20s**（它的搜索要走隐藏浏览器），其它源 3s；
  * - 红灯时把异常**写进 AppLog**（tag=`SourceHealth`），便于事后查真实响应。
  */
 object SourceHealth {
@@ -81,14 +82,17 @@ object SourceHealth {
      */
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    /** 启动时静默自检（不阻塞界面、不受 composition 生命周期影响）。 */
+    /** 启动或保存配置后静默自检（不阻塞界面、不受 composition 生命周期影响，默认跳过拷贝漫画）。 */
     fun checkAllInBackground() {
-        appScope.launch { suspendRunCatching { checkAll() } }
+        appScope.launch { suspendRunCatching { checkAll(skip = setOf(SourceType.COPYMANGA)) } }
     }
 
-    /** 全部源并发自检，结果写回 [reports]。 */
-    suspend fun checkAll(): Map<SourceType, SourceHealthReport> = coroutineScope {
-        val list = Sources.all().map { adapter ->
+    /** 全部源并发自检，结果写回 [reports]；被 [skip] 跳过的源保留既有报告不发请求。 */
+    suspend fun checkAll(
+        skip: Set<SourceType> = emptySet(),
+        adapters: List<SourceAdapter> = Sources.all(),
+    ): Map<SourceType, SourceHealthReport> = coroutineScope {
+        val list = adapters.filter { it.type !in skip }.map { adapter ->
             async {
                 val started = System.currentTimeMillis()
                 val report = suspendRunCatchingAllowTimeout {
@@ -118,12 +122,15 @@ object SourceHealth {
                 report
             }
         }.awaitAll()
-        val map = list.associateBy { it.type }
+        val preserved = _reports.value.filterKeys { it in skip }
+        val map = preserved + list.associateBy { it.type }
         _reports.value = map
+        val skippedSummary = if (skip.isEmpty()) "" else "，跳过 ${skip.joinToString { it.name }}"
         AppLog.i(
             "SourceHealth",
             "自检完成 " + timeFmt.format(Date()) + "：" +
-                map.values.joinToString { "${it.type}=${if (it.ok) "ok" else "FAIL"}(${it.latencyMs}ms)" },
+                list.joinToString { "${it.type}=${if (it.ok) "ok" else "FAIL"}(${it.latencyMs}ms)" } +
+                skippedSummary,
         )
         map
     }

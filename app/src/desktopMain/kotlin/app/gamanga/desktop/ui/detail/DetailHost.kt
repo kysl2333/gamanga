@@ -42,6 +42,7 @@ import app.gamanga.desktop.data.DownloadStatus
 import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.model.MangaEntry
 import app.gamanga.desktop.model.SourceType
+import app.gamanga.desktop.source.CopyRestrictedException
 import app.gamanga.desktop.source.SourceAdapter
 import app.gamanga.desktop.source.SourceChapter
 import app.gamanga.desktop.source.SourceManga
@@ -188,15 +189,17 @@ class DetailHostState internal constructor(
         sourceType = type
 
         val id = "${type.name.lowercase()}:${manga.sourceId}"
+        val cachedMeta = DetailMetaCache.get(id)
         // 封面用库里那份兜底：从书架进来时 manga.coverUrl 常是 null，
         // 只有 detail 成功才拿得到 og:image，而离线 detail 必然失败 → 封面永远空白。
         val dbCover = repository.libraryItems.value
             .firstOrNull { it.entry.id == id }?.entry?.coverUrl
-        val initialCover = manga.coverUrl ?: dbCover
-        selected = if (initialCover != null && initialCover != manga.coverUrl) {
-            manga.copy(coverUrl = initialCover)
+        val merged = mergeCachedDetail(manga, cachedMeta)
+        val initialCover = merged.coverUrl ?: dbCover
+        selected = if (initialCover != null && initialCover != merged.coverUrl) {
+            merged.copy(coverUrl = initialCover)
         } else {
-            manga
+            merged
         }
 
         // ---- ① 本地优先：同步读库，先让界面有东西 ----
@@ -207,16 +210,38 @@ class DetailHostState internal constructor(
         loading = true
 
         // 封面缓存不能等 detail（拷贝漫画离线时 detail 要 16 秒且必然失败）
-        scope.launch { withContext(Dispatchers.IO) { CoverCache.resolve(initialCover) } }
+        scope.launch { withContext(Dispatchers.IO) { CoverCache.resolve(initialCover, type) } }
+
+        val hasCompleteLocal = local.isNotEmpty() && local.none { it.navigationOnly }
+        val hasFreshMeta = cachedMeta != null
 
         // ---- ② 后台刷新：网络成功才覆盖 ----
         openJob = scope.launch {
             try {
+                val lastRefreshedAt = if (type == SourceType.COPYMANGA) {
+                    withContext(Dispatchers.IO) {
+                        repository.getPref(PREF_COPY_DETAIL_LAST_REFRESH_PREFIX + id)?.toLongOrNull()
+                    }
+                } else {
+                    null
+                }
+                if (!shouldAutoRefreshDetail(type, hasCompleteLocal, lastRefreshedAt, System.currentTimeMillis(), hasFreshMeta = hasFreshMeta)) {
+                    return@launch
+                }
+                // 拷贝漫画首次打开会按需创建离屏 JCEF/JOGL 宿主（invokeAndWait 占 EDT），
+                // 等详情面板入场动画走完再发网络请求，避免点卡瞬间卡顿。
+                if (type == SourceType.COPYMANGA) {
+                    delay(DetailEnterMs.toLong())
+                }
                 refresh(manga, type, adapter, id)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
-                chapterNotice = "刷新未完成，请重试或在浏览器查看"
+                chapterNotice = if (e is CopyRestrictedException) {
+                    e.message ?: "刷新未完成，请重试或在浏览器查看"
+                } else {
+                    "刷新未完成，请重试或在浏览器查看"
+                }
                 AppLog.w("Detail", "refresh failed sid=${manga.sourceId}", e)
             } finally {
                 // 只有「还是这本书」时才收骨架——否则会把用户刚打开的另一本一起收掉
@@ -240,7 +265,11 @@ class DetailHostState internal constructor(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                chapterNotice = "刷新未完成，请重试或在浏览器查看"
+                chapterNotice = if (e is CopyRestrictedException) {
+                    e.message ?: "刷新未完成，请重试或在浏览器查看"
+                } else {
+                    "刷新未完成，请重试或在浏览器查看"
+                }
                 AppLog.w("Detail", "manual refresh failed sid=${manga.sourceId}", e)
             } finally {
                 if (currentCoroutineContext().isActive && selected?.sourceId == manga.sourceId && sourceType == type) loading = false
@@ -506,15 +535,17 @@ class DetailHostState internal constructor(
             var chosen: String? = candidates.firstOrNull { CoverCache.localUri(it) != null }
             if (chosen == null) {
                 for (u in candidates) {
-                    withContext(Dispatchers.IO) { CoverCache.resolve(u) }
+                    withContext(Dispatchers.IO) { CoverCache.resolve(u, type) }
                     if (CoverCache.localUri(u) != null) {
                         chosen = u
                         break
                     }
                 }
             }
+            val resolvedDetail = d.copy(coverUrl = chosen ?: manga.coverUrl ?: d.coverUrl)
+            DetailMetaCache.put(localId, resolvedDetail)
             if (selected?.sourceId == manga.sourceId && sourceType == type) {
-                selected = d.copy(coverUrl = chosen ?: manga.coverUrl ?: d.coverUrl)
+                selected = resolvedDetail
             }
             chosen?.let { c ->
                 withContext(Dispatchers.IO) { repository.backfillCover(type, manga.sourceId, c) }
@@ -530,6 +561,12 @@ class DetailHostState internal constructor(
                 currentCoroutineContext().ensureActive()
                 ChapterRefresh.markLoaded(repository, localId)
             }
+            if (type == SourceType.COPYMANGA) {
+                repository.setPrefAsync(
+                    PREF_COPY_DETAIL_LAST_REFRESH_PREFIX + localId,
+                    System.currentTimeMillis().toString(),
+                )
+            }
         } else {
             if (current) {
                 chapterNotice = if (chapters.isNotEmpty()) "刷新未完成，保留已有章节" else "章节列表未取全"
@@ -543,6 +580,77 @@ class DetailHostState internal constructor(
             )
         }
     }
+}
+
+internal const val COPYMANGA_DETAIL_AUTO_REFRESH_COOLDOWN_MS = 6L * 60 * 60_000L
+internal const val DETAIL_META_CACHE_TTL_MS = 6L * 60 * 60_000L
+internal const val PREF_COPY_DETAIL_LAST_REFRESH_PREFIX = "copy.detail.lastRefresh."
+
+internal fun shouldAutoRefreshDetail(
+    type: SourceType,
+    hasLocalCompleteChapters: Boolean,
+    lastRefreshedAt: Long?,
+    now: Long,
+    cooldownMs: Long = COPYMANGA_DETAIL_AUTO_REFRESH_COOLDOWN_MS,
+    hasFreshMeta: Boolean = true,
+): Boolean {
+    if (type != SourceType.COPYMANGA) return true
+    if (!hasLocalCompleteChapters) return true
+    if (!hasFreshMeta) return true
+    if (lastRefreshedAt == null) return true
+    return now - lastRefreshedAt >= cooldownMs
+}
+
+/**
+ * 详情元信息会话级内存缓存（简介、连载/完结状态、作者、标签等）。
+ *
+ * 仅驻留内存：按 [DETAIL_META_CACHE_TTL_MS] 过期，退出程序自然失效；
+ * 避免从书架或历史重复点开详情时简介与状态先空白再闪出。
+ */
+internal object DetailMetaCache {
+    private const val MAX_ENTRIES = 200
+    private data class Entry(val manga: SourceManga, val cachedAt: Long)
+
+    private val entries = object : LinkedHashMap<String, Entry>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Entry>?): Boolean =
+            size > MAX_ENTRIES
+    }
+
+    @Synchronized
+    fun get(
+        localId: String,
+        now: Long = System.currentTimeMillis(),
+        ttlMs: Long = DETAIL_META_CACHE_TTL_MS,
+    ): SourceManga? {
+        val entry = entries[localId] ?: return null
+        if (now - entry.cachedAt >= ttlMs) {
+            entries.remove(localId)
+            return null
+        }
+        return entry.manga
+    }
+
+    @Synchronized
+    fun put(localId: String, manga: SourceManga, now: Long = System.currentTimeMillis()) {
+        entries[localId] = Entry(manga, now)
+    }
+
+    @Synchronized
+    fun clear() {
+        entries.clear()
+    }
+}
+
+internal fun mergeCachedDetail(incoming: SourceManga, cached: SourceManga?): SourceManga {
+    if (cached == null) return incoming
+    return incoming.copy(
+        coverUrl = incoming.coverUrl ?: cached.coverUrl,
+        author = incoming.author?.takeIf { it.isNotBlank() } ?: cached.author,
+        status = incoming.status?.takeIf { it.isNotBlank() } ?: cached.status,
+        year = incoming.year ?: cached.year,
+        description = incoming.description?.takeIf { it.isNotBlank() } ?: cached.description,
+        tags = incoming.tags.ifEmpty { cached.tags },
+    )
 }
 
 /** 在页面里创建一份详情宿主状态（随组合生命周期）。 */

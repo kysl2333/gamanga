@@ -5,7 +5,10 @@ import app.gamanga.desktop.db.DownloadChapter
 import app.gamanga.desktop.db.GamangaDatabase
 import app.gamanga.desktop.db.SelectDownloadsWithTitle
 import app.gamanga.desktop.model.SourceType
+import app.gamanga.desktop.source.CopyGuard
+import app.gamanga.desktop.source.CopyRestrictedException
 import app.gamanga.desktop.source.Http
+import app.gamanga.desktop.source.HttpException
 import app.gamanga.desktop.source.PageImage
 import app.gamanga.desktop.source.SourceChapter
 import app.gamanga.desktop.source.Sources
@@ -565,12 +568,20 @@ class DownloadManager(
      * 补位启动章节下载协程。空槽位数 = maxParallelChapters - 在飞任务数。
      * 整个「取队首 + 占 job 槽」在同一把锁里完成，防止两个 pump 重复启动同一章。
      */
+    private fun isCopymangaTask(id: String): Boolean =
+        id.startsWith("copymanga:", ignoreCase = true)
+
     private fun pump() {
         if (paused) return // 全部暂停：不启动新章节，排队任务原地等待
         synchronized(queue) {
             while (jobs.values.count { it.isActive } < maxParallelChapters) {
-                val next = queue.firstOrNull() ?: break
-                queue.removeFirst()
+                val copymangaInFlight = jobs.any { (jobId, job) -> job.isActive && isCopymangaTask(jobId) }
+                val copymangaRestricted = CopyGuard.shared.current() != null
+                val idx = queue.indexOfFirst { cand ->
+                    (!copymangaInFlight && !copymangaRestricted) || !isCopymangaTask(cand)
+                }
+                if (idx < 0) break
+                val next = queue.removeAt(idx)
                 if (jobs.containsKey(next)) continue // 已在飞（尚未进 finally 清理）
                 jobs[next] = scope.launch { downloadChapter(next) }
             }
@@ -652,8 +663,9 @@ class DownloadManager(
                 ?.filter { it.isFile && it.length() > 0 }
                 ?.map { it.name }
                 ?.toSet() ?: emptySet()
-            // 3) 页间并发下载（章节间并发由队列控制，这里只管页）
-            val gate = Semaphore(maxParallelPages)
+            // 3) 页间并发下载（章节间并发由队列控制，拷贝源限制并发为 2）
+            val pageParallel = if (type == SourceType.COPYMANGA) maxParallelPages.coerceAtMost(2) else maxParallelPages
+            val gate = Semaphore(pageParallel)
             // 单调计数器：并发页完成顺序不固定，直接写 i+1 会让进度条回退；
             // 按「写完一页文件才 +1」计数既真实（= 磁盘页数）又只增不减。
             // 续传时从已有页数起算——进度条起点就是已下的部分。
@@ -781,7 +793,10 @@ class DownloadManager(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
-                if (e.isQuotaError || e.isGoneError) {
+                if (e is CopyRestrictedException) {
+                    throw DownloadException(e.message ?: "拷贝漫画已暂停自动请求", e)
+                }
+                if ((e is HttpException && e.status in setOf(210, 429)) || e.isQuotaError || e.isGoneError) {
                     throw DownloadException(
                         "第 $pageNo/$total 页下载失败：${e.message ?: "图片获取失败"}", e
                     )

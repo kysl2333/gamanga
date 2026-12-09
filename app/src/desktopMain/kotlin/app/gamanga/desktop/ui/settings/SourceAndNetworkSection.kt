@@ -37,13 +37,9 @@ import app.gamanga.desktop.data.SourceEndpoint
 import app.gamanga.desktop.data.SourceHealth
 import app.gamanga.desktop.model.SourceType
 import app.gamanga.desktop.source.Http
-import app.gamanga.desktop.source.KomiicQuotaLevel
-import app.gamanga.desktop.source.KomiicQuotaTracker
-import app.gamanga.desktop.source.RateLimiterRegistry
 import app.gamanga.desktop.source.SourceProxyConfig
 import app.gamanga.desktop.source.SourceProxyMode
 import app.gamanga.desktop.source.Sources
-import app.gamanga.desktop.source.formatKomiicQuotaBanner
 import app.gamanga.desktop.source.sourceNameOf
 import app.gamanga.desktop.ui.shell.DockIcons
 import app.gamanga.desktop.ui.theme.MixText
@@ -140,7 +136,7 @@ internal fun ChapterRefreshSection(repository: LibraryRepository, say: (String, 
         SettingsCard {
             SettingsRow(
                 "允许拷贝漫画离线下载",
-                "默认关闭；拷贝源对批量抓图风控极严，下载整本极易触发账号或同 IP 限制。",
+                "默认关闭；拷贝源对批量抓图风控极严。开启后同一时间只下载一个拷贝章节，触发限制会自动停下。",
             ) {
                 SettingsSwitch(
                     checked = allowCopymangaDownload,
@@ -200,7 +196,6 @@ internal fun ProxySettingsSection(repository: LibraryRepository, say: (String, B
     var proxyPort by remember { mutableStateOf(repository.getPref(LibraryRepository.PREF_PROXY_PORT) ?: "") }
     var proxyProtocol by remember { mutableStateOf(repository.getPref(LibraryRepository.PREF_PROXY_PROTOCOL) ?: "HTTP") }
     var proxyTesting by remember { mutableStateOf(false) }
-    var rateLimitOn by remember { mutableStateOf(repository.isRateLimitEnabled()) }
     var customTestingSource by remember { mutableStateOf<SourceType?>(null) }
 
     val initialOverrides = remember { repository.loadSourceProxyOverrides() }
@@ -268,134 +263,7 @@ internal fun ProxySettingsSection(repository: LibraryRepository, say: (String, B
     val editingDiffers = proxyOn != effectiveProxy.enabled || (proxyOn && editingText != effectiveText)
     val proxyDirty = isProxyDirty(currentSnapshot, savedSnapshot)
 
-    val quota by KomiicQuotaTracker.state.collectAsState()
-    var limitDraft by remember(quota.customLimit) {
-        mutableStateOf(quota.customLimit?.takeIf { it > 0 }?.toString().orEmpty())
-    }
-    LaunchedEffect(Unit) {
-        val loggedIn = !repository.getPref(
-            LibraryRepository.cookiePrefKey(SourceConfig.domain(SourceType.KOMIIC))
-        ).isNullOrBlank()
-        KomiicQuotaTracker.refreshDayAndLogin(loggedIn)
-    }
-
-    SettingsPageHeader("网络代理与护栏", "配置全局与分源独立代理、开启防风控令牌桶限速，并监测 Komiic 每日图片配额。")
-
-    SettingsGroup("请求护栏") {
-        SettingsCard {
-            SettingsRow(
-                "分源限速与随机延迟",
-                "对拷贝漫画、MangaBZ、Komiic 等启用令牌桶限速与随机 Jitter，防止并发突刺触发风控。",
-            ) {
-                SettingsSwitch(
-                    checked = rateLimitOn,
-                    onCheckedChange = { checked ->
-                        rateLimitOn = checked
-                        repository.setRateLimitEnabled(checked)
-                        RateLimiterRegistry.enabled = checked
-                        say(
-                            if (checked) "已开启分源抗封禁限速与随机延迟"
-                            else "已关闭请求限速护栏",
-                            false,
-                        )
-                    },
-                )
-            }
-        }
-    }
-
-    SettingsGroup("Komiic 图片配额") {
-        SettingsCard {
-            val quotaBanner = formatKomiicQuotaBanner(quota)
-            val statusColor = when (quota.level) {
-                KomiicQuotaLevel.NORMAL -> Tokens.Color.Accent
-                KomiicQuotaLevel.WARNING -> Tokens.Color.Warning
-                KomiicQuotaLevel.EXHAUSTED -> Tokens.Color.Danger
-            }
-            val statusLabel = when (quota.level) {
-                KomiicQuotaLevel.NORMAL -> "充裕"
-                KomiicQuotaLevel.WARNING -> "接近上限"
-                KomiicQuotaLevel.EXHAUSTED -> "已触顶"
-            }
-            SettingsStackRow(
-                "今日票据消耗",
-                "已取 ${quota.usedPages} / ${quota.effectiveLimit} 页（${quota.usedChapters} 章）· " +
-                    if (quota.loggedIn) "已登录账号" else "匿名模式（额度较小）",
-            ) {
-                Row(
-                    Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Box(
-                        Modifier
-                            .weight(1f)
-                            .height(7.dp)
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(Tokens.Color.BgSunken),
-                    ) {
-                        val barFraction = quota.ratio.coerceIn(0f, 1f)
-                        if (barFraction > 0f) {
-                            Box(
-                                Modifier
-                                    .fillMaxWidth(barFraction)
-                                    .height(7.dp)
-                                    .clip(RoundedCornerShape(4.dp))
-                                    .background(statusColor),
-                            )
-                        }
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                        Box(Modifier.size(7.dp).background(statusColor, CircleShape))
-                        MixText(statusLabel, color = statusColor, fontSize = 12.sp)
-                    }
-                }
-                if (quotaBanner != null) {
-                    Spacer(Modifier.height(8.dp))
-                    Box(
-                        Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(Tokens.Color.BgSunken)
-                            .padding(horizontal = 10.dp, vertical = 7.dp),
-                    ) {
-                        MixText(quotaBanner, color = statusColor, fontSize = 11.5.sp)
-                    }
-                }
-            }
-            SettingsDivider()
-            SettingsRow(
-                "每日预警上限（页）",
-                "留空按默认（匿名 ${app.gamanga.desktop.source.KOMIIC_DEFAULT_ANON_LIMIT} / 登录 ${app.gamanga.desktop.source.KOMIIC_DEFAULT_LOGIN_LIMIT} 页），达 80% 触发预警。",
-            ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    SettingsField(
-                        value = limitDraft,
-                        onValueChange = { limitDraft = it.filter { c -> c.isDigit() }.take(5) },
-                        placeholder = if (quota.loggedIn) "1500" else "300",
-                        modifier = Modifier.width(86.dp),
-                    )
-                    SettingsButton(
-                        onClick = {
-                            val parsed = limitDraft.trim().toIntOrNull()?.takeIf { it > 0 }
-                            KomiicQuotaTracker.setCustomDailyLimit(parsed)
-                            say(
-                                if (parsed != null) "已设 Komiic 日预警上限为 $parsed 页"
-                                else "已恢复默认日预警上限",
-                                false,
-                            )
-                        },
-                    ) { MixText("应用", fontSize = 12.5.sp) }
-                    SettingsTextButton(
-                        onClick = {
-                            KomiicQuotaTracker.resetToday()
-                            say("已清零 Komiic 今日配额计数", false)
-                        },
-                    ) { MixText("清零今日", color = Tokens.Color.TextSecondary, fontSize = 12.5.sp) }
-                }
-            }
-        }
-    }
+    SettingsPageHeader("网络代理", "配置全局与分源独立代理，按源选择跟随全局、直连或自定义代理。")
 
     SettingsGroup("全局代理") {
         SettingsCard {
@@ -720,7 +588,7 @@ internal fun SourceConfigSection(onNotice: (String, Boolean) -> Unit) {
 
     SettingsGroup("保存") {
         SettingsCard {
-            SettingsRow("保存配置", "保存后立即重建源并重新自检。配置文件：${SourceConfig.defaultFile().absolutePath}") {
+            SettingsRow("保存配置", "保存后立即重建源并重新自检（拷贝漫画仅手动检测）。配置文件：${SourceConfig.defaultFile().absolutePath}") {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     SettingsButton(
                         primary = true,

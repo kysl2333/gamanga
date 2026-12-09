@@ -150,6 +150,10 @@ fun main() {
         save = { raw -> repository.setPrefAsync(app.gamanga.desktop.source.KomiicQuotaTracker.PREF_STATE, raw) },
         loggedIn = !repository.getPref(LibraryRepository.cookiePrefKey(SourceConfig.domain(app.gamanga.desktop.model.SourceType.KOMIIC))).isNullOrBlank(),
     )
+    app.gamanga.desktop.source.CopyGuard.shared.installStorage(
+        load = { repository.getPref(app.gamanga.desktop.source.CopyGuard.PREF_STATE) },
+        save = { raw -> repository.setPrefAsync(app.gamanga.desktop.source.CopyGuard.PREF_STATE, raw.orEmpty()) },
+    )
     // 上次进程被杀时停在一半的下载任务退回队列续跑（借登录态之后才能取图）
     AppGraph.downloadManager.resumeInterrupted()
 

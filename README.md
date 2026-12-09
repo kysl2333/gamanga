@@ -23,7 +23,7 @@ Gaaa漫画是 Windows 桌面漫画阅读器。支持多源搜索、书架、阅�
 
 ## 下载与运行
 
-当前发行版为 **1.2.1**，适用于 Windows 10 / 11 x64。两种 ZIP 都自带 Java 运行时，解压后双击 `Gamanga/Gamanga.exe`。[下载 v1.2.1](https://github.com/kysl2333/gamanga/releases/tag/v1.2.1)
+当前发行版为 **1.3.0**，适用于 Windows 10 / 11 x64。两种 ZIP 都自带 Java 运行时，解压后双击 `Gamanga/Gamanga.exe`。[下载 v1.3.0](https://github.com/kysl2333/gamanga/releases/tag/v1.3.0)
 
 | 发行包 | 下载大小 | 浏览器内核 |
 |---|---:|---|
@@ -40,7 +40,7 @@ Gaaa漫画是 Windows 桌面漫画阅读器。支持多源搜索、书架、阅�
 
 ## 从源码构建
 
-构建需要 JDK 21。当前公开源码的 `main` 与 `v1.2.1` 标签缺少 `app/build.gradle.kts`，无法直接执行完整应用构建。使用应用时请下载上方的发行包。
+构建需要 JDK 21。在源码根目录运行 `.\gradlew.bat :app:compileKotlinDesktop` 或 `.\gradlew.bat :app:createDistributable` 即可编译或生成本地分发包；日常使用可直接下载上方的发行包。
 
 ## 许可与署名
 

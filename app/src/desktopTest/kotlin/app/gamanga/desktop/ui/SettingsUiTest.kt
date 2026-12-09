@@ -186,11 +186,13 @@ class SettingsUiTest {
             }
             rule.onNodeWithText("常驻系统托盘").assertExists()
             rule.onNodeWithText("截图保存位置").assertExists()
-            rule.onNode(isToggleable()).performClick()
+            rule.onNodeWithText("访问与限额").assertExists()
+            rule.onNodeWithText("安全请求限制").assertExists()
+            rule.onAllNodes(isToggleable())[0].performClick()
             rule.waitForIdle()
             assertTrue(BossKeyTray.closeToTray)
             rule.waitUntil(2_000) { repo.getPref(LibraryRepository.PREF_CLOSE_TO_TRAY) == "1" }
-            rule.onNode(isToggleable()).performClick()
+            rule.onAllNodes(isToggleable())[0].performClick()
             rule.waitForIdle()
             assertFalse(BossKeyTray.closeToTray)
             rule.waitUntil(2_000) { repo.getPref(LibraryRepository.PREF_CLOSE_TO_TRAY) == "0" }

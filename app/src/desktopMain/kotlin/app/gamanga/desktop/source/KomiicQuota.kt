@@ -46,7 +46,7 @@ data class KomiicQuotaSnapshot(
 }
 
 internal const val KOMIIC_DEFAULT_ANON_LIMIT = 300
-internal const val KOMIIC_DEFAULT_LOGIN_LIMIT = 1500
+internal const val KOMIIC_DEFAULT_LOGIN_LIMIT = 800
 internal const val KOMIIC_WARNING_THRESHOLD_PERCENT = 80
 
 internal fun defaultKomiicDailyLimit(loggedIn: Boolean): Int =

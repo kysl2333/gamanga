@@ -781,6 +781,9 @@ fun ReaderScreen(
                     }
                 }.getOrElse { e ->
                     if (e is CancellationException) throw e
+                    if (e is app.gamanga.desktop.source.CopyRestrictedException) {
+                        chapterToast = e.message ?: "拷贝漫画已暂停自动请求"
+                    }
                     emptyList()
                 }
                 if (sessionAtStart != streamSessionKey || !currentAutoNextChapter || settings.mode != ReaderMode.VERTICAL) {

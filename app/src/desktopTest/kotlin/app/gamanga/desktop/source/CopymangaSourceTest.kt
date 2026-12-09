@@ -1,6 +1,9 @@
 package app.gamanga.desktop.source
 
 import kotlinx.coroutines.async
+import kotlin.test.AfterTest
+import kotlin.test.BeforeTest
+import kotlin.test.assertFailsWith
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
@@ -14,6 +17,16 @@ import kotlin.test.assertTrue
  * 这些测试锁的是「给定这个结构的响应，解析输出正确」。
  */
 class CopymangaSourceTest {
+
+    @BeforeTest
+    fun setUp() {
+        CopyGuard.shared.clear()
+    }
+
+    @AfterTest
+    fun tearDown() {
+        CopyGuard.shared.clear()
+    }
 
     @Test
     fun `single named short story is complete while navigation is not`() = kotlinx.coroutines.runBlocking {
@@ -504,5 +517,86 @@ class CopymangaSourceTest {
         val list = parseCopymangaSearch(json)
         assertEquals(1, list.size)
         assertEquals("hasid", list.single().sourceId)
+    }
+
+    @Test
+    fun `nativeApiEnabled false skips apiReader and goes straight to dom`() = kotlinx.coroutines.runBlocking {
+        var apiCalls = 0
+        var searchDomCalls = 0
+        var detailDomCalls = 0
+        val source = CopymangaSource(
+            apiReader = { apiCalls++; "{}" },
+            searchReader = { searchDomCalls++; """[{"sourceId":"pw","title":"书"}]""" },
+            detailReader = { detailDomCalls++; """{"title":"书","chapters":[{"id":"u1","name":"第1話"}]}""" },
+            nativeApiEnabled = { false },
+        )
+
+        val hits = source.search("书")
+        assertEquals(1, hits.size)
+        val details = source.loadDetails("pw")
+        assertEquals("书", details.manga?.title)
+        assertEquals(0, apiCalls, "默认关闭原生接口时不得调用 apiReader")
+        assertEquals(1, searchDomCalls)
+        assertEquals(1, detailDomCalls)
+    }
+
+    @Test
+    fun `search blocked signal trips CopyGuard and skips subsequent reader calls`() = kotlinx.coroutines.runBlocking {
+        var now = 1_000L
+        var searchCalls = 0
+        val guard = CopyGuard(clock = { now })
+        val source = CopymangaSource(
+            clock = { now },
+            searchReader = {
+                searchCalls++
+                """{"blocked":"long"}"""
+            },
+            nativeApiEnabled = { false },
+            guard = guard,
+        )
+
+        assertFailsWith<CopyRestrictedException> { source.search("海贼王") }
+        assertEquals(1, searchCalls)
+
+        now += 5_000L
+        assertFailsWith<CopyRestrictedException> { source.search("火影") }
+        assertEquals(1, searchCalls, "限制期内的后续搜索不得再次触发 searchReader")
+    }
+
+    @Test
+    fun `detail blocked signal aborts without caching while previously cached detail stays readable`() = kotlinx.coroutines.runBlocking {
+        var now = 1_000L
+        var detailCalls = 0
+        val guard = CopyGuard(clock = { now })
+        val source = CopymangaSource(
+            clock = { now },
+            detailReader = { id ->
+                detailCalls++
+                if (id == "cached") """{"title":"已缓存作品","chapters":[{"id":"u1","name":"第1話"}]}"""
+                else """{"blocked":"long"}"""
+            },
+            nativeApiEnabled = { false },
+            guard = guard,
+        )
+
+        val warm = source.loadDetails("cached")
+        assertEquals("已缓存作品", warm.manga?.title)
+
+        assertFailsWith<CopyRestrictedException> { source.loadDetails("blocked_book") }
+        assertEquals(2, detailCalls)
+
+        val stillWarm = source.loadDetails("cached")
+        assertEquals("已缓存作品", stillWarm.manga?.title)
+        assertFailsWith<CopyRestrictedException> { source.loadDetails("blocked_book") }
+        assertEquals(2, detailCalls)
+    }
+
+    @Test
+    fun `copyBlockedSignal ignores normal payloads and extracts blocked markers`() {
+        assertNull(copyBlockedSignal("""[{"sourceId":"a","title":"破解版漫画"}]"""))
+        assertNull(copyBlockedSignal("""{"title":"破解版冒险","chapters":[]}"""))
+        assertEquals(CopyRestrictionKind.LONG to null, copyBlockedSignal("""{"blocked":"long"}"""))
+        assertEquals(CopyRestrictionKind.SHORT to 45L, copyBlockedSignal("""{"blocked":"short:45"}"""))
+        assertEquals(CopyRestrictionKind.LONG to null, copyBlockedSignal("""{"ok":false,"blocked":"long"}"""))
     }
 }

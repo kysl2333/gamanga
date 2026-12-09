@@ -1,24 +1,48 @@
 package app.gamanga.desktop.ui.settings
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.gamanga.desktop.core.BossKeyTray
 import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.data.LocalLibraryTransfer
+import app.gamanga.desktop.data.SourceConfig
+import app.gamanga.desktop.model.SourceType
+import app.gamanga.desktop.source.KOMIIC_DEFAULT_ANON_LIMIT
+import app.gamanga.desktop.source.KOMIIC_DEFAULT_LOGIN_LIMIT
+import app.gamanga.desktop.source.KomiicQuotaLevel
+import app.gamanga.desktop.source.KomiicQuotaTracker
+import app.gamanga.desktop.source.RateLimiterRegistry
+import app.gamanga.desktop.source.defaultKomiicDailyLimit
+import app.gamanga.desktop.source.formatKomiicQuotaBanner
 import app.gamanga.desktop.ui.common.AppFileDialogMode
 import app.gamanga.desktop.ui.common.AppFileDialogRequest
 import app.gamanga.desktop.ui.common.LocalFileDialogState
 import app.gamanga.desktop.ui.reader.resolveScreenshotDir
 import app.gamanga.desktop.ui.theme.MixText
+import app.gamanga.desktop.ui.theme.Tokens
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -46,8 +70,19 @@ internal fun GeneralSettingsSection(
         mutableStateOf(resolveScreenshotDir(repository).toString())
     }
     var relocating by remember { mutableStateOf(false) }
+    var rateLimitOn by remember { mutableStateOf(repository.isRateLimitEnabled()) }
+    val quota by KomiicQuotaTracker.state.collectAsState()
+    var limitDraft by remember(quota.customLimit) {
+        mutableStateOf(quota.customLimit?.takeIf { it > 0 }?.toString().orEmpty())
+    }
+    LaunchedEffect(Unit) {
+        val loggedIn = !repository.getPref(
+            LibraryRepository.cookiePrefKey(SourceConfig.domain(SourceType.KOMIIC))
+        ).isNullOrBlank()
+        KomiicQuotaTracker.refreshDayAndLogin(loggedIn)
+    }
 
-    SettingsPageHeader("通用", "配置窗口关闭行为、本地书库存储位置、截图保存目录与基础桌面偏好。")
+    SettingsPageHeader("通用", "配置窗口关闭行为、本地书库存储位置、截图保存目录、安全请求限制与 Komiic 配额。")
 
     SettingsGroup("窗口与托盘") {
         SettingsCard {
@@ -219,6 +254,118 @@ internal fun GeneralSettingsSection(
                             }
                         },
                     ) { MixText("更改位置…", fontSize = 12.5.sp) }
+                }
+            }
+        }
+    }
+
+    SettingsGroup("访问与限额") {
+        SettingsCard {
+            SettingsRow(
+                "安全请求限制",
+                "对拷贝漫画、MangaBZ、Komiic 等启用分源令牌桶限速与随机 Jitter，防止并发突刺触发风控。",
+            ) {
+                SettingsSwitch(
+                    checked = rateLimitOn,
+                    onCheckedChange = { checked ->
+                        rateLimitOn = checked
+                        repository.setRateLimitEnabled(checked)
+                        RateLimiterRegistry.enabled = checked
+                        say(
+                            if (checked) "已开启安全请求限制"
+                            else "已关闭安全请求限制",
+                            false,
+                        )
+                    },
+                )
+            }
+            SettingsDivider()
+            val quotaBanner = formatKomiicQuotaBanner(quota)
+            val statusColor = when (quota.level) {
+                KomiicQuotaLevel.NORMAL -> Tokens.Color.Accent
+                KomiicQuotaLevel.WARNING -> Tokens.Color.Warning
+                KomiicQuotaLevel.EXHAUSTED -> Tokens.Color.Danger
+            }
+            val statusLabel = when (quota.level) {
+                KomiicQuotaLevel.NORMAL -> "充裕"
+                KomiicQuotaLevel.WARNING -> "接近上限"
+                KomiicQuotaLevel.EXHAUSTED -> "已触顶"
+            }
+            SettingsStackRow(
+                "Komiic 今日票据消耗",
+                "已取 ${quota.usedPages} / ${quota.effectiveLimit} 页（${quota.usedChapters} 章）· " +
+                    if (quota.loggedIn) "已登录账号" else "匿名模式（额度较小）",
+            ) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .height(7.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(Tokens.Color.BgSunken),
+                    ) {
+                        val barFraction = quota.ratio.coerceIn(0f, 1f)
+                        if (barFraction > 0f) {
+                            Box(
+                                Modifier
+                                    .fillMaxWidth(barFraction)
+                                    .height(7.dp)
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(statusColor),
+                            )
+                        }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                        Box(Modifier.size(7.dp).background(statusColor, CircleShape))
+                        MixText(statusLabel, color = statusColor, fontSize = 12.sp)
+                    }
+                }
+                if (quotaBanner != null) {
+                    Spacer(Modifier.height(8.dp))
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Tokens.Color.BgSunken)
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                    ) {
+                        MixText(quotaBanner, color = statusColor, fontSize = 11.5.sp)
+                    }
+                }
+            }
+            SettingsDivider()
+            SettingsRow(
+                "Komiic 每日预警上限（页）",
+                "留空按默认（匿名 $KOMIIC_DEFAULT_ANON_LIMIT / 登录 $KOMIIC_DEFAULT_LOGIN_LIMIT 页），达 80% 触发预警。",
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    SettingsField(
+                        value = limitDraft,
+                        onValueChange = { limitDraft = it.filter { c -> c.isDigit() }.take(5) },
+                        placeholder = defaultKomiicDailyLimit(quota.loggedIn).toString(),
+                        modifier = Modifier.width(86.dp),
+                    )
+                    SettingsButton(
+                        onClick = {
+                            val parsed = limitDraft.trim().toIntOrNull()?.takeIf { it > 0 }
+                            KomiicQuotaTracker.setCustomDailyLimit(parsed)
+                            say(
+                                if (parsed != null) "已设 Komiic 日预警上限为 $parsed 页"
+                                else "已恢复默认日预警上限",
+                                false,
+                            )
+                        },
+                    ) { MixText("应用", fontSize = 12.5.sp) }
+                    SettingsTextButton(
+                        onClick = {
+                            KomiicQuotaTracker.resetToday()
+                            say("已清零 Komiic 今日配额计数", false)
+                        },
+                    ) { MixText("清零今日", color = Tokens.Color.TextSecondary, fontSize = 12.5.sp) }
                 }
             }
         }

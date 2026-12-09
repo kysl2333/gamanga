@@ -62,6 +62,8 @@ import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.data.SourceHealth
 import app.gamanga.desktop.data.SourceStatus
 import app.gamanga.desktop.data.backup.BackupManager
+import app.gamanga.desktop.model.SourceType
+import app.gamanga.desktop.source.CopyGuard
 import app.gamanga.desktop.source.Sources
 import app.gamanga.desktop.ui.settings.AboutSettingsSection
 import app.gamanga.desktop.ui.settings.BackupRestoreSection
@@ -197,7 +199,8 @@ private val SettingsIcons = mapOf(
 )
 
 private val SettingsSearchAliases = mapOf(
-    "网络代理" to listOf("限速", "护栏", "jitter", "配额", "komiic", "独立代理"),
+    "通用" to listOf("限速", "护栏", "安全请求限制", "访问与限额", "jitter", "配额", "komiic"),
+    "网络代理" to listOf("独立代理", "全局代理", "socks5"),
     "备份与恢复" to listOf("webdav", "同步", "合并", "mihon"),
     "应用信息" to listOf("更新", "release", "诊断", "版本"),
 )
@@ -342,6 +345,8 @@ internal fun SettingsNavRow(
 @Composable
 private fun SettingsSourceHealth() {
     val reports by SourceHealth.reports.collectAsState()
+    val copyRestriction by CopyGuard.shared.state.collectAsState()
+    val activeCopyRestriction = copyRestriction?.takeIf { System.currentTimeMillis() < it.until }
     val scope = rememberCoroutineScope()
     var checking by remember { mutableStateOf(false) }
     Column(
@@ -375,20 +380,36 @@ private fun SettingsSourceHealth() {
         }
         Spacer(Modifier.height(4.dp))
         Sources.all().forEach { source ->
+            val pausedUntil = if (source.type == SourceType.COPYMANGA) activeCopyRestriction?.until else null
             Row(Modifier.padding(vertical = 3.dp), verticalAlignment = Alignment.CenterVertically) {
                 Box(
                     Modifier.size(6.dp).background(
-                        when (reports[source.type]?.status) {
-                            SourceStatus.OK -> Tokens.Color.Success
-                            SourceStatus.SUSPECT -> Tokens.Color.Warning
-                            SourceStatus.FAIL -> Tokens.Color.Danger
-                            null -> Tokens.Color.TextTertiary
+                        when {
+                            pausedUntil != null -> Tokens.Color.Warning
+                            else -> when (reports[source.type]?.status) {
+                                SourceStatus.OK -> Tokens.Color.Success
+                                SourceStatus.SUSPECT -> Tokens.Color.Warning
+                                SourceStatus.FAIL -> Tokens.Color.Danger
+                                null -> Tokens.Color.TextTertiary
+                            }
                         },
                         CircleShape,
                     )
                 )
                 Spacer(Modifier.width(7.dp))
                 MixText(source.displayName, color = Tokens.Color.TextPrimary, fontSize = 11.5.sp)
+                if (pausedUntil != null) {
+                    Spacer(Modifier.width(6.dp))
+                    val untilText = remember(pausedUntil) {
+                        java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault())
+                            .format(java.util.Date(pausedUntil))
+                    }
+                    MixText(
+                        "已暂停至 $untilText",
+                        color = Tokens.Color.TextTertiary,
+                        fontSize = 10.sp,
+                    )
+                }
             }
         }
     }

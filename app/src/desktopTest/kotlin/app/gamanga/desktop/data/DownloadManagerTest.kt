@@ -3,6 +3,8 @@ package app.gamanga.desktop.data
 import app.cash.sqldelight.driver.jdbc.sqlite.JdbcSqliteDriver
 import app.gamanga.desktop.db.GamangaDatabase
 import app.gamanga.desktop.model.SourceType
+import app.gamanga.desktop.source.CopyGuard
+import app.gamanga.desktop.source.HttpException
 import app.gamanga.desktop.source.PageImage
 import app.gamanga.desktop.source.SourceChapter
 import app.gamanga.desktop.source.SourceManga
@@ -77,6 +79,7 @@ class DownloadManagerTest {
 
     @BeforeTest
     fun setup() {
+        CopyGuard.shared.clear()
         // 日志隔离：下载全链路会写 AppLog，别污染真实日志位置（收尾发现）
         logDir = Files.createTempDirectory("dlmgr-test")
         app.gamanga.desktop.core.AppLog.dirOverride = logDir
@@ -90,6 +93,7 @@ class DownloadManagerTest {
 
     @AfterTest
     fun teardown() {
+        CopyGuard.shared.clear()
         release.complete(Unit) // 放掉还挂着的假下载，别把协程留在半空
         rootDir.toFile().deleteRecursively()
         app.gamanga.desktop.core.AppLog.dirOverride = null
@@ -961,5 +965,130 @@ class DownloadManagerTest {
         m.enqueue("copymanga:cp1", listOf(SourceChapter("c1", "第1话", 0)), "拷贝测试")
         awaitIdle(m)
         assertEquals(DownloadStatus.COMPLETED, m.tasks.value["copymanga:cp1#c1"]?.status)
+    }
+
+    @Test
+    fun `copymanga download chapters run one at a time even when maxParallelChapters is 2`() = runBlocking {
+        repository.setCopymangaDownloadAllowed(true)
+        repository.importFromSource(
+            SourceType.COPYMANGA,
+            SourceManga(sourceId = "cp2", title = "串行拷贝"),
+            listOf(SourceChapter("c1", "第1话", 0), SourceChapter("c2", "第2话", 1)),
+        )
+        val activeChapters = AtomicInteger(0)
+        val maxConcurrent = AtomicInteger(0)
+        val firstEntered = CompletableDeferred<Unit>()
+        val allowFirstFinish = CompletableDeferred<Unit>()
+        val startedChapters = java.util.Collections.synchronizedList(mutableListOf<String>())
+
+        val m = DownloadManager(
+            db = db,
+            rootDir = rootDir,
+            libraryRepository = repository,
+            maxParallelChapters = 2,
+            maxParallelPages = 4,
+            pagesOf = { _, chId ->
+                startedChapters += chId
+                val cur = activeChapters.incrementAndGet()
+                maxConcurrent.accumulateAndGet(cur, ::maxOf)
+                if (chId == "c1") {
+                    firstEntered.complete(Unit)
+                    allowFirstFinish.await()
+                }
+                listOf(PageImage(url = "https://img.example.com/$chId/p0.jpg"))
+            },
+            fetchPage = { _, _ ->
+                activeChapters.decrementAndGet()
+                ByteArray(8)
+            },
+        )
+
+        m.enqueue(
+            "copymanga:cp2",
+            listOf(SourceChapter("c1", "第1话", 0), SourceChapter("c2", "第2话", 1)),
+            "串行拷贝",
+        )
+        firstEntered.await()
+        delay(120)
+        assertEquals(listOf("c1"), startedChapters.toList(), "第 1 章未完成前不得启动第 2 章拷贝下载")
+
+        allowFirstFinish.complete(Unit)
+        awaitIdle(m)
+        assertEquals(1, maxConcurrent.get(), "同时在飞的拷贝章节上限必须为 1")
+        assertEquals(DownloadStatus.COMPLETED, m.tasks.value["copymanga:cp2#c1"]?.status)
+        assertEquals(DownloadStatus.COMPLETED, m.tasks.value["copymanga:cp2#c2"]?.status)
+    }
+
+    @Test
+    fun `copymanga 210 page error fails immediately without retry`() = runBlocking {
+        repository.setCopymangaDownloadAllowed(true)
+        repository.importFromSource(
+            SourceType.COPYMANGA,
+            SourceManga(sourceId = "cp3", title = "风控停下"),
+            listOf(SourceChapter("c1", "第1话", 0)),
+        )
+        val attempts = AtomicInteger(0)
+        val m = DownloadManager(
+            db = db,
+            rootDir = rootDir,
+            libraryRepository = repository,
+            maxParallelChapters = 1,
+            maxParallelPages = 2,
+            pagesOf = { _, chId -> listOf(PageImage(url = "https://img.example.com/$chId/p0.jpg")) },
+            fetchPage = { _, _ ->
+                attempts.incrementAndGet()
+                throw HttpException("https://img.example.com/c1/p0.jpg", 210, "blocked")
+            },
+        )
+
+        m.enqueue("copymanga:cp3", listOf(SourceChapter("c1", "第1话", 0)), "风控停下")
+        awaitIdle(m)
+        assertEquals(1, attempts.get(), "收到 210 不得重试")
+        assertEquals(DownloadStatus.FAILED, m.tasks.value["copymanga:cp3#c1"]?.status)
+    }
+
+    @Test
+    fun `copymanga queued tasks stay queued during CopyGuard restriction while other sources continue`() = runBlocking {
+        repository.setCopymangaDownloadAllowed(true)
+        repository.importFromSource(
+            SourceType.COPYMANGA,
+            SourceManga(sourceId = "cp4", title = "受限排队"),
+            listOf(SourceChapter("c1", "第1话", 0)),
+        )
+        importManga("komiic:228", "其他源正常下")
+
+        val copyStarted = AtomicInteger(0)
+        val m = DownloadManager(
+            db = db,
+            rootDir = rootDir,
+            libraryRepository = repository,
+            maxParallelChapters = 2,
+            maxParallelPages = 2,
+            pagesOf = { type, chId ->
+                if (type == SourceType.COPYMANGA) copyStarted.incrementAndGet()
+                listOf(PageImage(url = "https://img.example.com/$chId/p0.jpg"))
+            },
+            fetchPage = { _, _ -> ByteArray(8) },
+        )
+
+        app.gamanga.desktop.source.CopyGuard.shared.report(
+            app.gamanga.desktop.source.CopyRestrictionKind.SHORT,
+            waitSeconds = 60L,
+        )
+        try {
+            m.enqueue("copymanga:cp4", listOf(SourceChapter("c1", "第1话", 0)), "受限排队")
+            m.enqueue("komiic:228", listOf(SourceChapter("k1", "第1话", 0)), "其他源正常下")
+            withTimeout(5_000L) {
+                while (m.tasks.value["komiic:228#k1"]?.status != DownloadStatus.COMPLETED) {
+                    delay(20)
+                }
+            }
+            delay(80)
+            assertEquals(0, copyStarted.get(), "熔断期间不应启动拷贝章节下载")
+            assertEquals(DownloadStatus.QUEUED, m.tasks.value["copymanga:cp4#c1"]?.status)
+            assertEquals(DownloadStatus.COMPLETED, m.tasks.value["komiic:228#k1"]?.status)
+        } finally {
+            app.gamanga.desktop.source.CopyGuard.shared.clear()
+        }
     }
 }

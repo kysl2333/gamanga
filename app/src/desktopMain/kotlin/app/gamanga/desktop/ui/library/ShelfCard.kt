@@ -157,8 +157,8 @@ internal fun ShelfCard(
                 CustomCoverStore.localUri(item.entry.id)
             }
             var coverUri by remember(remoteCover) { mutableStateOf(CoverCache.localUri(remoteCover)) }
-            LaunchedEffect(remoteCover) {
-                if (remoteCover != null) coverUri = CoverCache.resolve(remoteCover)
+            LaunchedEffect(remoteCover, item.entry.source) {
+                if (remoteCover != null) coverUri = CoverCache.resolve(remoteCover, item.entry.source)
             }
             // 「最优适配」：自定义封面也走 Crop——填满 3:4 框、居中裁切、不变形不拉伸。
             // 用户选这张图就是为了看见它，填满比留白更接近「封面」的语义；

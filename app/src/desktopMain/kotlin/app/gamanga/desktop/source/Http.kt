@@ -16,6 +16,37 @@ import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.time.Duration
+import java.util.concurrent.ConcurrentHashMap
+
+/** 单个漫画源的代理工作模式。 */
+enum class SourceProxyMode {
+    /** 跟随全局代理开关与服务器配置。 */
+    FOLLOW_GLOBAL,
+
+    /** 忽略全局代理，强制直连。 */
+    DIRECT,
+
+    /** 使用该源独立的代理地址与协议（忽略全局代理）。 */
+    CUSTOM,
+}
+
+/** 单个源的代理配置。 */
+data class SourceProxyConfig(
+    val mode: SourceProxyMode = SourceProxyMode.FOLLOW_GLOBAL,
+    val host: String? = null,
+    val port: Int = 0,
+    val protocol: String = "HTTP",
+) {
+    val isCustomValid: Boolean
+        get() = mode == SourceProxyMode.CUSTOM && !host.isNullOrBlank() && port in 1..65535
+}
+
+/** 已解析的可执行代理端点。 */
+data class ProxyEndpoint(
+    val host: String,
+    val port: Int,
+    val protocol: String,
+)
 
 /**
  * 源站 HTTP 底座（M3）。
@@ -57,10 +88,10 @@ object Http {
     @Volatile
     var proxyPolicy: (SourceType) -> Boolean = { true }
 
-    private val proxyClientLock = Any()
-
     @Volatile
-    private var cachedProxyClient: HttpClient? = null
+    private var sourceProxyOverrides: Map<SourceType, SourceProxyConfig> = emptyMap()
+
+    private val proxyClients = ConcurrentHashMap<ProxyEndpoint, HttpClient>()
 
     private val directClient: HttpClient = HttpClient.newBuilder()
         .connectTimeout(Duration.ofSeconds(15))
@@ -83,14 +114,23 @@ object Http {
 
     fun currentProxy(): ProxyConfig = ProxyConfig(proxyEnabled, proxyHost, proxyPort, proxyProtocol)
 
+    fun currentSourceProxies(): Map<SourceType, SourceProxyConfig> = sourceProxyOverrides
+
+    fun configureSourceProxies(overrides: Map<SourceType, SourceProxyConfig>) {
+        sourceProxyOverrides = overrides
+        proxyPolicy = { type ->
+            val cfg = overrides[type]
+            cfg == null || cfg.mode != SourceProxyMode.DIRECT
+        }
+    }
+
     /** 配置/清除代理（设置页保存时调；启动时由 Main.kt 从 pref 恢复）。 */
     fun configureProxy(enabled: Boolean, host: String?, port: Int, protocol: String = "HTTP") {
-        val normalized = if (protocol.uppercase() in setOf("SOCKS5", "SOCKS")) "SOCKS5" else "HTTP"
+        val normalized = normalizeProtocol(protocol)
         proxyEnabled = enabled && !host.isNullOrBlank() && port in 1..65535
         proxyHost = host?.trim()?.ifBlank { null }
         proxyPort = port
         proxyProtocol = normalized
-        synchronized(proxyClientLock) { cachedProxyClient = null } // 配置变了，旧 client 作废
         AppLog.i(
             "Proxy",
             if (proxyEnabled) "enabled ${proxyProtocol}://${proxyHost}:$proxyPort" else "disabled"
@@ -108,25 +148,27 @@ object Http {
             else -> ProxySelector.of(InetSocketAddress(host, port))
         }
 
-    private fun proxyClient(): HttpClient? = synchronized(proxyClientLock) {
-        cachedProxyClient ?: run {
-            val host = proxyHost ?: return@synchronized null
-            if (proxyPort !in 1..65535) return@synchronized null
+    private fun clientForEndpoint(endpoint: ProxyEndpoint): HttpClient =
+        proxyClients.computeIfAbsent(endpoint) { ep ->
             HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(15))
                 .followRedirects(HttpClient.Redirect.NORMAL)
-                .proxy(proxySelectorFor(host, proxyPort, proxyProtocol))
+                .proxy(proxySelectorFor(ep.host, ep.port, ep.protocol))
                 .build()
-                .also { cachedProxyClient = it }
         }
+
+    /** 按源选 client：优先分源独立配置（跟随全局 / 强制直连 / 自定义代理），其次跟随全局与旧开关。 */
+    internal fun resolveClient(type: SourceType?): HttpClient {
+        val endpoint = resolveSourceProxy(
+            type = type,
+            global = currentProxy(),
+            overrides = sourceProxyOverrides,
+            legacyFollowGlobal = proxyPolicy,
+        )
+        return endpoint?.let(::clientForEndpoint) ?: directClient
     }
 
-    /** 按源选 client：全局没开 / 该源关了代理 / 代理不可用 → 直连。 */
-    private fun clientFor(type: SourceType?): HttpClient {
-        if (!proxyEnabled) return directClient
-        if (type != null && !proxyPolicy(type)) return directClient
-        return proxyClient() ?: directClient
-    }
+    private fun clientFor(type: SourceType?): HttpClient = resolveClient(type)
 
     /**
      * 测试代理连通性（设置页「测试连接」按钮，；重做）。
@@ -251,8 +293,9 @@ object Http {
     ): String = request(url, headers, null, sourceType).let { String(it, Charsets.UTF_8) }
 
     /** 拷贝API专用：可取消、短超时，只接受标准200，210不得被当作成功JSON吞掉。 */
-    internal suspend fun getCopyApiText(url: String, headers: Map<String, String>): String =
-        kotlinx.coroutines.suspendCancellableCoroutine { continuation ->
+    internal suspend fun getCopyApiText(url: String, headers: Map<String, String>): String {
+        RateLimiterRegistry.acquire(SourceType.COPYMANGA)
+        return kotlinx.coroutines.suspendCancellableCoroutine { continuation ->
             val request = buildRequest(url, headers, null, SourceType.COPYMANGA, Duration.ofSeconds(8))
             val future = clientFor(SourceType.COPYMANGA).sendAsync(request, HttpResponse.BodyHandlers.ofString(Charsets.UTF_8))
             continuation.invokeOnCancellation { future.cancel(true) }
@@ -263,6 +306,7 @@ object Http {
                 else continuation.resumeWith(Result.success(response.body()))
             }
         }
+    }
 
     /**
      * 只取状态码（设置页「测试连接」/ 源地址探活用）。
@@ -274,9 +318,13 @@ object Http {
         url: String,
         headers: Map<String, String> = emptyMap(),
         sourceType: SourceType? = null,
-    ): Int = withContext(Dispatchers.IO) {
-        val request = buildRequest(url, headers, null, sourceType, Duration.ofSeconds(10))
-        clientFor(sourceType).send(request, HttpResponse.BodyHandlers.discarding()).statusCode()
+        skipRateLimit: Boolean = true,
+    ): Int {
+        if (!skipRateLimit) RateLimiterRegistry.acquire(sourceType, applyJitter = false)
+        return withContext(Dispatchers.IO) {
+            val request = buildRequest(url, headers, null, sourceType, Duration.ofSeconds(10))
+            clientFor(sourceType).send(request, HttpResponse.BodyHandlers.discarding()).statusCode()
+        }
     }
 
     /** GET 二进制（图片）。 */
@@ -284,11 +332,21 @@ object Http {
         url: String,
         headers: Map<String, String> = emptyMap(),
         sourceType: SourceType? = null,
-    ): ByteArray = request(url, headers, null, sourceType)
+    ): ByteArray = request(url, headers, null, sourceType ?: inferSourceType(url, headers))
 
     /** 漫画单图一次完整等待30秒，避免慢CDN被15秒切断后重发。 */
-    internal suspend fun getImageBytes(url: String, headers: Map<String, String>, timeoutSeconds: Long = 30): ByteArray =
-        request(url, headers, null, null, timeoutSeconds * 1000)
+    internal suspend fun getImageBytes(
+        url: String,
+        headers: Map<String, String>,
+        timeoutSeconds: Long = 30,
+        sourceType: SourceType? = null,
+    ): ByteArray = request(
+        url = url,
+        headers = headers,
+        body = null,
+        type = sourceType ?: inferSourceType(url, headers),
+        timeoutMillis = timeoutSeconds * 1000,
+    )
 
     /** 可取消的缩略图请求：离开页面时立即取消传输、释放推荐队列许可。 */
     internal suspend fun getThumbnailBytes(url: String, timeoutSeconds: Long = 12): ByteArray =
@@ -358,21 +416,100 @@ object Http {
         body: String?,
         type: SourceType?,
         timeoutMillis: Long = 30_000,
-    ): ByteArray = withTransferDeadline(timeoutMillis) {
-        kotlinx.coroutines.suspendCancellableCoroutine { continuation ->
-            val request = buildRequest(url, headers, body, type, Duration.ofMillis(timeoutMillis))
-            val future = clientFor(type).sendAsync(request, HttpResponse.BodyHandlers.ofByteArray())
-            continuation.invokeOnCancellation { future.cancel(true) }
-            future.whenComplete { response, error ->
-                if (error != null) continuation.resumeWith(Result.failure(error.cause ?: error))
-                else if (response.statusCode() !in 200..299 || response.statusCode() == 210) {
-                    continuation.resumeWith(Result.failure(
-                        HttpException(url, response.statusCode(), response.body().decodeToString().take(200))
-                    ))
-                } else continuation.resumeWith(Result.success(response.body()))
+    ): ByteArray {
+        val resolvedType = type ?: inferSourceType(url, headers)
+        RateLimiterRegistry.acquire(resolvedType)
+        return withTransferDeadline(timeoutMillis) {
+            kotlinx.coroutines.suspendCancellableCoroutine { continuation ->
+                val request = buildRequest(url, headers, body, resolvedType, Duration.ofMillis(timeoutMillis))
+                val future = clientFor(resolvedType).sendAsync(request, HttpResponse.BodyHandlers.ofByteArray())
+                continuation.invokeOnCancellation { future.cancel(true) }
+                future.whenComplete { response, error ->
+                    if (error != null) continuation.resumeWith(Result.failure(error.cause ?: error))
+                    else if (response.statusCode() !in 200..299 || response.statusCode() == 210) {
+                        continuation.resumeWith(Result.failure(
+                            HttpException(url, response.statusCode(), response.body().decodeToString().take(200))
+                        ))
+                    } else continuation.resumeWith(Result.success(response.body()))
+                }
             }
         }
     }
+}
+
+/**
+ * 解析最终生效代理端点（纯函数，便于单测）。
+ *
+ * 优先级：
+ * 1. [SourceType.LOCAL] 恒为 null；
+ * 2. 若 [overrides] 为该源设置了 [SourceProxyMode.DIRECT] -> null；
+ * 3. 若 [overrides] 设置了有效 [SourceProxyMode.CUSTOM] -> 该自定义代理端点（不受全局开/关影响）；
+ * 4. [SourceProxyMode.FOLLOW_GLOBAL] 或未设置 -> 遵循 [global]，若无 override 且旧 [legacyFollowGlobal] 返回 false 则直连。
+ */
+internal fun resolveSourceProxy(
+    type: SourceType?,
+    global: Http.ProxyConfig,
+    overrides: Map<SourceType, SourceProxyConfig>,
+    legacyFollowGlobal: (SourceType) -> Boolean = { true },
+): ProxyEndpoint? {
+    if (type == SourceType.LOCAL) return null
+    val globalEndpoint = if (global.enabled && !global.host.isNullOrBlank() && global.port in 1..65535) {
+        ProxyEndpoint(
+            host = global.host.trim(),
+            port = global.port,
+            protocol = if (global.protocol.uppercase() in setOf("SOCKS5", "SOCKS")) "SOCKS5" else "HTTP",
+        )
+    } else {
+        null
+    }
+    if (type == null) return globalEndpoint
+    val cfg = overrides[type]
+    if (cfg != null) {
+        return when (cfg.mode) {
+            SourceProxyMode.DIRECT -> null
+            SourceProxyMode.CUSTOM -> {
+                val h = cfg.host?.trim().orEmpty()
+                if (h.isNotEmpty() && cfg.port in 1..65535) {
+                    ProxyEndpoint(
+                        host = h,
+                        port = cfg.port,
+                        protocol = if (cfg.protocol.uppercase() in setOf("SOCKS5", "SOCKS")) "SOCKS5" else "HTTP",
+                    )
+                } else {
+                    null
+                }
+            }
+            SourceProxyMode.FOLLOW_GLOBAL -> if (legacyFollowGlobal(type)) globalEndpoint else null
+        }
+    }
+    return if (legacyFollowGlobal(type)) globalEndpoint else null
+}
+
+/** 根据请求头（Ticket/Referer）与域名线索推断图片/请求归属源。 */
+internal fun inferSourceType(url: String, headers: Map<String, String> = emptyMap()): SourceType? {
+    if (headers.keys.any { it.equals("X-Image-Ticket", ignoreCase = true) }) {
+        return SourceType.KOMIIC
+    }
+    val referer = headers.entries.firstOrNull { it.key.equals("Referer", ignoreCase = true) }?.value.orEmpty()
+    val candidates = listOf(url, referer)
+    for (raw in candidates) {
+        val host = runCatching { URI(raw).host }.getOrNull()?.lowercase()?.trim().orEmpty()
+        if (host.isEmpty()) continue
+        when {
+            host.contains("komiic") -> return SourceType.KOMIIC
+            host.contains("mangabz") -> return SourceType.MANGABZ
+            host.contains("mangacopy") || host.contains("copymanga") || host.contains("copy4000") -> return SourceType.COPYMANGA
+            host.contains("g-mh") || host.contains("godamh") || host.contains("baozimh") || host.contains("apikk") -> return SourceType.GODA
+        }
+        SourceType.entries.filter { it != SourceType.LOCAL }.forEach { t ->
+            val knownHosts = (SourceConfig.bases(t) + SourceConfig.apiBaseUrls(t))
+                .mapNotNull { base -> runCatching { URI(base).host?.lowercase() }.getOrNull() }
+            if (knownHosts.any { known -> host == known || host.endsWith(".$known") }) {
+                return t
+            }
+        }
+    }
+    return null
 }
 
 class HttpException(url: String, val status: Int, val snippet: String) :

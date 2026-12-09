@@ -10,6 +10,7 @@ import app.gamanga.desktop.data.CustomCoverStore
 import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.data.SearchAll
 import app.gamanga.desktop.data.WebDavClient
+import app.gamanga.desktop.data.WebDavEntry
 import app.gamanga.desktop.data.backupFilename
 import app.gamanga.desktop.data.joinUrl
 import app.gamanga.desktop.db.GamangaDatabase
@@ -67,64 +68,67 @@ class BackupManager(
 
     // ---- 我们自己的备份格式 ----
 
-    suspend fun exportBackup(): ByteArray = withContext(Dispatchers.IO) {
+    internal fun captureLocalSnapshot(): BackupSnapshot {
         val mangaRows = queries.selectAllManga().executeAsList()
         val progressRows = queries.selectAllProgress().executeAsList()
+        val chapterRows = queries.selectProgressAndReadChaptersForBackup().executeAsList()
         val prefRows = queries.selectAllPrefs().executeAsList()
-        // **只带「进度用得到」的章节**（每本漫画当前在读的那一话）。
-        // 旧实现把每本漫画的全部章节都塞进备份：一本 200+ 话、几十本 → 文件里绝大多数
-        // 是永远不会用到的章节行（实测了每一部漫画的章节，感觉不需要」）。
-        // 进度行只需要 chapterId + 章节名能显示，所以保留这一话就够恢复「读到第几话第几页」。
-        val neededChapterIds = progressRows.map { it.chapterId }.toSet()
-        val chapterRows = if (neededChapterIds.isEmpty()) emptyList()
-        else mangaRows.flatMap { queries.selectChaptersByManga(it.id).executeAsList() }
-            .filter { it.id in neededChapterIds }
+        val categoryRows = queries.selectAllCategories().executeAsList()
+        val mangaCategoryRows = queries.selectAllMangaCategories().executeAsList()
+        val bookmarkRows = queries.selectAllBookmarks().executeAsList()
 
-        val root = buildJsonObject {
-            put("format", FORMAT_NAME)
-            put("version", FORMAT_VERSION)
-            put("createdAt", System.currentTimeMillis())
-            putJsonArray("manga") {
-                for (m in mangaRows) add(buildJsonObject {
-                    put("id", m.id)
-                    put("title", m.title)
-                    put("source", m.source)
-                    put("sourceMangaId", m.sourceMangaId)
-                    put("coverUrl", m.coverUrl)
-                    put("coverColorHex", m.coverColorHex)
-                    put("author", m.author)
-                    put("addedAt", m.addedAt)
-                })
-            }
-            putJsonArray("chapters") {
-                for (c in chapterRows) add(buildJsonObject {
-                    put("id", c.id)
-                    put("mangaId", c.mangaId)
-                    put("name", c.name)
-                    put("chapterIndex", c.chapterIndex)
-                    put("isRead", c.isRead != 0L)
-                    put("pageCount", c.pageCount)
-                })
-            }
-            putJsonArray("progress") {
-                for (p in progressRows) add(buildJsonObject {
-                    put("mangaId", p.mangaId)
-                    put("chapterId", p.chapterId)
-                    put("page", p.page)
-                    put("totalPages", p.totalPages)
-                    put("updatedAt", p.updatedAt)
-                })
-            }
-            putJsonArray("prefs") {
-                for (kv in prefRows) add(buildJsonObject {
-                    put("key", kv.key)
-                    // SQLDelight 把 value 列生成成 value_（避开保留字冲突）
-                    put("value", kv.value_)
-                })
-            }
-        }
-        val json = Json.encodeToString(JsonElement.serializer(), root).toByteArray()
-        zipSingleEntry(ENTRY_NAME, json)
+        return BackupSnapshot(
+            format = FORMAT_NAME,
+            version = FORMAT_VERSION,
+            createdAt = System.currentTimeMillis(),
+            manga = mangaRows.map { m ->
+                BackupMangaRecord(
+                    id = m.id,
+                    title = m.title,
+                    source = m.source,
+                    sourceMangaId = m.sourceMangaId,
+                    coverUrl = m.coverUrl,
+                    coverColorHex = m.coverColorHex,
+                    author = m.author,
+                    addedAt = m.addedAt,
+                )
+            },
+            chapters = chapterRows.map { c ->
+                BackupChapterRecord(
+                    id = c.id,
+                    mangaId = c.mangaId,
+                    name = c.name,
+                    chapterIndex = c.chapterIndex,
+                    isRead = c.isRead != 0L,
+                    pageCount = c.pageCount,
+                    lastOpenedAt = c.lastOpenedAt,
+                )
+            },
+            progress = progressRows.map { p ->
+                BackupProgressRecord(
+                    mangaId = p.mangaId,
+                    chapterId = p.chapterId,
+                    page = p.page,
+                    totalPages = p.totalPages,
+                    updatedAt = p.updatedAt,
+                )
+            },
+            prefs = prefRows.associate { it.key to it.value_ },
+            categories = categoryRows.map { cat ->
+                BackupCategoryRecord(cat.id, cat.name, cat.sortOrder, cat.createdAt)
+            },
+            mangaCategories = mangaCategoryRows.map { mc ->
+                BackupMangaCategoryRecord(mc.mangaId, mc.categoryId)
+            },
+            bookmarks = bookmarkRows.map { bm ->
+                BackupBookmarkRecord(bm.id, bm.mangaId, bm.chapterId, bm.chapterName, bm.page, bm.note, bm.createdAt)
+            },
+        )
+    }
+
+    suspend fun exportBackup(): ByteArray = withContext(Dispatchers.IO) {
+        val snapshot = captureLocalSnapshot()
+        zipSingleEntry(ENTRY_NAME, encodeBackupSnapshotJson(snapshot))
     }
 
     /**
@@ -132,106 +136,113 @@ class BackupManager(
      *
      * 文件不合法抛 [BackupFormatException]；单条记录坏了跳过该条，不影响整体。
      */
-    suspend fun restoreBackup(zip: ByteArray): RestoreReport = withContext(Dispatchers.IO) {
+    suspend fun restoreBackup(zip: ByteArray, skipDeviceLocalPrefs: Boolean = false): RestoreReport = withContext(Dispatchers.IO) {
         val jsonText = readSingleJson(zip)
             ?: throw BackupFormatException("备份文件里找不到 $ENTRY_NAME（不是 Gaaa漫画 的备份？）")
-        val root = try {
-            Json.parseToJsonElement(jsonText).jsonObject
-        } catch (e: Exception) {
-            throw BackupFormatException("备份内容不是合法 JSON：${e.message?.take(80)}")
-        }
-        if (root.str("format") != FORMAT_NAME) {
-            throw BackupFormatException("备份格式不是 $FORMAT_NAME")
-        }
-        val version = root.long("version") ?: 0L
-        if (version > FORMAT_VERSION) {
-            throw BackupFormatException("备份版本过新（v$version），请先升级应用")
-        }
+        val snapshot = parseBackupSnapshotJson(jsonText)
+        applySnapshotToDatabase(snapshot, skipDeviceLocalPrefs = skipDeviceLocalPrefs)
+    }
 
+    internal fun applySnapshotToDatabase(
+        snapshot: BackupSnapshot,
+        skipDeviceLocalPrefs: Boolean,
+    ): RestoreReport {
         var mangaCount = 0
         var chapterCount = 0
         var progressCount = 0
         var prefsCount = 0
         db.transaction {
-            // 顺序即外键依赖：manga → chapter / progress；prefs 无依赖放最后
-            for (el in root.arr("manga")) {
-                val o = el.jsonObject
-                val id = o.str("id") ?: continue
-                val title = o.str("title") ?: "(无标题)"
-                val source = o.str("source") ?: SourceType.KOMIIC.name
-                val sourceMangaId = o.str("sourceMangaId") ?: id
-                val coverUrl = o.str("coverUrl")
-                val coverColorHex = o.str("coverColorHex")
-                val author = o.str("author")
-                val addedAt = o.long("addedAt") ?: 0L
-                // 入架两步走（INSERT OR IGNORE + UPDATE），原因见 Manga.sq 里 insertManga 的注释。
-                // 恢复备份时这本很可能**已经在书架里**：用 INSERT OR REPLACE 的话，那条
-                // DELETE 会顺着 ON DELETE CASCADE 把本机已有的进度 / 已读 / 下载记录一起删掉。
+            // 顺序即外键依赖：manga → chapter / progress / category / bookmark；prefs 无依赖放最后
+            for (m in snapshot.manga) {
                 queries.insertManga(
-                    id = id,
-                    title = title,
-                    source = source,
-                    sourceMangaId = sourceMangaId,
-                    coverUrl = coverUrl,
-                    coverColorHex = coverColorHex,
-                    author = author,
-                    addedAt = addedAt
+                    id = m.id,
+                    title = m.title,
+                    source = m.source,
+                    sourceMangaId = m.sourceMangaId,
+                    coverUrl = m.coverUrl,
+                    coverColorHex = m.coverColorHex,
+                    author = m.author,
+                    addedAt = m.addedAt,
                 )
                 queries.updateMangaMeta(
-                    title = title,
-                    source = source,
-                    sourceMangaId = sourceMangaId,
-                    coverUrl = coverUrl,
-                    coverColorHex = coverColorHex,
-                    author = author,
-                    addedAt = addedAt,
-                    id = id
+                    title = m.title,
+                    source = m.source,
+                    sourceMangaId = m.sourceMangaId,
+                    coverUrl = m.coverUrl,
+                    coverColorHex = m.coverColorHex,
+                    author = m.author,
+                    addedAt = m.addedAt,
+                    id = m.id,
                 )
                 mangaCount++
             }
-            for (el in root.arr("chapters")) {
-                val o = el.jsonObject
-                val id = o.str("id") ?: continue
-                val mangaId = o.str("mangaId") ?: continue
+            for (c in snapshot.chapters) {
                 queries.insertChapter(
-                    id = id,
-                    mangaId = mangaId,
-                    name = o.str("name") ?: "(未命名章节)",
-                    chapterIndex = o.long("chapterIndex") ?: 0L,
-                    isRead = if (o.bool("isRead") == true) 1L else 0L,
-                    // 旧备份（#30 之前）没有这个字段，缺省 0 = 未知，读的时候再回填
-                    pageCount = o.long("pageCount") ?: 0L,
-                    // 「点过」：旧备份没有这个字段 → 0（不灰显）。已读的章节
-                    // 下次打开阅读器会重新记点过，不用从备份里推。
-                    lastOpenedAt = 0L
+                    id = c.id,
+                    mangaId = c.mangaId,
+                    name = c.name,
+                    chapterIndex = c.chapterIndex,
+                    isRead = if (c.isRead) 1L else 0L,
+                    pageCount = c.pageCount,
+                    lastOpenedAt = c.lastOpenedAt,
                 )
+                if (c.isRead || c.lastOpenedAt > 0L || c.pageCount > 0L) {
+                    queries.mergeChapterReadState(
+                        isRead = if (c.isRead) 1L else 0L,
+                        lastOpenedAt = c.lastOpenedAt,
+                        pageCount = c.pageCount,
+                        id = c.id,
+                    )
+                }
                 chapterCount++
             }
-            for (el in root.arr("progress")) {
-                val o = el.jsonObject
-                val mangaId = o.str("mangaId") ?: continue
-                val chapterId = o.str("chapterId") ?: continue
-                val updatedAt = o.long("updatedAt") ?: 0L
-                // 合并语义：本地进度更新就不被旧备份覆盖
-                val existing = queries.selectProgressByManga(mangaId).executeAsOneOrNull()
-                if (existing != null && existing.updatedAt >= updatedAt) continue
+            for (p in snapshot.progress) {
+                val existing = queries.selectProgressByManga(p.mangaId).executeAsOneOrNull()
+                if (existing != null && existing.updatedAt >= p.updatedAt) continue
                 queries.upsertProgress(
-                    mangaId = mangaId,
-                    chapterId = chapterId,
-                    page = o.long("page") ?: 0L,
-                    totalPages = o.long("totalPages") ?: 0L,
-                    updatedAt = updatedAt
+                    mangaId = p.mangaId,
+                    chapterId = p.chapterId,
+                    page = p.page,
+                    totalPages = p.totalPages,
+                    updatedAt = p.updatedAt,
                 )
                 progressCount++
             }
-            for (el in root.arr("prefs")) {
-                val o = el.jsonObject
-                val key = o.str("key") ?: continue
-                queries.upsertPref(key, o.str("value") ?: "")
+            val categoryIdRemap = hashMapOf<String, String>()
+            for (cat in snapshot.categories) {
+                val existingByName = queries.selectCategoryByName(cat.name).executeAsOneOrNull()
+                if (existingByName != null) {
+                    categoryIdRemap[cat.id] = existingByName.id
+                } else {
+                    queries.insertCategoryOrIgnore(cat.id, cat.name, cat.sortOrder, cat.createdAt)
+                    val inserted = queries.selectCategoryByName(cat.name).executeAsOneOrNull()
+                    categoryIdRemap[cat.id] = inserted?.id ?: cat.id
+                }
+            }
+            for (mc in snapshot.mangaCategories) {
+                val resolvedCategoryId = categoryIdRemap[mc.categoryId] ?: mc.categoryId
+                queries.insertMangaCategory(mc.mangaId, resolvedCategoryId)
+            }
+            for (bm in snapshot.bookmarks) {
+                val existing = queries.selectBookmarkAt(bm.mangaId, bm.chapterId, bm.page).executeAsOneOrNull()
+                if (existing != null && existing.createdAt >= bm.createdAt) continue
+                queries.upsertBookmark(
+                    id = existing?.id ?: bm.id,
+                    mangaId = bm.mangaId,
+                    chapterId = bm.chapterId,
+                    chapterName = bm.chapterName,
+                    page = bm.page,
+                    note = bm.note,
+                    createdAt = bm.createdAt,
+                )
+            }
+            for ((key, value) in snapshot.prefs) {
+                if (skipDeviceLocalPrefs && isDeviceLocalPrefKey(key)) continue
+                queries.upsertPref(key, value)
                 prefsCount++
             }
         }
-        RestoreReport(mangaCount, chapterCount, progressCount, prefsCount)
+        return RestoreReport(mangaCount, chapterCount, progressCount, prefsCount)
     }
 
     // ---- WebDAV ----
@@ -297,6 +308,94 @@ class BackupManager(
                 if (deleted.isEmpty()) "" else " · 清理旧备份 ${deleted.size} 份",
         )
         return WebDavBackupReport(LATEST_BACKUP_NAME, bytes.size.toLong(), deleted)
+    }
+
+    /**
+     * 双向合并同步：
+     * 1. 拉取云端最新快照（若云端尚无备份则直接上传本机快照）；
+     * 2. 纯函数合并（书架求并集、章节已读求并集、阅读进度按 updatedAt 较新胜、分类与书签去重合并，屏蔽本机路径/代理）；
+     * 3. 先将互补更新落入本机数据库，若云端缺数据或进度落后则留存 `prev` 后上传合并后的新快照。
+     */
+    suspend fun syncWithWebDav(client: WebDavClient): WebDavSyncReport =
+        syncWithTransport(client.asSyncTransport())
+
+    internal suspend fun syncWithTransport(transport: WebDavSyncTransport): WebDavSyncReport = withContext(Dispatchers.IO) {
+        transport.ensureBackupDir()
+        val entries = runCatching { transport.listBackups() }.getOrDefault(emptyList())
+        val remoteEntry = entries.firstOrNull { it.name == LATEST_BACKUP_NAME }
+        val localSnapshot = captureLocalSnapshot()
+
+        if (remoteEntry == null) {
+            val zip = zipSingleEntry(ENTRY_NAME, encodeBackupSnapshotJson(localSnapshot))
+            val ok = transport.uploadBackup(LATEST_BACKUP_NAME, zip)
+            if (!ok) throw BackupUploadException("首次同步上传被服务器拒绝（HTTP 非 2xx）")
+            return@withContext WebDavSyncReport(
+                remoteExisted = false,
+                uploadedMerged = true,
+                totalMangaCount = localSnapshot.manga.size,
+                stats = BackupMergeStats(
+                    addedLocalMangaCount = 0,
+                    addedRemoteMangaCount = localSnapshot.manga.size,
+                    updatedLocalProgressCount = 0,
+                    updatedRemoteProgressCount = localSnapshot.progress.size,
+                    newlyReadChaptersCount = 0,
+                    mergedCategoryCount = localSnapshot.categories.size,
+                    mergedBookmarkCount = localSnapshot.bookmarks.size,
+                ),
+            )
+        }
+
+        val remoteZip = transport.downloadBackup(LATEST_BACKUP_NAME)
+        val remoteJson = readSingleJson(remoteZip)
+            ?: throw BackupFormatException("云端备份损坏：缺少 $ENTRY_NAME")
+        val remoteSnapshot = parseBackupSnapshotJson(remoteJson)
+        val mergeResult = mergeBackupSnapshots(localSnapshot, remoteSnapshot)
+
+        if (mergeResult.needsLocalApply) {
+            applySnapshotToDatabase(mergeResult.merged, skipDeviceLocalPrefs = true)
+        }
+
+        if (mergeResult.needsRemotePush) {
+            runCatching { transport.backupPrev(LATEST_BACKUP_NAME, PREV_BACKUP_NAME) }
+            val mergedZip = zipSingleEntry(ENTRY_NAME, encodeBackupSnapshotJson(mergeResult.merged))
+            val ok = transport.uploadBackup(LATEST_BACKUP_NAME, mergedZip)
+            if (!ok) throw BackupUploadException("同步回推上传被服务器拒绝（HTTP 非 2xx）")
+        }
+
+        AppLog.i(
+            "WebDav",
+            "双向同步完成：本地+${mergeResult.stats.addedLocalMangaCount}本/" +
+                "更新进度${mergeResult.stats.updatedLocalProgressCount}本，云端+${mergeResult.stats.addedRemoteMangaCount}本/" +
+                "回推=${mergeResult.needsRemotePush}",
+        )
+        WebDavSyncReport(
+            remoteExisted = true,
+            uploadedMerged = mergeResult.needsRemotePush,
+            totalMangaCount = mergeResult.merged.manga.size,
+            stats = mergeResult.stats,
+        )
+    }
+
+    internal interface WebDavSyncTransport {
+        suspend fun ensureBackupDir(): Boolean
+        suspend fun listBackups(): List<WebDavEntry>
+        suspend fun downloadBackup(fileName: String): ByteArray
+        suspend fun backupPrev(latestName: String, prevName: String): Boolean
+        suspend fun uploadBackup(fileName: String, bytes: ByteArray): Boolean
+    }
+
+    private fun WebDavClient.asSyncTransport(): WebDavSyncTransport {
+        val c = this
+        return object : WebDavSyncTransport {
+            override suspend fun ensureBackupDir(): Boolean = c.ensureDir(c.dir)
+            override suspend fun listBackups(): List<WebDavEntry> = c.list()
+            override suspend fun downloadBackup(fileName: String): ByteArray =
+                c.download(joinUrl(c.dir, fileName))
+            override suspend fun backupPrev(latestName: String, prevName: String): Boolean =
+                c.move(joinUrl(c.dir, latestName), joinUrl(c.dir, prevName))
+            override suspend fun uploadBackup(fileName: String, bytes: ByteArray): Boolean =
+                c.upload(joinUrl(c.dir, fileName), bytes)
+        }
     }
 
     // ---- mihon 备份导入（起步，改成「预览 → 用户选择 → 导入」）----

@@ -101,14 +101,30 @@ class KomiicSource(
         ).mapIndexed { i, ch -> ch.copy(index = i) }
     }
 
+    private val loggedIn: Boolean
+        get() = !cookies().isNullOrBlank()
+
     override suspend fun pages(chapterId: String): List<PageImage> {
-        val data = gql(TICKETS, buildJsonObject { put("c", chapterId) })
-        return data.arr("imageTicketsByChapterId")?.mapNotNull { el ->
+        val data = try {
+            gql(TICKETS, buildJsonObject { put("c", chapterId) })
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (isKomiicQuotaMessage(e.message) || (e is HttpException && e.status in setOf(403, 429))) {
+                KomiicQuotaTracker.markServerExhausted(loggedIn)
+            }
+            throw e
+        }
+        val list = data.arr("imageTicketsByChapterId")?.mapNotNull { el ->
             (el as? JsonObject)?.let {
                 val url = it.str("url") ?: return@mapNotNull null
                 PageImage(url, it.str("ticket"), it.int("width") ?: 0, it.int("height") ?: 0)
             }
         }.orEmpty()
+        if (list.isNotEmpty()) {
+            KomiicQuotaTracker.recordChapterTicketsFetched(list.size, loggedIn)
+        }
+        return list
     }
 
     // ---- GraphQL ----
@@ -129,7 +145,11 @@ class KomiicSource(
             postJsonWithFallback(bases, apiPath, body, SourceType.KOMIIC, "Komiic", headers)
         ).jsonObject
         (root["errors"] as? JsonArray)?.firstOrNull()?.let {
-            throw IllegalStateException("Komiic 接口报错：${(it as? JsonObject)?.str("message")}")
+            val errMsg = (it as? JsonObject)?.str("message")
+            if (isKomiicQuotaMessage(errMsg)) {
+                KomiicQuotaTracker.markServerExhausted(loggedIn)
+            }
+            throw IllegalStateException("Komiic 接口报错：$errMsg")
         }
         return root["data"]?.let { it as? JsonObject }
             ?: throw IllegalStateException("Komiic 响应无 data：$root".take(200))

@@ -1,0 +1,719 @@
+package app.gamanga.desktop.ui.library
+
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.VerticalScrollbar
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.hoverable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollbarAdapter
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import app.gamanga.desktop.data.CoverCache
+import app.gamanga.desktop.data.LibraryRepository
+import app.gamanga.desktop.data.ShelfCategoryFilter
+import app.gamanga.desktop.data.formatUpdateDetectedTime
+import app.gamanga.desktop.data.groupUpdateFeedByDay
+import app.gamanga.desktop.model.MangaCategory
+import app.gamanga.desktop.model.SourceType
+import app.gamanga.desktop.model.UpdateFeedEntry
+import app.gamanga.desktop.source.sourceNameOf
+import app.gamanga.desktop.ui.ImageCache
+import app.gamanga.desktop.ui.RemoteImage
+import app.gamanga.desktop.ui.search.SearchBarTopInset
+import app.gamanga.desktop.ui.shell.DockIcons
+import app.gamanga.desktop.ui.shell.DockReservedHeight
+import app.gamanga.desktop.ui.shell.TextAction
+import app.gamanga.desktop.ui.theme.AppFont
+import app.gamanga.desktop.ui.theme.MixText
+import app.gamanga.desktop.ui.theme.Tokens
+
+@Composable
+internal fun ShelfCategoryBar(
+    allItems: List<LibraryRepository.ShelfItem>,
+    categories: List<MangaCategory>,
+    categoryMap: Map<String, Set<String>>,
+    selected: ShelfCategoryFilter,
+    hasUnreadUpdates: Boolean,
+    onSelect: (ShelfCategoryFilter) -> Unit,
+    onManageCategories: () -> Unit,
+    onOpenUpdateFeed: () -> Unit,
+) {
+    val uncategorizedCount = remember(allItems, categoryMap) {
+        allItems.count { categoryMap[it.entry.id].isNullOrEmpty() }
+    }
+    Row(
+        Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        LazyRow(
+            Modifier.weight(1f),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            item(key = "cat-all") {
+                CategoryFilterChip(
+                    label = "全部",
+                    count = allItems.size,
+                    active = selected == ShelfCategoryFilter.All,
+                    onClick = { onSelect(ShelfCategoryFilter.All) },
+                )
+            }
+            items(categories, key = { it.id }) { cat ->
+                val count = allItems.count { cat.id in categoryMap[it.entry.id].orEmpty() }
+                CategoryFilterChip(
+                    label = cat.name,
+                    count = count,
+                    active = selected is ShelfCategoryFilter.Category && selected.id == cat.id,
+                    onClick = { onSelect(ShelfCategoryFilter.Category(cat.id)) },
+                )
+            }
+            if (categories.isNotEmpty() && uncategorizedCount > 0) {
+                item(key = "cat-uncategorized") {
+                    CategoryFilterChip(
+                        label = "未分类",
+                        count = uncategorizedCount,
+                        active = selected == ShelfCategoryFilter.Uncategorized,
+                        onClick = { onSelect(ShelfCategoryFilter.Uncategorized) },
+                    )
+                }
+            }
+            item(key = "cat-manage") {
+                CategoryManageIconChip(
+                    icon = DockIcons.Sliders,
+                    contentDescription = "管理分类",
+                    onClick = onManageCategories,
+                )
+            }
+        }
+        CategoryActionChip(
+            label = "更新流",
+            icon = DockIcons.History,
+            showGreenDot = hasUnreadUpdates,
+            onClick = onOpenUpdateFeed,
+        )
+    }
+}
+
+@Composable
+private fun CategoryFilterChip(
+    label: String,
+    count: Int,
+    active: Boolean,
+    onClick: () -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val bg by animateColorAsState(
+        when {
+            active -> Tokens.Color.Accent
+            hovered -> Tokens.Color.HoverNeutral
+            else -> Tokens.Color.BgElevatedSolid
+        },
+        tween(Tokens.Motion.HoverMs),
+        label = "catChipBg",
+    )
+    Row(
+        Modifier
+            .height(30.dp)
+            .clip(RoundedCornerShape(Tokens.Radius.Capsule))
+            .background(bg)
+            .border(
+                1.dp,
+                if (active) Color.Transparent else Tokens.Color.BorderHairline,
+                RoundedCornerShape(Tokens.Radius.Capsule),
+            )
+            .hoverable(interaction)
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .padding(horizontal = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        MixText(
+            text = label,
+            style = Tokens.Type.Caption.toTextStyle().copy(
+                fontWeight = if (active) FontWeight.Medium else FontWeight.Normal,
+            ),
+            color = if (active) Tokens.Color.OnAccent else Tokens.Color.TextPrimary,
+        )
+        MixText(
+            text = count.toString(),
+            style = Tokens.Type.Micro.toTextStyle().copy(fontFeatureSettings = "tnum"),
+            color = if (active) Tokens.Color.OnAccent.copy(alpha = 0.88f) else Tokens.Color.TextTertiary,
+        )
+    }
+}
+
+@Composable
+private fun CategoryManageIconChip(
+    icon: ImageVector,
+    contentDescription: String,
+    onClick: () -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val bg by animateColorAsState(
+        if (hovered) Tokens.Color.HoverNeutral else Tokens.Color.BgElevatedSolid,
+        tween(Tokens.Motion.HoverMs),
+        label = "catManageBg",
+    )
+    Box(
+        Modifier
+            .size(30.dp)
+            .clip(CircleShape)
+            .background(bg)
+            .border(1.dp, Tokens.Color.BorderHairline, CircleShape)
+            .hoverable(interaction)
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(icon, contentDescription, tint = if (hovered) Tokens.Color.TextPrimary else Tokens.Color.TextSecondary, modifier = Modifier.size(14.dp))
+    }
+}
+
+@Composable
+private fun CategoryActionChip(
+    label: String,
+    icon: ImageVector,
+    showGreenDot: Boolean,
+    onClick: () -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val bg by animateColorAsState(
+        if (hovered) Tokens.Color.HoverNeutral else Tokens.Color.BgElevatedSolid,
+        tween(Tokens.Motion.HoverMs),
+        label = "catActionBg",
+    )
+    Row(
+        Modifier
+            .height(30.dp)
+            .clip(RoundedCornerShape(Tokens.Radius.Capsule))
+            .background(bg)
+            .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(Tokens.Radius.Capsule))
+            .hoverable(interaction)
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .padding(horizontal = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        Icon(icon, null, tint = Tokens.Color.TextSecondary, modifier = Modifier.size(13.dp))
+        MixText(
+            text = label,
+            style = Tokens.Type.Caption.toTextStyle(),
+            color = Tokens.Color.TextPrimary,
+        )
+        if (showGreenDot) {
+            Box(Modifier.size(6.dp).clip(CircleShape).background(Tokens.Color.Success))
+        }
+    }
+}
+
+@Composable
+internal fun CategoryManagerDialog(
+    categories: List<MangaCategory>,
+    onCreate: (String) -> Result<MangaCategory>,
+    onRename: (String, String) -> Result<Unit>,
+    onDelete: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var draftName by remember { mutableStateOf("") }
+    var editingId by remember { mutableStateOf<String?>(null) }
+    var editingName by remember { mutableStateOf("") }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Color.White,
+        titleContentColor = Tokens.Color.TextPrimary,
+        textContentColor = Tokens.Color.TextSecondary,
+        title = {
+            MixText("管理书架分类", style = Tokens.Type.Subtitle.toTextStyle(), color = Tokens.Color.TextPrimary)
+        },
+        text = {
+            Column(Modifier.width(400.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    CompactTextInput(
+                        value = draftName,
+                        onValueChange = { draftName = it; errorMsg = null },
+                        placeholder = "输入新分类名称…",
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextAction(
+                        text = "新建",
+                        idleColor = Tokens.Color.Accent,
+                        enabled = draftName.isNotBlank(),
+                        onClick = {
+                            val res = onCreate(draftName)
+                            res.fold(
+                                onSuccess = {
+                                    draftName = ""
+                                    errorMsg = null
+                                },
+                                onFailure = { err -> errorMsg = err.message ?: "创建失败" },
+                            )
+                        },
+                    )
+                }
+
+                if (categories.isEmpty()) {
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .height(100.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0xFFF7F8FA)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        MixText("暂无自定义分类", style = Tokens.Type.Caption.toTextStyle(), color = Tokens.Color.TextTertiary)
+                    }
+                } else {
+                    LazyColumn(
+                        Modifier
+                            .fillMaxWidth()
+                            .height(minOf(240.dp, (categories.size * 46 + 12).dp))
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0xFFF7F8FA))
+                            .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(10.dp))
+                            .padding(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        items(categories, key = { it.id }) { cat ->
+                            val isEditing = editingId == cat.id
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(Color.White)
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                if (isEditing) {
+                                    CompactTextInput(
+                                        value = editingName,
+                                        onValueChange = { editingName = it; errorMsg = null },
+                                        placeholder = "分类名",
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    TextAction("保存", idleColor = Tokens.Color.Accent, onClick = {
+                                        onRename(cat.id, editingName).fold(
+                                            onSuccess = {
+                                                editingId = null
+                                                errorMsg = null
+                                            },
+                                            onFailure = { err -> errorMsg = err.message ?: "重命名失败" },
+                                        )
+                                    })
+                                    TextAction("取消", onClick = { editingId = null })
+                                } else {
+                                    MixText(
+                                        text = cat.name,
+                                        style = Tokens.Type.Body.toTextStyle().copy(fontWeight = FontWeight.Medium),
+                                        color = Tokens.Color.TextPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    TextAction("重命名", onClick = {
+                                        editingId = cat.id
+                                        editingName = cat.name
+                                        errorMsg = null
+                                    })
+                                    TextAction("删除", danger = true, onClick = {
+                                        if (editingId == cat.id) editingId = null
+                                        onDelete(cat.id)
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+
+                errorMsg?.let { msg ->
+                    MixText(msg, style = Tokens.Type.Caption.toTextStyle(), color = Tokens.Color.Danger)
+                }
+            }
+        },
+        confirmButton = {
+            TextAction("完成", idleColor = Tokens.Color.Accent, onClick = onDismiss)
+        },
+    )
+}
+
+@Composable
+internal fun AssignCategoryDialog(
+    title: String,
+    categories: List<MangaCategory>,
+    initialSelectedIds: Set<String>,
+    onCreateCategory: (String) -> Result<MangaCategory>,
+    onSave: (Set<String>) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var selectedIds by remember(initialSelectedIds) { mutableStateOf(initialSelectedIds) }
+    var draftName by remember { mutableStateOf("") }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Color.White,
+        titleContentColor = Tokens.Color.TextPrimary,
+        textContentColor = Tokens.Color.TextSecondary,
+        title = {
+            MixText(title, style = Tokens.Type.Subtitle.toTextStyle(), color = Tokens.Color.TextPrimary)
+        },
+        text = {
+            Column(Modifier.width(380.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (categories.isEmpty()) {
+                    MixText(
+                        "当前还没有分类，可在下方输入名称直接新建。",
+                        style = Tokens.Type.Caption.toTextStyle(),
+                        color = Tokens.Color.TextSecondary,
+                    )
+                } else {
+                    LazyColumn(
+                        Modifier
+                            .fillMaxWidth()
+                            .height(minOf(220.dp, (categories.size * 44 + 12).dp))
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0xFFF7F8FA))
+                            .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(10.dp))
+                            .padding(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        items(categories, key = { it.id }) { cat ->
+                            val checked = cat.id in selectedIds
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (checked) Tokens.Color.HoverNeutral else Color.White)
+                                    .clickable {
+                                        selectedIds = if (checked) selectedIds - cat.id else selectedIds + cat.id
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Checkbox(
+                                    checked = checked,
+                                    onCheckedChange = { on ->
+                                        selectedIds = if (on) selectedIds + cat.id else selectedIds - cat.id
+                                    },
+                                    colors = CheckboxDefaults.colors(checkedColor = Tokens.Color.Accent),
+                                )
+                                MixText(
+                                    text = cat.name,
+                                    style = Tokens.Type.Body.toTextStyle(),
+                                    color = Tokens.Color.TextPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    CompactTextInput(
+                        value = draftName,
+                        onValueChange = { draftName = it; errorMsg = null },
+                        placeholder = "新建分类并勾选…",
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextAction(
+                        text = "添加",
+                        idleColor = Tokens.Color.Accent,
+                        enabled = draftName.isNotBlank(),
+                        onClick = {
+                            onCreateCategory(draftName).fold(
+                                onSuccess = { created ->
+                                    selectedIds = selectedIds + created.id
+                                    draftName = ""
+                                    errorMsg = null
+                                },
+                                onFailure = { err -> errorMsg = err.message ?: "创建失败" },
+                            )
+                        },
+                    )
+                }
+
+                errorMsg?.let { msg ->
+                    MixText(msg, style = Tokens.Type.Caption.toTextStyle(), color = Tokens.Color.Danger)
+                }
+            }
+        },
+        confirmButton = {
+            TextAction("确定", idleColor = Tokens.Color.Accent, onClick = { onSave(selectedIds) })
+        },
+        dismissButton = {
+            TextAction("取消", onClick = onDismiss)
+        },
+    )
+}
+
+@Composable
+private fun CompactTextInput(
+    value: String,
+    onValueChange: (String) -> Unit,
+    placeholder: String,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier
+            .height(34.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(Color(0xFFF6F7FA))
+            .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(8.dp))
+            .padding(horizontal = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
+            if (value.isEmpty()) {
+                MixText(placeholder, style = Tokens.Type.Caption.toTextStyle(), color = Tokens.Color.TextTertiary)
+            }
+            BasicTextField(
+                value = value,
+                onValueChange = onValueChange,
+                singleLine = true,
+                textStyle = Tokens.Type.Caption.toTextStyle(AppFont.Ui).copy(color = Tokens.Color.TextPrimary),
+                cursorBrush = SolidColor(Tokens.Color.Accent),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+    }
+}
+
+@Composable
+internal fun UpdateFeedScreen(
+    entries: List<UpdateFeedEntry>,
+    refreshing: Boolean,
+    onBack: () -> Unit,
+    onRefresh: () -> Unit,
+    onClear: () -> Unit,
+    onOpenDetail: (UpdateFeedEntry) -> Unit,
+    onRead: (UpdateFeedEntry) -> Unit,
+) {
+    val grouped = remember(entries) { groupUpdateFeedByDay(entries) }
+    val listState = rememberLazyListState()
+
+    Column(
+        Modifier
+            .fillMaxSize()
+            .background(Tokens.Color.BgBase)
+            .padding(horizontal = Tokens.Grid.ContentPaddingH)
+            .padding(top = SearchBarTopInset + 54.dp),
+    ) {
+        Row(
+            Modifier.fillMaxWidth().padding(bottom = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            TextAction("← 返回书架", onClick = onBack, idleColor = Tokens.Color.TextSecondary)
+            MixText(
+                text = "更新流",
+                style = Tokens.Type.Title.toTextStyle(),
+                color = Tokens.Color.TextPrimary,
+            )
+            MixText(
+                text = "${entries.size} 条",
+                style = Tokens.Type.Caption.toTextStyle().copy(fontFeatureSettings = "tnum"),
+                color = Tokens.Color.TextTertiary,
+            )
+            Spacer(Modifier.weight(1f))
+            if (entries.isNotEmpty()) {
+                TextAction("清空记录", danger = true, onClick = onClear)
+            }
+            TextAction(
+                text = if (refreshing) "刷新中…" else "刷新更新",
+                idleColor = Tokens.Color.Accent,
+                enabled = !refreshing,
+                onClick = onRefresh,
+            )
+        }
+
+        if (grouped.isEmpty()) {
+            Box(Modifier.fillMaxSize().padding(bottom = DockReservedHeight), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    MixText("暂无最近章节更新", style = Tokens.Type.Subtitle.toTextStyle(), color = Tokens.Color.TextSecondary)
+                    MixText(
+                        "点击右上「刷新更新」或在书架刷新章节后，新更新的话数会按时间显示在这里",
+                        style = Tokens.Type.Caption.toTextStyle(),
+                        color = Tokens.Color.TextTertiary,
+                    )
+                }
+            }
+            return@Column
+        }
+
+        Box(Modifier.fillMaxSize()) {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxSize().padding(end = 16.dp),
+                contentPadding = PaddingValues(top = 4.dp, bottom = DockReservedHeight + Tokens.Space.Lg),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                grouped.forEach { (bucket, list) ->
+                    item(key = "bucket:${bucket.name}") {
+                        MixText(
+                            text = "${bucket.label} · ${list.size} 本",
+                            style = Tokens.Type.Caption.toTextStyle().copy(fontWeight = FontWeight.Medium),
+                            color = Tokens.Color.TextSecondary,
+                            modifier = Modifier.padding(top = 6.dp, bottom = 2.dp),
+                        )
+                    }
+                    items(list, key = { "${bucket.name}:${it.mangaId}:${it.detectedAt}" }) { item ->
+                        UpdateFeedCard(
+                            entry = item,
+                            onClick = { onOpenDetail(item) },
+                            onRead = { onRead(item) },
+                        )
+                    }
+                }
+            }
+            VerticalScrollbar(
+                adapter = rememberScrollbarAdapter(listState),
+                modifier = Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(8.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun UpdateFeedCard(
+    entry: UpdateFeedEntry,
+    onClick: () -> Unit,
+    onRead: () -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val localCover = remember(entry.coverUrl) { CoverCache.localUri(entry.coverUrl) }
+    val shape = RoundedCornerShape(Tokens.Radius.Card)
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .shadow(if (hovered) 8.dp else 3.dp, shape, clip = false, ambientColor = Color(0x14000000), spotColor = Color(0x20000000))
+            .clip(shape)
+            .background(Tokens.Color.BgElevatedSolid)
+            .border(1.dp, Tokens.Color.BorderHairline, shape)
+            .hoverable(interaction)
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .padding(Tokens.Space.Md),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(Tokens.Space.Md),
+    ) {
+        Box(
+            Modifier
+                .width(42.dp)
+                .aspectRatio(3f / 4f)
+                .clip(RoundedCornerShape(6.dp))
+                .background(Tokens.Color.BgSunken),
+        ) {
+            RemoteImage(
+                url = localCover ?: entry.coverUrl,
+                contentDescription = entry.title,
+                modifier = Modifier.fillMaxSize(),
+                contentScale = ContentScale.Crop,
+                maxDecodeSide = ImageCache.COVER_MAX_SIDE,
+            )
+        }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                MixText(
+                    text = entry.title,
+                    style = Tokens.Type.Body.toTextStyle().copy(fontWeight = FontWeight.SemiBold),
+                    color = Tokens.Color.TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                MixText(
+                    text = sourceNameOf(entry.source),
+                    style = Tokens.Type.Micro.toTextStyle(),
+                    color = Tokens.Color.TextTertiary,
+                )
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Box(
+                    Modifier
+                        .clip(RoundedCornerShape(Tokens.Radius.Capsule))
+                        .background(Color(0x1A34C759))
+                        .padding(horizontal = 7.dp, vertical = 2.dp),
+                ) {
+                    MixText(
+                        text = "+${entry.addedCount} 话",
+                        style = Tokens.Type.Micro.toTextStyle().copy(fontWeight = FontWeight.Medium, fontFeatureSettings = "tnum"),
+                        color = Tokens.Color.Success,
+                    )
+                }
+                val latest = entry.latestChapterName?.takeIf { it.isNotBlank() } ?: "共 ${entry.totalChapters} 话"
+                MixText(
+                    text = latest,
+                    style = Tokens.Type.Caption.toTextStyle(),
+                    color = Tokens.Color.TextSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+        MixText(
+            text = formatUpdateDetectedTime(entry.detectedAt),
+            style = Tokens.Type.Micro.toTextStyle().copy(fontFeatureSettings = "tnum"),
+            color = Tokens.Color.TextTertiary,
+        )
+        TextAction("阅读", idleColor = Tokens.Color.Accent, onClick = onRead)
+    }
+}

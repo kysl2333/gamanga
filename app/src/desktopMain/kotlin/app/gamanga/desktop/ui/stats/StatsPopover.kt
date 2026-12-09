@@ -94,15 +94,21 @@ fun StatsButton(
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val pressed by interaction.collectIsPressedAsState()
-    // 展开时按钮保持「选中」态：否则小框挂在下面，用户看不出是哪个键弹出来的
-    val active = hovered || expanded
     val tint by animateColorAsState(
-        targetValue = if (active) Tokens.Color.Accent else Tokens.Color.TextTertiary,
+        targetValue = when {
+            expanded -> Tokens.Color.OnAccent
+            hovered -> Tokens.Color.TextPrimary
+            else -> Tokens.Color.TextTertiary
+        },
         animationSpec = tween(Tokens.Motion.HoverMs),
         label = "statsTint",
     )
     val bg by animateColorAsState(
-        targetValue = if (active) Tokens.Color.AccentSoft else Color.Transparent,
+        targetValue = when {
+            expanded -> Tokens.Color.Accent
+            hovered -> Tokens.Color.HoverNeutral
+            else -> Tokens.Color.HoverNeutral.copy(alpha = 0f)
+        },
         animationSpec = tween(Tokens.Motion.HoverMs),
         label = "statsBg",
     )

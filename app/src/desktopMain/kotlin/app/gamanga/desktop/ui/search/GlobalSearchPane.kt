@@ -458,12 +458,12 @@ private fun SourceSectionTitle(
             style = Tokens.Type.Subtitle.copy(weight = FontWeight.SemiBold).toTextStyle(),
         )
         Spacer(Modifier.width(8.dp))
-        // 登录入口：圆形小图标，hover 变强调色
+        // 登录入口：圆形小图标，hover 标准中性灰
         Box(
             Modifier
                 .size(24.dp)
                 .clip(CircleShape)
-                .background(if (hovered) Tokens.Color.AccentSoft else Color.Transparent)
+                .background(if (hovered) Tokens.Color.HoverNeutral else Color.Transparent)
                 .hoverable(interaction)
                 .clickable(interactionSource = interaction, indication = null, onClick = onOpenSite),
             contentAlignment = Alignment.Center,
@@ -471,7 +471,7 @@ private fun SourceSectionTitle(
             Icon(
                 imageVector = DockIcons.Globe,
                 contentDescription = "打开内嵌浏览器",
-                tint = if (hovered) Tokens.Color.Accent else Tokens.Color.TextTertiary,
+                tint = if (hovered) Tokens.Color.TextPrimary else Tokens.Color.TextTertiary,
                 modifier = Modifier.size(15.dp),
             )
         }
@@ -490,7 +490,7 @@ private fun SourceSectionTitle(
         when {
             hovered -> MixText(
                 text = "打开内嵌浏览器",
-                color = Tokens.Color.Accent,
+                color = Tokens.Color.TextSecondary,
                 fontSize = Tokens.Type.Micro.size,
                 style = Tokens.Type.Micro.toTextStyle(),
             )
@@ -704,6 +704,7 @@ fun SearchTopBar(
     showEnterAction: Boolean = false,
     bounds: SearchBarBounds? = null,
     leading: (@Composable () -> Unit)? = null,
+    trailing: (@Composable () -> Unit)? = null,
     accent: Color = Tokens.Color.Accent,
 ) {
     val interaction = remember { MutableInteractionSource() }
@@ -788,6 +789,13 @@ fun SearchTopBar(
                     .offset(x = -(SearchBarWidth / 2 + LeadingGap + LeadingSize / 2)),
             ) { slot() }
         }
+        trailing?.let { slot ->
+            Box(
+                Modifier
+                    .align(Alignment.Center)
+                    .offset(x = SearchBarWidth / 2 + LeadingGap + LeadingSize / 2),
+            ) { slot() }
+        }
     }
 }
 
@@ -847,7 +855,7 @@ private fun EnterActionIcon(visible: Boolean, onClick: () -> Unit) {
                     scaleY = s
                 }
                 .clip(CircleShape)
-                .background(if (hovered) Tokens.Color.AccentSoft else Color.Transparent)
+                .background(if (hovered) Tokens.Color.HoverNeutral else Color.Transparent)
                 .hoverable(interaction)
                 .clickable(interactionSource = interaction, indication = null, onClick = onClick),
             contentAlignment = Alignment.Center,
@@ -855,7 +863,7 @@ private fun EnterActionIcon(visible: Boolean, onClick: () -> Unit) {
             Icon(
                 imageVector = DockIcons.Enter,
                 contentDescription = "按回车搜索",
-                tint = if (hovered) Tokens.Color.Accent else Tokens.Color.TextTertiary,
+                tint = if (hovered) Tokens.Color.TextPrimary else Tokens.Color.TextTertiary,
                 modifier = Modifier.size(14.dp),
             )
         }

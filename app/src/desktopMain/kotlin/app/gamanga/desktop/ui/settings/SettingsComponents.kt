@@ -1,5 +1,6 @@
 package app.gamanga.desktop.ui.settings
 
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ScrollState
@@ -220,14 +221,20 @@ internal fun SettingsButton(
     val hovered by interaction.collectIsHoveredAsState()
     val pressed by interaction.collectIsPressedAsState()
     val shape = RoundedCornerShape(9.dp)
-    val background = when {
-        !enabled -> Tokens.Color.BgSunken
-        primary -> Tokens.Color.Accent
-        hovered -> Color(0xFFFAFAFC)
-        else -> Color.White
-    }
+    val background by animateColorAsState(
+        targetValue = when {
+            danger -> if (hovered && enabled) Tokens.Color.HoverNeutral else Tokens.Color.HoverNeutral.copy(alpha = 0f)
+            !enabled -> Tokens.Color.BgSunken
+            primary && hovered -> Tokens.Color.AccentHover
+            primary -> Tokens.Color.Accent
+            hovered -> Tokens.Color.HoverNeutral
+            else -> Color.White
+        },
+        animationSpec = tween(Tokens.Motion.HoverMs),
+        label = "settingsButtonBg",
+    )
     val lift by animateDpAsState(
-        targetValue = if (hovered && enabled) 5.dp else 0.dp,
+        targetValue = if (!danger && hovered && enabled) 5.dp else 0.dp,
         animationSpec = tween(140),
         label = "settingsButtonLift",
     )
@@ -247,9 +254,7 @@ internal fun SettingsButton(
             .border(
                 1.dp,
                 when {
-                    !enabled -> Tokens.Color.BorderHairline
-                    danger -> Tokens.Color.Danger.copy(alpha = .22f)
-                    primary -> Color.Transparent
+                    danger || primary -> Color.Transparent
                     else -> Tokens.Color.BorderHairline
                 },
                 shape,
@@ -272,10 +277,15 @@ internal fun SettingsTextButton(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
+    val bg by animateColorAsState(
+        targetValue = if (hovered && enabled) Tokens.Color.HoverNeutral else Tokens.Color.HoverNeutral.copy(alpha = 0f),
+        animationSpec = tween(Tokens.Motion.HoverMs),
+        label = "settingsTextBtnBg",
+    )
     Row(
         modifier.height(32.dp)
             .clip(RoundedCornerShape(9.dp))
-            .background(if (hovered && enabled) Tokens.Color.BgSunken else Color.Transparent)
+            .background(bg)
             .hoverable(interaction)
             .primaryPress(enabled = enabled, onClick = onClick)
             .padding(horizontal = 10.dp),
@@ -287,23 +297,36 @@ internal fun SettingsTextButton(
 
 @Composable
 internal fun SettingsSegmented(label: String, selected: Boolean, onClick: () -> Unit) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
     val shape = RoundedCornerShape(8.dp)
     Box(
         Modifier.height(28.dp)
             .clip(shape)
-            .background(if (selected) Color.White else Tokens.Color.BgBase)
+            .background(
+                when {
+                    selected -> Tokens.Color.Accent
+                    hovered -> Tokens.Color.HoverNeutral
+                    else -> Tokens.Color.BgBase
+                }
+            )
             .border(
                 1.dp,
-                if (selected) Tokens.Color.Accent.copy(alpha = .35f) else Tokens.Color.BorderHairline,
+                if (selected) Color.Transparent else Tokens.Color.BorderHairline,
                 shape,
             )
+            .hoverable(interaction)
             .primaryPress(onClick = onClick)
             .padding(horizontal = 12.dp),
         contentAlignment = Alignment.Center,
     ) {
         MixText(
             label,
-            color = if (selected) Tokens.Color.Accent else Tokens.Color.TextSecondary,
+            color = when {
+                selected -> Tokens.Color.OnAccent
+                hovered -> Tokens.Color.TextPrimary
+                else -> Tokens.Color.TextSecondary
+            },
             fontSize = 11.5.sp,
         )
     }

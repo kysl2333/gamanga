@@ -2,10 +2,14 @@ package app.gamanga.desktop.ui.reader
 
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.toComposeImageBitmap
+import app.cash.sqldelight.driver.jdbc.sqlite.JdbcSqliteDriver
+import app.gamanga.desktop.data.LibraryRepository
+import app.gamanga.desktop.db.GamangaDatabase
 import app.gamanga.desktop.source.PageImage
 import kotlinx.coroutines.runBlocking
 import org.junit.Test
 import java.nio.file.Files
+import java.nio.file.Paths
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
@@ -72,6 +76,23 @@ class ReaderBatchDHelpersTest {
             assertTrue(p1 != p2)
         } finally {
             dir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `resolveScreenshotDir reads preference and falls back to Pictures folder`() {
+        val driver = JdbcSqliteDriver("jdbc:sqlite::memory:")
+        GamangaDatabase.Schema.create(driver)
+        val repo = LibraryRepository(GamangaDatabase(driver))
+
+        assertEquals(defaultScreenshotDir().toAbsolutePath().normalize(), resolveScreenshotDir(repo))
+
+        val custom = Files.createTempDirectory("gamanga-shot-pref")
+        try {
+            repo.setPref(LibraryRepository.PREF_SCREENSHOT_DIR, custom.toString())
+            assertEquals(custom.toAbsolutePath().normalize(), resolveScreenshotDir(repo))
+        } finally {
+            custom.toFile().deleteRecursively()
         }
     }
 

@@ -126,7 +126,7 @@ class SettingsUiTest {
             }
         }
         rule.onNodeWithText("去推荐页看看").assertExists()
-        rule.onNodeWithText("推荐页里挑一本，点开就能加入书架").assertExists()
+        rule.onNodeWithText("推荐页里挑一本，或从本地书库挑选放入书架").assertExists()
         rule.onNodeWithText("去推荐页看看").performMouseInput { click() }
         rule.runOnIdle { assertTrue(clicked, "点「去推荐页看看」应触发回调") }
     }
@@ -184,7 +184,8 @@ class SettingsUiTest {
                     }
                 }
             }
-            rule.onNodeWithText("关闭窗口时隐藏到系统托盘").assertExists()
+            rule.onNodeWithText("常驻系统托盘").assertExists()
+            rule.onNodeWithText("截图保存位置").assertExists()
             rule.onNode(isToggleable()).performClick()
             rule.waitForIdle()
             assertTrue(BossKeyTray.closeToTray)

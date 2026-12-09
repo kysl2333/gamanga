@@ -194,6 +194,27 @@ object CustomCoverStore {
     // ---- 内部 ----
 
     /** 一次变更 = 改内存 + 落 pref + 版本自增（UI 靠版本重画）。 */
+    /** 清理单本漫画在应用内产生的自定义封面映射与副本文件。 */
+    fun purgeForManga(mangaId: String) {
+        if (mangaId.isBlank()) return
+        val path = covers[mangaId]
+        if (path != null) {
+            runCatching { commit(covers - mangaId) }
+            val root = runCatching { dir.canonicalFile }.getOrNull()
+            val target = runCatching { File(path).canonicalFile }.getOrNull()
+            if (root != null && target != null && target.parentFile == root && target.isFile) {
+                runCatching { target.delete() }
+            }
+        }
+    }
+
+    /** 将自定义封面映射从旧 ID 无损迁移至新 ID（源文件重定位时调用）。 */
+    fun moveKey(oldMangaId: String, newMangaId: String) {
+        if (oldMangaId.isBlank() || newMangaId.isBlank() || oldMangaId == newMangaId) return
+        val existing = covers[oldMangaId] ?: return
+        runCatching { commit((covers - oldMangaId) + (newMangaId to existing)) }
+    }
+
     private fun commit(next: Map<String, String>) {
         state.value = next
         runCatching { AppGraph.libraryRepository.setPref(PREF_KEY, encode(next)) }

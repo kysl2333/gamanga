@@ -1,9 +1,10 @@
 package app.gamanga.desktop.data
 
 import app.gamanga.desktop.core.AppLog
+import app.gamanga.desktop.model.SourceType
+import app.gamanga.desktop.model.UpdateFeedEntry
 import app.gamanga.desktop.source.Sources
 import app.gamanga.desktop.source.SourceAdapter
-import app.gamanga.desktop.model.SourceType
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -143,7 +144,7 @@ object ChapterRefresh {
     suspend fun run(
         repository: LibraryRepository,
         reason: String,
-        skipSources: Set<SourceType> = setOf(SourceType.COPYMANGA),
+        skipSources: Set<SourceType> = setOf(SourceType.COPYMANGA, SourceType.LOCAL),
         adapterOf: (SourceType) -> SourceAdapter? = Sources::of,
     ): ChapterRefreshResult {
         if (!_running.compareAndSet(false, true)) return ChapterRefreshResult(_pending.value.size, alreadyRunning = true)
@@ -164,6 +165,7 @@ object ChapterRefresh {
             // 在网络前落库：失败或中途退出后重启也不立即重刷整库；不冒充成功时间。
             repository.setPref(PREF_LAST_ATTEMPT, started.toString())
             val semaphore = Semaphore(CONCURRENCY)
+            val detectedFeedEntries = mutableListOf<UpdateFeedEntry>()
             suspend fun refresh(item: app.gamanga.desktop.model.MangaEntry): Boolean {
                 val adapter = adapterOf(item.source) ?: return false
                 return try {
@@ -176,6 +178,20 @@ object ChapterRefresh {
                         repository.syncChapters(item.id, remote)
                         seen[item.id] = baseline
                         writeSeen(repository, seen)
+                        if (remote.size > baseline) {
+                            detectedFeedEntries += UpdateFeedEntry(
+                                mangaId = item.id,
+                                title = item.title,
+                                source = item.source,
+                                sourceMangaId = item.sourceMangaId,
+                                coverUrl = item.coverUrl,
+                                author = item.author,
+                                addedCount = remote.size - baseline,
+                                latestChapterName = remote.lastOrNull()?.name,
+                                totalChapters = remote.size,
+                                detectedAt = System.currentTimeMillis(),
+                            )
+                        }
                     }
                     true
                 } catch (e: CancellationException) {
@@ -208,6 +224,9 @@ object ChapterRefresh {
             }
             // 失败时保留库内已知更新，不用本次成功子集覆盖绿点。
             recompute(repository)
+            if (detectedFeedEntries.isNotEmpty()) {
+                repository.recordUpdateFeedEntries(detectedFeedEntries)
+            }
             if (results.all { it }) repository.setPref(PREF_LAST_RUN, System.currentTimeMillis().toString())
             val found = _pending.value
             AppLog.i(

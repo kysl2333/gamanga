@@ -3,7 +3,7 @@ package app.gamanga.desktop.model
 /**
  * 首发源标识（ADLocked details：Komiic + GoDa 首发，Komga 二期，Mangabz/拷贝漫画三期）。
  */
-enum class SourceType { KOMIIC, GODA, KOMGA, MANGABZ, COPYMANGA }
+enum class SourceType { KOMIIC, GODA, KOMGA, MANGABZ, COPYMANGA, LOCAL }
 
 /** 书架条目：一本被收藏的漫画（与源站的对应关系由 [source] + [sourceMangaId] 决定）。 */
 data class MangaEntry(
@@ -66,3 +66,25 @@ data class HistoryEntry(
         get() = if (totalPages <= 0) 0
         else ((page + 1) * 100 / totalPages).coerceIn(0, 100)
 }
+
+/** 书架自定义分类（v11 category 表）。 */
+data class MangaCategory(
+    val id: String,
+    val name: String,
+    val sortOrder: Int = 0,
+    val createdAt: Long = 0L,
+)
+
+/** 独立「更新流」时间线条目。 */
+data class UpdateFeedEntry(
+    val mangaId: String,
+    val title: String,
+    val source: SourceType,
+    val sourceMangaId: String,
+    val coverUrl: String? = null,
+    val author: String? = null,
+    val addedCount: Int,
+    val latestChapterName: String? = null,
+    val totalChapters: Int = 0,
+    val detectedAt: Long,
+)

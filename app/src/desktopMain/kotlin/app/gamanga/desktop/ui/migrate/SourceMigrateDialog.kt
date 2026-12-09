@@ -480,7 +480,7 @@ private fun CandidateRow(
     // 后，点击变成一次「渗入」，不会跟后面的内容变化抢注意力。
     val spec = tween<Color>(Tokens.Motion.HoverMs, easing = Tokens.Motion.DrawerEasing)
     val rowBg by animateColorAsState(
-        targetValue = if (selected) Tokens.Color.AccentSoft else Color.Transparent,
+        targetValue = if (selected) Tokens.Color.AccentSoft else Tokens.Color.AccentSoft.copy(alpha = 0f),
         animationSpec = spec,
         label = "migrateRowBg",
     )

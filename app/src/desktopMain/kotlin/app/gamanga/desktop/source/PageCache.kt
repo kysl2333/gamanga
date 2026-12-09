@@ -82,7 +82,12 @@ val Throwable.isGoneError: Boolean
 
 /** 配额类错误：重试没有意义（还白烧一次请求），直接抛给 UI 提示用户登录/换源。 */
 val Throwable.isQuotaError: Boolean
-    get() = message.orEmpty().contains("quota", ignoreCase = true)
+    get() {
+        val msg = message.orEmpty()
+        return msg.contains("quota", ignoreCase = true) ||
+            msg.contains("配额") ||
+            msg.contains("额度")
+    }
 
 /** 明确的业务拒绝不自动重试；HTTP 408和5xx仍保留原有瞬时重试。 */
 internal val Throwable.isNonRetryableSourceError: Boolean

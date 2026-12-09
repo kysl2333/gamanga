@@ -77,7 +77,7 @@ enum class ShortcutAction(
     TOGGLE_AUTO_SCROLL("shortcut.autoScroll", "自动滚动开关", "条漫模式下开启或暂停自动滚动", KeyStrokeSpec("SPACE")),
     TOGGLE_FULLSCREEN("shortcut.fullscreen", "切换全屏", "阅读器全屏与窗口模式互切", KeyStrokeSpec("F11")),
     TOGGLE_BOOKMARK("shortcut.bookmark", "添加 / 取消书签", "为当前阅读页添加或移除书签", KeyStrokeSpec("B")),
-    SCREENSHOT("shortcut.screenshot", "一键高清截图", "保存当前阅读页无损高清图到本地", KeyStrokeSpec("S")),
+    SCREENSHOT("shortcut.screenshot", "一键截图", "保存当前阅读页原图到本地（可在设置 → 通用更改目录）", KeyStrokeSpec("S")),
     BOSS_KEY("shortcut.bossKey", "隐藏到托盘", "一键隐藏主窗口与所有阅读器至系统托盘", KeyStrokeSpec("H", ctrl = true, shift = true)),
 }
 

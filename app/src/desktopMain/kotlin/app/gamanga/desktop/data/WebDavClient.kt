@@ -136,7 +136,7 @@ class WebDavClient(
         if (dir.isBlank()) return false // 留空 = 用根地址，不建子目录
         // **结尾斜杠必须带**：Apache-WebDAV 对 `/dir` 的 MKCOL 会回 301 → `/dir/`，
         // 而反代后面生成的 Location 常是 `http://`（方案丢失）→ JDK 拒绝 https→http 降级，
-        // 于是永远建不成目录（实测L 被重定向（HTTP 301）→ http://webdav.kysl.top/Gamanga/`）。
+        // 于是永远建不成目录（例如被重定向 301 → http://example.invalid/Gamanga/）。
         val (code, _) = send("MKCOL", joinUrl(baseUrl, dir) + "/", null)
         if (code in 200..299) return true
         if (code == 405) return false // 已存在

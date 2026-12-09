@@ -236,6 +236,29 @@ object GamangaDatabaseFactory {
                 "CREATE INDEX IF NOT EXISTS bookmark_mangaId_createdAt ON bookmark(mangaId, createdAt DESC)",
                 0
             )
+        },
+        Step(11) { driver ->
+            driver.execute(
+                null,
+                "CREATE TABLE IF NOT EXISTS category (" +
+                    "id TEXT NOT NULL PRIMARY KEY, name TEXT NOT NULL UNIQUE, " +
+                    "sortOrder INTEGER NOT NULL DEFAULT 0, createdAt INTEGER NOT NULL DEFAULT 0)",
+                0
+            )
+            driver.execute(
+                null,
+                "CREATE TABLE IF NOT EXISTS mangaCategory (" +
+                    "mangaId TEXT NOT NULL, categoryId TEXT NOT NULL, " +
+                    "PRIMARY KEY (mangaId, categoryId), " +
+                    "FOREIGN KEY (mangaId) REFERENCES manga(id) ON DELETE CASCADE, " +
+                    "FOREIGN KEY (categoryId) REFERENCES category(id) ON DELETE CASCADE)",
+                0
+            )
+            driver.execute(
+                null,
+                "CREATE INDEX IF NOT EXISTS mangaCategory_categoryId ON mangaCategory(categoryId)",
+                0
+            )
         }
     )
 

@@ -25,6 +25,9 @@ import app.gamanga.desktop.data.CustomCoverStore
 import app.gamanga.desktop.data.DownloadManager
 import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.data.PageDiskCache
+import app.gamanga.desktop.ui.common.AppFileDialogMode
+import app.gamanga.desktop.ui.common.AppFileDialogRequest
+import app.gamanga.desktop.ui.common.LocalFileDialogState
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
 import kotlinx.coroutines.Dispatchers
@@ -130,24 +133,42 @@ internal fun CacheSettingsSection(
 
     SettingsGroup("下载缓存") {
         SettingsCard {
+            val fileDialog = LocalFileDialogState.current
+            fun applyRelocate(target: File) {
+                cacheBusy = true
+                scope.launch {
+                    try {
+                        val err = withContext(Dispatchers.IO) { dm.relocate(target.toPath()) }
+                        if (err == null) {
+                            repository.setPref(LibraryRepository.PREF_DOWNLOAD_ROOT, target.absolutePath)
+                            loadDownloadUsage()
+                            say("缓存位置已更改，文件已搬到 ${target.absolutePath}", false)
+                        } else {
+                            say(err, true)
+                        }
+                    } finally {
+                        cacheBusy = false
+                    }
+                }
+            }
             SettingsRow("缓存位置", dm.rootDir().toAbsolutePath().toString()) {
                 SettingsButton(
                     onClick = {
-                        val target = showDirectoryDialog("选择下载缓存位置") ?: return@SettingsButton
-                        cacheBusy = true
-                        scope.launch {
-                            try {
-                                val err = withContext(Dispatchers.IO) { dm.relocate(target.toPath()) }
-                                if (err == null) {
-                                    repository.setPref(LibraryRepository.PREF_DOWNLOAD_ROOT, target.absolutePath)
-                                    loadDownloadUsage()
-                                    say("缓存位置已更改，文件已搬到 ${target.absolutePath}", false)
-                                } else {
-                                    say(err, true)
-                                }
-                            } finally {
-                                cacheBusy = false
-                            }
+                        val dlg = fileDialog
+                        if (dlg != null) {
+                            dlg.open(
+                                AppFileDialogRequest(
+                                    mode = AppFileDialogMode.OPEN_DIRECTORY,
+                                    title = "选择下载缓存位置",
+                                    confirmText = "选择此文件夹",
+                                    initialDir = dm.rootDir().toFile(),
+                                    scopeKey = "download-root",
+                                    onPickFiles = { files -> files.firstOrNull()?.let(::applyRelocate) },
+                                )
+                            )
+                        } else {
+                            val target = showDirectoryDialog("选择下载缓存位置") ?: return@SettingsButton
+                            applyRelocate(target)
                         }
                     },
                     enabled = !cacheBusy,
@@ -192,7 +213,10 @@ internal fun CacheSettingsSection(
                         },
                         danger = true,
                         enabled = !cacheBusy && cacheUsage.isNotEmpty(),
-                    ) { MixText("全部清理", color = Tokens.Color.Danger, fontSize = 12.5.sp) }
+                    ) {
+                        val active = !cacheBusy && cacheUsage.isNotEmpty()
+                        MixText("全部清理", color = if (active) Tokens.Color.Danger else Tokens.Color.TextTertiary, fontSize = 12.5.sp)
+                    }
                     if (cacheBusy) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Accent)
                 }
             }
@@ -276,7 +300,7 @@ internal fun CacheSettingsSection(
                             }
                         },
                         danger = true,
-                    ) { MixText("清理", color = Tokens.Color.Danger, fontSize = 12.5.sp) }
+                    ) { MixText("清理", color = if (!coverBusy) Tokens.Color.Danger else Tokens.Color.TextTertiary, fontSize = 12.5.sp) }
                     SettingsTextButton(
                         enabled = !coverBusy,
                         onClick = {
@@ -343,7 +367,10 @@ internal fun CacheSettingsSection(
                             }
                         },
                         danger = true,
-                    ) { MixText("清理", color = Tokens.Color.Danger, fontSize = 12.5.sp) }
+                    ) {
+                        val active = !pageBusy && pageBytes > 0L
+                        MixText("清理", color = if (active) Tokens.Color.Danger else Tokens.Color.TextTertiary, fontSize = 12.5.sp)
+                    }
                     SettingsTextButton(
                         enabled = !pageBusy,
                         onClick = {
@@ -487,7 +514,10 @@ internal fun CacheSettingsSection(
                                 }
                             }
                         },
-                    ) { MixText("移除内核", color = Tokens.Color.Danger, fontSize = 12.5.sp) }
+                    ) {
+                        val active = !cefBusy && cefLoaded && (cefBytes > 0 || cefCacheBytes > 0)
+                        MixText("移除内核", color = if (active) Tokens.Color.Danger else Tokens.Color.TextTertiary, fontSize = 12.5.sp)
+                    }
                     if (cefBusy) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Accent)
                 }
             }

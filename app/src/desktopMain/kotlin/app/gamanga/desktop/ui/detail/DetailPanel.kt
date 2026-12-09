@@ -45,6 +45,7 @@ import app.gamanga.desktop.source.ChapterKind
 import app.gamanga.desktop.source.SourceManga
 import app.gamanga.desktop.source.browserUrl
 import app.gamanga.desktop.source.domainOf
+import app.gamanga.desktop.source.formatLocalChapterDisplayName
 import app.gamanga.desktop.source.resolveChapterKinds
 import app.gamanga.desktop.source.sourceNameOf
 import app.gamanga.desktop.ui.ChapterRow
@@ -149,6 +150,7 @@ internal fun DetailPanel(
         }
     }
 
+    val isLocal = sourceType == SourceType.LOCAL
     val readCount = chapterStates.values.count { it.read }
     val downloadedCount = downloadTasks.values.count {
         it.mangaId == localId && it.status == DownloadStatus.COMPLETED
@@ -273,6 +275,7 @@ internal fun DetailPanel(
                         loading = loading,
                         downloadMode = downloadMode,
                         continueLabel = if (savedIndex >= 0) "继续阅读 · ${chapters[savedIndex].name}" else "开始阅读",
+                        isLocal = isLocal,
                         onRead = { onRead(targetFor(startAt)) },
                         onAdd = { state.addToShelf() },
                         onRemove = { state.removeFromShelf() },
@@ -314,6 +317,7 @@ internal fun DetailPanel(
                         total = chapters.size,
                         readCount = readCount,
                         downloadedCount = downloadedCount,
+                        isLocal = isLocal,
                         modifier = Modifier.width(ProgressRailWidth),
                     )
                 }
@@ -328,6 +332,7 @@ internal fun DetailPanel(
                     readCount = readCount,
                     downloadedCount = downloadedCount,
                     compact = true,
+                    isLocal = isLocal,
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
@@ -420,6 +425,11 @@ internal fun DetailPanel(
                                     val pages = if (ch.pageCount > 0) ch.pageCount else cachedPageCounts[ch.id] ?: 0
                                     ChapterCell(
                                         chapter = ch,
+                                        displayName = if (sourceType == SourceType.LOCAL) {
+                                            formatLocalChapterDisplayName(ch.name)
+                                        } else {
+                                            ch.name
+                                        },
                                         current = i == savedRowIndex,
                                         opened = (st?.lastOpenedAt ?: 0L) > 0L,
                                         read = st?.read == true,
@@ -458,9 +468,11 @@ internal fun DetailPanel(
                                                         menuChapterId = null
                                                         state.enterMultiSelect(ch.id)
                                                     }
-                                                    MenuItemRow("下载本章", DockIcons.Download, false) {
-                                                        menuChapterId = null
-                                                        state.enqueueChapter(ch)
+                                                    if (sourceType != SourceType.LOCAL) {
+                                                        MenuItemRow("下载本章", DockIcons.Download, false) {
+                                                            menuChapterId = null
+                                                            state.enqueueChapter(ch)
+                                                        }
                                                     }
                                                 }
                                             }

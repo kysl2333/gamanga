@@ -47,12 +47,35 @@ import app.gamanga.desktop.ui.theme.Tokens
 internal fun PageFilter(text: String, selected: Boolean, onClick: () -> Unit) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    Box(Modifier.clip(RoundedCornerShape(Tokens.Radius.Control))
-        .background(if (selected) Tokens.Color.AccentSoft else if (hovered) Tokens.Color.BgSunken else Color.Transparent)
-        .hoverable(interaction).clickable(interactionSource = interaction, indication = null, onClick = onClick)
-        .padding(horizontal = Tokens.Space.Md, vertical = Tokens.Space.Sm)) {
-        MixText(text, color = if (selected) Tokens.Color.Accent else Tokens.Color.TextSecondary,
-            fontSize = Tokens.Type.Caption.size, style = Tokens.Type.Caption.toTextStyle())
+    val bg by animateColorAsState(
+        targetValue = when {
+            selected -> Tokens.Color.Accent
+            hovered -> Tokens.Color.HoverNeutral
+            else -> Tokens.Color.HoverNeutral.copy(alpha = 0f)
+        },
+        animationSpec = tween(Tokens.Motion.HoverMs),
+        label = "pageFilterBg",
+    )
+    Box(
+        Modifier
+            .clip(RoundedCornerShape(Tokens.Radius.Control))
+            .background(bg)
+            .hoverable(interaction)
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .padding(horizontal = Tokens.Space.Md, vertical = Tokens.Space.Sm),
+    ) {
+        MixText(
+            text = text,
+            color = when {
+                selected -> Tokens.Color.OnAccent
+                hovered -> Tokens.Color.TextPrimary
+                else -> Tokens.Color.TextSecondary
+            },
+            fontSize = Tokens.Type.Caption.size,
+            style = Tokens.Type.Caption.copy(
+                weight = if (selected) FontWeight.Medium else FontWeight.Normal,
+            ).toTextStyle(),
+        )
     }
 }
 
@@ -62,29 +85,35 @@ internal fun TextAction(
     onClick: () -> Unit,
     danger: Boolean = false,
     idleColor: Color = Tokens.Color.TextTertiary,
+    enabled: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val pressed by interaction.collectIsPressedAsState()
-    val accent = if (danger) Tokens.Color.Danger else Tokens.Color.Accent
-    val soft = if (danger) Tokens.Color.DangerSoft else Tokens.Color.AccentSoft
+    val hoverInk = when {
+        danger -> Tokens.Color.Danger
+        idleColor == Tokens.Color.Accent -> Tokens.Color.Accent
+        else -> Tokens.Color.TextPrimary
+    }
+    val soft = if (danger) Tokens.Color.DangerSoft else Tokens.Color.HoverNeutral
     val color by animateColorAsState(
         targetValue = when {
-            hovered || pressed -> accent
+            !enabled -> Tokens.Color.TextTertiary
+            hovered || pressed -> hoverInk
             else -> idleColor
         },
         animationSpec = tween(160),
         label = "textActionColor",
     )
     val bg by animateColorAsState(
-        targetValue = if (hovered || pressed) soft else Color.Transparent,
+        targetValue = if (enabled && (hovered || pressed)) soft else soft.copy(alpha = 0f),
         animationSpec = tween(160),
         label = "textActionBg",
     )
     val scale by animateFloatAsState(
-        targetValue = if (pressed) 0.94f else 1f,
-        animationSpec = tween(if (pressed) 90 else 220),
+        targetValue = if (enabled && pressed) 0.94f else 1f,
+        animationSpec = tween(if (enabled && pressed) 90 else 220),
         label = "textActionScale",
     )
     Box(
@@ -92,14 +121,15 @@ internal fun TextAction(
             .graphicsLayer {
                 scaleX = scale
                 scaleY = scale
+                alpha = if (enabled) 1f else 0.5f
             }
             // 用户：「这种触碰出现蓝色范围的都做大，要大气点要符合规范的」。
             // 原来 10×5 的内边距 + 8dp 圆角 + Caption 字号，hover 出来的蓝底只有一小块，
             // 像给一个词加了底色；现在是 14×8 + 10dp 圆角 + Body 字号，蓝底是一颗**按钮**。
             .clip(RoundedCornerShape(Tokens.Radius.Control))
             .background(bg)
-            .hoverable(interaction)
-            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .hoverable(interaction, enabled = enabled)
+            .clickable(interactionSource = interaction, indication = null, enabled = enabled, onClick = onClick)
             .padding(horizontal = Tokens.Space.Lg - Tokens.Space.Xs, vertical = Tokens.Space.Sm),
     ) {
         MixText(

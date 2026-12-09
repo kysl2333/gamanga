@@ -1,0 +1,176 @@
+package app.gamanga.desktop.core
+
+import app.gamanga.desktop.source.Http
+import app.gamanga.desktop.source.HttpException
+import kotlinx.coroutines.CancellationException
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import java.awt.Desktop
+import java.net.URI
+
+sealed interface UpdateCheckOutcome {
+    data class UpToDate(
+        val currentVersion: String,
+        val latestVersion: String,
+        val releaseUrl: String,
+        val checkedAt: Long,
+    ) : UpdateCheckOutcome
+
+    data class UpdateAvailable(
+        val currentVersion: String,
+        val latestVersion: String,
+        val releaseTitle: String,
+        val summary: String,
+        val releaseUrl: String,
+        val publishedAt: String?,
+        val checkedAt: Long,
+    ) : UpdateCheckOutcome
+
+    data class Failed(
+        val message: String,
+        val releasesUrl: String = UpdateChecker.RELEASES_PAGE_URL,
+    ) : UpdateCheckOutcome
+}
+
+private data class ParsedSemVer(
+    val nums: List<Int>,
+    val preRelease: String?,
+)
+
+private fun parseSemVer(raw: String): ParsedSemVer {
+    val cleaned = raw.trim().removePrefix("v").removePrefix("V").trim()
+    val noBuild = cleaned.substringBefore('+')
+    val core = noBuild.substringBefore('-')
+    val pre = if ('-' in noBuild) noBuild.substringAfter('-').trim().ifBlank { null } else null
+    val nums = core.split('.')
+        .map { seg -> seg.filter { it.isDigit() }.toIntOrNull() ?: 0 }
+        .ifEmpty { listOf(0) }
+    return ParsedSemVer(nums, pre)
+}
+
+/**
+ * 语义化版本比较：`target > current` 返回正数，相等返回 0，`target < current` 返回负数。
+ */
+internal fun compareAppVersion(current: String, target: String): Int {
+    val a = parseSemVer(current)
+    val b = parseSemVer(target)
+    val maxLen = maxOf(a.nums.size, b.nums.size)
+    for (i in 0 until maxLen) {
+        val av = a.nums.getOrElse(i) { 0 }
+        val bv = b.nums.getOrElse(i) { 0 }
+        if (av != bv) return bv.compareTo(av)
+    }
+    // 同主版本号下，正式版高于预发布版
+    if (a.preRelease == b.preRelease) return 0
+    if (a.preRelease != null && b.preRelease == null) return 1
+    if (a.preRelease == null && b.preRelease != null) return -1
+    return (b.preRelease ?: "").compareTo(a.preRelease ?: "")
+}
+
+internal fun sanitizeReleaseUrl(rawUrl: String?): String {
+    val candidate = rawUrl?.trim().orEmpty()
+    val allowedPrefix = "https://github.com/${UpdateChecker.GITHUB_OWNER}/${UpdateChecker.GITHUB_REPO}"
+    return if (candidate.startsWith(allowedPrefix, ignoreCase = true)) {
+        candidate
+    } else {
+        UpdateChecker.RELEASES_PAGE_URL
+    }
+}
+
+internal fun parseGitHubLatestRelease(
+    jsonText: String,
+    currentVersion: String = AppVersion.VERSION,
+    nowMs: Long = System.currentTimeMillis(),
+): UpdateCheckOutcome {
+    val root = runCatching { Json.parseToJsonElement(jsonText).jsonObject }.getOrNull()
+        ?: return UpdateCheckOutcome.Failed("发布信息解析失败，可直接打开 Release 页面查看")
+
+    val tagName = root.str("tag_name")
+        ?: return UpdateCheckOutcome.Failed("未检测到有效版本号，可直接打开发布页确认")
+    val latestNormalized = tagName.trim().removePrefix("v").removePrefix("V")
+    val releaseUrl = sanitizeReleaseUrl(root.str("html_url"))
+    val releaseTitle = root.str("name") ?: tagName
+    val publishedAt = root.str("published_at")?.take(10)
+    val summary = root.str("body")
+        .orEmpty()
+        .lineSequence()
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+        .take(5)
+        .joinToString("\n")
+        .take(260)
+
+    return if (compareAppVersion(currentVersion, latestNormalized) > 0) {
+        UpdateCheckOutcome.UpdateAvailable(
+            currentVersion = currentVersion,
+            latestVersion = latestNormalized,
+            releaseTitle = releaseTitle,
+            summary = summary,
+            releaseUrl = releaseUrl,
+            publishedAt = publishedAt,
+            checkedAt = nowMs,
+        )
+    } else {
+        UpdateCheckOutcome.UpToDate(
+            currentVersion = currentVersion,
+            latestVersion = latestNormalized,
+            releaseUrl = releaseUrl,
+            checkedAt = nowMs,
+        )
+    }
+}
+
+private fun JsonObject.str(key: String): String? =
+    (this[key] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+
+/**
+ * 应用内更新检查（仅拉取公开 Release 元数据并由用户手动跳转浏览器下载，零凭据落地）。
+ */
+object UpdateChecker {
+    const val GITHUB_OWNER = "kysl2333"
+    const val GITHUB_REPO = "gamanga"
+    const val RELEASES_PAGE_URL = "https://github.com/$GITHUB_OWNER/$GITHUB_REPO/releases"
+    const val LATEST_RELEASE_API = "https://api.github.com/repos/$GITHUB_OWNER/$GITHUB_REPO/releases/latest"
+
+    const val PREF_LAST_CHECK_AT = "update.lastCheckAt"
+    const val PREF_LAST_LATEST_VERSION = "update.lastLatestVersion"
+
+    suspend fun checkLatest(
+        currentVersion: String = AppVersion.VERSION,
+        fetcher: suspend (String) -> String = { url ->
+            Http.getText(
+                url = url,
+                headers = mapOf(
+                    "Accept" to "application/vnd.github+json",
+                    "User-Agent" to AppVersion.UA_PRODUCT,
+                ),
+                sourceType = null,
+            )
+        },
+    ): UpdateCheckOutcome = try {
+        val body = fetcher(LATEST_RELEASE_API)
+        parseGitHubLatestRelease(body, currentVersion = currentVersion)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: HttpException) {
+        val hint = when (e.status) {
+            403, 429 -> "GitHub API 访问受限或触发速率限制，请稍后重试或直接打开发布页"
+            404 -> "暂未找到已公开发布的版本，可直接打开发布页查看"
+            else -> "检查更新失败（HTTP ${e.status}）"
+        }
+        AppLog.w("Update", "check failed http=${e.status}", e)
+        UpdateCheckOutcome.Failed(hint)
+    } catch (e: Throwable) {
+        AppLog.w("Update", "check failed", e)
+        UpdateCheckOutcome.Failed("无法连接更新服务器（${e.message?.take(60) ?: "网络不可达"}）")
+    }
+
+    fun openReleasesPage(url: String = RELEASES_PAGE_URL): Result<Unit> = runCatching {
+        val safeUrl = sanitizeReleaseUrl(url)
+        check(Desktop.isDesktopSupported()) { "当前系统不支持默认浏览器跳转" }
+        Desktop.getDesktop().browse(URI(safeUrl))
+    }
+}

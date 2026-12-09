@@ -10,6 +10,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -26,7 +27,11 @@ import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.source.SourceChapter
 import app.gamanga.desktop.source.SourceManga
 import app.gamanga.desktop.source.Sources
+import app.gamanga.desktop.ui.common.AppFileDialogHost
+import app.gamanga.desktop.ui.common.LocalFileDialogState
+import app.gamanga.desktop.ui.common.rememberAppFileDialogState
 import app.gamanga.desktop.ui.library.BookshelfScreen
+import app.gamanga.desktop.ui.local.LocalLibraryWindows
 import app.gamanga.desktop.ui.reader.ReaderWindows
 import app.gamanga.desktop.ui.recommend.RecommendScreen
 import app.gamanga.desktop.ui.shell.AppShell
@@ -84,6 +89,16 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
     }
     LaunchedEffect(recommendState) { recommendState.initialize() }
     val snackbar = remember { SnackbarHostState() }
+    val fileDialogState = rememberAppFileDialogState()
+    LaunchedEffect(mainWindow) {
+        LocalLibraryWindows.bindCallbacks(
+            onOpenReader = openReader,
+            onOpenBrowser = { url, domain ->
+                browserTarget = url to domain
+                ReaderWindows.activateWindow(mainWindow)
+            },
+        )
+    }
 
     // **启动静默自检**：后台并发探一次各源，红灯写日志、设置页亮灯。
     // 放在 IO 上跑，绝不阻塞首屏；失败了也无所谓（自检本身不该影响使用）。
@@ -106,6 +121,7 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
             runCatching { app.gamanga.desktop.data.ChapterRefresh.run(repository, "启动自动刷新") }
         }
     }
+    CompositionLocalProvider(LocalFileDialogState provides fileDialogState) {
     Box(Modifier.fillMaxSize()) {
         AppShell(
             selected = selected,
@@ -116,6 +132,8 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
             },
             // 无边框窗口没有系统关闭按钮：右上角那颗 X 走这条路
             onClose = onClose,
+            localLibraryOpen = LocalLibraryWindows.isOpen,
+            onOpenLocalLibrary = { LocalLibraryWindows.open() },
         ) {
             // 除书架外，其余页面统一在顶部让出拖拽带：
             // 它们都是 Column 结构（顶栏 + 列表），0~36dp 会被壳层拖拽带盖住，
@@ -285,6 +303,8 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
                 }
             )
         }
+        AppFileDialogHost(fileDialogState)
         SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).padding(16.dp))
+    }
     }
 }

@@ -65,4 +65,18 @@ class ImageBudgetTest {
         assertEquals(10000, slices.sumOf { it.height })
         assertEquals(10000, slices.last().top + slices.last().height)
     }
+
+    @Test
+    fun `reader display budget keeps standard pages untouched and caps huge photos`() {
+        val normal = readerDecodeTargetSize(1200, 1800)
+        assertEquals(1200, normal.width)
+        assertEquals(1800, normal.height)
+
+        val hugePhoto = readerDecodeTargetSize(6000, 4000)
+        assertTrue(hugePhoto.pixels <= READER_DISPLAY_MAX_PIXELS, "实际 ${hugePhoto.pixels}")
+        assertTrue(maxOf(hugePhoto.width, hugePhoto.height) <= READER_DISPLAY_MAX_SIDE)
+        val origRatio = 6000f / 4000f
+        val newRatio = hugePhoto.width.toFloat() / hugePhoto.height.toFloat()
+        assertTrue(kotlin.math.abs(origRatio - newRatio) < 0.02f)
+    }
 }

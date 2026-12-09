@@ -8,12 +8,16 @@ internal fun AppShell(
     selected: NavItem,
     onSelect: (NavItem) -> Unit,
     onClose: () -> Unit,
+    localLibraryOpen: Boolean = false,
+    onOpenLocalLibrary: () -> Unit = {},
     content: @Composable () -> Unit,
 ) {
     NormalShell(
         selected = selected,
         onSelect = onSelect,
         onClose = onClose,
+        localLibraryOpen = localLibraryOpen,
+        onOpenLocalLibrary = onOpenLocalLibrary,
         content = content,
     )
 }

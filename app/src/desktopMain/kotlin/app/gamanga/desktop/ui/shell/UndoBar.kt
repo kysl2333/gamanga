@@ -280,7 +280,7 @@ private fun UndoAction(onUndo: () -> Unit) {
     Box(
         Modifier
             .clip(RoundedCornerShape(Tokens.Radius.Control))
-            .background(if (hovered) Tokens.Color.AccentSoft else Color.Transparent)
+            .background(if (hovered) Tokens.Color.HoverNeutral else Color.Transparent)
             .hoverable(interaction)
             .clickable(interactionSource = interaction, indication = null, onClick = onUndo)
             .padding(horizontal = 10.dp, vertical = 5.dp),

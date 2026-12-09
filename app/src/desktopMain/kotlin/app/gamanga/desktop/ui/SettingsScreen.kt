@@ -196,6 +196,12 @@ private val SettingsIcons = mapOf(
     "应用信息" to DockIcons.Settings,
 )
 
+private val SettingsSearchAliases = mapOf(
+    "网络代理" to listOf("限速", "护栏", "jitter", "配额", "komiic", "独立代理"),
+    "备份与恢复" to listOf("webdav", "同步", "合并", "mihon"),
+    "应用信息" to listOf("更新", "release", "诊断", "版本"),
+)
+
 @Composable
 internal fun SettingsSidebar(
     category: String,
@@ -217,7 +223,11 @@ internal fun SettingsSidebar(
         Spacer(Modifier.height(6.dp))
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
             SettingsGroups.forEach { (group, items) ->
-                val visible = items.filter { query.isBlank() || it.contains(query, ignoreCase = true) }
+                val visible = items.filter { item ->
+                    query.isBlank() ||
+                        item.contains(query, ignoreCase = true) ||
+                        (SettingsSearchAliases[item]?.any { alias -> alias.contains(query, ignoreCase = true) } == true)
+                }
                 if (visible.isNotEmpty()) {
                     MixText(
                         group,
@@ -294,9 +304,9 @@ internal fun SettingsNavRow(
             .clip(RoundedCornerShape(8.dp))
             .background(
                 when {
-                    selected -> Tokens.Color.BgSunken
-                    hovered -> Color(0x80FFFFFF)
-                    else -> Color.Transparent
+                    selected -> Tokens.Color.Accent
+                    hovered -> Tokens.Color.HoverNeutral
+                    else -> Tokens.Color.HoverNeutral.copy(alpha = 0f)
                 }
             )
             .hoverable(interaction)
@@ -307,12 +317,20 @@ internal fun SettingsNavRow(
     ) {
         Icon(
             icon, null, Modifier.size(15.dp),
-            tint = if (selected) Tokens.Color.TextPrimary else Tokens.Color.TextSecondary,
+            tint = when {
+                selected -> Tokens.Color.OnAccent
+                hovered -> Tokens.Color.TextPrimary
+                else -> Tokens.Color.TextSecondary
+            },
         )
         Spacer(Modifier.width(9.dp))
         MixText(
             label,
-            color = if (selected) Tokens.Color.TextPrimary else Tokens.Color.TextSecondary,
+            color = when {
+                selected -> Tokens.Color.OnAccent
+                hovered -> Tokens.Color.TextPrimary
+                else -> Tokens.Color.TextSecondary
+            },
             fontSize = 13.sp,
             style = Tokens.Type.Body.toTextStyle().copy(
                 fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal

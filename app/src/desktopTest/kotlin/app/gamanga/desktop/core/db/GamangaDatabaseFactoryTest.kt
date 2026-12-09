@@ -301,12 +301,64 @@ class GamangaDatabaseFactoryTest {
         assertEquals(0, repo.bookmarksOf("m-bm").size)
     }
 
+    @Test
+    fun `v10 database migrates cleanly to v11 with category and mangaCategory tables`() {
+        val f = dbFile()
+        val d = JdbcSqliteDriver("jdbc:sqlite:${f.toAbsolutePath()}")
+        createV2Schema(d)
+        d.execute(null, "ALTER TABLE manga ADD COLUMN inLibrary INTEGER NOT NULL DEFAULT 1", 0)
+        d.execute(null, "ALTER TABLE chapter ADD COLUMN lastOpenedAt INTEGER NOT NULL DEFAULT 0", 0)
+        d.execute(
+            null,
+            "CREATE TABLE downloadChapter (id TEXT NOT NULL PRIMARY KEY, mangaId TEXT NOT NULL, chapterId TEXT NOT NULL, " +
+                "name TEXT NOT NULL, pageCount INTEGER NOT NULL DEFAULT 0, downloadedPages INTEGER NOT NULL DEFAULT 0, " +
+                "status TEXT NOT NULL, error TEXT, totalBytes INTEGER NOT NULL DEFAULT 0, updatedAt INTEGER NOT NULL DEFAULT 0, " +
+                "createdAt INTEGER NOT NULL DEFAULT 0)",
+            0,
+        )
+        d.execute(
+            null,
+            "CREATE TABLE readingTime (day TEXT NOT NULL PRIMARY KEY, seconds INTEGER NOT NULL DEFAULT 0)",
+            0,
+        )
+        d.execute(
+            null,
+            "CREATE TABLE mangaReaderPref (mangaId TEXT NOT NULL PRIMARY KEY, mode TEXT NOT NULL, direction TEXT NOT NULL, " +
+                "zoom REAL NOT NULL, coverOffset INTEGER NOT NULL DEFAULT 0, updatedAt INTEGER NOT NULL DEFAULT 0)",
+            0,
+        )
+        d.execute(
+            null,
+            "CREATE TABLE bookmark (id TEXT NOT NULL PRIMARY KEY, mangaId TEXT NOT NULL, chapterId TEXT NOT NULL, " +
+                "chapterName TEXT NOT NULL, page INTEGER NOT NULL, note TEXT NOT NULL DEFAULT '', createdAt INTEGER NOT NULL DEFAULT 0)",
+            0,
+        )
+        d.execute(null, "CREATE INDEX IF NOT EXISTS chapter_mangaId_chapterIndex ON chapter(mangaId, chapterIndex)", 0)
+        d.execute(null, "CREATE INDEX IF NOT EXISTS readingProgress_updatedAt ON readingProgress(updatedAt DESC)", 0)
+        d.execute(null, "CREATE INDEX IF NOT EXISTS downloadChapter_status_createdAt ON downloadChapter(status, createdAt)", 0)
+        d.execute(null, "CREATE INDEX IF NOT EXISTS bookmark_mangaId_createdAt ON bookmark(mangaId, createdAt DESC)", 0)
+        d.execute(null, "INSERT INTO manga (id, title, source, sourceMangaId, addedAt, inLibrary) VALUES ('komiic:10', '保留测试书', 'KOMIIC', '10', 1, 1)", 0)
+        d.execute(null, "PRAGMA user_version = 10", 0)
+        d.close()
+
+        val db = GamangaDatabaseFactory.create(f)
+        assertEquals(11L, GamangaDatabaseFactory.latestMigrationVersion())
+        assertEquals(11L, userVersionOf(f))
+        assertEquals(1, db.mangaQueries.selectLibraryWithUnread().executeAsList().size)
+        db.mangaQueries.insertCategory("cat-1", "热血", 0L, 100L)
+        db.mangaQueries.insertMangaCategory("komiic:10", "cat-1")
+        assertEquals(1, db.mangaQueries.selectAllCategories().executeAsList().size)
+        assertEquals(1, db.mangaQueries.selectAllMangaCategories().executeAsList().size)
+        assertIndexesPresent(f)
+    }
+
     private fun assertIndexesPresent(f: Path) {
         val expected = setOf(
             "chapter_mangaId_chapterIndex",
             "readingProgress_updatedAt",
             "downloadChapter_status_createdAt",
             "bookmark_mangaId_createdAt",
+            "mangaCategory_categoryId",
         )
         val found = mutableSetOf<String>()
         val d = JdbcSqliteDriver("jdbc:sqlite:${f.toAbsolutePath()}")

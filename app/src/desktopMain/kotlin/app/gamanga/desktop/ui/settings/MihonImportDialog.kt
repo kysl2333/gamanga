@@ -535,13 +535,13 @@ private fun SearchButton(searching: Boolean, found: Int, enabled: Boolean, onCli
             .background(
                 when {
                     searching -> Tokens.Color.AccentSoft
-                    hovered && enabled -> Tokens.Color.AccentSoft
+                    hovered && enabled -> Tokens.Color.HoverNeutral
                     else -> Color.Transparent
                 }
             )
             .border(
                 1.dp,
-                if (hovered && enabled || searching) Tokens.Color.Accent.copy(alpha = 0.35f)
+                if (searching) Tokens.Color.Accent.copy(alpha = 0.35f)
                 else Tokens.Color.BorderHairline,
                 RoundedCornerShape(Tokens.Radius.Capsule),
             )
@@ -561,7 +561,11 @@ private fun SearchButton(searching: Boolean, found: Int, enabled: Boolean, onCli
         }
         MixText(
             text,
-            color = if (searching || hovered && enabled) Tokens.Color.Accent else Tokens.Color.TextSecondary,
+            color = when {
+                searching -> Tokens.Color.Accent
+                hovered && enabled -> Tokens.Color.TextPrimary
+                else -> Tokens.Color.TextSecondary
+            },
             fontSize = Tokens.Type.Caption.size,
             style = Tokens.Type.Caption.toTextStyle().copy(fontFeatureSettings = "tnum"),
         )
@@ -577,12 +581,18 @@ private fun ModeChip(text: String, selected: Boolean, enabled: Boolean, onClick:
         Modifier
             .height(30.dp)
             .clip(RoundedCornerShape(Tokens.Radius.Capsule))
-            .background(if (selected) Tokens.Color.Accent else Color.Transparent)
+            .background(
+                when {
+                    selected -> Tokens.Color.Accent
+                    hovered && enabled -> Tokens.Color.HoverNeutral
+                    else -> Color.Transparent
+                }
+            )
             .border(
                 1.dp,
                 when {
                     selected -> Color.Transparent
-                    hovered && enabled -> Tokens.Color.Accent.copy(alpha = 0.45f)
+
                     else -> Tokens.Color.BorderHairline
                 },
                 RoundedCornerShape(Tokens.Radius.Capsule),
@@ -837,7 +847,7 @@ private fun CandidateRow(candidate: MihonCandidate, onClick: () -> Unit) {
         Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(Tokens.Radius.Control))
-            .background(if (hovered) Tokens.Color.AccentSoft else Color.Transparent)
+            .background(if (hovered) Tokens.Color.HoverNeutral else Color.Transparent)
             .hoverable(interaction)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
             .padding(horizontal = Tokens.Space.Sm, vertical = 6.dp),

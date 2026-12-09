@@ -184,7 +184,10 @@ object Sources {
         adapters ?: build().also { adapters = it }
     }
 
-    fun of(type: SourceType): SourceAdapter? = all().firstOrNull { it.type == type }
+    fun of(type: SourceType): SourceAdapter? = when (type) {
+        SourceType.LOCAL -> LocalMangaSource
+        else -> all().firstOrNull { it.type == type }
+    }
 
     /**
      * 重建全部适配器（保存 `sources.json` 后调）。

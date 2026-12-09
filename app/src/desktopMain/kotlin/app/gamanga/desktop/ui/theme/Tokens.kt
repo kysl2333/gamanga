@@ -45,6 +45,11 @@ object Tokens {
         /** `bg/sunken` #EFEFF3 —— 搜索框内底、图片占位。 */
         val BgSunken = Color(0xFFEFEFF3)
 
+        /** 统一标准中性悬停灰 #EFEFF3（普通按钮、文字操作、图标按钮与列表行通用 hover 底色）。
+         * CONSTRAINT: 颜色动画从透明渐变到浅灰/浅红时，零透明端必须使用 `color.copy(alpha = 0f)`，
+         * 禁止用 `Color.Transparent`（RGB 为纯黑），否则中途帧会闪现浓重暗灰。 */
+        val HoverNeutral = BgSunken
+
         /** `border/hairline` 黑 6% —— 1px 极细分隔。 */
         val BorderHairline = Color(0x0F000000)
 
@@ -60,10 +65,13 @@ object Tokens {
         /** `text/tertiary` #A1A1A6 —— 禁用/占位/空状态。 */
         val TextTertiary = Color(0xFFA1A1A6)
 
-        /** `accent` #0A84FF —— 主按钮、进度、选中。 */
+        /** `accent` #0A84FF —— 主按钮、进度、菜单栏/筛选/开关选中态。 */
         val Accent = Color(0xFF0A84FF)
 
-        /** `accent/soft` 蓝 10% —— 选中底。 */
+        /** 主蓝按钮悬停深色调。 */
+        val AccentHover = Color(0xFF0073E6)
+
+        /** `accent/soft` 蓝 10% —— 列表行等大面积轻高亮底。 */
         val AccentSoft = Color(0x1A0A84FF)
 
         /** `success` #30B15A —— 已下载、源正常。 */
@@ -72,8 +80,11 @@ object Tokens {
         /** `warning` #E8A33D —— 源降级、置顶标记。 */
         val Warning = Color(0xFFE8A33D)
 
-        /** `danger` #FF453A —— 错误、危险操作。 */
+        /** `danger` #FF453A —— 全应用统一危险红色主色（对齐多选删除按钮）。 */
         val Danger = Color(0xFFFF453A)
+
+        /** 危险主按钮悬停深色调。 */
+        val DangerHover = Color(0xFFE03930)
 
         /** `danger/soft` 红 10% —— 危险按钮的 hover 底（关窗键、删除键）。
          * 新增：原型 `--danger-soft` 已用，规格 4.1 补登。 */

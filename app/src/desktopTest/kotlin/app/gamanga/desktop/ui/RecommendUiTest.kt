@@ -50,8 +50,8 @@ class RecommendUiTest {
             }
         } }
         rule.onNodeWithTag("shell-test").performMouseInput {
-            // dock左边缘302dp，第一个44dp按钮后为6dp空隙。
-            click(androidx.compose.ui.geometry.Offset(357.dp.toPx(), 548.dp.toPx()))
+            // 底部栏对称居中（52+12+260+12+52=388dp），800dp 窗口下胶囊左边缘 270dp，第一个 44dp 按钮后 6dp 空隙中心在 325dp。
+            click(androidx.compose.ui.geometry.Offset(325.dp.toPx(), 548.dp.toPx()))
         }
         rule.runOnIdle { assertEquals(0, clicks) }
     }

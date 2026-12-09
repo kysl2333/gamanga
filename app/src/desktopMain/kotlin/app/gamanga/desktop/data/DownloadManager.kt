@@ -282,6 +282,7 @@ class DownloadManager(
             queries.selectAllDownloads().executeAsList().maxOfOrNull { it.createdAt } ?: 0L
         )
         val added = mutableListOf<String>()
+        val resolvedTitle = resolveMangaTitle(mangaId, preferred = mangaTitle)
         chapters.forEach { ch ->
             val id = chapterLocalId(mangaId, ch.id)
             val existing = queries.selectDownloadById(id).executeAsOneOrNull()
@@ -291,7 +292,7 @@ class DownloadManager(
                 mangaId = mangaId,
                 chapterId = ch.id,
                 chapterName = ch.name,
-                mangaTitle = mangaTitle,
+                mangaTitle = resolvedTitle,
                 pageCount = existing?.pageCount?.toInt() ?: ch.pageCount,
                 downloadedPages = 0,
                 status = DownloadStatus.QUEUED,
@@ -331,7 +332,7 @@ class DownloadManager(
     /** 失败任务重试：清错误与进度，重新入队。 */
     fun retry(chapterLocalId: String) {
         val row = queries.selectDownloadById(chapterLocalId).executeAsOneOrNull() ?: return
-        val task = row.toTask().copy(
+        val task = row.toTask(resolveMangaTitle(row.mangaId, row.id)).copy(
             status = DownloadStatus.QUEUED,
             downloadedPages = 0,
             error = null,
@@ -360,7 +361,10 @@ class DownloadManager(
         val unfinished = queries.selectUnfinishedDownloads().executeAsList()
         unfinished.forEach { row ->
             if (row.status == DownloadStatus.DOWNLOADING.name) {
-                update(row.toTask().copy(status = DownloadStatus.QUEUED, downloadedPages = 0, error = null))
+                update(
+                    row.toTask(resolveMangaTitle(row.mangaId, row.id))
+                        .copy(status = DownloadStatus.QUEUED, downloadedPages = 0, error = null)
+                )
             }
         }
         if (unfinished.isEmpty()) return
@@ -596,7 +600,7 @@ class DownloadManager(
                 val onDisk = chapterDir(row.mangaId, row.chapterId).toFile()
                     .listFiles()?.count { it.isFile && it.length() > 0 } ?: 0
                 update(
-                    row.toTask().copy(
+                    row.toTask(resolveMangaTitle(row.mangaId, row.id)).copy(
                         status = DownloadStatus.QUEUED,
                         downloadedPages = onDisk,
                         error = null,
@@ -838,14 +842,26 @@ class DownloadManager(
     // ---- 状态读写 ----
 
     private fun taskOf(id: String): DownloadTask? =
-        queries.selectDownloadById(id).executeAsOneOrNull()?.toTask()
+        queries.selectDownloadById(id).executeAsOneOrNull()?.let { row ->
+            row.toTask(resolveMangaTitle(row.mangaId, row.id))
+        }
+
+    private fun resolveMangaTitle(mangaId: String, taskId: String? = null, preferred: String = ""): String {
+        preferred.takeIf { it.isNotBlank() }?.let { return it }
+        taskId?.let { _tasks.value[it]?.mangaTitle }?.takeIf { it.isNotBlank() }?.let { return it }
+        _tasks.value.values.firstOrNull { it.mangaId == mangaId && it.mangaTitle.isNotBlank() }?.mangaTitle?.let { return it }
+        return synchronized(dbLock) {
+            runCatching { db.mangaQueries.selectMangaById(mangaId).executeAsOneOrNull()?.title }.getOrNull().orEmpty()
+        }
+    }
 
     private fun update(task: DownloadTask) {
         // 内存镜像与库行用同一个时间戳：下载管理页组内按 createdAt（入队序）
         // 排序，updatedAt 只反映"最近一次进度变化"，不参与排序——两边不一致
         // 会出现「刚操作完的任务不动」。
         val now = System.currentTimeMillis()
-        val stamped = task.copy(updatedAt = now)
+        val safeTitle = if (task.mangaTitle.isNotBlank()) task.mangaTitle else resolveMangaTitle(task.mangaId, task.id)
+        val stamped = task.copy(mangaTitle = safeTitle, updatedAt = now)
         persist(stamped, now)
         _tasks.update { it + (stamped.id to stamped) }
     }
@@ -883,6 +899,16 @@ class DownloadManager(
     }
 
     // ---- 路径与命名 ----
+
+    /** 仅当章节任务已完成且磁盘目录含图片文件时返回章节本地目录。 */
+    fun completedChapterDir(chapterLocalId: String): Path? {
+        val task = _tasks.value[chapterLocalId] ?: taskOf(chapterLocalId) ?: return null
+        if (task.status != DownloadStatus.COMPLETED) return null
+        val dir = chapterDir(task.mangaId, task.chapterId)
+        if (!Files.isDirectory(dir)) return null
+        val hasImage = Files.list(dir).use { s -> s.anyMatch { Files.isRegularFile(it) } }
+        return if (hasImage) dir else null
+    }
 
     private fun chapterDir(mangaId: String, chapterId: String): Path =
         rootDir.resolve(sanitizePathSegment(mangaId)).resolve(sanitizePathSegment(chapterId))
@@ -929,11 +955,12 @@ class DownloadManager(
             }
         }
 
-        private fun DownloadChapter.toTask() = DownloadTask(
+        private fun DownloadChapter.toTask(mangaTitle: String = "") = DownloadTask(
             id = id,
             mangaId = mangaId,
             chapterId = chapterId,
             chapterName = name,
+            mangaTitle = mangaTitle,
             pageCount = pageCount.toInt(),
             downloadedPages = downloadedPages.toInt(),
             status = runCatching { DownloadStatus.valueOf(status) }.getOrDefault(DownloadStatus.FAILED),

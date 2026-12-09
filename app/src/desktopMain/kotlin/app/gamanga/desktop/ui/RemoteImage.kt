@@ -28,6 +28,7 @@ import app.gamanga.desktop.core.AppLog
 import app.gamanga.desktop.data.PageDiskCache
 import app.gamanga.desktop.model.DECODE_MAX_PIXELS
 import app.gamanga.desktop.model.DECODE_MAX_SIDE
+import app.gamanga.desktop.model.READER_TILE_MAX_WIDTH
 import app.gamanga.desktop.model.TILE_HEIGHT_PX
 import app.gamanga.desktop.model.decodeTargetSize
 import app.gamanga.desktop.model.planVerticalTiles
@@ -39,6 +40,7 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
@@ -86,24 +88,26 @@ fun RemoteImage(
     maxDecodeSide: Int = DECODE_MAX_SIDE,
     /** 超长条漫启用纵向分片解码与拼接，保持原图清晰度。 */
     allowVerticalTiling: Boolean = false,
+    /** 解码后允许的最大总像素；传入 [app.gamanga.desktop.model.READER_DISPLAY_MAX_PIXELS] 可抑制超大原图内存膨胀。 */
+    maxDecodePixels: Long = DECODE_MAX_PIXELS,
     /** 可选画面滤镜（亮度/对比度/护眼/反色）。 */
     colorFilter: androidx.compose.ui.graphics.ColorFilter? = null,
 ) {
-    // CONSTRAINT: state 必须按 (url, headers, maxDecodeSide, allowVerticalTiling) 重建，避免换页或切档位复用上一张位图。
-    val cached = remember(url, headers, maxDecodeSide, allowVerticalTiling) {
-        if (allowVerticalTiling) ImageCache.peekTiles(url, headers, maxDecodeSide)
-        else ImageCache.peek(url, headers, maxDecodeSide)?.let { PageBitmapPayload(listOf(it)) }
+    // CONSTRAINT: state 必须按 (url, headers, maxDecodeSide, maxDecodePixels, allowVerticalTiling) 重建，避免换页或切档位复用上一张位图。
+    val cached = remember(url, headers, maxDecodeSide, maxDecodePixels, allowVerticalTiling) {
+        if (allowVerticalTiling) ImageCache.peekTiles(url, headers, maxDecodeSide, maxDecodePixels, allowVerticalTiling = true)
+        else ImageCache.peek(url, headers, maxDecodeSide, maxDecodePixels)?.let { PageBitmapPayload(listOf(it)) }
     }
-    val payloadState = remember(url, headers, maxDecodeSide, allowVerticalTiling) { mutableStateOf(cached) }
-    var finished by remember(url, headers, maxDecodeSide, allowVerticalTiling) { mutableStateOf(cached != null) }
-    var retryKey by remember(url, headers, maxDecodeSide, allowVerticalTiling) { androidx.compose.runtime.mutableIntStateOf(0) }
-    var consumedRetryKey by remember(url, headers, maxDecodeSide, allowVerticalTiling) { androidx.compose.runtime.mutableIntStateOf(0) }
-    LaunchedEffect(url, headers, maxDecodeSide, allowVerticalTiling, retryKey, loadEnabled, loadDelayMillis) {
+    val payloadState = remember(url, headers, maxDecodeSide, maxDecodePixels, allowVerticalTiling) { mutableStateOf(cached) }
+    var finished by remember(url, headers, maxDecodeSide, maxDecodePixels, allowVerticalTiling) { mutableStateOf(cached != null) }
+    var retryKey by remember(url, headers, maxDecodeSide, maxDecodePixels, allowVerticalTiling) { androidx.compose.runtime.mutableIntStateOf(0) }
+    var consumedRetryKey by remember(url, headers, maxDecodeSide, maxDecodePixels, allowVerticalTiling) { androidx.compose.runtime.mutableIntStateOf(0) }
+    LaunchedEffect(url, headers, maxDecodeSide, maxDecodePixels, allowVerticalTiling, retryKey, loadEnabled, loadDelayMillis) {
         if (!loadEnabled) return@LaunchedEffect
         val hit = payloadState.value ?: if (allowVerticalTiling) {
-            ImageCache.peekTiles(url, headers, maxDecodeSide)
+            ImageCache.peekTiles(url, headers, maxDecodeSide, maxDecodePixels, allowVerticalTiling = true)
         } else {
-            ImageCache.peek(url, headers, maxDecodeSide)?.let { PageBitmapPayload(listOf(it)) }
+            ImageCache.peek(url, headers, maxDecodeSide, maxDecodePixels)?.let { PageBitmapPayload(listOf(it)) }
         }
         if (hit != null) {
             payloadState.value = hit
@@ -122,6 +126,7 @@ fun RemoteImage(
                 foreground = true,
                 retryFailed = retry,
                 maxSide = maxDecodeSide,
+                maxPixels = maxDecodePixels,
             )
         } else {
             ImageCache.load(
@@ -130,6 +135,7 @@ fun RemoteImage(
                 foreground = true,
                 retryFailed = retry,
                 maxSide = maxDecodeSide,
+                maxPixels = maxDecodePixels,
             )?.let { PageBitmapPayload(listOf(it)) }
         }
         finished = true
@@ -228,9 +234,10 @@ object ImageCache {
     /** 封面缩略图池预算（独立分账，避免被阅读器原图挤出，可装 60+ 张常用封面）。 */
     private const val COVER_BUDGET_BYTES = 48L * 1024 * 1024
 
-    private class Pool(val budgetBytes: Long) {
+    private class Pool(val budgetBytes: Long, private val notifyGcOnEvict: Boolean = false) {
         val entries = object : LinkedHashMap<String, PageBitmapPayload>(64, 0.75f, true) {}
         var cachedBytes = 0L
+        var evictedSinceGc = 0L
 
         fun trimToLocked(target: Long, keep: String? = null) {
             val safeTarget = target.coerceAtLeast(0L)
@@ -238,27 +245,48 @@ object ImageCache {
             while (cachedBytes > safeTarget && it.hasNext()) {
                 val e = it.next()
                 if (e.key == keep) continue
-                cachedBytes -= e.value.totalBytes
+                val bytes = e.value.totalBytes
+                cachedBytes -= bytes
+                if (notifyGcOnEvict) evictedSinceGc += bytes
                 it.remove()
             }
         }
 
-        fun putLocked(key: String, payload: PageBitmapPayload) {
+        fun putLocked(key: String, payload: PageBitmapPayload): Boolean {
             val incoming = payload.totalBytes
             // CONSTRAINT: 先腾空间再写入，避免峰值达到「预算 + 新图」。
             trimToLocked(budgetBytes - incoming, keep = key)
-            entries.put(key, payload)?.let { cachedBytes -= it.totalBytes }
+            entries.put(key, payload)?.let {
+                cachedBytes -= it.totalBytes
+                if (notifyGcOnEvict) evictedSinceGc += it.totalBytes
+            }
             cachedBytes += incoming
+            if (notifyGcOnEvict && evictedSinceGc >= 160L * 1024 * 1024) {
+                evictedSinceGc = 0L
+                return true
+            }
+            return false
         }
 
         fun clearLocked() {
             entries.clear()
             cachedBytes = 0L
+            evictedSinceGc = 0L
         }
     }
 
-    private val pagePool = Pool(PAGE_BUDGET_BYTES)
-    private val coverPool = Pool(COVER_BUDGET_BYTES)
+    private val pagePool = Pool(PAGE_BUDGET_BYTES, notifyGcOnEvict = true)
+    private val coverPool = Pool(COVER_BUDGET_BYTES, notifyGcOnEvict = false)
+    private val lastGcAt = java.util.concurrent.atomic.AtomicLong(0L)
+
+    // CONSTRAINT: ImageBitmap 持有 Skia Native 像素，JVM 堆对象极小，大量淘汰后需节流触发 GC 释放堆外内存。
+    private fun maybeScheduleNativeReclaim() {
+        val now = System.currentTimeMillis()
+        val prev = lastGcAt.get()
+        if (now - prev >= 1500L && lastGcAt.compareAndSet(prev, now)) {
+            decodeScope.launch { System.gc() }
+        }
+    }
 
     /** 请求由所有等待者共同持有：一个页面离开不影响其他页面，最后一个离开才取消。 */
     private class Flight(val job: Deferred<PageBitmapPayload?>, var waiters: Int = 0)
@@ -271,13 +299,18 @@ object ImageCache {
     private val pageDecodePermits = Semaphore(2)
     private val coverDecodePermits = Semaphore(4)
 
-    private fun isCoverRequest(maxSide: Int): Boolean = maxSide < DECODE_MAX_SIDE
+    private fun isCoverRequest(maxSide: Int): Boolean = maxSide <= COVER_MAX_SIDE
 
     private fun poolFor(maxSide: Int): Pool = if (isCoverRequest(maxSide)) coverPool else pagePool
 
-    private fun baseKeyOf(url: String, headers: Map<String, String>, maxSide: Int = DECODE_MAX_SIDE): String {
+    private fun baseKeyOf(
+        url: String,
+        headers: Map<String, String>,
+        maxSide: Int = DECODE_MAX_SIDE,
+        maxPixels: Long = DECODE_MAX_PIXELS,
+    ): String {
         val base = url + '|' + headers.entries.joinToString { "${it.key}=${it.value}" }
-        return if (maxSide == DECODE_MAX_SIDE) base else "$base|s=$maxSide"
+        return if (maxSide == DECODE_MAX_SIDE && maxPixels == DECODE_MAX_PIXELS) base else "$base|s=$maxSide|p=$maxPixels"
     }
 
     private fun tileKeyOf(baseKey: String): String = "$baseKey|tile=1"
@@ -286,10 +319,11 @@ object ImageCache {
         url: String?,
         headers: Map<String, String> = emptyMap(),
         maxSide: Int = DECODE_MAX_SIDE,
+        maxPixels: Long = DECODE_MAX_PIXELS,
     ): ImageBitmap? {
         if (url == null) return null
         val pool = poolFor(maxSide)
-        val key = baseKeyOf(url, headers, maxSide)
+        val key = baseKeyOf(url, headers, maxSide, maxPixels)
         return synchronized(pool) { pool.entries[key]?.primary }
     }
 
@@ -297,13 +331,14 @@ object ImageCache {
         url: String?,
         headers: Map<String, String> = emptyMap(),
         maxSide: Int = DECODE_MAX_SIDE,
+        maxPixels: Long = DECODE_MAX_PIXELS,
         allowVerticalTiling: Boolean = true,
     ): PageBitmapPayload? {
         if (url == null) return null
         val pool = poolFor(maxSide)
-        val baseKey = baseKeyOf(url, headers, maxSide)
+        val baseKey = baseKeyOf(url, headers, maxSide, maxPixels)
         return synchronized(pool) {
-            if (allowVerticalTiling && maxSide == DECODE_MAX_SIDE) {
+            if (allowVerticalTiling && !isCoverRequest(maxSide)) {
                 pool.entries[tileKeyOf(baseKey)]
                     ?: pool.entries[baseKey]?.takeUnless { it.cappedByBudget }
             } else {
@@ -316,10 +351,11 @@ object ImageCache {
         url: String?,
         headers: Map<String, String> = emptyMap(),
         maxSide: Int = DECODE_MAX_SIDE,
+        maxPixels: Long = DECODE_MAX_PIXELS,
     ): Boolean {
         if (url == null) return false
         val pool = poolFor(maxSide)
-        val baseKey = baseKeyOf(url, headers, maxSide)
+        val baseKey = baseKeyOf(url, headers, maxSide, maxPixels)
         val tileKey = tileKeyOf(baseKey)
         return synchronized(pool) {
             pool.entries.containsKey(baseKey) || pool.entries.containsKey(tileKey)
@@ -330,13 +366,14 @@ object ImageCache {
         url: String?,
         headers: Map<String, String> = emptyMap(),
         maxSide: Int = DECODE_MAX_SIDE,
+        maxPixels: Long = DECODE_MAX_PIXELS,
         allowVerticalTiling: Boolean = false,
     ): Boolean {
         if (url == null) return false
         val pool = poolFor(maxSide)
-        val baseKey = baseKeyOf(url, headers, maxSide)
+        val baseKey = baseKeyOf(url, headers, maxSide, maxPixels)
         return synchronized(pool) {
-            if (allowVerticalTiling && maxSide == DECODE_MAX_SIDE) {
+            if (allowVerticalTiling && !isCoverRequest(maxSide)) {
                 pool.entries.containsKey(tileKeyOf(baseKey)) ||
                     pool.entries[baseKey]?.let { !it.cappedByBudget } == true
             } else {
@@ -390,13 +427,17 @@ object ImageCache {
         if (target.width == img.width && target.height == img.height) {
             return img.toComposeImageBitmap()
         }
+        val downscaleSampling = org.jetbrains.skia.FilterMipmap(
+            org.jetbrains.skia.FilterMode.LINEAR,
+            org.jetbrains.skia.MipmapMode.LINEAR,
+        )
         return try {
             org.jetbrains.skia.Surface.makeRasterN32Premul(target.width, target.height).use { surface ->
                 surface.canvas.drawImageRect(
                     img,
                     org.jetbrains.skia.Rect.makeWH(img.width.toFloat(), img.height.toFloat()),
                     org.jetbrains.skia.Rect.makeWH(target.width.toFloat(), target.height.toFloat()),
-                    org.jetbrains.skia.SamplingMode.MITCHELL,
+                    downscaleSampling,
                     null,
                     true,
                 )
@@ -410,23 +451,29 @@ object ImageCache {
     private fun decodePayload(
         bytes: ByteArray,
         maxSide: Int,
+        maxPixels: Long,
         allowVerticalTiling: Boolean,
     ): PageBitmapPayload = org.jetbrains.skia.Image.makeFromEncoded(bytes).use { img ->
         val slices = if (allowVerticalTiling && !isCoverRequest(maxSide)) {
-            planVerticalTiles(img.width, img.height, TILE_HEIGHT_PX, maxSide)
+            planVerticalTiles(img.width, img.height, TILE_HEIGHT_PX, DECODE_MAX_SIDE)
         } else {
             emptyList()
         }
         if (slices.isEmpty()) {
-            val target = decodeTargetSize(img.width, img.height, maxSide = maxSide, maxPixels = DECODE_MAX_PIXELS)
+            val target = decodeTargetSize(img.width, img.height, maxSide = maxSide, maxPixels = maxPixels)
             val capped = target.width != img.width || target.height != img.height
             return PageBitmapPayload(
-                tiles = listOf(decodeSkiaImageDownscaled(img, maxSide, DECODE_MAX_PIXELS)),
+                tiles = listOf(decodeSkiaImageDownscaled(img, maxSide, maxPixels)),
                 cappedByBudget = capped,
             )
         }
-        val scale = if (img.width > maxSide) maxSide.toFloat() / img.width else 1f
+        val tileMaxWidth = minOf(maxSide, READER_TILE_MAX_WIDTH)
+        val scale = if (img.width > tileMaxWidth) tileMaxWidth.toFloat() / img.width else 1f
         val dstWidth = maxOf(1, (img.width * scale).toInt())
+        val downscaleSampling = org.jetbrains.skia.FilterMipmap(
+            org.jetbrains.skia.FilterMode.LINEAR,
+            org.jetbrains.skia.MipmapMode.LINEAR,
+        )
         val tiles = slices.map { slice ->
             val dstHeight = maxOf(1, (slice.height * scale).toInt())
             org.jetbrains.skia.Surface.makeRasterN32Premul(dstWidth, dstHeight).use { surface ->
@@ -439,7 +486,7 @@ object ImageCache {
                         slice.height.toFloat(),
                     ),
                     org.jetbrains.skia.Rect.makeWH(dstWidth.toFloat(), dstHeight.toFloat()),
-                    org.jetbrains.skia.SamplingMode.MITCHELL,
+                    downscaleSampling,
                     null,
                     true,
                 )
@@ -455,12 +502,14 @@ object ImageCache {
         foreground: Boolean = false,
         retryFailed: Boolean = false,
         maxSide: Int = DECODE_MAX_SIDE,
+        maxPixels: Long = DECODE_MAX_PIXELS,
     ): ImageBitmap? = loadTiles(
         url = url,
         headers = headers,
         foreground = foreground,
         retryFailed = retryFailed,
         maxSide = maxSide,
+        maxPixels = maxPixels,
         allowVerticalTiling = false,
     )?.primary
 
@@ -470,19 +519,20 @@ object ImageCache {
         foreground: Boolean = false,
         retryFailed: Boolean = false,
         maxSide: Int = DECODE_MAX_SIDE,
+        maxPixels: Long = DECODE_MAX_PIXELS,
         allowVerticalTiling: Boolean = true,
     ): PageBitmapPayload? {
         if (url == null) return null
-        peekTiles(url, headers, maxSide, allowVerticalTiling)?.let { return it }
-        val baseKey = baseKeyOf(url, headers, maxSide)
-        val flightKey = if (allowVerticalTiling && maxSide == DECODE_MAX_SIDE) tileKeyOf(baseKey) else baseKey
+        peekTiles(url, headers, maxSide, maxPixels, allowVerticalTiling)?.let { return it }
+        val baseKey = baseKeyOf(url, headers, maxSide, maxPixels)
+        val flightKey = if (allowVerticalTiling && !isCoverRequest(maxSide)) tileKeyOf(baseKey) else baseKey
         val pool = poolFor(maxSide)
 
         if (!retryFailed && failedAt.containsKey(baseKey)) return null
         val flight = synchronized(inFlight) {
             val active = inFlight[flightKey] ?: Flight(decodeScope.async(start = CoroutineStart.LAZY) {
-                peekTiles(url, headers, maxSide, allowVerticalTiling)
-                    ?: downloadAndDecode(url, headers, baseKey, maxSide, allowVerticalTiling, pool)
+                peekTiles(url, headers, maxSide, maxPixels, allowVerticalTiling)
+                    ?: downloadAndDecode(url, headers, baseKey, maxSide, maxPixels, allowVerticalTiling, pool)
             }).also { created ->
                 inFlight[flightKey] = created
                 created.job.invokeOnCompletion {
@@ -514,19 +564,24 @@ object ImageCache {
         headers: Map<String, String>,
         baseKey: String,
         maxSide: Int,
+        maxPixels: Long,
         allowVerticalTiling: Boolean,
         pool: Pool,
     ): PageBitmapPayload? {
         return try {
             val payload = withContext(Dispatchers.IO) {
-                val useDiskCache = !isCoverRequest(maxSide) && !url.startsWith("file:")
+                val isLocalZip = app.gamanga.desktop.source.LocalArchiveImageReader.isLocalArchiveUri(url)
+                val useDiskCache = !isCoverRequest(maxSide) && !url.startsWith("file:") && !isLocalZip
                 if (url.startsWith("file:")) {
                     val bytes = java.nio.file.Files.readAllBytes(java.nio.file.Paths.get(java.net.URI(url)))
-                    decodeGuarded(bytes, maxSide, allowVerticalTiling, pool)
+                    decodeGuarded(bytes, maxSide, maxPixels, allowVerticalTiling, pool)
+                } else if (isLocalZip) {
+                    val bytes = app.gamanga.desktop.source.LocalArchiveImageReader.readBytes(url)
+                    decodeGuarded(bytes, maxSide, maxPixels, allowVerticalTiling, pool)
                 } else if (useDiskCache) {
                     val diskHit = PageDiskCache.get(url)
                     if (diskHit != null) {
-                        val decodedFromDisk = runCatching { decodeGuarded(diskHit, maxSide, allowVerticalTiling, pool) }
+                        val decodedFromDisk = runCatching { decodeGuarded(diskHit, maxSide, maxPixels, allowVerticalTiling, pool) }
                         if (decodedFromDisk.isSuccess) {
                             decodedFromDisk.getOrThrow()
                         } else {
@@ -534,24 +589,25 @@ object ImageCache {
                             if (err is OutOfMemoryError || err is kotlinx.coroutines.CancellationException) throw err
                             PageDiskCache.remove(url)
                             val netBytes = fetchImageBytes(url, headers)
-                            decodeGuarded(netBytes, maxSide, allowVerticalTiling, pool).also {
+                            decodeGuarded(netBytes, maxSide, maxPixels, allowVerticalTiling, pool).also {
                                 runCatching { PageDiskCache.put(url, netBytes) }
                             }
                         }
                     } else {
                         val netBytes = fetchImageBytes(url, headers)
-                        decodeGuarded(netBytes, maxSide, allowVerticalTiling, pool).also {
+                        decodeGuarded(netBytes, maxSide, maxPixels, allowVerticalTiling, pool).also {
                             runCatching { PageDiskCache.put(url, netBytes) }
                         }
                     }
                 } else {
                     val bytes = fetchImageBytes(url, headers)
-                    decodeGuarded(bytes, maxSide, allowVerticalTiling, pool)
+                    decodeGuarded(bytes, maxSide, maxPixels, allowVerticalTiling, pool)
                 }
             }
             failedAt.remove(baseKey)
             val storageKey = if (payload.tiles.size > 1) tileKeyOf(baseKey) else baseKey
-            synchronized(pool) { pool.putLocked(storageKey, payload) }
+            val shouldReclaim = synchronized(pool) { pool.putLocked(storageKey, payload) }
+            if (shouldReclaim) maybeScheduleNativeReclaim()
             payload
         } catch (e: kotlinx.coroutines.CancellationException) {
             // CONSTRAINT: 取消异常必须原样抛出，避免上层把取消误判为加载完成但无图。
@@ -584,12 +640,13 @@ object ImageCache {
     private suspend fun decodeGuarded(
         bytes: ByteArray,
         maxSide: Int,
+        maxPixels: Long,
         allowVerticalTiling: Boolean,
         pool: Pool,
     ): PageBitmapPayload {
         val permits = if (isCoverRequest(maxSide)) coverDecodePermits else pageDecodePermits
         return try {
-            permits.withPermit { decodePayload(bytes, maxSide = maxSide, allowVerticalTiling = allowVerticalTiling) }
+            permits.withPermit { decodePayload(bytes, maxSide = maxSide, maxPixels = maxPixels, allowVerticalTiling = allowVerticalTiling) }
         } catch (e: OutOfMemoryError) {
             AppLog.w(
                 "ImageCache",
@@ -597,8 +654,9 @@ object ImageCache {
                 e,
             )
             synchronized(pool) { pool.trimToLocked(pool.budgetBytes / 2) }
+            maybeScheduleNativeReclaim()
             try {
-                permits.withPermit { decodePayload(bytes, maxSide = maxSide, allowVerticalTiling = allowVerticalTiling) }
+                permits.withPermit { decodePayload(bytes, maxSide = maxSide, maxPixels = maxPixels, allowVerticalTiling = allowVerticalTiling) }
             } catch (again: OutOfMemoryError) {
                 AppLog.w("ImageCache", "decode OOM retry failed", again)
                 throw again

@@ -36,7 +36,7 @@ object CoverCache {
     /** **同步**查本地缓存（只是一次文件存在性检查，可以在组合期调用）。 */
     fun localUri(url: String?): String? {
         if (url.isNullOrBlank()) return null
-        if (url.startsWith("file:")) return url
+        if (url.startsWith("file:") || url.startsWith("cbz:")) return url
         val f = fileFor(url)
         return if (f.length() > 0) f.toPath().toUri().toString() else null
     }
@@ -49,7 +49,7 @@ object CoverCache {
      */
     suspend fun resolve(url: String?): String? = withContext(Dispatchers.IO) {
         if (url.isNullOrBlank()) return@withContext url
-        if (url.startsWith("file:")) return@withContext url
+        if (url.startsWith("file:") || url.startsWith("cbz:")) return@withContext url
         localUri(url)?.let { return@withContext it }
         runCatching {
             val bytes = Http.getBytes(url, emptyMap())

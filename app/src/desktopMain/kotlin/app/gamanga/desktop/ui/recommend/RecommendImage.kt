@@ -37,6 +37,9 @@ import java.awt.datatransfer.StringSelection
 import app.gamanga.desktop.ui.shell.WindowMenu
 import app.gamanga.desktop.ui.shell.MenuItemRow
 import app.gamanga.desktop.ui.shell.DockIcons
+import app.gamanga.desktop.ui.common.AppFileDialogMode
+import app.gamanga.desktop.ui.common.AppFileDialogRequest
+import app.gamanga.desktop.ui.common.LocalFileDialogState
 import app.gamanga.desktop.ui.detail.chooseCoverSaveFile
 import app.gamanga.desktop.ui.detail.defaultCoverFileName
 import androidx.compose.ui.Alignment
@@ -204,6 +207,7 @@ internal fun RecommendImage(url: String?, description: String?, modifier: Modifi
     LaunchedEffect(routed) { if (routed != null) image = RecommendImageCache.load(routed) ?: image }
     val menuEnabled = LocalRecommendImageMenu.current && url != null
     val scope = rememberCoroutineScope()
+    val fileDialog = LocalFileDialogState.current
     var origin by remember { mutableStateOf(Offset.Zero) }
     var menu by remember { mutableStateOf<Offset?>(null) }
     var message by remember { mutableStateOf<String?>(null) }
@@ -232,14 +236,31 @@ internal fun RecommendImage(url: String?, description: String?, modifier: Modifi
             }
             MenuItemRow("保存图片", DockIcons.Picture, false) {
                 menu = null
-                val target = chooseCoverSaveFile(defaultCoverFileName(description ?: "图片"))
-                if (target != null && routed != null) scope.launch {
-                    try {
-                        val data = Http.getThumbnailBytes(RecommendImageRouting.resolve(url.orEmpty()))
-                        withContext(Dispatchers.IO) { target.writeBytes(data) }
-                        message = "图片已保存"
-                    } catch (e: CancellationException) { throw e }
-                    catch (_: Exception) { message = "保存失败，请重试" }
+                val defaultName = defaultCoverFileName(description ?: "图片")
+                fun saveTo(target: java.io.File) {
+                    if (routed != null) scope.launch {
+                        try {
+                            val data = Http.getThumbnailBytes(RecommendImageRouting.resolve(url.orEmpty()))
+                            withContext(Dispatchers.IO) { target.writeBytes(data) }
+                            message = "图片已保存"
+                        } catch (e: CancellationException) { throw e }
+                        catch (_: Exception) { message = "保存失败，请重试" }
+                    }
+                }
+                if (fileDialog != null) {
+                    fileDialog.open(
+                        AppFileDialogRequest(
+                            mode = AppFileDialogMode.SAVE_FILE,
+                            title = "保存推荐图片",
+                            confirmText = "保存图片",
+                            extensions = setOf("jpg", "jpeg", "png", "webp"),
+                            defaultFileName = defaultName,
+                            scopeKey = "save-cover",
+                            onPickFiles = { files -> files.firstOrNull()?.let(::saveTo) },
+                        )
+                    )
+                } else {
+                    chooseCoverSaveFile(defaultName)?.let(::saveTo)
                 }
             }
         } }
@@ -313,6 +334,7 @@ internal fun RecommendImagePreview(url: String, title: String, onDismiss: () -> 
     var origin by remember { mutableStateOf(Offset.Zero) }
     var menu by remember { mutableStateOf<Offset?>(null) }
     var message by remember { mutableStateOf<String?>(null) }
+    val fileDialog = LocalFileDialogState.current
     LaunchedEffect(message) { if (message != null) { delay(3000); message = null } }
 
     Box(
@@ -384,14 +406,31 @@ internal fun RecommendImagePreview(url: String, title: String, onDismiss: () -> 
                     }
                     MenuItemRow("保存图片", DockIcons.Picture, false) {
                         menu = null
-                        val target = chooseCoverSaveFile(defaultCoverFileName(title.ifBlank { "图片" }))
-                        if (target != null) scope.launch {
-                            try {
-                                val data = Http.getThumbnailBytes(origUrl)
-                                withContext(Dispatchers.IO) { target.writeBytes(data) }
-                                message = "图片已保存"
-                            } catch (e: CancellationException) { throw e }
-                            catch (_: Exception) { message = "保存失败，请重试" }
+                        val defaultName = defaultCoverFileName(title.ifBlank { "图片" })
+                        fun saveTo(target: java.io.File) {
+                            scope.launch {
+                                try {
+                                    val data = Http.getThumbnailBytes(origUrl)
+                                    withContext(Dispatchers.IO) { target.writeBytes(data) }
+                                    message = "图片已保存"
+                                } catch (e: CancellationException) { throw e }
+                                catch (_: Exception) { message = "保存失败，请重试" }
+                            }
+                        }
+                        if (fileDialog != null) {
+                            fileDialog.open(
+                                AppFileDialogRequest(
+                                    mode = AppFileDialogMode.SAVE_FILE,
+                                    title = "保存推荐图片",
+                                    confirmText = "保存图片",
+                                    extensions = setOf("jpg", "jpeg", "png", "webp"),
+                                    defaultFileName = defaultName,
+                                    scopeKey = "save-cover",
+                                    onPickFiles = { files -> files.firstOrNull()?.let(::saveTo) },
+                                )
+                            )
+                        } else {
+                            chooseCoverSaveFile(defaultName)?.let(::saveTo)
                         }
                     }
                 }

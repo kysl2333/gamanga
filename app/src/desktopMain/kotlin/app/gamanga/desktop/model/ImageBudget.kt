@@ -12,6 +12,11 @@ internal const val DECODE_MAX_SIDE = 6144
 /** 解码后的最大总像素（宽 × 高）。2400 万 ≈ 96MB（ARGB）。 */
 internal const val DECODE_MAX_PIXELS = 24_000_000L
 
+/** 阅读器展示解码预算：常规漫画页面（≤ 2560 边且 ≤ 640 万像素）零缩放，高分大图收敛至约 25MB ARGB。 */
+internal const val READER_DISPLAY_MAX_SIDE = 2560
+internal const val READER_DISPLAY_MAX_PIXELS = 6_400_000L
+internal const val READER_TILE_MAX_WIDTH = 2048
+
 internal const val TILE_HEIGHT_PX = 2048
 
 /** 解码目标尺寸。 */
@@ -20,6 +25,14 @@ internal data class DecodeSize(val width: Int, val height: Int) {
 }
 
 internal data class VerticalTileSlice(val top: Int, val height: Int)
+
+internal fun readerDecodeTargetSize(width: Int, height: Int): DecodeSize =
+    decodeTargetSize(
+        width = width,
+        height = height,
+        maxSide = READER_DISPLAY_MAX_SIDE,
+        maxPixels = READER_DISPLAY_MAX_PIXELS,
+    )
 
 internal fun decodeTargetSize(
     width: Int,

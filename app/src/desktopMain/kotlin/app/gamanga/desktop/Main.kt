@@ -48,6 +48,7 @@ import app.gamanga.desktop.core.AppLog
 import app.gamanga.desktop.core.AppVersion
 import app.gamanga.desktop.core.BossKeyTray
 import app.gamanga.desktop.core.RenderBackend
+import app.gamanga.desktop.core.SingleInstanceGuard
 import app.gamanga.desktop.core.webview.CefRuntime
 import app.gamanga.desktop.data.AppGraph
 import app.gamanga.desktop.data.LibraryRepository
@@ -68,7 +69,10 @@ import kotlinx.coroutines.withContext
 import java.awt.Dimension
 import java.awt.MouseInfo
 import java.awt.Point
+import javax.swing.SwingUtilities
+import kotlin.concurrent.thread
 import kotlin.math.roundToInt
+import kotlin.system.exitProcess
 
 /**
  * 窗口外观（阶段 4）。
@@ -88,8 +92,20 @@ private object Chrome {
     val MinSize = Dimension(900, 600)
 }
 
-fun main() = application {
+fun main() {
     installCrashLogging()
+    val singleInstanceGuard = if (System.getProperty("gamanga.singleInstance") != "0") {
+        SingleInstanceGuard().also { guard ->
+            if (!guard.tryAcquire()) {
+                AppLog.i("App", "已有运行中的实例，已发送前置激活信号并退出当前启动")
+                exitProcess(0)
+            }
+            Runtime.getRuntime().addShutdownHook(thread(start = false) { guard.release() })
+        }
+    } else {
+        null
+    }
+    application {
     val repository: LibraryRepository = AppGraph.libraryRepository
     // ---- 渲染后端必须在第一个 Window（也就是第一个 SkiaLayer）之前定下来 ----
     //
@@ -112,27 +128,40 @@ fun main() = application {
     // remember：`application { }` 的内容会随重组再执行，不能每次重组都重读文件。
     remember { SourceConfig.loadOnce() }
     remember { ShortcutStore.loadFrom(repository) }
+    var mainWindowRef by remember { mutableStateOf<java.awt.Window?>(null) }
+
+    fun activateMainWindow() {
+        app.gamanga.desktop.ui.reader.ReaderWindows.activateWindow(mainWindowRef)
+    }
+
     remember {
-        BossKeyTray.closeToTray = repository.getPref(LibraryRepository.PREF_CLOSE_TO_TRAY) == "1"
+        BossKeyTray.setTrayEnabled(
+            enabled = repository.getPref(LibraryRepository.PREF_CLOSE_TO_TRAY) == "1",
+            onRestore = ::activateMainWindow,
+        )
     }
     // 源适配器借内嵌浏览器导出的登录态（Komiic 图片配额按账号算，登录后额度才够用）。
     // 必须在任何 Sources.all() / of() 之前装好——适配器是惰性创建的。
     Sources.installCookieProvider { domain ->
         repository.getPref(LibraryRepository.cookiePrefKey(domain))
     }
+    app.gamanga.desktop.source.KomiicQuotaTracker.installStorage(
+        load = { repository.getPref(app.gamanga.desktop.source.KomiicQuotaTracker.PREF_STATE) },
+        save = { raw -> repository.setPrefAsync(app.gamanga.desktop.source.KomiicQuotaTracker.PREF_STATE, raw) },
+        loggedIn = !repository.getPref(LibraryRepository.cookiePrefKey(SourceConfig.domain(app.gamanga.desktop.model.SourceType.KOMIIC))).isNullOrBlank(),
+    )
     // 上次进程被杀时停在一半的下载任务退回队列续跑（借登录态之后才能取图）
     AppGraph.downloadManager.resumeInterrupted()
 
-    // 恢复 HTTP 代理配置（全局开关 + 协议 + 每个源的独立开关）
+    // 恢复 HTTP 代理配置（全局开关 + 协议 + 分源独立策略）及分源请求限速护栏
     Http.configureProxy(
         enabled = repository.getPref(LibraryRepository.PREF_PROXY_ENABLED) == "1",
         host = repository.getPref(LibraryRepository.PREF_PROXY_HOST),
         port = repository.getPref(LibraryRepository.PREF_PROXY_PORT)?.toIntOrNull() ?: 0,
         protocol = repository.getPref(LibraryRepository.PREF_PROXY_PROTOCOL) ?: "HTTP",
     )
-    Http.proxyPolicy = { type ->
-        repository.getPref(LibraryRepository.proxySourcePrefKey(type)) != "0"
-    }
+    Http.configureSourceProxies(repository.loadSourceProxyOverrides())
+    app.gamanga.desktop.source.RateLimiterRegistry.enabled = repository.isRateLimitEnabled()
 
     app.gamanga.desktop.data.PageDiskCache.setMaxMb(
         repository.getPref(app.gamanga.desktop.data.PageDiskCache.PREF_MAX_MB)
@@ -168,7 +197,7 @@ fun main() = application {
     /** 真正退出应用：卸载全局键监听、清托盘、存窗口尺寸并收起全部阅读器窗口。 */
     fun exitApp() {
         AppKeyDispatcher.uninstall()
-        BossKeyTray.dispose()
+        BossKeyTray.dispose(keepHidden = true)
         runCatching {
             repository.setPref(
                 LibraryRepository.PREF_WINDOW_SIZE,
@@ -178,17 +207,30 @@ fun main() = application {
         // 阅读器现在是**独立窗口**（可多开）。退出应用前先把它们收干净，
         // 否则 AWT 会留下几个孤儿窗口，进程也不一定退得掉。
         app.gamanga.desktop.ui.reader.ReaderWindows.closeAll()
+        app.gamanga.desktop.ui.local.LocalLibraryWindows.close()
+        singleInstanceGuard?.release()
         exitApplication()
     }
 
-    var mainWindowRef by remember { mutableStateOf<java.awt.Window?>(null) }
-
-    /** 窗口关闭请求：若开启「关闭窗口时隐藏到系统托盘」则缩进托盘，否则退出应用。 */
-    fun onWindowCloseRequest() {
-        if (BossKeyTray.closeToTray && BossKeyTray.hide {
-                app.gamanga.desktop.ui.reader.ReaderWindows.activateWindow(mainWindowRef)
+    DisposableEffect(singleInstanceGuard) {
+        singleInstanceGuard?.setActivateHandler {
+            SwingUtilities.invokeLater {
+                BossKeyTray.restore()
+                activateMainWindow()
+                javax.swing.Timer(80) {
+                    activateMainWindow()
+                }.apply {
+                    isRepeats = false
+                    start()
+                }
             }
-        ) {
+        }
+        onDispose { }
+    }
+
+    /** 窗口关闭请求：若开启「常驻系统托盘」则缩进托盘，否则退出应用。 */
+    fun onWindowCloseRequest() {
+        if (BossKeyTray.trayEnabled && BossKeyTray.hide(::activateMainWindow)) {
             return
         }
         exitApp()
@@ -198,9 +240,7 @@ fun main() = application {
     DisposableEffect(Unit) {
         AppKeyDispatcher.install(
             onBossKey = {
-                BossKeyTray.toggle {
-                    app.gamanga.desktop.ui.reader.ReaderWindows.activateWindow(mainWindowRef)
-                }
+                BossKeyTray.toggle(::activateMainWindow)
             },
         )
         onDispose { AppKeyDispatcher.uninstall() }
@@ -293,6 +333,8 @@ fun main() = application {
     // 主界面可以同时开多个，各窗口的阅读状态互不干扰。开关窗口 = 增删这个列表里的条目，
     // Compose 自己会创建/销毁对应的真实窗口。
     app.gamanga.desktop.ui.reader.ReaderWindowLayer(repository)
+    app.gamanga.desktop.ui.local.LocalLibraryWindowLayer(repository)
+}
 }
 
 /**

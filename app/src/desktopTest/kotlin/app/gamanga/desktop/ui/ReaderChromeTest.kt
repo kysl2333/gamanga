@@ -158,4 +158,46 @@ class ReaderChromeTest {
         rule.onNodeWithText("3/10").assertExists()
         assertEquals(-1, soughtPage)
     }
+
+    @Test fun `reader bar keeps compact height with long chapter name and seek preview omits uncached box`() {
+        val pages = List(20) { i -> PageImage("http://127.0.0.1:1/uncached-$i.jpg") }
+        rule.setContent {
+            MaterialTheme {
+                Column(Modifier.width(960.dp).height(300.dp), verticalArrangement = Arrangement.SpaceBetween) {
+                    Box(Modifier.testTag("reader-bar-wrap")) {
+                        ReaderBar(
+                            title = "[CG 1280x720 720p] 超级无敌非常长的测试本地文件夹标题_2026_v2",
+                            chapterName = "[CG 1280x720 720p] 超长章节名称文件夹示例(1)_第一卷",
+                            index = 0,
+                            total = 12,
+                            page = 1221,
+                            pageCount = 1614,
+                            onJumpPage = {},
+                            onBrowser = {},
+                            onClose = {},
+                            showBrowser = false,
+                        )
+                    }
+                    ReaderSeekBar(
+                        currentPage = 0,
+                        pages = pages,
+                        mode = ReaderMode.VERTICAL,
+                        onSeekPage = {},
+                    )
+                }
+            }
+        }
+        rule.waitForIdle()
+        val barBounds = rule.onNodeWithTag("reader-bar-wrap").fetchSemanticsNode().boundsInRoot
+        val maxHeightPx = with(rule.density) { 54.dp.toPx() }
+        assertTrue(barBounds.height <= maxHeightPx, "超长标题/章名不应撑高阅读器顶栏：${barBounds.height} > $maxHeightPx")
+
+        val seekBar = rule.onNodeWithTag("reader-seek-bar")
+        seekBar.performMouseInput {
+            moveTo(androidx.compose.ui.geometry.Offset(width * 0.4f, height * 0.5f))
+        }
+        rule.waitForIdle()
+        rule.onNodeWithTag("reader-seek-preview").assertExists()
+        rule.onAllNodesWithText("未缓存").assertCountEquals(0)
+    }
 }

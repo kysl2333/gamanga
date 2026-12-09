@@ -85,6 +85,9 @@ CREATE TABLE bookmark (
 );
 CREATE INDEX bookmark_mangaId_createdAt ON bookmark(mangaId, createdAt DESC);
 
+selectAllBookmarks:
+SELECT * FROM bookmark;
+
 selectBookmarksByManga:
 SELECT * FROM bookmark WHERE mangaId = ? ORDER BY createdAt DESC;
 
@@ -136,6 +139,23 @@ LEFT JOIN chapter pc ON pc.id = p.chapterId
 WHERE m.inLibrary = 1
 ORDER BY m.addedAt DESC;
 
+selectLocalLibraryWithProgress:
+SELECT m.id AS id, m.title AS title, m.source AS source, m.sourceMangaId AS sourceMangaId,
+       m.coverUrl AS coverUrl, m.coverColorHex AS coverColorHex, m.author AS author,
+       m.addedAt AS addedAt, m.inLibrary AS inLibrary,
+       (SELECT COUNT(*) FROM chapter c WHERE c.mangaId = m.id) AS chapterCount,
+       (SELECT COUNT(*) FROM chapter c WHERE c.mangaId = m.id AND c.isRead = 0) AS unreadCount,
+       p.page AS progressPage,
+       p.totalPages AS progressTotalPages,
+       p.updatedAt AS progressUpdatedAt,
+       pc.name AS progressChapterName,
+       pc.chapterIndex AS progressChapterIndex
+FROM manga m
+LEFT JOIN readingProgress p ON p.mangaId = m.id
+LEFT JOIN chapter pc ON pc.id = p.chapterId
+WHERE m.source = 'LOCAL'
+ORDER BY m.addedAt DESC;
+
 -- 整本标记已读（书架右键菜单「标记已读」，2026-10-26）。
 -- 只动 isRead，**不动 lastOpenedAt**：读过必然点过，清了会让章节重新变黑（与 F-39 口径一致）。
 markAllChaptersRead:
@@ -175,6 +195,20 @@ WHERE c.isRead = 0 AND m.inLibrary = 1;
 insertManga:
 INSERT OR IGNORE INTO manga (id, title, source, sourceMangaId, coverUrl, coverColorHex, author, addedAt, inLibrary)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1);
+
+insertLocalManga:
+INSERT OR IGNORE INTO manga (id, title, source, sourceMangaId, coverUrl, coverColorHex, author, addedAt, inLibrary)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+updateMangaMetaKeepLibrary:
+UPDATE manga SET
+  title = :title,
+  source = :source,
+  sourceMangaId = :sourceMangaId,
+  coverUrl = COALESCE(NULLIF(:coverUrl, ''), coverUrl),
+  coverColorHex = COALESCE(:coverColorHex, coverColorHex),
+  author = COALESCE(NULLIF(:author, ''), author)
+WHERE id = :id;
 
 -- 重新入架时刷新元信息（`insertManga` 的第二步）。
 -- coverUrl / author / coverColorHex 用 COALESCE(NULLIF(...)) 兜底：源站偶尔返回空值，
@@ -396,3 +430,75 @@ SELECT COUNT(*) FROM downloadChapter WHERE status = 'COMPLETED';
 -- 按漫画计数：同一本下载了 3 话也只算 1 本（用户 2026-10-25 口径）
 selectDownloadedMangaCount:
 SELECT COUNT(DISTINCT mangaId) FROM downloadChapter WHERE status = 'COMPLETED';
+
+-- ---- 书架多维分类（v11）----
+
+CREATE TABLE category (
+  id TEXT NOT NULL PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  sortOrder INTEGER NOT NULL DEFAULT 0,
+  createdAt INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE mangaCategory (
+  mangaId TEXT NOT NULL,
+  categoryId TEXT NOT NULL,
+  PRIMARY KEY (mangaId, categoryId),
+  FOREIGN KEY (mangaId) REFERENCES manga(id) ON DELETE CASCADE,
+  FOREIGN KEY (categoryId) REFERENCES category(id) ON DELETE CASCADE
+);
+CREATE INDEX mangaCategory_categoryId ON mangaCategory(categoryId);
+
+selectAllCategories:
+SELECT * FROM category ORDER BY sortOrder ASC, createdAt ASC;
+
+insertCategory:
+INSERT INTO category (id, name, sortOrder, createdAt) VALUES (?, ?, ?, ?);
+
+renameCategory:
+UPDATE category SET name = ? WHERE id = ?;
+
+deleteCategory:
+DELETE FROM category WHERE id = ?;
+
+deleteMangaCategoryByCategory:
+DELETE FROM mangaCategory WHERE categoryId = ?;
+
+selectAllMangaCategories:
+SELECT mangaId, categoryId FROM mangaCategory;
+
+insertMangaCategory:
+INSERT OR IGNORE INTO mangaCategory (mangaId, categoryId) VALUES (?, ?);
+
+deleteMangaCategoryByManga:
+DELETE FROM mangaCategory WHERE mangaId = ?;
+
+selectProgressAndReadChaptersForBackup:
+SELECT DISTINCT c.id, c.mangaId, c.name, c.chapterIndex, c.isRead, c.lastOpenedAt, c.pageCount
+FROM chapter c
+JOIN manga m ON m.id = c.mangaId
+WHERE m.inLibrary = 1
+  AND (
+    c.isRead = 1
+    OR c.lastOpenedAt > 0
+    OR c.id IN (SELECT chapterId FROM readingProgress)
+  );
+
+mergeChapterReadState:
+UPDATE chapter
+SET isRead = CASE WHEN :isRead = 1 THEN 1 ELSE isRead END,
+    lastOpenedAt = CASE WHEN :lastOpenedAt > lastOpenedAt THEN :lastOpenedAt ELSE lastOpenedAt END,
+    pageCount = CASE WHEN :pageCount > 0 AND pageCount = 0 THEN :pageCount ELSE pageCount END
+WHERE id = :id;
+
+insertCategoryOrIgnore:
+INSERT OR IGNORE INTO category (id, name, sortOrder, createdAt) VALUES (?, ?, ?, ?);
+
+selectCategoryByName:
+SELECT * FROM category WHERE name = ? LIMIT 1;
+
+clearAllCategories:
+DELETE FROM category;
+
+clearAllMangaCategories:
+DELETE FROM mangaCategory;

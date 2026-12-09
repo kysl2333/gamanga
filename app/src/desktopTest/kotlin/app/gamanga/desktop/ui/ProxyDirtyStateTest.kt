@@ -1,6 +1,8 @@
 package app.gamanga.desktop.ui
 
 import androidx.compose.runtime.mutableStateMapOf
+import app.gamanga.desktop.source.SourceProxyConfig
+import app.gamanga.desktop.source.SourceProxyMode
 import app.gamanga.desktop.ui.settings.ProxySnapshot
 import app.gamanga.desktop.ui.settings.isProxyDirty
 import org.junit.Test
@@ -17,7 +19,7 @@ import kotlin.test.assertTrue
 class ProxyDirtyStateTest {
 
     private val saved = ProxySnapshot(
-        on = true, host = "192.168.3.2", port = "1081", protocol = "SOCKS5",
+        on = true, host = "<LAN_IP>", port = "1081", protocol = "SOCKS5",
         perSource = mapOf("KOMIIC" to true, "COPYMANGA" to false),
     )
 
@@ -33,7 +35,7 @@ class ProxyDirtyStateTest {
 
     @Test fun sameContentIsNotDirty() {
         val current = ProxySnapshot(
-            on = true, host = "192.168.3.2", port = "1081", protocol = "SOCKS5",
+            on = true, host = "<LAN_IP>", port = "1081", protocol = "SOCKS5",
             perSource = mutableStateMapOf("KOMIIC" to true, "COPYMANGA" to false),
         )
         assertFalse(isProxyDirty(current, saved))
@@ -47,5 +49,13 @@ class ProxyDirtyStateTest {
         assertTrue(isProxyDirty(saved.copy(perSource = mapOf("KOMIIC" to false, "COPYMANGA" to false)), saved))
         // 新增一个源（老快照里没有这个 key）默认跟随全局，也算改动。
         assertTrue(isProxyDirty(saved.copy(perSource = saved.perSource + ("MANGABZ" to false)), saved))
+        // 单源独立自定义代理变动也应判定脏。
+        val customChange = saved.copy(
+            customSources = mapOf(
+                "MANGABZ" to SourceProxyConfig(SourceProxyMode.CUSTOM, "127.0.0.1", 1081, "SOCKS5")
+            )
+        )
+        assertTrue(isProxyDirty(customChange, saved))
+        assertFalse(isProxyDirty(customChange, customChange))
     }
 }

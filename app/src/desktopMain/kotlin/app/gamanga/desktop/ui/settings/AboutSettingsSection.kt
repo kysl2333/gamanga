@@ -41,11 +41,16 @@ import app.gamanga.desktop.core.AppVersion
 import app.gamanga.desktop.core.DiagnosticsContext
 import app.gamanga.desktop.core.DiagnosticsExporter
 import app.gamanga.desktop.core.RenderBackend
+import app.gamanga.desktop.core.UpdateCheckOutcome
+import app.gamanga.desktop.core.UpdateChecker
 import app.gamanga.desktop.data.CoverCache
 import app.gamanga.desktop.data.DownloadManager
 import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.data.PageDiskCache
 import app.gamanga.desktop.source.Http
+import app.gamanga.desktop.ui.common.AppFileDialogMode
+import app.gamanga.desktop.ui.common.AppFileDialogRequest
+import app.gamanga.desktop.ui.common.LocalFileDialogState
 import app.gamanga.desktop.ui.shell.LocalComposeWindow
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
@@ -82,6 +87,16 @@ internal fun AboutSettingsSection(
     val buildInfo = "${AppVersion.NAME_ZH} $version (${AppVersion.NAME_EN})\nJava $javaVersion\n$osName $osArch\n数据目录：${dataDir.absolutePath}"
 
     val mainWindow = LocalComposeWindow.current
+    val updateScope = rememberCoroutineScope()
+    var checkingUpdate by remember { mutableStateOf(false) }
+    var updateOutcome by remember { mutableStateOf<UpdateCheckOutcome?>(null) }
+    var lastCheckedLabel by remember {
+        val ts = repository.getPref(UpdateChecker.PREF_LAST_CHECK_AT)?.toLongOrNull() ?: 0L
+        val ver = repository.getPref(UpdateChecker.PREF_LAST_LATEST_VERSION)
+        mutableStateOf(
+            if (ts > 0L && !ver.isNullOrBlank()) "上次检查：v$ver" else null
+        )
+    }
     var hwAccel by remember { mutableStateOf(repository.getPref(RenderBackend.PREF_HW_ACCEL) != "0") }
     var renderBackend by remember { mutableStateOf(RenderBackend.describe(mainWindow)) }
     var hardware by remember { mutableStateOf(RenderBackend.isHardware(mainWindow)) }
@@ -112,6 +127,80 @@ internal fun AboutSettingsSection(
         SettingsCard {
             AboutIdentity(version)
             SettingsDivider()
+            val updateSubtitle = when (val o = updateOutcome) {
+                is UpdateCheckOutcome.UpToDate -> "当前已是最新版本（v${o.latestVersion}）"
+                is UpdateCheckOutcome.UpdateAvailable -> "发现新版本 v${o.latestVersion}${o.publishedAt?.let { " · $it" }.orEmpty()}"
+                is UpdateCheckOutcome.Failed -> o.message
+                null -> lastCheckedLabel ?: "检查 GitHub 公开 Release 是否有新版本，仅跳转浏览器下载不保存凭据。"
+            }
+            SettingsStackRow("应用更新", updateSubtitle) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    fun runUpdateCheck() {
+                        checkingUpdate = true
+                        updateScope.launch {
+                            try {
+                                val res = withContext(Dispatchers.IO) { UpdateChecker.checkLatest(version) }
+                                updateOutcome = res
+                                when (res) {
+                                    is UpdateCheckOutcome.UpToDate -> {
+                                        repository.setPrefAsync(UpdateChecker.PREF_LAST_CHECK_AT, res.checkedAt.toString())
+                                        repository.setPrefAsync(UpdateChecker.PREF_LAST_LATEST_VERSION, res.latestVersion)
+                                        lastCheckedLabel = "上次检查：v${res.latestVersion}（已是最新）"
+                                        onNotice("当前已是最新版本 v${res.latestVersion}", false)
+                                    }
+                                    is UpdateCheckOutcome.UpdateAvailable -> {
+                                        repository.setPrefAsync(UpdateChecker.PREF_LAST_CHECK_AT, res.checkedAt.toString())
+                                        repository.setPrefAsync(UpdateChecker.PREF_LAST_LATEST_VERSION, res.latestVersion)
+                                        lastCheckedLabel = "上次检查：发现 v${res.latestVersion}"
+                                        onNotice("发现新版本 v${res.latestVersion}", false)
+                                    }
+                                    is UpdateCheckOutcome.Failed -> onNotice(res.message, true)
+                                }
+                            } finally {
+                                checkingUpdate = false
+                            }
+                        }
+                    }
+
+                    val avail = updateOutcome as? UpdateCheckOutcome.UpdateAvailable
+                    if (avail != null) {
+                        SettingsButton(
+                            primary = true,
+                            onClick = {
+                                UpdateChecker.openReleasesPage(avail.releaseUrl)
+                                    .onFailure { onNotice("打开浏览器失败：${it.message ?: "未知错误"}", true) }
+                            },
+                        ) { MixText("前往发布页", color = Color.White, fontSize = 12.5.sp) }
+                    }
+                    SettingsButton(
+                        enabled = !checkingUpdate,
+                        onClick = { runUpdateCheck() },
+                    ) { MixText(if (avail != null) "重查" else "检查更新", fontSize = 12.5.sp) }
+                    SettingsTextButton(
+                        onClick = {
+                            UpdateChecker.openReleasesPage()
+                                .onFailure { onNotice("打开浏览器失败：${it.message ?: "未知错误"}", true) }
+                        },
+                    ) { MixText("发布页", color = Tokens.Color.TextSecondary, fontSize = 12.5.sp) }
+                    if (checkingUpdate) {
+                        CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Accent)
+                    }
+                }
+                val avail = updateOutcome as? UpdateCheckOutcome.UpdateAvailable
+                if (avail != null && avail.summary.isNotBlank()) {
+                    Spacer(Modifier.height(8.dp))
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Tokens.Color.BgSunken)
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                    ) {
+                        MixText(avail.summary, color = Tokens.Color.TextSecondary, fontSize = 11.5.sp)
+                    }
+                }
+            }
+            SettingsDivider()
             SettingsRow("运行环境", "Java $javaVersion · $osName $osArch") { Spacer(Modifier.width(1.dp)) }
             SettingsDivider()
             SettingsRow("数据目录", dataDir.absolutePath) {
@@ -136,56 +225,76 @@ internal fun AboutSettingsSection(
             }
             SettingsDivider()
             val diagScope = rememberCoroutineScope()
+            val diagFileDialog = LocalFileDialogState.current
             var exportingDiag by remember { mutableStateOf(false) }
             SettingsRow("导出诊断包", "打包脱敏日志、运行环境与源站结构为 ZIP，自动隐去登录态与本机路径。") {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    fun runDiagExport(destFile: File) {
+                        exportingDiag = true
+                        diagScope.launch {
+                            try {
+                                val res = withContext(Dispatchers.IO) {
+                                    val proxy = Http.currentProxy()
+                                    val (pageCount, pageBytes) = PageDiskCache.usage()
+                                    val (coverCount, coverBytes) = CoverCache.usage()
+                                    val stats = repository.readingStats()
+                                    val ctx = DiagnosticsContext(
+                                        version = version,
+                                        renderBackend = renderBackend,
+                                        proxyEnabled = proxy.enabled,
+                                        proxyProtocol = proxy.protocol,
+                                        shelfCount = stats.libraryCount,
+                                        downloadedChapters = stats.downloadedChapterCount,
+                                        pageCacheCount = pageCount,
+                                        pageCacheBytes = pageBytes,
+                                        coverCount = coverCount,
+                                        coverBytes = coverBytes,
+                                    )
+                                    DiagnosticsExporter.exportZip(destFile.toPath(), ctx)
+                                }
+                                onNotice(
+                                    "已导出诊断包（${DownloadManager.formatBytes(res.sizeBytes)}）：${res.path.fileName}",
+                                    false,
+                                )
+                            } catch (e: kotlinx.coroutines.CancellationException) {
+                                throw e
+                            } catch (t: Throwable) {
+                                onNotice("导出诊断包失败：${t.message ?: "未知错误"}", true)
+                            } finally {
+                                exportingDiag = false
+                            }
+                        }
+                    }
                     SettingsButton(
                         enabled = !exportingDiag,
                         onClick = {
                             val stamp = java.time.LocalDateTime.now()
                                 .format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"))
-                            val picked = showFileDialog(
-                                java.awt.FileDialog.SAVE,
-                                "gamanga-diagnostics-$stamp.zip",
-                            ) { it.endsWith(".zip", ignoreCase = true) } ?: return@SettingsButton
-                            val destFile = if (picked.name.endsWith(".zip", ignoreCase = true)) {
-                                picked
-                            } else {
-                                File(picked.parentFile, "${picked.name}.zip")
-                            }
-                            exportingDiag = true
-                            diagScope.launch {
-                                try {
-                                    val res = withContext(Dispatchers.IO) {
-                                        val proxy = Http.currentProxy()
-                                        val (pageCount, pageBytes) = PageDiskCache.usage()
-                                        val (coverCount, coverBytes) = CoverCache.usage()
-                                        val stats = repository.readingStats()
-                                        val ctx = DiagnosticsContext(
-                                            version = version,
-                                            renderBackend = renderBackend,
-                                            proxyEnabled = proxy.enabled,
-                                            proxyProtocol = proxy.protocol,
-                                            shelfCount = stats.libraryCount,
-                                            downloadedChapters = stats.downloadedChapterCount,
-                                            pageCacheCount = pageCount,
-                                            pageCacheBytes = pageBytes,
-                                            coverCount = coverCount,
-                                            coverBytes = coverBytes,
-                                        )
-                                        DiagnosticsExporter.exportZip(destFile.toPath(), ctx)
-                                    }
-                                    onNotice(
-                                        "已导出诊断包（${DownloadManager.formatBytes(res.sizeBytes)}）：${res.path.fileName}",
-                                        false,
+                            val defaultName = "gamanga-diagnostics-$stamp.zip"
+                            val dlg = diagFileDialog
+                            if (dlg != null) {
+                                dlg.open(
+                                    AppFileDialogRequest(
+                                        mode = AppFileDialogMode.SAVE_FILE,
+                                        title = "导出脱敏诊断包",
+                                        confirmText = "保存诊断包",
+                                        extensions = setOf("zip"),
+                                        defaultFileName = defaultName,
+                                        scopeKey = "diagnostics",
+                                        onPickFiles = { files -> files.firstOrNull()?.let(::runDiagExport) },
                                     )
-                                } catch (e: kotlinx.coroutines.CancellationException) {
-                                    throw e
-                                } catch (t: Throwable) {
-                                    onNotice("导出诊断包失败：${t.message ?: "未知错误"}", true)
-                                } finally {
-                                    exportingDiag = false
+                                )
+                            } else {
+                                val picked = showFileDialog(
+                                    java.awt.FileDialog.SAVE,
+                                    defaultName,
+                                ) { it.endsWith(".zip", ignoreCase = true) } ?: return@SettingsButton
+                                val destFile = if (picked.name.endsWith(".zip", ignoreCase = true)) {
+                                    picked
+                                } else {
+                                    File(picked.parentFile, "${picked.name}.zip")
                                 }
+                                runDiagExport(destFile)
                             }
                         },
                     ) { MixText("导出诊断包", fontSize = 12.5.sp) }

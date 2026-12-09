@@ -41,6 +41,14 @@ internal fun buildScreenshotFileName(
 internal fun defaultScreenshotDir(): Path =
     Paths.get(System.getProperty("user.home"), "Pictures", "Gaaa漫画")
 
+internal fun resolveScreenshotDir(repository: app.gamanga.desktop.data.LibraryRepository?): Path {
+    val saved = repository?.getPref(app.gamanga.desktop.data.LibraryRepository.PREF_SCREENSHOT_DIR)
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
+        ?.let { raw -> runCatching { Paths.get(raw).toAbsolutePath().normalize() }.getOrNull() }
+    return saved ?: defaultScreenshotDir()
+}
+
 /** 将条漫纵向分片无损合成为单张 PNG 字节流。 */
 internal fun composeTilesVertically(tiles: List<ImageBitmap>): ByteArray {
     require(tiles.isNotEmpty()) { "tiles must not be empty" }
@@ -108,7 +116,7 @@ private fun uniqueTargetFile(dir: Path, fileName: String): Path {
 }
 
 /**
- * 保存当前阅读页高清截图：单页优先复用本地原图或 L2 盘缓存字节，双页或分片图无损合成 PNG 落盘。
+ * 保存当前阅读页截图：单页优先复用本地原图或 L2 盘缓存字节，双页或分片图无损合成 PNG 落盘。
  */
 internal suspend fun saveReaderScreenshot(
     title: String,
@@ -125,6 +133,8 @@ internal suspend fun saveReaderScreenshot(
             val page = pages.first()
             val rawBytes = when {
                 page.url.startsWith("file:") -> runCatching { Files.readAllBytes(Paths.get(URI(page.url))) }.getOrNull()
+                app.gamanga.desktop.source.LocalArchiveImageReader.isLocalArchiveUri(page.url) ->
+                    runCatching { app.gamanga.desktop.source.LocalArchiveImageReader.readBytes(page.url) }.getOrNull()
                 else -> PageDiskCache.get(page.url)
             }
             if (rawBytes != null && rawBytes.isNotEmpty()) {

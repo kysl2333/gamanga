@@ -543,7 +543,7 @@ private fun HistoryCard(
             )
             .clip(shape)
             .background(Tokens.Color.BgElevatedSolid)
-            .border(1.dp, if (hovered) Tokens.Color.Accent.copy(alpha = .24f) else Tokens.Color.BorderHairline, shape)
+            .border(1.dp, Tokens.Color.BorderHairline, shape)
             .padding(Tokens.Space.Md),
         verticalAlignment = Alignment.Top,
     ) {
@@ -696,7 +696,7 @@ private fun DeleteIconButton(enabled: Boolean, onClick: () -> Unit) {
     val hovered by interaction.collectIsHoveredAsState()
     val active = hovered && enabled
     val bg by animateColorAsState(
-        targetValue = if (active) Tokens.Color.DangerSoft else Color.Transparent,
+        targetValue = if (active) Tokens.Color.DangerSoft else Tokens.Color.DangerSoft.copy(alpha = 0f),
         animationSpec = tween(140),
         label = "historyDelBg",
     )

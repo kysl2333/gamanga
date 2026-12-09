@@ -58,6 +58,9 @@ import androidx.compose.ui.unit.dp
 import app.gamanga.desktop.data.CoverCache
 import app.gamanga.desktop.model.SourceType
 import app.gamanga.desktop.source.SourceManga
+import app.gamanga.desktop.ui.common.AppFileDialogMode
+import app.gamanga.desktop.ui.common.AppFileDialogRequest
+import app.gamanga.desktop.ui.common.LocalFileDialogState
 import app.gamanga.desktop.ui.ImageCache
 import app.gamanga.desktop.ui.RemoteImage
 import app.gamanga.desktop.ui.shell.DockIcons
@@ -159,7 +162,7 @@ internal fun DetailBackButton(onClick: () -> Unit) {
         Modifier
             .size(36.dp)
             .clip(CircleShape)
-            .background(if (hovered) Tokens.Color.AccentSoft else Color.Transparent)
+            .background(if (hovered) Tokens.Color.HoverNeutral else Color.Transparent)
             .hoverable(interaction)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick),
         contentAlignment = Alignment.Center,
@@ -167,7 +170,7 @@ internal fun DetailBackButton(onClick: () -> Unit) {
         Icon(
             imageVector = DockIcons.Back,
             contentDescription = "返回",
-            tint = if (hovered) Tokens.Color.Accent else Tokens.Color.TextTertiary,
+            tint = if (hovered) Tokens.Color.TextPrimary else Tokens.Color.TextTertiary,
             modifier = Modifier.size(18.dp),
         )
     }
@@ -184,6 +187,7 @@ internal fun DetailCover(
     onFailed: (message: String) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    val fileDialog = LocalFileDialogState.current
     var coverUri by remember(manga.coverUrl) { mutableStateOf(CoverCache.localUri(manga.coverUrl)) }
     LaunchedEffect(manga.coverUrl) { coverUri = CoverCache.resolve(manga.coverUrl) }
 
@@ -191,8 +195,7 @@ internal fun DetailCover(
     var menuAnchor by remember { mutableStateOf(Offset.Zero) }
     var originInWindow by remember { mutableStateOf(IntOffset.Zero) }
 
-    fun saveCover() {
-        val target = chooseCoverSaveFile(defaultCoverFileName(manga.title)) ?: return
+    fun writeToTarget(target: java.io.File) {
         scope.launch {
             val result = withContext(Dispatchers.IO) {
                 writeCoverTo(manga.coverUrl, sourceType, target)
@@ -201,6 +204,27 @@ internal fun DetailCover(
                 onSuccess = { onSaved(target.name) },
                 onFailure = { onFailed("封面保存失败：${it.message ?: "未知原因"}") },
             )
+        }
+    }
+
+    fun saveCover() {
+        val defaultName = defaultCoverFileName(manga.title)
+        val dlg = fileDialog
+        if (dlg != null) {
+            dlg.open(
+                AppFileDialogRequest(
+                    mode = AppFileDialogMode.SAVE_FILE,
+                    title = "保存封面图片",
+                    confirmText = "保存图片",
+                    extensions = setOf("jpg", "jpeg", "png", "webp"),
+                    defaultFileName = defaultName,
+                    scopeKey = "save-cover",
+                    onPickFiles = { files -> files.firstOrNull()?.let(::writeToTarget) },
+                )
+            )
+        } else {
+            val target = chooseCoverSaveFile(defaultName) ?: return
+            writeToTarget(target)
         }
     }
 
@@ -310,6 +334,7 @@ internal fun DetailActions(
     loading: Boolean,
     downloadMode: Boolean,
     continueLabel: String,
+    isLocal: Boolean = false,
     onRead: () -> Unit,
     onAdd: () -> Unit,
     onRemove: () -> Unit,
@@ -320,13 +345,15 @@ internal fun DetailActions(
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.Sm)) {
         Row(horizontalArrangement = Arrangement.spacedBy(Tokens.Space.Sm)) {
-            DetailButton(
-                text = if (downloadMode) "取消多选" else "下载",
-                primary = false,
-                icon = if (downloadMode) DockIcons.Close else DockIcons.Download,
-                onClick = if (downloadMode) onCancelDownload else onDownload,
-                modifier = Modifier.weight(1f),
-            )
+            if (!isLocal) {
+                DetailButton(
+                    text = if (downloadMode) "取消多选" else "下载",
+                    primary = false,
+                    icon = if (downloadMode) DockIcons.Close else DockIcons.Download,
+                    onClick = if (downloadMode) onCancelDownload else onDownload,
+                    modifier = Modifier.weight(1f),
+                )
+            }
             DetailButton(
                 text = if (inShelf) "移出书架" else "放入书架",
                 primary = false,
@@ -349,12 +376,14 @@ internal fun DetailActions(
                 modifier = Modifier.padding(vertical = Tokens.Space.Sm),
             )
         }
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(Tokens.Space.Xs),
-        ) {
-            TextAction(text = "浏览器查看", onClick = onBrowser)
-            TextAction(text = "换源…", onClick = onMigrate)
+        if (!isLocal) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(Tokens.Space.Xs),
+            ) {
+                TextAction(text = "浏览器查看", onClick = onBrowser)
+                TextAction(text = "换源…", onClick = onMigrate)
+            }
         }
     }
 }
@@ -372,19 +401,15 @@ private fun DetailButton(
     val shape = RoundedCornerShape(Tokens.Radius.Control)
     val container by animateColorAsState(
         targetValue = when {
-            primary -> if (hovered) Tokens.Color.Accent.copy(alpha = 0.88f) else Tokens.Color.Accent
-            hovered -> Tokens.Color.AccentSoft
+            primary -> if (hovered) Tokens.Color.AccentHover else Tokens.Color.Accent
+            hovered -> Tokens.Color.HoverNeutral
             else -> Tokens.Color.BgElevatedSolid
         },
         animationSpec = tween(Tokens.Motion.HoverMs),
         label = "detailButtonBg",
     )
     val outline by animateColorAsState(
-        targetValue = when {
-            primary -> Color.Transparent
-            hovered -> Tokens.Color.Accent.copy(alpha = 0.28f)
-            else -> Tokens.Color.BorderHairline
-        },
+        targetValue = if (primary) Color.Transparent else Tokens.Color.BorderHairline,
         animationSpec = tween(Tokens.Motion.HoverMs),
         label = "detailButtonOutline",
     )
@@ -428,6 +453,7 @@ internal fun ProgressRail(
     readCount: Int,
     downloadedCount: Int,
     compact: Boolean = false,
+    isLocal: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val fraction by animateFloatAsState(
@@ -472,14 +498,18 @@ internal fun ProgressRail(
         if (compact) {
             Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                 MixText("已读 $readCount 话", style = tnum, color = Tokens.Color.TextSecondary)
-                MixText("已下载 $downloadedCount 话", style = tnum, color = Tokens.Color.TextSecondary)
+                if (!isLocal) {
+                    MixText("已下载 $downloadedCount 话", style = tnum, color = Tokens.Color.TextSecondary)
+                }
             }
         } else {
             MixText("$chapterLabel / 共 $total 话", style = tnum, color = Tokens.Color.TextSecondary)
             Spacer(Modifier.height(6.dp))
             MixText("已读 $readCount 话", style = tnum, color = Tokens.Color.TextSecondary)
-            Spacer(Modifier.height(6.dp))
-            MixText("已下载 $downloadedCount 话", style = tnum, color = Tokens.Color.TextSecondary)
+            if (!isLocal) {
+                Spacer(Modifier.height(6.dp))
+                MixText("已下载 $downloadedCount 话", style = tnum, color = Tokens.Color.TextSecondary)
+            }
         }
     }
 }

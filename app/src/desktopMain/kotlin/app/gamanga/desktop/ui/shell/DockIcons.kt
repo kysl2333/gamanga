@@ -240,6 +240,69 @@ internal object DockIcons {
         "M7.5 14h9",
     )
 
+    val Folder: ImageVector = strokeIcon(
+        "Folder",
+        "M3.5 6.5A1.5 1.5 0 0 1 5 5h4.2l1.8 2H19a1.5 1.5 0 0 1 1.5 1.5v9A1.5 1.5 0 0 1 19 19H5a1.5 1.5 0 0 1-1.5-1.5z",
+    )
+
+    val Home: ImageVector = strokeIcon(
+        "Home",
+        "M4 10.5L12 4l8 6.5",
+        "M6.5 9.5V19.5h11V9.5",
+    )
+
+    val HardDrive: ImageVector = strokeIcon(
+        "HardDrive",
+        "M4 13.5h16a1.5 1.5 0 0 1 1.5 1.5v3A1.5 1.5 0 0 1 20 19.5H4A1.5 1.5 0 0 1 2.5 18v-3A1.5 1.5 0 0 1 4 13.5z",
+        "M5 13.5l2.2-6A1.5 1.5 0 0 1 8.6 6.5h6.8a1.5 1.5 0 0 1 1.4 1l2.2 6",
+        "M16.5 16.5h1",
+    )
+
+    val GridView: ImageVector = strokeIcon(
+        "GridView",
+        "M4.5 4.5h6v6h-6z",
+        "M13.5 4.5h6v6h-6z",
+        "M4.5 13.5h6v6h-6z",
+        "M13.5 13.5h6v6h-6z",
+    )
+
+    val ListView: ImageVector = strokeIcon(
+        "ListView",
+        "M4.5 7h.5", "M8.5 7h11",
+        "M4.5 12h.5", "M8.5 12h11",
+        "M4.5 17h.5", "M8.5 17h11",
+    )
+
+    val FolderPlus: ImageVector = strokeIcon(
+        "FolderPlus",
+        "M3.5 6.5A1.5 1.5 0 0 1 5 5h4.2l1.8 2H19a1.5 1.5 0 0 1 1.5 1.5v9A1.5 1.5 0 0 1 19 19H5a1.5 1.5 0 0 1-1.5-1.5z",
+        "M12 10.5v5",
+        "M9.5 13h5",
+    )
+
+    val ArrowLeft: ImageVector = strokeIcon(
+        "ArrowLeft",
+        "M15 6l-6 6 6 6",
+    )
+
+    val ArrowRight: ImageVector = strokeIcon(
+        "ArrowRight",
+        "M9 6l6 6-6 6",
+    )
+
+    val ArrowUp: ImageVector = strokeIcon(
+        "ArrowUp",
+        "M12 19V5",
+        "M6.5 10.5L12 5l5.5 5.5",
+    )
+
+    val Archive: ImageVector = strokeIcon(
+        "Archive",
+        "M4.5 5h15v4h-15z",
+        "M5.5 9v10a1 1 0 0 0 1 1h11a1 1 0 0 0 1-1V9",
+        "M10 13.5h4",
+    )
+
     /**
      * 把若干段 SVG path 合成一个描边 [ImageVector]（24×24 视口）。
      *

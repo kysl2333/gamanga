@@ -75,6 +75,8 @@ internal fun NormalShell(
     selected: NavItem,
     onSelect: (NavItem) -> Unit,
     onClose: () -> Unit,
+    localLibraryOpen: Boolean = false,
+    onOpenLocalLibrary: () -> Unit = {},
     content: @Composable () -> Unit,
 ) {
     // 壳层自身的尺寸：dock 的实测几何要拿它换算「距窗口底多少 dp」
@@ -115,10 +117,9 @@ internal fun NormalShell(
         BottomDock(
             selected = selected,
             onSelect = onSelect,
-            // 实测**白色胶囊本体**的矩形 → 写进 [DockMetrics]。
-            // 原来量的是 BottomDock 最外层那个 Row（= 推荐按钮 + 间距 + 胶囊），
-            // 它的中心恰好就是窗口中心 → centerOffsetX 永远是 0，
-            // 于是多选条永远偏左 32dp（用户截图里那两个圆钮就歪在菜单栏左边）。
+            localLibraryOpen = localLibraryOpen,
+            onOpenLocalLibrary = onOpenLocalLibrary,
+            // 实测白色胶囊本体的矩形 → 写进 [DockMetrics]
             onBounds = { b ->
                 if (shellSize.height != 0 && b.height > 0f) {
                     with(density) {
@@ -229,7 +230,7 @@ private fun WindowCloseButton(onClose: () -> Unit, modifier: Modifier = Modifier
         targetValue = when {
             pressed -> Tokens.Color.Danger
             hovered -> Tokens.Color.DangerSoft
-            else -> Color.Transparent
+            else -> Tokens.Color.DangerSoft.copy(alpha = 0f)
         },
         animationSpec = tween(140),
         label = "closeBg",
@@ -283,6 +284,8 @@ private fun WindowCloseButton(onClose: () -> Unit, modifier: Modifier = Modifier
 private fun BottomDock(
     selected: NavItem,
     onSelect: (NavItem) -> Unit,
+    localLibraryOpen: Boolean = false,
+    onOpenLocalLibrary: () -> Unit = {},
     /** 胶囊本体的窗口矩形（用来量浮层让位，见 [DockMetrics]）。 */
     onBounds: (androidx.compose.ui.geometry.Rect) -> Unit = {},
     modifier: Modifier = Modifier,
@@ -421,6 +424,11 @@ private fun BottomDock(
             }
         }
         }
+        // 本地书库按钮：与左侧推荐按钮对称置于 dock 框外最右侧
+        LocalLibraryDockButton(
+            active = localLibraryOpen,
+            onClick = onOpenLocalLibrary,
+        )
     }
 }
 
@@ -500,6 +508,74 @@ private fun RecommendButton(active: Boolean, onClick: () -> Unit) {
         Icon(
             imageVector = DockIcons.Sparkle,
             contentDescription = "推荐",
+            tint = tint,
+            modifier = Modifier.size(22.dp),
+        )
+    }
+}
+
+/** 底部栏最右侧独立的本地书库圆钮，视觉与动效完全镜像对齐左侧推荐按钮。 */
+@Composable
+private fun LocalLibraryDockButton(active: Boolean, onClick: () -> Unit) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val pressed by interaction.collectIsPressedAsState()
+
+    val level by animateFloatAsState(
+        targetValue = if (active || pressed) 1f else 0f,
+        animationSpec = tween(525, easing = Tokens.Motion.DrawerEasing),
+        label = "localLibLevel",
+    )
+    val amplitude by animateFloatAsState(
+        targetValue = if (active) 0.04f else 0f,
+        animationSpec = tween(420, easing = Tokens.Motion.DrawerEasing),
+        label = "localLibAmplitude",
+    )
+    val elevation by animateDpAsState(
+        targetValue = when {
+            pressed -> 4.dp
+            hovered -> 14.dp
+            else -> 6.dp
+        },
+        animationSpec = tween(180),
+        label = "localLibShadow",
+    )
+    val tint by animateColorAsState(
+        targetValue = if (active) Color.White else Tokens.Color.TextSecondary,
+        animationSpec = tween(180),
+        label = "localLibTint",
+    )
+    val phaseState = rememberWavePhaseState(active = active)
+    val fillState = rememberCyclingColorState(active = active, stepMs = 1600L)
+
+    Box(
+        Modifier
+            .size(52.dp)
+            .shadow(
+                elevation = elevation,
+                shape = CircleShape,
+                clip = false,
+                ambientColor = Color(0x33000000),
+                spotColor = Color(0x4D000000),
+            )
+            .clip(CircleShape)
+            .background(Tokens.Color.BgElevatedSolid)
+            .border(1.dp, Tokens.Color.BorderHairline, CircleShape)
+            .hoverable(interaction)
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        WaveFill(
+            level = level,
+            phase = 0f,
+            phaseProvider = { phaseState.value },
+            amplitude = amplitude,
+            colorProvider = { fillState.value },
+            modifier = Modifier.fillMaxSize(),
+        )
+        Icon(
+            imageVector = DockIcons.Folder,
+            contentDescription = "本地书库",
             tint = tint,
             modifier = Modifier.size(22.dp),
         )

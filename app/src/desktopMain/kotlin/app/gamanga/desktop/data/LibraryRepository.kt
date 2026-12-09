@@ -10,12 +10,14 @@ import app.gamanga.desktop.db.GamangaDatabase
 import app.gamanga.desktop.source.SourceChapter
 import app.gamanga.desktop.model.Chapter
 import app.gamanga.desktop.model.HistoryEntry
+import app.gamanga.desktop.model.MangaCategory
 import app.gamanga.desktop.model.MangaEntry
 import app.gamanga.desktop.model.ReaderDirection
 import app.gamanga.desktop.model.ReaderMode
 import app.gamanga.desktop.model.ReaderSettings
 import app.gamanga.desktop.model.ReadingProgress
 import app.gamanga.desktop.model.SourceType
+import app.gamanga.desktop.model.UpdateFeedEntry
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -201,6 +203,86 @@ class LibraryRepository(private val db: GamangaDatabase) {
             }
             .stateIn(scope, SharingStarted.Eagerly, emptyList())
 
+    /** 本地书库条目：全部 `source = LOCAL` 的作品，独立于主页面书架 `inLibrary` 标记。 */
+    data class LocalLibraryItem(
+        val shelfItem: ShelfItem,
+        val inShelf: Boolean,
+        val chapterCount: Int,
+        val addedAt: Long,
+    )
+
+    val localLibraryItems: StateFlow<List<LocalLibraryItem>> =
+        combine(
+            queries.selectLocalLibraryWithProgress()
+                .asFlow()
+                .mapToList(Dispatchers.IO),
+            pinnedIds
+        ) { rows, pinned -> rows to pinned }
+            .map { (rows, pinned) ->
+                rows.map { row ->
+                    val total = row.progressTotalPages ?: 0L
+                    val page = row.progressPage ?: 0L
+                    val item = ShelfItem(
+                        entry = MangaEntry(
+                            id = row.id,
+                            title = row.title,
+                            source = SourceType.valueOf(row.source),
+                            sourceMangaId = row.sourceMangaId,
+                            coverUrl = row.coverUrl,
+                            author = row.author,
+                        ),
+                        unreadCount = row.unreadCount,
+                        coverColorArgb = row.coverColorHex?.toLongOrNull(16) ?: DEFAULT_COVER_COLOR,
+                        pinned = pinned.contains(row.id),
+                        chapterIndex = row.progressChapterIndex?.toInt(),
+                        chapterName = row.progressChapterName,
+                        percent = if (total > 0L) ((page + 1) * 100 / total).toInt().coerceIn(0, 100) else 0,
+                        lastReadAt = row.progressUpdatedAt ?: 0L,
+                    )
+                    LocalLibraryItem(
+                        shelfItem = item,
+                        inShelf = row.inLibrary == 1L,
+                        chapterCount = row.chapterCount.toInt(),
+                        addedAt = row.addedAt,
+                    )
+                }
+            }
+            .stateIn(scope, SharingStarted.Eagerly, emptyList())
+
+    /** 书架自定义分类列表（按 sortOrder 与创建时间升序）。 */
+    val categories: StateFlow<List<MangaCategory>> =
+        queries.selectAllCategories()
+            .asFlow()
+            .mapToList(Dispatchers.IO)
+            .map { rows ->
+                rows.map { row ->
+                    MangaCategory(
+                        id = row.id,
+                        name = row.name,
+                        sortOrder = row.sortOrder.toInt(),
+                        createdAt = row.createdAt,
+                    )
+                }
+            }
+            .stateIn(scope, SharingStarted.Eagerly, emptyList())
+
+    /** 漫画与分类的多对多映射（mangaId -> 分类 id 集合）。 */
+    val mangaCategoryMap: StateFlow<Map<String, Set<String>>> =
+        queries.selectAllMangaCategories()
+            .asFlow()
+            .mapToList(Dispatchers.IO)
+            .map { rows ->
+                val map = LinkedHashMap<String, MutableSet<String>>()
+                rows.forEach { row ->
+                    map.getOrPut(row.mangaId) { linkedSetOf() }.add(row.categoryId)
+                }
+                map.mapValues { it.value.toSet() }
+            }
+            .stateIn(scope, SharingStarted.Eagerly, emptyMap())
+
+    private val _updateFeed = MutableStateFlow(decodeUpdateFeedJson(getPref(PREF_UPDATE_FEED)))
+    val updateFeed: StateFlow<List<UpdateFeedEntry>> = _updateFeed
+
     /**
      * 历史页（排期第 4 项）：按最近阅读时间倒序的全量记录。
      *
@@ -298,6 +380,7 @@ class LibraryRepository(private val db: GamangaDatabase) {
         db.transaction {
             queries.deleteProgressByManga(mangaId)
             queries.deleteChaptersByManga(mangaId)
+            queries.deleteMangaCategoryByManga(mangaId)
             queries.deleteManga(mangaId)
             queries.deleteBookmarksByManga(mangaId)
         }
@@ -487,6 +570,328 @@ class LibraryRepository(private val db: GamangaDatabase) {
             }
         }
         return mangaId
+    }
+
+    /**
+     * 导入到本地书库（默认不自动放入主页面书架，已存在的条目保持原 `inLibrary` 状态不变）。
+     */
+    fun importToLocalLibrary(
+        manga: app.gamanga.desktop.source.SourceManga,
+        chapters: List<app.gamanga.desktop.source.SourceChapter>,
+        addToShelf: Boolean = false,
+        addedAt: Long = System.currentTimeMillis(),
+    ): String {
+        val mangaId = "${SourceType.LOCAL.name.lowercase()}:${manga.sourceId}"
+        val colorHex = String.format("FF%06X", (manga.title.hashCode() and 0x5F5F5F) or 0x909090)
+        db.transaction {
+            queries.insertLocalManga(
+                id = mangaId,
+                title = manga.title,
+                source = SourceType.LOCAL.name,
+                sourceMangaId = manga.sourceId,
+                coverUrl = manga.coverUrl,
+                coverColorHex = colorHex,
+                author = manga.author,
+                addedAt = addedAt,
+                inLibrary = if (addToShelf) 1L else 0L,
+            )
+            queries.updateMangaMetaKeepLibrary(
+                title = manga.title,
+                source = SourceType.LOCAL.name,
+                sourceMangaId = manga.sourceId,
+                coverUrl = manga.coverUrl,
+                coverColorHex = colorHex,
+                author = manga.author,
+                id = mangaId,
+            )
+            chapters.filterNot { it.navigationOnly }.forEach { ch ->
+                val chapterId = "$mangaId#${ch.id}"
+                queries.insertGhostChapter(chapterId, mangaId, ch.name, ch.index.toLong())
+                queries.updateChapterMeta(
+                    name = ch.name,
+                    chapterIndex = ch.index.toLong(),
+                    pageCount = ch.pageCount.toLong(),
+                    id = chapterId,
+                )
+            }
+        }
+        app.gamanga.desktop.source.LocalMangaSource.decodePathId(manga.sourceId)?.let {
+            removeIgnoredLocalPath(it)
+        }
+        return mangaId
+    }
+
+    /**
+     * 清理本地漫画在应用内生成的全部记录（阅读进度、章节状态、单本设置、书签、自定义封面副本）。
+     * 仅对位于托管根目录或刷新目录中的路径记录忽略名单（避免刷新重新收录），外部独立路径绝不污染忽略名单。
+     */
+    fun removeLocalMangaData(
+        mangaIds: List<String>,
+        recordIgnored: Boolean = true,
+        managedRoots: Collection<java.nio.file.Path>? = null,
+    ) {
+        if (mangaIds.isEmpty()) return
+        val ignoredTargets = if (recordIgnored) {
+            val roots = managedRoots ?: LocalLibraryTransfer.managedScanRoots(this)
+            mangaIds.mapNotNull { id ->
+                queries.selectMangaById(id).executeAsOneOrNull()?.sourceMangaId
+                    ?.let { app.gamanga.desktop.source.LocalMangaSource.decodePathId(it) }
+                    ?.takeIf { path -> isManagedWatchPath(path, roots) }
+            }
+        } else {
+            emptyList()
+        }
+        db.transaction {
+            mangaIds.forEach { id ->
+                queries.deleteProgressByManga(id)
+                queries.deleteChaptersByManga(id)
+                queries.deleteMangaCategoryByManga(id)
+                queries.deleteMangaReaderPref(id)
+                queries.deleteBookmarksByManga(id)
+                queries.deleteManga(id)
+            }
+        }
+        if (ignoredTargets.isNotEmpty()) {
+            addIgnoredLocalPaths(ignoredTargets)
+        }
+        val nextPinned = pinnedIds.value - mangaIds.toSet()
+        if (nextPinned.size != pinnedIds.value.size) {
+            setPref(PREF_PINNED, nextPinned.joinToString(","))
+            pinnedIds.value = nextPinned
+        }
+        mangaIds.forEach { id -> CustomCoverStore.purgeForManga(id) }
+        _progressVersion.value += 1
+    }
+
+    internal fun isManagedWatchPath(
+        path: java.nio.file.Path,
+        managedRoots: Collection<java.nio.file.Path>,
+    ): Boolean {
+        val norm = path.toAbsolutePath().normalize()
+        return managedRoots.any { root ->
+            val r = root.toAbsolutePath().normalize()
+            norm == r || norm.startsWith(r)
+        }
+    }
+
+    private fun normalizeIgnoredKey(path: java.nio.file.Path): String =
+        path.toAbsolutePath().normalize().toString()
+
+    fun ignoredLocalPaths(): List<String> = getPref(PREF_LOCAL_IGNORED_PATHS)
+        ?.lineSequence()
+        ?.map { it.trim() }
+        ?.filter { it.isNotEmpty() }
+        ?.distinct()
+        ?.toList()
+        .orEmpty()
+
+    fun isLocalPathIgnored(path: java.nio.file.Path): Boolean {
+        val norm = normalizeIgnoredKey(path)
+        return ignoredLocalPaths().any { it.equals(norm, ignoreCase = true) }
+    }
+
+    fun addIgnoredLocalPaths(paths: Collection<java.nio.file.Path>) {
+        if (paths.isEmpty()) return
+        val current = ignoredLocalPaths().toMutableList()
+        paths.forEach { raw ->
+            val norm = normalizeIgnoredKey(raw)
+            if (current.none { it.equals(norm, ignoreCase = true) }) {
+                current += norm
+            }
+        }
+        setPref(PREF_LOCAL_IGNORED_PATHS, current.joinToString("\n"))
+    }
+
+    fun removeIgnoredLocalPath(path: java.nio.file.Path) {
+        val norm = normalizeIgnoredKey(path)
+        val current = ignoredLocalPaths()
+        val next = current.filterNot { it.equals(norm, ignoreCase = true) }
+        if (next.size != current.size) {
+            setPref(PREF_LOCAL_IGNORED_PATHS, next.joinToString("\n"))
+        }
+    }
+
+    fun removeIgnoredLocalPaths(rawPaths: Collection<String>) {
+        if (rawPaths.isEmpty()) return
+        val removeKeys = rawPaths.map { it.trim() }.filter { it.isNotEmpty() }
+        if (removeKeys.isEmpty()) return
+        val current = ignoredLocalPaths()
+        val next = current.filterNot { item -> removeKeys.any { item.equals(it, ignoreCase = true) } }
+        if (next.size != current.size) {
+            setPref(PREF_LOCAL_IGNORED_PATHS, next.joinToString("\n"))
+        }
+    }
+
+    fun clearIgnoredLocalPaths() {
+        setPref(PREF_LOCAL_IGNORED_PATHS, "")
+    }
+
+    fun smbWatchRoots(): List<String> = getPref(PREF_SMB_WATCH_ROOTS)
+        ?.lineSequence()
+        ?.map { it.trim() }
+        ?.filter { it.isNotEmpty() }
+        ?.distinct()
+        ?.toList()
+        .orEmpty()
+
+    fun addSmbWatchRoot(uncPath: String) {
+        val clean = uncPath.trim()
+        if (clean.isEmpty()) return
+        val current = smbWatchRoots().toMutableList()
+        if (current.none { it.equals(clean, ignoreCase = true) }) {
+            current += clean
+            setPref(PREF_SMB_WATCH_ROOTS, current.joinToString("\n"))
+        }
+    }
+
+    fun removeSmbWatchRoot(uncPath: String) {
+        val clean = uncPath.trim()
+        val current = smbWatchRoots()
+        val next = current.filterNot { it.equals(clean, ignoreCase = true) }
+        if (next.size != current.size) {
+            setPref(PREF_SMB_WATCH_ROOTS, next.joinToString("\n"))
+        }
+    }
+
+    /**
+     * 为本地漫画重新指定磁盘源路径，无损迁移在库状态、已读章节、阅读进度、单本设置、书签与自定义封面。
+     */
+    fun relocateLocalManga(oldLocalId: String, newPath: java.nio.file.Path): Result<String> = runCatching {
+        val inspected = app.gamanga.desktop.source.LocalMangaSource.inspectPath(newPath)
+            ?: error("所选路径内没有可识别的本地漫画图片")
+        val (newManga, newChapters) = inspected
+        require(newChapters.isNotEmpty()) { "所选漫画内暂无可用章节" }
+
+        val newLocalId = "${SourceType.LOCAL.name.lowercase()}:${newManga.sourceId}"
+        if (newLocalId == oldLocalId) {
+            val oldRow = queries.selectMangaById(oldLocalId).executeAsOneOrNull()
+            importToLocalLibrary(
+                manga = newManga,
+                chapters = newChapters,
+                addToShelf = oldRow?.inLibrary == 1L,
+                addedAt = oldRow?.addedAt ?: System.currentTimeMillis(),
+            )
+            _progressVersion.value += 1
+            return@runCatching newLocalId
+        }
+
+        val oldManga = queries.selectMangaById(oldLocalId).executeAsOneOrNull()
+            ?: error("本地书库中找不到原漫画记录")
+        val oldChapters = chaptersOf(oldLocalId)
+        val oldProgress = progressOf(oldLocalId)
+        val oldReaderPref = readerPrefOf(oldLocalId)
+        val oldBookmarks = bookmarksOf(oldLocalId)
+        val oldColorHex = oldManga.coverColorHex ?: String.format(
+            "FF%06X",
+            (newManga.title.hashCode() and 0x5F5F5F) or 0x909090,
+        )
+
+        val readByName = oldChapters.filter { it.read }.map { it.name }.toSet()
+        val openedByName = oldChapters.associate { it.name to it.lastOpenedAt }
+        val readByIndex = oldChapters.filter { it.read }.map { it.index }.toSet()
+        val openedByIndex = oldChapters.associate { it.index to it.lastOpenedAt }
+
+        db.transaction {
+            queries.insertLocalManga(
+                id = newLocalId,
+                title = newManga.title,
+                source = SourceType.LOCAL.name,
+                sourceMangaId = newManga.sourceId,
+                coverUrl = newManga.coverUrl,
+                coverColorHex = oldColorHex,
+                author = newManga.author,
+                addedAt = oldManga.addedAt,
+                inLibrary = oldManga.inLibrary,
+            )
+            queries.updateMangaMetaKeepLibrary(
+                title = newManga.title,
+                source = SourceType.LOCAL.name,
+                sourceMangaId = newManga.sourceId,
+                coverUrl = newManga.coverUrl,
+                coverColorHex = oldColorHex,
+                author = newManga.author,
+                id = newLocalId,
+            )
+
+            val alignedChapters = mutableListOf<Pair<SourceChapter, String>>()
+            newChapters.filterNot { it.navigationOnly }.forEach { ch ->
+                val newChId = "$newLocalId#${ch.id}"
+                alignedChapters += ch to newChId
+                queries.insertGhostChapter(newChId, newLocalId, ch.name, ch.index.toLong())
+                queries.updateChapterMeta(
+                    name = ch.name,
+                    chapterIndex = ch.index.toLong(),
+                    pageCount = ch.pageCount.toLong(),
+                    id = newChId,
+                )
+                if (ch.name in readByName || ch.index in readByIndex) {
+                    queries.markChapterRead(1L, newChId)
+                }
+                val openedAt = openedByName[ch.name] ?: openedByIndex[ch.index] ?: 0L
+                if (openedAt > 0L) {
+                    queries.markChapterOpened(openedAt, newChId)
+                }
+            }
+
+            if (oldProgress != null) {
+                val oldProgCh = oldChapters.firstOrNull { it.id == oldProgress.chapterId }
+                val targetPair = oldProgCh?.let { prev ->
+                    alignedChapters.firstOrNull { it.first.name == prev.name }
+                        ?: alignedChapters.firstOrNull { it.first.index == prev.index }
+                } ?: alignedChapters.firstOrNull()
+                if (targetPair != null) {
+                    queries.upsertProgress(
+                        mangaId = newLocalId,
+                        chapterId = targetPair.second,
+                        page = oldProgress.page.toLong(),
+                        totalPages = oldProgress.totalPages.toLong(),
+                        updatedAt = System.currentTimeMillis(),
+                    )
+                }
+            }
+
+            if (oldReaderPref != null) {
+                queries.upsertMangaReaderPref(
+                    mangaId = newLocalId,
+                    mode = oldReaderPref.mode.name,
+                    direction = oldReaderPref.direction.name,
+                    zoom = oldReaderPref.zoom.toDouble(),
+                    coverOffset = if (oldReaderPref.coverOffset) 1L else 0L,
+                    updatedAt = System.currentTimeMillis(),
+                )
+            }
+
+            oldBookmarks.forEach { bm ->
+                val matched = alignedChapters.firstOrNull { it.first.name == bm.chapterName }
+                    ?: alignedChapters.firstOrNull()
+                val targetChId = matched?.second ?: bm.chapterId
+                val newBmId = "$newLocalId|$targetChId|${bm.page}"
+                queries.upsertBookmark(
+                    id = newBmId,
+                    mangaId = newLocalId,
+                    chapterId = targetChId,
+                    chapterName = bm.chapterName,
+                    page = bm.page.toLong(),
+                    note = bm.note,
+                    createdAt = bm.createdAt,
+                )
+            }
+
+            queries.deleteProgressByManga(oldLocalId)
+            queries.deleteChaptersByManga(oldLocalId)
+            queries.deleteMangaReaderPref(oldLocalId)
+            queries.deleteBookmarksByManga(oldLocalId)
+            queries.deleteManga(oldLocalId)
+        }
+
+        if (pinnedIds.value.contains(oldLocalId)) {
+            val next = pinnedIds.value.map { if (it == oldLocalId) newLocalId else it }.distinct()
+            setPref(PREF_PINNED, next.joinToString(","))
+            pinnedIds.value = next
+        }
+        CustomCoverStore.moveKey(oldLocalId, newLocalId)
+        _progressVersion.value += 1
+        newLocalId
     }
 
     /**
@@ -755,14 +1160,76 @@ class LibraryRepository(private val db: GamangaDatabase) {
                 }
             // 保留下来的书退回幽灵行：书架清空，下载页仍能 join 到书名
             queries.clearLibraryFlags()
+            queries.clearAllMangaCategories()
+            queries.clearAllCategories()
             queries.clearContentPrefs()
             queries.clearAllMangaReaderPrefs()
             queries.clearAllBookmarks()
         }
         // 内存里的派生状态也要跟着归零，否则界面要等重启才干净
         pinnedIds.value = emptyList()
+        _updateFeed.value = emptyList()
         _progressVersion.value += 1
         return ClearResult(keptForDownloads = keepIds.size, removedBooks = removed)
+    }
+
+    fun createCategory(rawName: String): Result<MangaCategory> = runCatching {
+        val name = normalizeCategoryName(rawName) ?: error("分类名称不能为空")
+        val existing = queries.selectAllCategories().executeAsList()
+        require(existing.none { it.name.equals(name, ignoreCase = true) }) { "分类「$name」已存在" }
+        val nextOrder = (existing.maxOfOrNull { it.sortOrder } ?: -1L) + 1L
+        val now = System.currentTimeMillis()
+        val id = java.util.UUID.randomUUID().toString()
+        queries.insertCategory(id = id, name = name, sortOrder = nextOrder, createdAt = now)
+        MangaCategory(id = id, name = name, sortOrder = nextOrder.toInt(), createdAt = now)
+    }
+
+    fun renameCategory(id: String, rawNewName: String): Result<Unit> = runCatching {
+        val name = normalizeCategoryName(rawNewName) ?: error("分类名称不能为空")
+        val existing = queries.selectAllCategories().executeAsList()
+        require(existing.none { it.id != id && it.name.equals(name, ignoreCase = true) }) { "分类「$name」已存在" }
+        queries.renameCategory(name = name, id = id)
+    }
+
+    fun deleteCategory(id: String) {
+        db.transaction {
+            queries.deleteMangaCategoryByCategory(id)
+            queries.deleteCategory(id)
+        }
+    }
+
+    fun setMangaCategories(mangaId: String, categoryIds: Collection<String>) {
+        db.transaction {
+            queries.deleteMangaCategoryByManga(mangaId)
+            categoryIds.distinct().forEach { catId ->
+                queries.insertMangaCategory(mangaId = mangaId, categoryId = catId)
+            }
+        }
+    }
+
+    fun assignCategoryToManga(mangaIds: Collection<String>, categoryId: String) {
+        if (mangaIds.isEmpty()) return
+        db.transaction {
+            mangaIds.distinct().forEach { mangaId ->
+                queries.insertMangaCategory(mangaId = mangaId, categoryId = categoryId)
+            }
+        }
+    }
+
+    fun recordUpdateFeedEntries(entries: List<UpdateFeedEntry>) {
+        if (entries.isEmpty()) return
+        synchronized(_updateFeed) {
+            val merged = mergeUpdateFeed(_updateFeed.value, entries)
+            _updateFeed.value = merged
+            setPref(PREF_UPDATE_FEED, encodeUpdateFeedJson(merged))
+        }
+    }
+
+    fun clearUpdateFeed() {
+        synchronized(_updateFeed) {
+            _updateFeed.value = emptyList()
+            setPref(PREF_UPDATE_FEED, "")
+        }
     }
 
     /** [clearAllUserData] 的结果（设置页用它给用户一句准确的提示）。 */
@@ -1086,6 +1553,53 @@ class LibraryRepository(private val db: GamangaDatabase) {
         }
     }
 
+    /** 是否开启请求护栏（分源令牌桶限速 + 随机抖动），默认开启。 */
+    fun isRateLimitEnabled(): Boolean = getPref(PREF_RATE_LIMIT_ENABLED) != "0"
+
+    fun setRateLimitEnabled(enabled: Boolean) {
+        setPref(PREF_RATE_LIMIT_ENABLED, if (enabled) "1" else "0")
+    }
+
+    /** 读取各在线源的独立代理策略配置（兼容旧 "0"/"1" 开关）。 */
+    fun loadSourceProxyOverrides(): Map<SourceType, app.gamanga.desktop.source.SourceProxyConfig> {
+        val result = linkedMapOf<SourceType, app.gamanga.desktop.source.SourceProxyConfig>()
+        SourceType.entries.filter { it != SourceType.LOCAL }.forEach { type ->
+            val rawMode = getPref(proxySourcePrefKey(type))?.trim()
+            val mode = when (rawMode?.uppercase()) {
+                "0", "DIRECT" -> app.gamanga.desktop.source.SourceProxyMode.DIRECT
+                "CUSTOM" -> app.gamanga.desktop.source.SourceProxyMode.CUSTOM
+                else -> app.gamanga.desktop.source.SourceProxyMode.FOLLOW_GLOBAL
+            }
+            val host = getPref(proxySourceHostKey(type))?.trim()?.ifBlank { null }
+            val port = getPref(proxySourcePortKey(type))?.trim()?.toIntOrNull() ?: 0
+            val protocol = getPref(proxySourceProtocolKey(type))?.trim()?.uppercase()
+                ?.takeIf { it == "HTTP" || it == "SOCKS5" } ?: "HTTP"
+            result[type] = app.gamanga.desktop.source.SourceProxyConfig(
+                mode = mode,
+                host = host,
+                port = port,
+                protocol = protocol,
+            )
+        }
+        return result
+    }
+
+    /** 保存各在线源的独立代理配置。 */
+    fun saveSourceProxyOverrides(overrides: Map<SourceType, app.gamanga.desktop.source.SourceProxyConfig>) {
+        overrides.forEach { (type, cfg) ->
+            if (type == SourceType.LOCAL) return@forEach
+            val serializedMode = when (cfg.mode) {
+                app.gamanga.desktop.source.SourceProxyMode.FOLLOW_GLOBAL -> "1"
+                app.gamanga.desktop.source.SourceProxyMode.DIRECT -> "0"
+                app.gamanga.desktop.source.SourceProxyMode.CUSTOM -> "CUSTOM"
+            }
+            setPref(proxySourcePrefKey(type), serializedMode)
+            setPref(proxySourceHostKey(type), cfg.host?.trim().orEmpty())
+            setPref(proxySourcePortKey(type), if (cfg.port in 1..65535) cfg.port.toString() else "")
+            setPref(proxySourceProtocolKey(type), cfg.protocol)
+        }
+    }
+
     companion object {
         const val PREF_WINDOW_SIZE = "window.size"
 
@@ -1116,11 +1630,35 @@ class LibraryRepository(private val db: GamangaDatabase) {
         /** 代理协议：HTTP / SOCKS5（缺省 HTTP）。 */
         const val PREF_PROXY_PROTOCOL = "proxy.protocol"
 
-        /** 单源代理开关（"0" = 该源直连，不跟全局；缺省/"1" = 跟随全局）。 */
+        /** 单源代理模式（"0" = 直连，"1"/缺失 = 跟随全局，"CUSTOM" = 独立代理）。 */
         fun proxySourcePrefKey(type: app.gamanga.desktop.model.SourceType) = "proxy.source.${type.name}"
+
+        fun proxySourceHostKey(type: app.gamanga.desktop.model.SourceType) = "proxy.source.${type.name}.host"
+
+        fun proxySourcePortKey(type: app.gamanga.desktop.model.SourceType) = "proxy.source.${type.name}.port"
+
+        fun proxySourceProtocolKey(type: app.gamanga.desktop.model.SourceType) = "proxy.source.${type.name}.protocol"
+
+        /** 分源请求限速与随机 Jitter 护栏开关（缺省/"1" = 开启，"0" = 关闭）。 */
+        const val PREF_RATE_LIMIT_ENABLED = "network.rateLimit.enabled"
 
         /** 下载缓存根目录（空 = 默认 `%LOCALAPPDATA%\Gamanga\downloads`）。。 */
         const val PREF_DOWNLOAD_ROOT = "download.root"
+
+        /** 本地书库根目录（空 = 默认 `%LOCALAPPDATA%\Gamanga\local-library`）。 */
+        const val PREF_LOCAL_LIBRARY_ROOT = "local.library.root"
+
+        /** 本地书库主动移出后忽略刷新重扫的路径列表。 */
+        const val PREF_LOCAL_IGNORED_PATHS = "local_ignored_paths"
+
+        /** 加入增量刷新列表的 SMB 共享扫描目录。 */
+        const val PREF_SMB_WATCH_ROOTS = "local_smb_watch_roots"
+
+        /** 截图自定义保存目录（空 = 默认用户图片/Gaaa漫画）。 */
+        const val PREF_SCREENSHOT_DIR = "reader_screenshot_dir"
+
+        /** 书架更新流记录（JSON 数组）。 */
+        const val PREF_UPDATE_FEED = "library.updateFeed.v1"
 
         /** 下载章节间并发数（1~8，默认 2）。。 */
         const val PREF_DOWNLOAD_CONCURRENCY = "download.concurrency"
@@ -1196,6 +1734,7 @@ internal fun togglePinnedId(ids: List<String>, id: String): List<String> =
 
 /** 全局服务定位器（自用规模，不引 DI 框架）。 */
 object AppGraph {
+    val ioScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val database: GamangaDatabase by lazy { GamangaDatabaseFactory.create() }
     val libraryRepository: LibraryRepository by lazy { LibraryRepository(database) }
 

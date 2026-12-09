@@ -7,9 +7,11 @@ import app.gamanga.desktop.ui.shell.DockReservedHeight
 import app.gamanga.desktop.ui.shell.DragStripHeight
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.Animatable
@@ -43,6 +45,8 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollbarAdapter
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -74,16 +78,29 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.gamanga.desktop.data.AppGraph
+import app.gamanga.desktop.data.CbzExporter
 import app.gamanga.desktop.data.DownloadManager
 import app.gamanga.desktop.data.DownloadStatus
 import app.gamanga.desktop.data.DownloadTask
 import app.gamanga.desktop.data.LibraryRepository
+import app.gamanga.desktop.data.LocalLibraryTransfer
+import app.gamanga.desktop.data.sanitizeExportName
+import app.gamanga.desktop.model.MangaEntry
+import app.gamanga.desktop.source.ComicInfoMeta
 import app.gamanga.desktop.source.SourceChapter
 import app.gamanga.desktop.source.SourceManga
 import app.gamanga.desktop.source.sourceNameOf
+import app.gamanga.desktop.ui.common.AppFileDialogMode
+import app.gamanga.desktop.ui.common.AppFileDialogRequest
+import app.gamanga.desktop.ui.common.LocalFileDialogState
 import app.gamanga.desktop.ui.detail.DetailHost
 import app.gamanga.desktop.ui.detail.rememberDetailHostState
+import app.gamanga.desktop.ui.local.LocalLibraryWindows
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import androidx.compose.runtime.rememberCoroutineScope
 
 /**
  * 下载管理页。
@@ -158,14 +175,13 @@ private fun DownloadsContent(
     onOpenDetail: (String, String) -> Unit,
 ) {
     val tasks by downloadManager.tasks.collectAsState()
-    // 分组按漫画标题排序；组内按 createdAt（入队时间）**稳定**排序——旧实现按
-    // updatedAt 排，每页进度都改 updatedAt，正在下载的任务在列表里来回跳
-    // （用户实测「正在下载的两个任务在列表中来回跳动」）。
-    val groups = remember(tasks) {
+    val metadata by repository.mangaMetadata.collectAsState()
+    // 分组按漫画标题排序；组内按 createdAt（入队时间）稳定排序。
+    val groups = remember(tasks, metadata) {
         tasks.values
             .groupBy { it.mangaId }
             .map { (mangaId, list) -> mangaId to list.sortedBy { it.createdAt } }
-            .sortedBy { (_, list) -> list.first().mangaTitle }
+            .sortedBy { (mangaId, list) -> resolveDownloadGroupTitle(mangaId, list, metadata) }
     }
     val totalBytes = tasks.values.sumOf { it.totalBytes }
     val completedCount = tasks.values.count { it.status == DownloadStatus.COMPLETED }
@@ -197,14 +213,148 @@ private fun DownloadsContent(
         delay(180)
         groups.forEach { (id, _) -> if (collapsed[id] == true) retainedGroups[id] = false }
     }
+    val scope = rememberCoroutineScope()
+    val fileDialog = LocalFileDialogState.current
+    var exportNotice by remember { mutableStateOf<String?>(null) }
+    var transferredNotice by remember { mutableStateOf(false) }
+    LaunchedEffect(exportNotice) {
+        if (exportNotice != null) {
+            delay(4000)
+            exportNotice = null
+            transferredNotice = false
+        }
+    }
     var pendingDelete by remember { mutableStateOf<Pair<String, String>?>(null) }
     pendingDelete?.let { (id, title) ->
         ConfirmDownloadDeletion(title, tasks.values.count { it.mangaId == id },
             onDismiss = { pendingDelete = null },
             onConfirm = { downloadManager.deleteMangaDownloads(id); pendingDelete = null })
     }
-    val metadata by repository.mangaMetadata.collectAsState()
+    var pendingTransfer by remember { mutableStateOf<Triple<String, String, Int>?>(null) }
+    pendingTransfer?.let { (mangaId, title, doneCount) ->
+        ConfirmMoveToLocalLibrary(
+            title = title,
+            completedCount = doneCount,
+            initialDir = remember(mangaId) { LocalLibraryTransfer.localLibraryRoot(repository).toFile() },
+            onPickDirectory = { cur, onPicked ->
+                fileDialog?.open(
+                    AppFileDialogRequest(
+                        mode = AppFileDialogMode.OPEN_DIRECTORY,
+                        title = "选择本地书库保存文件夹",
+                        confirmText = "保存到此文件夹",
+                        initialDir = cur,
+                        scopeKey = "local-transfer-target",
+                        onPickFiles = { files -> files.firstOrNull()?.let(onPicked) },
+                    )
+                )
+            },
+            onDismiss = { pendingTransfer = null },
+            onTransfer = { targetRoot, removeOriginal ->
+                pendingTransfer = null
+                val entry = metadata[mangaId]
+                exportNotice = "正在将《$title》放入本地书库…"
+                transferredNotice = false
+                AppGraph.ioScope.launch {
+                    val res = LocalLibraryTransfer.transferDownloadedToLocalLibrary(
+                        repository = repository,
+                        downloadManager = downloadManager,
+                        mangaId = mangaId,
+                        mangaTitle = title,
+                        author = entry?.author,
+                        coverUrl = entry?.coverUrl,
+                        removeOriginalDownloads = removeOriginal,
+                        targetRoot = targetRoot.toPath(),
+                    )
+                    withContext(Dispatchers.Main) {
+                        res.fold(
+                            onSuccess = { r ->
+                                transferredNotice = true
+                                exportNotice = if (r.deletedDownloads) {
+                                    "已移动《${r.title}》（${r.exportedChapters} 话）到本地书库，并清理原下载缓存"
+                                } else {
+                                    "已将《${r.title}》（${r.exportedChapters} 话）放入本地书库"
+                                }
+                            },
+                            onFailure = { err ->
+                                transferredNotice = false
+                                exportNotice = "放入本地书库失败：${err.message ?: "未知错误"}"
+                            },
+                        )
+                    }
+                }
+            },
+        )
+    }
     var filter by remember { mutableStateOf("全部") }
+
+    fun exportSingleChapter(task: DownloadTask) {
+        val dir = downloadManager.completedChapterDir(task.id)
+        if (dir == null) {
+            exportNotice = "该话尚未下载完成或本地文件缺失"
+            return
+        }
+        val safeMangaTitle = resolveDownloadGroupTitle(task.mangaId, listOf(task), metadata)
+        val defaultName = "${sanitizeExportName(safeMangaTitle)}_${sanitizeExportName(task.chapterName)}.cbz"
+        val entry = metadata[task.mangaId]
+        val meta = ComicInfoMeta(
+            title = task.chapterName,
+            series = safeMangaTitle,
+            writer = entry?.author,
+        )
+        fileDialog?.open(
+            AppFileDialogRequest(
+                mode = AppFileDialogMode.SAVE_FILE,
+                title = "导出章节为 CBZ",
+                confirmText = "保存 CBZ",
+                extensions = setOf("cbz"),
+                defaultFileName = defaultName,
+                scopeKey = "export-cbz",
+                onPickFiles = { files ->
+                    val dest = files.firstOrNull() ?: return@AppFileDialogRequest
+                    scope.launch {
+                        val res = withContext(Dispatchers.IO) {
+                            CbzExporter.exportChapterToCbz(dir, dest.toPath(), meta)
+                        }
+                        exportNotice = res.fold(
+                            onSuccess = { path -> "已导出 CBZ：${path.fileName}" },
+                            onFailure = { err -> "导出失败：${err.message ?: "未知错误"}" },
+                        )
+                    }
+                },
+            )
+        )
+    }
+
+    fun exportAllChapters(mangaId: String, title: String, list: List<DownloadTask>) {
+        val pairs = list.mapNotNull { task ->
+            downloadManager.completedChapterDir(task.id)?.let { dir -> task.chapterName to dir }
+        }
+        if (pairs.isEmpty()) {
+            exportNotice = "《$title》暂无可导出的已完成章节"
+            return
+        }
+        val author = metadata[mangaId]?.author
+        fileDialog?.open(
+            AppFileDialogRequest(
+                mode = AppFileDialogMode.OPEN_DIRECTORY,
+                title = "选择 CBZ 导出目标文件夹",
+                confirmText = "导出到此文件夹",
+                scopeKey = "export-cbz-dir",
+                onPickFiles = { files ->
+                    val targetParent = files.firstOrNull() ?: return@AppFileDialogRequest
+                    scope.launch {
+                        val res = withContext(Dispatchers.IO) {
+                            CbzExporter.exportMangaToCbzDirectory(title, author, pairs, targetParent.toPath())
+                        }
+                        exportNotice = res.fold(
+                            onSuccess = { r -> "已导出《$title》共 ${r.exportedCount} 话 CBZ" },
+                            onFailure = { err -> "批量导出失败：${err.message ?: "未知错误"}" },
+                        )
+                    }
+                },
+            )
+        )
+    }
     val shown = groups.map { (id, list) -> id to list.filter { task -> when (filter) {
         "进行中" -> task.status == DownloadStatus.DOWNLOADING || task.status == DownloadStatus.QUEUED
         "已完成" -> task.status == DownloadStatus.COMPLETED
@@ -232,6 +382,19 @@ private fun DownloadsContent(
         }
         Spacer(Modifier.height(Tokens.Space.Sm))
         ConcurrencyRow(repository = repository, downloadManager = downloadManager)
+        exportNotice?.let { msg ->
+            Spacer(Modifier.height(6.dp))
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = msg,
+                    color = if (msg.contains("失败") || msg.contains("暂无") || msg.contains("缺失")) Tokens.Color.Danger else Tokens.Color.Accent,
+                    fontSize = 12.5.sp,
+                )
+                if (transferredNotice) {
+                    TextAction("打开本地书库", onClick = { LocalLibraryWindows.open() }, idleColor = Tokens.Color.Accent)
+                }
+            }
+        }
         Spacer(Modifier.height(6.dp))
 
         // 空列表不再写说明文案（「去掉图片上的文字」）：
@@ -249,11 +412,14 @@ private fun DownloadsContent(
                 shown.forEach { (mangaId, list) ->
                     item(key = "gap:$mangaId") { Spacer(Modifier.height(Tokens.Space.Md)) }
                     item(key = "header:$mangaId") {
-                        val title = list.first().mangaTitle
+                        val title = resolveDownloadGroupTitle(mangaId, list, metadata)
+                        val completedChapters = list.count { it.status == DownloadStatus.COMPLETED }
                         DownloadGroupHeader(title, metadata[mangaId]?.coverUrl, list.size,
                             expanded = collapsed[mangaId] != true,
                             onToggle = { collapsed[mangaId] = collapsed[mangaId] != true },
                             onOpenDetail = { onOpenDetail(mangaId, title) },
+                            onExportAll = if (completedChapters > 0) { { exportAllChapters(mangaId, title, list) } } else null,
+                            onMoveToLocal = if (completedChapters > 0) { { pendingTransfer = Triple(mangaId, title, completedChapters) } } else null,
                             onDelete = { pendingDelete = mangaId to title })
                     }
                     if (collapsed[mangaId] != true || retainedGroups[mangaId] == true) items(list, key = { "task:${it.id}" }) { task ->
@@ -266,7 +432,15 @@ private fun DownloadsContent(
                         }.graphicsLayer { alpha = visibility.value; translationY = -6.dp.toPx() * (1f - visibility.value) }
                             .clip(if (task.id == list.last().id) RoundedCornerShape(bottomStart = Tokens.Radius.Card, bottomEnd = Tokens.Radius.Card) else RoundedCornerShape(0.dp))
                             .background(Tokens.Color.BgElevatedSolid)) {
-                            DownloadTaskCard(task, paused, onRead = { readDownloaded(repository, task, onRead) }, onRetry = { downloadManager.retry(task.id) }, onDelete = { downloadManager.delete(task.id) }, grouped = true)
+                            DownloadTaskCard(
+                                task = task,
+                                paused = paused,
+                                onRead = { readDownloaded(repository, task, onRead) },
+                                onRetry = { downloadManager.retry(task.id) },
+                                onDelete = { downloadManager.delete(task.id) },
+                                grouped = true,
+                                onExportCbz = if (task.status == DownloadStatus.COMPLETED) { { exportSingleChapter(task) } } else null,
+                            )
                         }
                     }
                 }
@@ -300,20 +474,58 @@ private fun ConcurrencyRow(repository: LibraryRepository, downloadManager: Downl
         downloadManager.setMaxParallelChapters(concurrency)
         repository.setPrefAsync(LibraryRepository.PREF_DOWNLOAD_CONCURRENCY, concurrency.toString())
     }
-    Row(verticalAlignment = Alignment.CenterVertically) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         Text("同时下载", fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        TextButton(
-            onClick = { apply(concurrency - 1) },
+        ConcurrencyStepButton(
+            symbol = "−",
             enabled = concurrency > 1,
-            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
-        ) { Text("−", fontSize = 16.sp) }
-        Text("$concurrency", fontSize = 15.sp, fontWeight = FontWeight.Medium)
-        TextButton(
-            onClick = { apply(concurrency + 1) },
+            onClick = { apply(concurrency - 1) },
+        )
+        Text(
+            "$concurrency",
+            fontSize = 15.sp,
+            fontWeight = FontWeight.Medium,
+            color = Tokens.Color.TextPrimary,
+            modifier = Modifier.width(16.dp),
+            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+        )
+        ConcurrencyStepButton(
+            symbol = "+",
             enabled = concurrency < 8,
-            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
-        ) { Text("+", fontSize = 16.sp) }
-        Text(" 章", fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            onClick = { apply(concurrency + 1) },
+        )
+        Text("章", fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+@Composable
+private fun ConcurrencyStepButton(symbol: String, enabled: Boolean, onClick: () -> Unit) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val bg by animateColorAsState(
+        targetValue = if (hovered && enabled) Tokens.Color.HoverNeutral else Tokens.Color.HoverNeutral.copy(alpha = 0f),
+        animationSpec = tween(Tokens.Motion.HoverMs),
+        label = "concurrencyStepBg",
+    )
+    Box(
+        Modifier
+            .size(24.dp)
+            .clip(CircleShape)
+            .background(bg)
+            .hoverable(interaction, enabled = enabled)
+            .clickable(interactionSource = interaction, indication = null, enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = symbol,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.Medium,
+            color = when {
+                !enabled -> Tokens.Color.TextTertiary
+                hovered -> Tokens.Color.TextPrimary
+                else -> Tokens.Color.TextSecondary
+            },
+        )
     }
 }
 
@@ -354,8 +566,93 @@ internal fun ConfirmDownloadDeletion(title: String, count: Int, onDismiss: () ->
 }
 
 @Composable
-internal fun DownloadGroupHeader(title: String, coverUrl: String?, count: Int, expanded: Boolean,
-    onToggle: () -> Unit, onOpenDetail: () -> Unit, onDelete: () -> Unit) {
+private fun ConfirmMoveToLocalLibrary(
+    title: String,
+    completedCount: Int,
+    initialDir: java.io.File,
+    onPickDirectory: (java.io.File, (java.io.File) -> Unit) -> Unit,
+    onDismiss: () -> Unit,
+    onTransfer: (targetDir: java.io.File, removeOriginalDownloads: Boolean) -> Unit,
+) {
+    var targetDir by remember(initialDir) { mutableStateOf(initialDir) }
+    var removeOriginal by remember { mutableStateOf(false) }
+    androidx.compose.material3.AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Color.White,
+        titleContentColor = Tokens.Color.TextPrimary,
+        textContentColor = Tokens.Color.TextSecondary,
+        title = { Text("放入本地书库") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("将《$title》已下载的 $completedCount 话打包为 CBZ 并加入本地书库。")
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color(0xFFF7F8FA))
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        "保存到：${targetDir.absolutePath}",
+                        modifier = Modifier.weight(1f),
+                        fontSize = 12.sp,
+                        color = Tokens.Color.TextPrimary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    TextAction("更改位置", idleColor = Tokens.Color.Accent, onClick = {
+                        onPickDirectory(targetDir) { chosen -> targetDir = chosen }
+                    })
+                }
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (removeOriginal) Tokens.Color.DangerSoft.copy(alpha = 0.45f) else Color(0xFFF7F8FA))
+                        .primaryClick { removeOriginal = !removeOriginal }
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Checkbox(
+                        checked = removeOriginal,
+                        onCheckedChange = { removeOriginal = it },
+                        colors = CheckboxDefaults.colors(checkedColor = Tokens.Color.Danger),
+                    )
+                    Text(
+                        "同时清理原下载缓存",
+                        fontSize = 12.5.sp,
+                        color = if (removeOriginal) Tokens.Color.Danger else Tokens.Color.TextPrimary,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextAction(
+                "确定",
+                idleColor = Tokens.Color.Accent,
+                danger = removeOriginal,
+                onClick = { onTransfer(targetDir, removeOriginal) },
+            )
+        },
+        dismissButton = { TextAction("取消", onClick = onDismiss) },
+    )
+}
+
+@Composable
+internal fun DownloadGroupHeader(
+    title: String,
+    coverUrl: String?,
+    count: Int,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    onOpenDetail: () -> Unit,
+    onDelete: () -> Unit,
+    onExportAll: (() -> Unit)? = null,
+    onMoveToLocal: (() -> Unit)? = null,
+) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val localCover = remember(coverUrl) { app.gamanga.desktop.data.CoverCache.localUri(coverUrl) }
@@ -373,6 +670,12 @@ internal fun DownloadGroupHeader(title: String, coverUrl: String?, count: Int, e
             Text(title, Modifier.weight(1f), fontSize = Tokens.Type.Subtitle.size, fontWeight = FontWeight.SemiBold,
                 color = Tokens.Color.TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text("$count 话  ${if (expanded) "⌃" else "⌄"}", color = Tokens.Color.TextSecondary, fontSize = Tokens.Type.Caption.size)
+        }
+        if (onMoveToLocal != null) {
+            TextAction("移至本地书库", onClick = onMoveToLocal, idleColor = Tokens.Color.Accent)
+        }
+        if (onExportAll != null) {
+            TextAction("导出整本 CBZ", onClick = onExportAll, idleColor = Tokens.Color.Accent)
         }
         Box(Modifier.size(32.dp), contentAlignment = Alignment.Center) {
             if (hovered) Box(Modifier.fillMaxSize().clip(RoundedCornerShape(Tokens.Radius.Control))
@@ -392,7 +695,15 @@ internal fun DownloadGroupHeader(title: String, coverUrl: String?, count: Int, e
 }
 
 @Composable
-internal fun DownloadTaskCard(task: DownloadTask, paused: Boolean, onRead: () -> Unit, onRetry: () -> Unit, onDelete: () -> Unit, grouped: Boolean = false) {
+internal fun DownloadTaskCard(
+    task: DownloadTask,
+    paused: Boolean,
+    onRead: () -> Unit,
+    onRetry: () -> Unit,
+    onDelete: () -> Unit,
+    grouped: Boolean = false,
+    onExportCbz: (() -> Unit)? = null,
+) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val lift = animateFloatAsState(if (hovered) -2f else 0f, tween(Tokens.Motion.HoverMs))
@@ -402,7 +713,7 @@ internal fun DownloadTaskCard(task: DownloadTask, paused: Boolean, onRead: () ->
     if (grouped) androidx.compose.material3.HorizontalDivider(Modifier.padding(horizontal = Tokens.Space.Md), color = Tokens.Color.BorderHairline, thickness = 1.dp)
     Row(Modifier.fillMaxWidth().hoverable(interaction).graphicsLayer { translationY = if (grouped) 0f else lift.value.dp.toPx() }
         .then(if (grouped) Modifier else Modifier.clip(RoundedCornerShape(Tokens.Radius.Card)).background(Tokens.Color.BgElevatedSolid)
-        .border(1.dp, if (hovered) Tokens.Color.Accent.copy(alpha = .22f) else Tokens.Color.BorderHairline, RoundedCornerShape(Tokens.Radius.Card)))
+        .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(Tokens.Radius.Card)))
         .padding(Tokens.Space.Md), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Tokens.Space.Md)) {
         Box(Modifier.size(36.dp).clip(RoundedCornerShape(Tokens.Radius.Control)).background(if (failed) Tokens.Color.Danger.copy(alpha = .08f) else if (active) Tokens.Color.AccentSoft else Tokens.Color.BgSunken), contentAlignment = Alignment.Center) {
             Text(when (task.status) { DownloadStatus.COMPLETED -> "✓"; DownloadStatus.FAILED -> "!"; DownloadStatus.DOWNLOADING -> "↓"; else -> "·" }, color = if (failed) Tokens.Color.Danger else if (active) Tokens.Color.Accent else Tokens.Color.TextSecondary, fontSize = 20.sp)
@@ -419,6 +730,7 @@ internal fun DownloadTaskCard(task: DownloadTask, paused: Boolean, onRead: () ->
             Text("$source · $status", color = if (failed) Tokens.Color.Danger else Tokens.Color.TextSecondary, fontSize = Tokens.Type.Caption.size, maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (active || task.status == DownloadStatus.QUEUED && task.downloadedPages > 0) LinearProgressIndicator(progress = { task.progress }, modifier = Modifier.fillMaxWidth().height(3.dp), color = Tokens.Color.Accent, trackColor = Tokens.Color.BgSunken)
         }
+        if (task.status == DownloadStatus.COMPLETED && onExportCbz != null) TextAction("导出 CBZ", onClick = onExportCbz)
         if (task.status == DownloadStatus.COMPLETED) TextAction("阅读", onClick = onRead)
         if (failed) TextAction("重试", onClick = onRetry)
         TextAction(if (task.status == DownloadStatus.COMPLETED) "删除" else "取消", onClick = onDelete, danger = true)
@@ -590,17 +902,27 @@ private fun readDownloaded(
     // 上一版又对它调了一次 `sourceChapterIdOf` → 拷贝漫画的 `guimiezhiren#` 前缀被二次切掉
     // → 找不到 → startIndex 恒 0 → 打开"第一话" → 本地没这一话 → 回源 → 断网「该话无图片」。
     val startIndex = chapters.indexOfFirst { it.id == task.chapterId }.coerceAtLeast(0)
+    val resolvedTitle = resolveDownloadGroupTitle(task.mangaId, listOf(task), repository.mangaMetadata.value)
     onRead(
         ReaderTarget(
             type = type,
             sourceMangaId = LibraryRepository.sourceMangaIdOf(task.mangaId),
-            title = task.mangaTitle,
+            title = resolvedTitle,
             chapters = chapters,
             startIndex = startIndex,
             localMangaId = task.mangaId,
         )
     )
 }
+
+internal fun resolveDownloadGroupTitle(
+    mangaId: String,
+    tasks: List<DownloadTask>,
+    metadata: Map<String, MangaEntry>,
+): String =
+    tasks.firstNotNullOfOrNull { it.mangaTitle.takeIf(String::isNotBlank) }
+        ?: metadata[mangaId]?.title?.takeIf(String::isNotBlank)
+        ?: LibraryRepository.sourceMangaIdOf(mangaId)
 
 /**
  * 只认主键的点击（桌面端专用，与 `HistoryScreen.primaryPress` 同一套口径）。

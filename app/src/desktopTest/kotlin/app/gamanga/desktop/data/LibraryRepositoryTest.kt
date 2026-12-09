@@ -399,7 +399,7 @@ class LibraryRepositoryTest {
     fun `ensureReadingRows never downgrades a manga already in the library`() = runTest {
         val r = repo()
         r.seedDemoData()
-        val before = r.libraryItems.first { it.isNotEmpty() }
+        val before = r.libraryItems.first { it.size == 6 }
         val original = before.first { it.entry.id == "local-1" }.entry.title
         val chapter = r.chaptersOf("local-1").first()
         db.mangaQueries.markChapterRead(1L, chapter.id)

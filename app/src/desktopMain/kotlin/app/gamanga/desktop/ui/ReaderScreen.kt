@@ -97,16 +97,20 @@ import app.gamanga.desktop.model.WHEEL_SCROLL_PX_PER_LINE
 import app.gamanga.desktop.model.buildColorMatrixValues
 import app.gamanga.desktop.model.fitHeightColumnWidth
 import app.gamanga.desktop.model.flattenStripFeed
+import app.gamanga.desktop.model.READER_DISPLAY_MAX_PIXELS
+import app.gamanga.desktop.model.READER_DISPLAY_MAX_SIDE
 import app.gamanga.desktop.model.locateStripRow
 import app.gamanga.desktop.model.planSpreads
 import app.gamanga.desktop.model.spreadChapterEdge
 import app.gamanga.desktop.model.spreadRangeForPage
+import app.gamanga.desktop.model.shouldKeepEndPanelVisible
 import app.gamanga.desktop.model.stepSpreadStart
 import app.gamanga.desktop.model.trimStripChunks
 import app.gamanga.desktop.source.PageImage
 import app.gamanga.desktop.source.SourceChapter
 import app.gamanga.desktop.source.SourceManga
 import app.gamanga.desktop.source.Sources
+import app.gamanga.desktop.source.formatLocalChapterDisplayName
 import app.gamanga.desktop.source.requestHeaders
 import app.gamanga.desktop.ui.detail.DetailHost
 import app.gamanga.desktop.ui.detail.rememberDetailHostState
@@ -134,6 +138,7 @@ import app.gamanga.desktop.ui.reader.loadChapterPages
 import app.gamanga.desktop.ui.reader.readerPageVisible
 import app.gamanga.desktop.ui.reader.readerVerticalDragAndTap
 import app.gamanga.desktop.ui.reader.readerWheelInput
+import app.gamanga.desktop.ui.reader.resolveScreenshotDir
 import app.gamanga.desktop.ui.reader.saveReaderScreenshot
 import app.gamanga.desktop.ui.reader.zoomBy
 import app.gamanga.desktop.ui.shell.LocalComposeWindow
@@ -193,6 +198,7 @@ fun ReaderScreen(
     var reloadKey by remember { mutableIntStateOf(0) }
     var appendBlockedChId by remember(streamSessionKey, reloadKey) { mutableStateOf<String?>(null) }
     var chapterToast by remember { mutableStateOf<String?>(null) }
+    var screenshotToastPath by remember { mutableStateOf<java.nio.file.Path?>(null) }
     var pendingJumpPage by remember { mutableStateOf<Int?>(null) }
     val shortcutBindings by ShortcutStore.bindings.collectAsState()
     var pageEditing by remember { mutableStateOf(false) }
@@ -467,6 +473,12 @@ fun ReaderScreen(
             chapterToast = null
         }
     }
+    LaunchedEffect(screenshotToastPath) {
+        if (screenshotToastPath != null) {
+            delay(4_500L)
+            screenshotToastPath = null
+        }
+    }
     LaunchedEffect(scrollController.edgeAccum) {
         if (scrollController.edgeAccum != 0f) {
             delay(EDGE_HINT_MS)
@@ -515,7 +527,13 @@ fun ReaderScreen(
                     val probe = restoreTo.coerceIn(0, list.lastIndex)
                     // CONSTRAINT: 比例探测必须限时，避免首图网络阻塞导致顶部加载条永不消失。
                     val bmp = withTimeoutOrNull(1500) {
-                        ImageCache.load(list[probe].url, list[probe].requestHeaders(), foreground = true)
+                        ImageCache.load(
+                            list[probe].url,
+                            list[probe].requestHeaders(),
+                            foreground = true,
+                            maxSide = READER_DISPLAY_MAX_SIDE,
+                            maxPixels = READER_DISPLAY_MAX_PIXELS,
+                        )
                     }
                     if (bmp != null && bmp.height > 0) {
                         val real = bmp.width.toFloat() / bmp.height
@@ -722,6 +740,9 @@ fun ReaderScreen(
         mode = settings.mode,
         listState = listState,
         visibleOnly = visibleOnly,
+        isLocal = target.type == SourceType.LOCAL,
+        maxDecodeSide = READER_DISPLAY_MAX_SIDE,
+        maxDecodePixels = READER_DISPLAY_MAX_PIXELS,
         pageKeys = if (streamActive && streamPageKeys.isNotEmpty()) streamPageKeys else null,
     ) { pageIndex }
 
@@ -776,6 +797,8 @@ fun ReaderScreen(
                             url = p.url,
                             headers = p.requestHeaders(),
                             foreground = false,
+                            maxSide = READER_DISPLAY_MAX_SIDE,
+                            maxPixels = READER_DISPLAY_MAX_PIXELS,
                             allowVerticalTiling = true,
                         )
                     }
@@ -805,6 +828,7 @@ fun ReaderScreen(
     fun activeSpreadNow(): IntRange = spreadRangeForPage(currentSpreads, pageIndex) ?: 0..0
 
     fun goPrev() {
+        showEndPanel = false
         if (currentSettings.mode == ReaderMode.VERTICAL) {
             if (pages.isEmpty()) return
             scrollController.enqueueWheel(-verticalStepPx)
@@ -828,11 +852,13 @@ fun ReaderScreen(
                 jumpChapter(+1, ChapterEdge.NEXT)
                 return
             }
+            showEndPanel = false
             pageIndex = stepSpreadStart(currentSpreads, pageIndex, forward = true)
         }
     }
 
     fun jumpToPage(targetPage: Int) {
+        showEndPanel = false
         val clamped = targetPage.coerceIn(0, maxOf(0, pages.lastIndex))
         if (settings.mode == ReaderMode.VERTICAL) {
             val targetRow = if (streamActive && stripRows.isNotEmpty()) {
@@ -848,6 +874,11 @@ fun ReaderScreen(
     }
 
     val activeChapterId = chapter?.id.orEmpty()
+    LaunchedEffect(pageIndex, currentPage, pages.size, settings.mode) {
+        if (showEndPanel && !shouldKeepEndPanelVisible(showEndPanel, currentPage, pages.size)) {
+            showEndPanel = false
+        }
+    }
     val isBookmarked = activeChapterId.isNotEmpty() &&
         bookmarks.any { it.chapterId == activeChapterId && it.page == currentPage }
 
@@ -882,10 +913,17 @@ fun ReaderScreen(
                 pages = selectedPages,
                 rtl = settings.direction == ReaderDirection.RTL,
                 allowVerticalTiling = settings.mode == ReaderMode.VERTICAL,
+                outputDir = resolveScreenshotDir(repository),
             )
-            chapterToast = result.fold(
-                onSuccess = { path -> "已保存截图：${path.fileName}" },
-                onFailure = { err -> "截图失败：${err.message ?: "未知错误"}" },
+            result.fold(
+                onSuccess = { path ->
+                    chapterToast = null
+                    screenshotToastPath = path
+                },
+                onFailure = { err ->
+                    screenshotToastPath = null
+                    chapterToast = "截图失败：${err.message ?: "未知错误"}"
+                },
             )
         }
     }
@@ -1073,7 +1111,9 @@ fun ReaderScreen(
                 }
                 ReaderBar(
                     title = target.title,
-                    chapterName = chapter?.name ?: "-",
+                    chapterName = chapter?.let {
+                        if (target.type == SourceType.LOCAL) formatLocalChapterDisplayName(it.name) else it.name
+                    } ?: "-",
                     index = index,
                     total = target.chapters.size,
                     page = currentPage,
@@ -1095,6 +1135,7 @@ fun ReaderScreen(
                     },
                     pageRangeLabel = rangeLabel,
                     onPageEditingChanged = { pageEditing = it },
+                    showBrowser = target.type != SourceType.LOCAL,
                 )
             },
             progress = {
@@ -1250,6 +1291,8 @@ fun ReaderScreen(
                                                     dynamicRatio = true,
                                                     fallbackRatio = itemRatio,
                                                     allowVerticalTiling = true,
+                                                    maxDecodeSide = READER_DISPLAY_MAX_SIDE,
+                                                    maxDecodePixels = READER_DISPLAY_MAX_PIXELS,
                                                     loadEnabled = !visibleOnly || readerPageVisible(listState, row.key),
                                                     loadDelayMillis = imageLoadDelay,
                                                     colorFilter = activeColorFilter,
@@ -1285,6 +1328,8 @@ fun ReaderScreen(
                                             dynamicRatio = true,
                                             fallbackRatio = itemRatio,
                                             allowVerticalTiling = true,
+                                            maxDecodeSide = READER_DISPLAY_MAX_SIDE,
+                                            maxDecodePixels = READER_DISPLAY_MAX_PIXELS,
                                             loadEnabled = !visibleOnly || readerPageVisible(listState, i, page.url),
                                             loadDelayMillis = imageLoadDelay,
                                             colorFilter = activeColorFilter,
@@ -1397,7 +1442,38 @@ fun ReaderScreen(
                     }
                 }
 
-                chapterToast?.let { msg ->
+                screenshotToastPath?.let { savedPath ->
+                    val folderName = savedPath.parent?.fileName?.toString().orEmpty()
+                    val locationHint = if (folderName.isNotEmpty()) "$folderName\\${savedPath.fileName}" else savedPath.fileName.toString()
+                    Row(
+                        Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 12.dp)
+                            .background(Tokens.Color.ReaderScrim, RoundedCornerShape(8.dp))
+                            .padding(horizontal = 14.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text(
+                            text = "已保存截图：$locationHint",
+                            color = Tokens.Color.ReaderText,
+                            fontSize = 13.sp,
+                        )
+                        Text(
+                            text = "打开位置",
+                            color = Tokens.Color.Accent,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.clickable {
+                                val abs = savedPath.toAbsolutePath().normalize().toString()
+                                scope.launch(Dispatchers.IO) {
+                                    runCatching { ProcessBuilder("explorer.exe", "/select,$abs").start() }
+                                }
+                                screenshotToastPath = null
+                            },
+                        )
+                    }
+                } ?: chapterToast?.let { msg ->
                     Text(
                         msg,
                         color = Tokens.Color.ReaderText,
@@ -1485,6 +1561,9 @@ fun ReaderScreen(
                                 ReaderChapterPanel(
                                     chapters = target.chapters,
                                     currentIndex = index,
+                                    formatName = { ch ->
+                                        if (target.type == SourceType.LOCAL) formatLocalChapterDisplayName(ch.name) else ch.name
+                                    },
                                     onSelect = { selected ->
                                         scrollController.stopAll(clearEdge = true)
                                         index = selected

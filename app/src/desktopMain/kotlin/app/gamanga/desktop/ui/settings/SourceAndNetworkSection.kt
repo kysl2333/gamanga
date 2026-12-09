@@ -3,13 +3,16 @@ package app.gamanga.desktop.ui.settings
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
@@ -23,6 +26,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -33,7 +37,13 @@ import app.gamanga.desktop.data.SourceEndpoint
 import app.gamanga.desktop.data.SourceHealth
 import app.gamanga.desktop.model.SourceType
 import app.gamanga.desktop.source.Http
+import app.gamanga.desktop.source.KomiicQuotaLevel
+import app.gamanga.desktop.source.KomiicQuotaTracker
+import app.gamanga.desktop.source.RateLimiterRegistry
+import app.gamanga.desktop.source.SourceProxyConfig
+import app.gamanga.desktop.source.SourceProxyMode
 import app.gamanga.desktop.source.Sources
+import app.gamanga.desktop.source.formatKomiicQuotaBanner
 import app.gamanga.desktop.source.sourceNameOf
 import app.gamanga.desktop.ui.shell.DockIcons
 import app.gamanga.desktop.ui.theme.MixText
@@ -162,15 +172,24 @@ internal data class ProxySnapshot(
     val port: String,
     val protocol: String,
     val perSource: Map<String, Boolean>,
+    val customSources: Map<String, SourceProxyConfig> = emptyMap(),
 )
 
-// CONSTRAINT: 必须逐项比较 perSource，切勿直接对 SnapshotStateMap 做 != 比较（退化为引用相等永远判定脏）。
+// CONSTRAINT: 必须逐项比较 perSource 与 customSources，切勿直接对 SnapshotStateMap 做 != 比较（退化为引用相等永远判定脏）。
 internal fun isProxyDirty(current: ProxySnapshot, saved: ProxySnapshot): Boolean {
     if (current.on != saved.on || current.host != saved.host ||
         current.port != saved.port || current.protocol != saved.protocol
     ) return true
     val keys = current.perSource.keys + saved.perSource.keys
-    return keys.any { key -> (current.perSource[key] ?: true) != (saved.perSource[key] ?: true) }
+    if (keys.any { key -> (current.perSource[key] ?: true) != (saved.perSource[key] ?: true) }) {
+        return true
+    }
+    val customKeys = current.customSources.keys + saved.customSources.keys
+    return customKeys.any { key ->
+        val c = current.customSources[key] ?: SourceProxyConfig()
+        val s = saved.customSources[key] ?: SourceProxyConfig()
+        c != s
+    }
 }
 
 @Composable
@@ -181,19 +200,62 @@ internal fun ProxySettingsSection(repository: LibraryRepository, say: (String, B
     var proxyPort by remember { mutableStateOf(repository.getPref(LibraryRepository.PREF_PROXY_PORT) ?: "") }
     var proxyProtocol by remember { mutableStateOf(repository.getPref(LibraryRepository.PREF_PROXY_PROTOCOL) ?: "HTTP") }
     var proxyTesting by remember { mutableStateOf(false) }
-    val sourceUseProxy = remember {
-        mutableStateMapOf<String, Boolean>().apply {
+    var rateLimitOn by remember { mutableStateOf(repository.isRateLimitEnabled()) }
+    var customTestingSource by remember { mutableStateOf<SourceType?>(null) }
+
+    val initialOverrides = remember { repository.loadSourceProxyOverrides() }
+    val sourceModes = remember {
+        mutableStateMapOf<String, SourceProxyMode>().apply {
             Sources.all().forEach { adapter ->
-                this[adapter.type.name] = repository.getPref(LibraryRepository.proxySourcePrefKey(adapter.type)) != "0"
+                this[adapter.type.name] = initialOverrides[adapter.type]?.mode ?: SourceProxyMode.FOLLOW_GLOBAL
             }
         }
     }
+    val sourceHosts = remember {
+        mutableStateMapOf<String, String>().apply {
+            Sources.all().forEach { adapter ->
+                this[adapter.type.name] = initialOverrides[adapter.type]?.host.orEmpty()
+            }
+        }
+    }
+    val sourcePorts = remember {
+        mutableStateMapOf<String, String>().apply {
+            Sources.all().forEach { adapter ->
+                val p = initialOverrides[adapter.type]?.port ?: 0
+                this[adapter.type.name] = if (p > 0) p.toString() else ""
+            }
+        }
+    }
+    val sourceProtocols = remember {
+        mutableStateMapOf<String, String>().apply {
+            Sources.all().forEach { adapter ->
+                this[adapter.type.name] = initialOverrides[adapter.type]?.protocol ?: "HTTP"
+            }
+        }
+    }
+
+    fun buildSourceOverrides(): Map<SourceType, SourceProxyConfig> = buildMap {
+        Sources.all().forEach { adapter ->
+            val key = adapter.type.name
+            put(
+                adapter.type,
+                SourceProxyConfig(
+                    mode = sourceModes[key] ?: SourceProxyMode.FOLLOW_GLOBAL,
+                    host = sourceHosts[key]?.trim()?.ifBlank { null },
+                    port = sourcePorts[key]?.trim()?.toIntOrNull() ?: 0,
+                    protocol = sourceProtocols[key] ?: "HTTP",
+                ),
+            )
+        }
+    }
+
     val currentSnapshot = ProxySnapshot(
         on = proxyOn,
         host = proxyHost.trim(),
         port = proxyPort.trim(),
         protocol = proxyProtocol,
-        perSource = sourceUseProxy.toMap(),
+        perSource = sourceModes.mapValues { (_, m) -> m != SourceProxyMode.DIRECT },
+        customSources = buildSourceOverrides().mapKeys { it.key.name },
     )
     var savedSnapshot by remember { mutableStateOf(currentSnapshot) }
     var effectiveProxy by remember { mutableStateOf(Http.currentProxy()) }
@@ -201,14 +263,141 @@ internal fun ProxySettingsSection(repository: LibraryRepository, say: (String, B
     val effectiveText = if (effectiveProxy.enabled) {
         "${effectiveProxy.protocol}://${effectiveProxy.host}:${effectiveProxy.port}"
     } else {
-        "未启用（全部直连）"
+        "未启用（全局直连）"
     }
     val editingDiffers = proxyOn != effectiveProxy.enabled || (proxyOn && editingText != effectiveText)
     val proxyDirty = isProxyDirty(currentSnapshot, savedSnapshot)
 
-    SettingsPageHeader("网络代理", "为源站请求和内置浏览器配置代理，按源可以单独直连。")
+    val quota by KomiicQuotaTracker.state.collectAsState()
+    var limitDraft by remember(quota.customLimit) {
+        mutableStateOf(quota.customLimit?.takeIf { it > 0 }?.toString().orEmpty())
+    }
+    LaunchedEffect(Unit) {
+        val loggedIn = !repository.getPref(
+            LibraryRepository.cookiePrefKey(SourceConfig.domain(SourceType.KOMIIC))
+        ).isNullOrBlank()
+        KomiicQuotaTracker.refreshDayAndLogin(loggedIn)
+    }
 
-    SettingsGroup("代理") {
+    SettingsPageHeader("网络代理与护栏", "配置全局与分源独立代理、开启防风控令牌桶限速，并监测 Komiic 每日图片配额。")
+
+    SettingsGroup("请求护栏") {
+        SettingsCard {
+            SettingsRow(
+                "分源限速与随机延迟",
+                "对拷贝漫画、MangaBZ、Komiic 等启用令牌桶限速与随机 Jitter，防止并发突刺触发风控。",
+            ) {
+                SettingsSwitch(
+                    checked = rateLimitOn,
+                    onCheckedChange = { checked ->
+                        rateLimitOn = checked
+                        repository.setRateLimitEnabled(checked)
+                        RateLimiterRegistry.enabled = checked
+                        say(
+                            if (checked) "已开启分源抗封禁限速与随机延迟"
+                            else "已关闭请求限速护栏",
+                            false,
+                        )
+                    },
+                )
+            }
+        }
+    }
+
+    SettingsGroup("Komiic 图片配额") {
+        SettingsCard {
+            val quotaBanner = formatKomiicQuotaBanner(quota)
+            val statusColor = when (quota.level) {
+                KomiicQuotaLevel.NORMAL -> Tokens.Color.Accent
+                KomiicQuotaLevel.WARNING -> Tokens.Color.Warning
+                KomiicQuotaLevel.EXHAUSTED -> Tokens.Color.Danger
+            }
+            val statusLabel = when (quota.level) {
+                KomiicQuotaLevel.NORMAL -> "充裕"
+                KomiicQuotaLevel.WARNING -> "接近上限"
+                KomiicQuotaLevel.EXHAUSTED -> "已触顶"
+            }
+            SettingsStackRow(
+                "今日票据消耗",
+                "已取 ${quota.usedPages} / ${quota.effectiveLimit} 页（${quota.usedChapters} 章）· " +
+                    if (quota.loggedIn) "已登录账号" else "匿名模式（额度较小）",
+            ) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .height(7.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(Tokens.Color.BgSunken),
+                    ) {
+                        val barFraction = quota.ratio.coerceIn(0f, 1f)
+                        if (barFraction > 0f) {
+                            Box(
+                                Modifier
+                                    .fillMaxWidth(barFraction)
+                                    .height(7.dp)
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(statusColor),
+                            )
+                        }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                        Box(Modifier.size(7.dp).background(statusColor, CircleShape))
+                        MixText(statusLabel, color = statusColor, fontSize = 12.sp)
+                    }
+                }
+                if (quotaBanner != null) {
+                    Spacer(Modifier.height(8.dp))
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Tokens.Color.BgSunken)
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                    ) {
+                        MixText(quotaBanner, color = statusColor, fontSize = 11.5.sp)
+                    }
+                }
+            }
+            SettingsDivider()
+            SettingsRow(
+                "每日预警上限（页）",
+                "留空按默认（匿名 ${app.gamanga.desktop.source.KOMIIC_DEFAULT_ANON_LIMIT} / 登录 ${app.gamanga.desktop.source.KOMIIC_DEFAULT_LOGIN_LIMIT} 页），达 80% 触发预警。",
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    SettingsField(
+                        value = limitDraft,
+                        onValueChange = { limitDraft = it.filter { c -> c.isDigit() }.take(5) },
+                        placeholder = if (quota.loggedIn) "1500" else "300",
+                        modifier = Modifier.width(86.dp),
+                    )
+                    SettingsButton(
+                        onClick = {
+                            val parsed = limitDraft.trim().toIntOrNull()?.takeIf { it > 0 }
+                            KomiicQuotaTracker.setCustomDailyLimit(parsed)
+                            say(
+                                if (parsed != null) "已设 Komiic 日预警上限为 $parsed 页"
+                                else "已恢复默认日预警上限",
+                                false,
+                            )
+                        },
+                    ) { MixText("应用", fontSize = 12.5.sp) }
+                    SettingsTextButton(
+                        onClick = {
+                            KomiicQuotaTracker.resetToday()
+                            say("已清零 Komiic 今日配额计数", false)
+                        },
+                    ) { MixText("清零今日", color = Tokens.Color.TextSecondary, fontSize = 12.5.sp) }
+                }
+            }
+        }
+    }
+
+    SettingsGroup("全局代理") {
         SettingsCard {
             SettingsRow(
                 "当前生效",
@@ -226,7 +415,7 @@ internal fun ProxySettingsSection(repository: LibraryRepository, say: (String, B
                 }
             }
             SettingsDivider()
-            SettingsRow("启用代理", "关闭后所有源站请求直连。") {
+            SettingsRow("启用全局代理", "仅影响设为「跟随全局」的源与推荐/更新请求。") {
                 SettingsSwitch(checked = proxyOn, onCheckedChange = { proxyOn = it })
             }
             SettingsDivider()
@@ -254,7 +443,7 @@ internal fun ProxySettingsSection(repository: LibraryRepository, say: (String, B
                 }
             }
             SettingsDivider()
-            SettingsRow("测试连接", "两个探针验证代理是否可用；协议选错会直接告诉你该选哪个。") {
+            SettingsRow("测试连接", "两个探针验证全局代理是否可用；协议选错会直接提示。") {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     SettingsButton(
                         enabled = !proxyTesting && proxyHost.isNotBlank() && proxyPort.isNotBlank(),
@@ -286,19 +475,93 @@ internal fun ProxySettingsSection(repository: LibraryRepository, say: (String, B
         }
     }
 
-    SettingsGroup("按源生效") {
+    SettingsGroup("按源独立代理") {
         SettingsCard {
             Sources.all().forEachIndexed { index, adapter ->
                 if (index > 0) SettingsDivider()
                 val key = adapter.type.name
-                SettingsRow(
-                    sourceNameOf(adapter.type),
-                    if (sourceUseProxy[key] ?: true) "跟随全局代理" else "直连，不走代理",
-                ) {
-                    SettingsSwitch(
-                        checked = sourceUseProxy[key] ?: true,
-                        onCheckedChange = { sourceUseProxy[key] = it },
-                    )
+                val mode = sourceModes[key] ?: SourceProxyMode.FOLLOW_GLOBAL
+                val subtitle = when (mode) {
+                    SourceProxyMode.FOLLOW_GLOBAL -> "跟随全局代理设置"
+                    SourceProxyMode.DIRECT -> "强制直连，不走代理"
+                    SourceProxyMode.CUSTOM -> {
+                        val h = sourceHosts[key]?.trim().orEmpty()
+                        val p = sourcePorts[key]?.trim().orEmpty()
+                        val proto = sourceProtocols[key] ?: "HTTP"
+                        if (h.isNotEmpty() && p.isNotEmpty()) "独立代理：$proto://$h:$p" else "请填写独立代理地址与端口"
+                    }
+                }
+                SettingsStackRow(sourceNameOf(adapter.type), subtitle) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        listOf(
+                            SourceProxyMode.FOLLOW_GLOBAL to "跟随全局",
+                            SourceProxyMode.DIRECT to "直连",
+                            SourceProxyMode.CUSTOM to "自定义",
+                        ).forEach { (targetMode, label) ->
+                            SettingsSegmented(
+                                label = label,
+                                selected = mode == targetMode,
+                                onClick = { sourceModes[key] = targetMode },
+                            )
+                        }
+                    }
+                    if (mode == SourceProxyMode.CUSTOM) {
+                        Spacer(Modifier.height(10.dp))
+                        val sHost = sourceHosts[key].orEmpty()
+                        val sPort = sourcePorts[key].orEmpty()
+                        val sProto = sourceProtocols[key] ?: "HTTP"
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            listOf("HTTP", "SOCKS5").forEach { proto ->
+                                SettingsSegmented(
+                                    label = proto,
+                                    selected = sProto == proto,
+                                    onClick = { sourceProtocols[key] = proto },
+                                )
+                            }
+                            SettingsField(
+                                value = sHost,
+                                onValueChange = { sourceHosts[key] = it },
+                                placeholder = "127.0.0.1",
+                                modifier = Modifier.width(142.dp),
+                            )
+                            SettingsField(
+                                value = sPort,
+                                onValueChange = { v -> sourcePorts[key] = v.filter { c -> c.isDigit() }.take(5) },
+                                placeholder = "7890",
+                                modifier = Modifier.width(76.dp),
+                            )
+                            SettingsButton(
+                                enabled = customTestingSource != adapter.type && sHost.isNotBlank() && sPort.isNotBlank(),
+                                onClick = {
+                                    customTestingSource = adapter.type
+                                    scope.launch {
+                                        try {
+                                            val result = withContext(Dispatchers.IO) {
+                                                Http.testProxyConnection(
+                                                    sHost,
+                                                    sPort.trim().toIntOrNull() ?: 0,
+                                                    sProto,
+                                                )
+                                            }
+                                            say(
+                                                result?.let { "${sourceNameOf(adapter.type)} 独立代理失败：$it" }
+                                                    ?: "${sourceNameOf(adapter.type)} 独立代理连通正常（尚未保存）",
+                                                result != null,
+                                            )
+                                        } finally {
+                                            if (customTestingSource == adapter.type) customTestingSource = null
+                                        }
+                                    }
+                                },
+                            ) { MixText("测试", fontSize = 12.sp) }
+                            if (customTestingSource == adapter.type) {
+                                CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Accent)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -311,34 +574,34 @@ internal fun ProxySettingsSection(repository: LibraryRepository, say: (String, B
                     primary = true,
                     enabled = !proxyOn || (proxyHost.isNotBlank() && proxyPort.isNotBlank()),
                     onClick = {
+                        val overrides = buildSourceOverrides()
                         repository.setPref(LibraryRepository.PREF_PROXY_ENABLED, if (proxyOn) "1" else "0")
                         repository.setPref(LibraryRepository.PREF_PROXY_HOST, proxyHost.trim())
                         repository.setPref(LibraryRepository.PREF_PROXY_PORT, proxyPort.trim())
                         repository.setPref(LibraryRepository.PREF_PROXY_PROTOCOL, proxyProtocol)
-                        Sources.all().forEach { adapter ->
-                            repository.setPref(
-                                LibraryRepository.proxySourcePrefKey(adapter.type),
-                                if (sourceUseProxy[adapter.type.name] ?: true) "1" else "0",
-                            )
-                        }
+                        repository.saveSourceProxyOverrides(overrides)
+
                         Http.configureProxy(
                             enabled = proxyOn,
                             host = proxyHost.trim(),
                             port = proxyPort.trim().toIntOrNull() ?: 0,
                             protocol = proxyProtocol,
                         )
-                        Http.proxyPolicy = { type -> sourceUseProxy[type.name] ?: true }
+                        Http.configureSourceProxies(overrides)
                         effectiveProxy = Http.currentProxy()
                         savedSnapshot = ProxySnapshot(
                             on = proxyOn,
                             host = proxyHost.trim(),
                             port = proxyPort.trim(),
                             protocol = proxyProtocol,
-                            perSource = sourceUseProxy.toMap(),
+                            perSource = sourceModes.mapValues { (_, m) -> m != SourceProxyMode.DIRECT },
+                            customSources = overrides.mapKeys { it.key.name },
                         )
+                        val customCount = overrides.values.count { it.isCustomValid }
+                        val customNote = if (customCount > 0) " · 含 $customCount 个分源独立代理" else ""
                         say(
-                            if (proxyOn) "代理已启用：$editingText（内置浏览器重启应用后生效）"
-                            else "代理已关闭，全部源直连",
+                            if (proxyOn) "全局代理已启用：$editingText$customNote（内置浏览器重启生效）"
+                            else "全局代理已关闭$customNote",
                             false,
                         )
                     },

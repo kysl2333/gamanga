@@ -1,0 +1,546 @@
+package app.gamanga.desktop.data
+
+import app.gamanga.desktop.core.AppLog
+import app.gamanga.desktop.model.ReadingProgress
+import app.gamanga.desktop.source.ComicInfoMeta
+import app.gamanga.desktop.source.FolderImportMode
+import app.gamanga.desktop.source.Http
+import app.gamanga.desktop.source.LocalMangaSource
+import app.gamanga.desktop.source.isSupportedArchivePath
+import java.awt.Desktop
+import java.io.File
+import java.net.URI
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.Paths
+import java.nio.file.StandardCopyOption
+import kotlin.io.path.isDirectory
+import kotlin.io.path.isHidden
+import kotlin.io.path.name
+
+internal data class LocalTransferResult(
+    val localMangaId: String,
+    val title: String,
+    val exportedChapters: Int,
+    val outputDir: Path,
+    val deletedDownloads: Boolean,
+)
+
+internal data class LocalRootScanReport(
+    val addedCount: Int,
+    val updatedCount: Int,
+    val missingCount: Int,
+)
+
+/**
+ * 本地书库目录管理、增量扫描、根目录迁移及下载转存服务。
+ */
+internal object LocalLibraryTransfer {
+
+    private const val MARKER_NAME = ".gamanga-local-library"
+
+    fun defaultLocalLibraryDir(): Path = Paths.get(
+        System.getenv("LOCALAPPDATA") ?: System.getProperty("user.home"),
+        "Gamanga",
+        "local-library",
+    )
+
+    fun localLibraryRoot(repository: LibraryRepository): Path {
+        val saved = repository.getPref(LibraryRepository.PREF_LOCAL_LIBRARY_ROOT)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { runCatching { Paths.get(it) }.getOrNull() }
+        return (saved ?: defaultLocalLibraryDir()).toAbsolutePath().normalize()
+    }
+
+    fun managedScanRoots(
+        repository: LibraryRepository,
+        rootDir: Path = localLibraryRoot(repository),
+    ): List<Path> = buildList {
+        add(rootDir.toAbsolutePath().normalize())
+        repository.smbWatchRoots().forEach { raw ->
+            runCatching { Paths.get(raw).toAbsolutePath().normalize() }.getOrNull()?.let(::add)
+        }
+    }.distinct()
+
+    fun restoreIgnoredAndImport(
+        repository: LibraryRepository,
+        rawPaths: Collection<String>,
+    ): Int {
+        if (rawPaths.isEmpty()) return 0
+        repository.removeIgnoredLocalPaths(rawPaths)
+        var imported = 0
+        rawPaths.forEach { raw ->
+            val p = runCatching { Paths.get(raw).toAbsolutePath().normalize() }.getOrNull() ?: return@forEach
+            if (!Files.exists(p)) return@forEach
+            val targets = if (p.isDirectory()) {
+                LocalMangaSource.discoverMangaTargets(p, FolderImportMode.AUTO_SMART)
+            } else if (isSupportedArchivePath(p)) {
+                listOf(p)
+            } else {
+                emptyList()
+            }
+            targets.forEach { target ->
+                val inspected = runCatching { LocalMangaSource.inspectPath(target) }.getOrNull() ?: return@forEach
+                if (inspected.second.isNotEmpty()) {
+                    repository.importToLocalLibrary(inspected.first, inspected.second, addToShelf = false)
+                    imported++
+                }
+            }
+        }
+        return imported
+    }
+
+    fun scanRootIncrementally(
+        repository: LibraryRepository,
+        rootDir: Path = localLibraryRoot(repository),
+    ): LocalRootScanReport {
+        val existingItems = repository.localLibraryItems.value
+        val knownPaths = HashSet<Path>()
+        existingItems.forEach { item ->
+            LocalMangaSource.decodePathId(item.shelfItem.entry.sourceMangaId)
+                ?.toAbsolutePath()
+                ?.normalize()
+                ?.let { knownPaths.add(it) }
+        }
+
+        // 先扫托管根目录发现新增漫画，避免被远程/大体积已有条目的逐本校验阻塞
+        var added = 0
+        val scanRoots = managedScanRoots(repository, rootDir)
+
+        scanRoots.forEach { scanDir ->
+            if (!Files.isDirectory(scanDir)) return@forEach
+            val children = runCatching {
+                Files.list(scanDir).use { stream -> stream.toList() }
+            }.getOrDefault(emptyList())
+
+            children.forEach { raw ->
+                val child = raw.toAbsolutePath().normalize()
+                if (child.name == MARKER_NAME || child.name.startsWith('.') || runCatching { child.isHidden() }.getOrDefault(false)) {
+                    return@forEach
+                }
+                if (repository.isLocalPathIgnored(child)) return@forEach
+
+                val discovered = if (child.isDirectory()) {
+                    LocalMangaSource.discoverMangaTargets(child, FolderImportMode.AUTO_SMART)
+                } else if (isSupportedArchivePath(child)) {
+                    listOf(child)
+                } else {
+                    emptyList()
+                }
+
+                discovered.forEach { targetRaw ->
+                    val target = targetRaw.toAbsolutePath().normalize()
+                    if (target in knownPaths || repository.isLocalPathIgnored(target)) return@forEach
+                    val inspected = runCatching { LocalMangaSource.inspectPath(target) }.getOrNull() ?: return@forEach
+                    if (inspected.second.isNotEmpty()) {
+                        repository.importToLocalLibrary(
+                            manga = inspected.first,
+                            chapters = inspected.second,
+                            addToShelf = false,
+                        )
+                        knownPaths.add(target)
+                        added++
+                    }
+                }
+            }
+        }
+
+        // 再对已有条目做轻量校验：仅缺失章节数或顶层章节数量变化时才做全量重扫
+        var updated = 0
+        var missing = 0
+        existingItems.forEach { item ->
+            val path = LocalMangaSource.decodePathId(item.shelfItem.entry.sourceMangaId)
+                ?.toAbsolutePath()
+                ?.normalize()
+            if (path == null || !Files.exists(path)) {
+                missing++
+                return@forEach
+            }
+            if (!needsDeepRescan(path, item.chapterCount)) {
+                updated++
+                return@forEach
+            }
+            val inspected = runCatching { LocalMangaSource.inspectPath(path) }.getOrNull()
+            if (inspected != null && inspected.second.isNotEmpty()) {
+                repository.importToLocalLibrary(
+                    manga = inspected.first,
+                    chapters = inspected.second,
+                    addToShelf = item.inShelf,
+                    addedAt = item.addedAt,
+                )
+                updated++
+            } else {
+                missing++
+            }
+        }
+
+        return LocalRootScanReport(addedCount = added, updatedCount = updated, missingCount = missing)
+    }
+
+    private fun needsDeepRescan(path: Path, recordedChapters: Int): Boolean {
+        if (recordedChapters <= 0) return true
+        if (!Files.isDirectory(path)) return false
+        val childContainerCount = runCatching {
+            Files.list(path).use { stream ->
+                stream.filter { sub ->
+                    !sub.name.startsWith('.') &&
+                        (Files.isDirectory(sub) || isSupportedArchivePath(sub))
+                }.count().toInt()
+            }
+        }.getOrNull() ?: return true
+        return childContainerCount > 0 && childContainerCount != recordedChapters
+    }
+
+    /**
+     * 安全将本机漫画原文件/目录移入系统回收站（拒绝 UNC 网络路径、盘符根目录与系统公共目录）。
+     */
+    fun canMoveOriginalToTrash(path: Path?): Boolean {
+        if (path == null) return false
+        val norm = path.toAbsolutePath().normalize()
+        val raw = norm.toString()
+        if (raw.startsWith("\\\\")) return false
+        if (norm.nameCount < 2 || norm.isDangerousLocalLibraryRoot()) return false
+        return runCatching {
+            Files.exists(norm) &&
+                Desktop.isDesktopSupported() &&
+                Desktop.getDesktop().isSupported(Desktop.Action.MOVE_TO_TRASH)
+        }.getOrDefault(false)
+    }
+
+    fun moveLocalOriginalToTrash(path: Path): Result<Boolean> = runCatching {
+        val norm = path.toAbsolutePath().normalize()
+        require(!norm.toString().startsWith("\\\\")) { "网络共享路径不支持移入本机回收站" }
+        require(norm.nameCount >= 2 && !norm.isDangerousLocalLibraryRoot()) {
+            "安全保护已拒绝删除高风险路径：$norm"
+        }
+        require(Files.exists(norm)) { "原文件不存在：$norm" }
+        check(Desktop.isDesktopSupported() && Desktop.getDesktop().isSupported(Desktop.Action.MOVE_TO_TRASH)) {
+            "当前系统环境不支持移入回收站"
+        }
+        val moved = Desktop.getDesktop().moveToTrash(norm.toFile())
+        check(moved) { "系统拒绝将该文件移入回收站（可能正被占用）" }
+        AppLog.i("LocalLibrary", "moved original to trash: ${norm.fileName}")
+        true
+    }
+
+    @Synchronized
+    fun relocateLocalLibraryRoot(
+        repository: LibraryRepository,
+        newRoot: Path,
+    ): Result<Int> = runCatching {
+        val oldPath = localLibraryRoot(repository)
+        val newPath = newRoot.toAbsolutePath().normalize()
+        if (newPath == oldPath) return@runCatching 0
+        require(!newPath.startsWith(oldPath) && !oldPath.startsWith(newPath)) {
+            "新旧本地书库目录不能互相包含"
+        }
+        require(!newPath.isDangerousLocalLibraryRoot()) {
+            "已拒绝：${newPath} 是系统或个人公共根目录，不能作为本地书库位置"
+        }
+
+        Files.createDirectories(newPath)
+
+        val oldChildren = if (Files.isDirectory(oldPath)) {
+            runCatching { Files.list(oldPath).use { s -> s.toList() } }.getOrDefault(emptyList())
+                .filter { p ->
+                    val name = p.fileName.toString()
+                    name != MARKER_NAME && !name.startsWith(".gamanga-move-")
+                }
+        } else {
+            emptyList()
+        }
+
+        oldChildren.forEach { child ->
+            val target = newPath.resolve(child.fileName.toString())
+            require(!Files.exists(target)) {
+                "目标目录已存在同名项「${child.fileName}」，请选择其他空目录"
+            }
+        }
+
+        val movedPairs = mutableListOf<Pair<Path, Path>>()
+        var staging: Path? = null
+        val published = mutableListOf<Path>()
+        try {
+            if (oldChildren.isNotEmpty()) {
+                val stage = Files.createTempDirectory(newPath, ".gamanga-move-")
+                staging = stage
+                oldChildren.forEach { child ->
+                    val stageTarget = stage.resolve(child.fileName.toString())
+                    if (child.isDirectory()) {
+                        check(child.toFile().copyRecursively(stageTarget.toFile(), overwrite = false)) {
+                            "复制失败：${child.fileName}"
+                        }
+                    } else {
+                        Files.copy(child, stageTarget)
+                    }
+                }
+                oldChildren.forEach { child ->
+                    val stageTarget = stage.resolve(child.fileName.toString())
+                    val finalTarget = newPath.resolve(child.fileName.toString())
+                    Files.move(stageTarget, finalTarget)
+                    published.add(finalTarget)
+                    movedPairs.add(child.toAbsolutePath().normalize() to finalTarget.toAbsolutePath().normalize())
+                }
+            }
+
+            val marker = newPath.resolve(MARKER_NAME)
+            if (!Files.exists(marker)) {
+                Files.writeString(marker, "Gamanga local library root\n", StandardCharsets.UTF_8)
+            }
+
+            var migratedCount = 0
+            val snapshotItems = repository.localLibraryItems.value
+            snapshotItems.forEach { item ->
+                val oldItemPath = LocalMangaSource.decodePathId(item.shelfItem.entry.sourceMangaId)
+                    ?.toAbsolutePath()
+                    ?.normalize() ?: return@forEach
+                if (oldItemPath.startsWith(oldPath)) {
+                    val rel = oldPath.relativize(oldItemPath)
+                    val newItemPath = newPath.resolve(rel).normalize()
+                    if (Files.exists(newItemPath)) {
+                        repository.relocateLocalManga(item.shelfItem.entry.id, newItemPath).getOrThrow()
+                        migratedCount++
+                    }
+                }
+            }
+
+            repository.setPref(LibraryRepository.PREF_LOCAL_LIBRARY_ROOT, newPath.toString())
+            movedPairs.forEach { (oldSrc, _) ->
+                runCatching { oldSrc.toFile().deleteRecursively() }
+            }
+            runCatching { Files.deleteIfExists(oldPath.resolve(MARKER_NAME)) }
+            AppLog.i("LocalLibrary", "relocated root from $oldPath to $newPath ($migratedCount book(s))")
+            migratedCount
+        } catch (e: Throwable) {
+            published.forEach { runCatching { it.toFile().deleteRecursively() } }
+            throw e
+        } finally {
+            staging?.let { runCatching { it.toFile().deleteRecursively() } }
+        }
+    }
+
+    fun transferDownloadedToLocalLibrary(
+        repository: LibraryRepository,
+        downloadManager: DownloadManager,
+        mangaId: String,
+        mangaTitle: String,
+        author: String?,
+        coverUrl: String?,
+        removeOriginalDownloads: Boolean,
+        targetRoot: Path = localLibraryRoot(repository),
+    ): Result<LocalTransferResult> = runCatching {
+        val dbChapters = repository.chaptersOf(mangaId)
+        val orderBySourceId = dbChapters.associate {
+            LibraryRepository.sourceChapterIdOf(it.id) to it.index
+        }
+        val readSourceIds = dbChapters
+            .filter { it.read }
+            .map { LibraryRepository.sourceChapterIdOf(it.id) }
+            .toSet()
+
+        val completedTasks = downloadManager.tasks.value.values
+            .filter { it.mangaId == mangaId && it.status == DownloadStatus.COMPLETED }
+            .sortedWith(
+                compareBy<DownloadTask> { orderBySourceId[it.chapterId] ?: Int.MAX_VALUE }
+                    .thenBy { it.createdAt }
+            )
+
+        val pairs = completedTasks.mapNotNull { task ->
+            downloadManager.completedChapterDir(task.id)?.let { dir -> task.chapterName to dir }
+        }
+        require(pairs.isNotEmpty()) { "《$mangaTitle》暂无已下载完成的章节" }
+
+        val batch = CbzExporter.exportMangaToCbzDirectory(
+            mangaTitle = mangaTitle,
+            author = author,
+            chapters = pairs,
+            targetParentDir = targetRoot,
+        ).getOrThrow()
+
+        val comicInfoPath = batch.outputDir.resolve("ComicInfo.xml")
+        if (!Files.exists(comicInfoPath)) {
+            val xml = buildComicInfoXml(
+                ComicInfoMeta(series = mangaTitle, writer = author),
+                pageCount = 0,
+            )
+            Files.writeString(comicInfoPath, xml, StandardCharsets.UTF_8)
+        }
+
+        copyCoverIfMissing(mangaId, coverUrl, batch.outputDir)
+
+        val inspected = LocalMangaSource.inspectPath(batch.outputDir)
+            ?: error("导出后的目录未能识别为有效本地漫画")
+        val (localManga, localChapters) = inspected
+        val localMangaId = repository.importToLocalLibrary(
+            manga = localManga.copy(
+                title = mangaTitle.ifBlank { localManga.title },
+                author = author ?: localManga.author,
+            ),
+            chapters = localChapters,
+            addToShelf = false,
+        )
+
+        val srcToTargetChapterId = mutableMapOf<String, String>()
+        completedTasks.forEachIndexed { idx, task ->
+            val expectedExportName = "%03d_%s".format(idx + 1, sanitizeExportName(task.chapterName))
+            val matched = localChapters.firstOrNull { ch ->
+                ch.name == task.chapterName || ch.name == expectedExportName
+            } ?: localChapters.getOrNull(idx)
+            if (matched != null) {
+                srcToTargetChapterId[task.chapterId] = "$localMangaId#${matched.id}"
+                if (task.chapterId in readSourceIds) {
+                    repository.setChapterRead(
+                        chapterId = "$localMangaId#${matched.id}",
+                        read = true,
+                        name = matched.name,
+                        chapterIndex = matched.index,
+                    )
+                }
+            }
+        }
+
+        repository.progressOf(mangaId)?.let { prev ->
+            val prevSrcChId = LibraryRepository.sourceChapterIdOf(prev.chapterId)
+            val targetChapterId = srcToTargetChapterId[prevSrcChId]
+            if (targetChapterId != null) {
+                repository.saveProgress(
+                    ReadingProgress(
+                        mangaId = localMangaId,
+                        chapterId = targetChapterId,
+                        page = prev.page,
+                        totalPages = prev.totalPages,
+                    )
+                )
+            }
+        }
+
+        if (removeOriginalDownloads) {
+            downloadManager.deleteMangaDownloads(mangaId)
+        }
+
+        LocalTransferResult(
+            localMangaId = localMangaId,
+            title = mangaTitle,
+            exportedChapters = batch.exportedCount,
+            outputDir = batch.outputDir,
+            deletedDownloads = removeOriginalDownloads,
+        )
+    }
+
+    private fun Path.isDangerousLocalLibraryRoot(): Boolean {
+        val p = toAbsolutePath().normalize()
+        if (p.parent == null || p.nameCount == 0) return true
+        val home = runCatching { Paths.get(System.getProperty("user.home")).toAbsolutePath().normalize() }
+            .getOrNull() ?: return false
+        val shell = listOf("Desktop", "Documents", "Downloads", "Pictures", "Videos", "Music", "OneDrive")
+        val bad = buildList {
+            add(Paths.get("C:\\"))
+            add(Paths.get("C:\\Windows"))
+            add(Paths.get("C:\\Program Files"))
+            add(Paths.get("C:\\Program Files (x86)"))
+            add(home)
+            shell.forEach { add(home.resolve(it)) }
+            System.getenv("LOCALAPPDATA")?.let { add(Paths.get(it, "Gamanga")) }
+            System.getenv("APPDATA")?.let { add(Paths.get(it, "Gamanga")) }
+        }
+        return bad.any { p == it.toAbsolutePath().normalize() }
+    }
+
+    private fun copyCoverIfMissing(mangaId: String, coverUrl: String?, outDir: Path) {
+        val hasExistingCover = runCatching {
+            Files.list(outDir).use { stream ->
+                stream.anyMatch {
+                    Files.isRegularFile(it) &&
+                        it.fileName.toString().substringBeforeLast('.').equals("cover", ignoreCase = true)
+                }
+            }
+        }.getOrDefault(false)
+        if (hasExistingCover) return
+
+        val customPath = CustomCoverStore.localPath(mangaId)?.let(::File)?.takeIf { it.isFile }
+        if (customPath != null) {
+            val ext = customPath.extension.lowercase().ifBlank { "jpg" }
+            runCatching {
+                Files.copy(customPath.toPath(), outDir.resolve("cover.$ext"), StandardCopyOption.REPLACE_EXISTING)
+            }
+            return
+        }
+
+        val cached = CoverCache.localUri(coverUrl)
+        if (cached != null && cached.startsWith("file:", ignoreCase = true)) {
+            val file = runCatching { File(URI(cached)) }.getOrNull()?.takeIf { it.isFile }
+            if (file != null) {
+                val ext = detectImageExtension(file)
+                runCatching {
+                    Files.copy(file.toPath(), outDir.resolve("cover.$ext"), StandardCopyOption.REPLACE_EXISTING)
+                }
+                return
+            }
+        }
+
+        if (!coverUrl.isNullOrBlank() && (coverUrl.startsWith("http://") || coverUrl.startsWith("https://"))) {
+            val bytes = runCatching { kotlinx.coroutines.runBlocking { Http.getBytes(coverUrl) } }.getOrNull()
+            if (bytes != null && bytes.isNotEmpty()) {
+                val ext = detectImageExtension(bytes)
+                runCatching { Files.write(outDir.resolve("cover.$ext"), bytes) }
+            }
+        }
+    }
+
+    internal fun detectImageExtension(file: File): String {
+        val rawExt = file.extension.lowercase()
+        if (rawExt in setOf("jpg", "jpeg", "png", "webp", "bmp", "gif")) return rawExt
+        val header = runCatching {
+            Files.newInputStream(file.toPath()).use { s ->
+                val buf = ByteArray(16)
+                val n = s.read(buf)
+                if (n > 0) buf.copyOf(n) else ByteArray(0)
+            }
+        }.getOrDefault(ByteArray(0))
+        return detectImageExtension(header)
+    }
+
+    internal fun detectImageExtension(header: ByteArray): String {
+        if (header.size >= 3 &&
+            header[0] == 0xFF.toByte() &&
+            header[1] == 0xD8.toByte() &&
+            header[2] == 0xFF.toByte()
+        ) {
+            return "jpg"
+        }
+        if (header.size >= 8 &&
+            header[0] == 0x89.toByte() &&
+            header[1] == 0x50.toByte() &&
+            header[2] == 0x4E.toByte() &&
+            header[3] == 0x47.toByte()
+        ) {
+            return "png"
+        }
+        if (header.size >= 12 &&
+            header[0] == 'R'.code.toByte() &&
+            header[1] == 'I'.code.toByte() &&
+            header[2] == 'F'.code.toByte() &&
+            header[3] == 'F'.code.toByte() &&
+            header[8] == 'W'.code.toByte() &&
+            header[9] == 'E'.code.toByte() &&
+            header[10] == 'B'.code.toByte() &&
+            header[11] == 'P'.code.toByte()
+        ) {
+            return "webp"
+        }
+        if (header.size >= 4 &&
+            header[0] == 'G'.code.toByte() &&
+            header[1] == 'I'.code.toByte() &&
+            header[2] == 'F'.code.toByte() &&
+            header[3] == '8'.code.toByte()
+        ) {
+            return "gif"
+        }
+        if (header.size >= 2 && header[0] == 'B'.code.toByte() && header[1] == 'M'.code.toByte()) {
+            return "bmp"
+        }
+        return "jpg"
+    }
+}

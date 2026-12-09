@@ -188,3 +188,8 @@ internal fun prefetchWindowAfter(current: Int, size: Int, ahead: Int = 8): IntRa
     if (current >= size - 1) return IntRange.EMPTY
     return prefetchWindow(current + 1, size, ahead)
 }
+
+internal fun shouldKeepEndPanelVisible(showEndPanel: Boolean, currentPage: Int, pageCount: Int): Boolean {
+    if (!showEndPanel || pageCount <= 0) return showEndPanel
+    return currentPage >= pageCount - 1
+}

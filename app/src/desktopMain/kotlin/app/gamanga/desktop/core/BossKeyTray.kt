@@ -5,24 +5,39 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import app.gamanga.desktop.model.ShortcutAction
 import app.gamanga.desktop.model.ShortcutStore
+import java.awt.BasicStroke
+import java.awt.Color
+import java.awt.Dimension
+import java.awt.Font
+import java.awt.Graphics
+import java.awt.Graphics2D
 import java.awt.Image
 import java.awt.KeyEventDispatcher
 import java.awt.KeyboardFocusManager
-import java.awt.MenuItem
-import java.awt.PopupMenu
+import java.awt.MouseInfo
+import java.awt.Point
+import java.awt.RenderingHints
 import java.awt.SystemTray
+import java.awt.Toolkit
 import java.awt.TrayIcon
 import java.awt.Window
+import java.awt.event.KeyAdapter
 import java.awt.event.KeyEvent
 import java.awt.event.MouseAdapter
 import java.awt.event.MouseEvent
+import java.awt.event.WindowAdapter
+import java.awt.event.WindowEvent
+import java.awt.geom.Line2D
+import java.awt.geom.RoundRectangle2D
 import java.awt.image.BufferedImage
 import java.util.concurrent.ConcurrentHashMap
 import javax.imageio.ImageIO
+import javax.swing.JDialog
+import javax.swing.JPanel
 import javax.swing.SwingUtilities
 
 /**
- * 系统托盘与窗口隐藏控制器：隐藏主窗口与所有独立阅读器窗口至系统托盘，支持左键点击或菜单恢复/退出。
+ * 系统托盘与窗口隐藏控制器：隐藏主窗口与所有独立阅读器窗口至系统托盘，支持左键点击或中文弹出菜单恢复/退出。
  */
 object BossKeyTray {
 
@@ -30,14 +45,32 @@ object BossKeyTray {
         private set
 
     @Volatile
-    var closeToTray: Boolean = false
+    var trayEnabled: Boolean = false
+        private set
+
+    var closeToTray: Boolean
+        get() = trayEnabled
+        set(value) {
+            setTrayEnabled(value)
+        }
 
     private var trayIcon: TrayIcon? = null
+    private var trayPopupWindow: TrayPopupWindow? = null
     private var exitHandler: (() -> Unit)? = null
     private var restoreHandler: (() -> Unit)? = null
 
     fun installExitHandler(onExit: () -> Unit) {
         exitHandler = onExit
+    }
+
+    fun setTrayEnabled(enabled: Boolean, onRestore: (() -> Unit)? = null) {
+        if (onRestore != null) restoreHandler = onRestore
+        trayEnabled = enabled
+        if (enabled) {
+            ensureTrayIcon()
+        } else if (!hidden) {
+            removeTrayIcon()
+        }
     }
 
     fun canUseTray(): Boolean = runCatching { SystemTray.isSupported() }.getOrDefault(false)
@@ -47,8 +80,8 @@ object BossKeyTray {
         restoreHandler = onRestore
         if (!hidden) {
             hidden = true
-            ensureTrayIcon()
         }
+        ensureTrayIcon()
         return true
     }
 
@@ -61,62 +94,308 @@ object BossKeyTray {
     }
 
     fun restore() {
-        if (!hidden) return
+        val wasHidden = hidden
         hidden = false
-        removeTrayIcon()
-        restoreHandler?.invoke()
+        if (!trayEnabled) {
+            removeTrayIcon()
+        }
+        if (wasHidden || trayEnabled) {
+            restoreHandler?.invoke()
+        }
     }
 
-    fun dispose() {
-        hidden = false
+    fun dispose(keepHidden: Boolean = false) {
+        if (!keepHidden) {
+            hidden = false
+        }
         removeTrayIcon()
         exitHandler = null
         restoreHandler = null
     }
 
+    private fun triggerExit() {
+        val handler = exitHandler
+        // CONSTRAINT: 退出时严禁将 hidden 重置为 false，避免 exitApplication 收尾前主窗口闪现；
+        // 且必须先取出 handler 再清理状态。
+        dispose(keepHidden = true)
+        runOnEdt { handler?.invoke() }
+    }
+
     private fun ensureTrayIcon() {
         if (runCatching { !SystemTray.isSupported() }.getOrDefault(true)) return
         runOnEdt {
-            if (trayIcon != null || !hidden) return@runOnEdt
+            if (trayIcon != null || (!trayEnabled && !hidden)) return@runOnEdt
             runCatching {
                 val tray = SystemTray.getSystemTray()
                 val rawImg = loadTrayImage() ?: BufferedImage(16, 16, BufferedImage.TYPE_INT_ARGB)
                 val size = tray.trayIconSize
-                val scaled = rawImg.getScaledInstance(size.width.coerceAtLeast(16), size.height.coerceAtLeast(16), Image.SCALE_SMOOTH)
-                val menu = PopupMenu()
-                val showItem = MenuItem("恢复窗口").apply {
-                    addActionListener { restore() }
-                }
-                val exitItem = MenuItem("退出应用").apply {
-                    addActionListener {
-                        dispose()
-                        exitHandler?.invoke()
-                    }
-                }
-                menu.add(showItem)
-                menu.addSeparator()
-                menu.add(exitItem)
-                val icon = TrayIcon(scaled, AppVersion.TITLE, menu).apply {
+                val scaled = rawImg.getScaledInstance(
+                    size.width.coerceAtLeast(16),
+                    size.height.coerceAtLeast(16),
+                    Image.SCALE_SMOOTH,
+                )
+
+                val menuFont = resolveTrayMenuFont()
+                val popupWindow = TrayPopupWindow(
+                    menuFont = menuFont,
+                    onShow = { restore() },
+                    onExit = { triggerExit() },
+                )
+
+                val icon = TrayIcon(scaled, AppVersion.TITLE).apply {
                     isImageAutoSize = true
                     addMouseListener(
                         object : MouseAdapter() {
                             override fun mouseClicked(e: MouseEvent) {
-                                if (e.button == MouseEvent.BUTTON1) restore()
+                                if (e.button == MouseEvent.BUTTON1) {
+                                    restore()
+                                }
+                            }
+
+                            override fun mousePressed(e: MouseEvent) {
+                                if (e.isPopupTrigger || e.button == MouseEvent.BUTTON3) {
+                                    popupWindow.showNearPointer(e.xOnScreen, e.yOnScreen)
+                                }
+                            }
+
+                            override fun mouseReleased(e: MouseEvent) {
+                                if (e.isPopupTrigger || e.button == MouseEvent.BUTTON3) {
+                                    popupWindow.showNearPointer(e.xOnScreen, e.yOnScreen)
+                                }
                             }
                         }
                     )
                 }
                 tray.add(icon)
                 trayIcon = icon
+                trayPopupWindow = popupWindow
             }.onFailure { AppLog.w("BossKeyTray", "add tray icon failed", it) }
         }
     }
 
+    private fun resolveTrayMenuFont(): Font {
+        val candidate = Font("Microsoft YaHei UI", Font.PLAIN, 12)
+        return if (candidate.canDisplay('显') && candidate.canDisplay('退')) {
+            candidate
+        } else {
+            Font(Font.SANS_SERIF, Font.PLAIN, 12)
+        }
+    }
+
     private fun removeTrayIcon() {
-        val current = trayIcon ?: return
+        val current = trayIcon
+        val popupWin = trayPopupWindow
         trayIcon = null
+        trayPopupWindow = null
         runOnEdt {
-            runCatching { SystemTray.getSystemTray().remove(current) }
+            runCatching { popupWin?.isVisible = false }
+            runCatching { popupWin?.dispose() }
+            if (current != null) {
+                runCatching { SystemTray.getSystemTray().remove(current) }
+            }
+        }
+    }
+
+    /**
+     * QQ 风格轻巧纤细白卡托盘菜单：纯文字左对齐、极浅灰悬停与细分隔线。
+     */
+    private class TrayPopupWindow(
+        private val menuFont: Font,
+        private val onShow: () -> Unit,
+        private val onExit: () -> Unit,
+    ) : JDialog(null as Window?) {
+
+        private val shadowPad = 6
+        private val cardWidth = 128
+        private val itemHeight = 30
+        private val innerPad = 4
+        private val sepHeight = 7
+        private val cardHeight = innerPad * 2 + itemHeight * 2 + sepHeight
+
+        private var hoveredIndex = -1
+
+        init {
+            isUndecorated = true
+            setType(Window.Type.UTILITY)
+            isAlwaysOnTop = true
+            runCatching { setBackground(Color(0, 0, 0, 0)) }
+            val panel = object : JPanel() {
+                init {
+                    isOpaque = false
+                    preferredSize = Dimension(cardWidth + shadowPad * 2, cardHeight + shadowPad * 2)
+                }
+
+                override fun paintComponent(g: Graphics) {
+                    val g2 = g.create() as Graphics2D
+                    try {
+                        g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+                        g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_LCD_HRGB)
+                        g2.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_PURE)
+
+                        val x0 = shadowPad.toDouble()
+                        val y0 = shadowPad.toDouble()
+                        val w = cardWidth.toDouble()
+                        val h = cardHeight.toDouble()
+                        val arc = 8.0
+
+                        // 极轻外投影
+                        val alphas = intArrayOf(8, 5, 2)
+                        for (layer in 3 downTo 1) {
+                            val pad = layer * 1.1
+                            g2.color = Color(0, 0, 0, alphas[layer - 1])
+                            g2.fill(RoundRectangle2D.Double(x0 - pad * 0.45, y0 + pad * 0.55, w + pad * 0.9, h + pad * 0.9, arc + pad, arc + pad))
+                        }
+
+                        val cardShape = RoundRectangle2D.Double(x0, y0, w, h, arc, arc)
+                        g2.color = Color(0xFFFFFF)
+                        g2.fill(cardShape)
+                        g2.color = Color(0xE6E6E6)
+                        g2.stroke = BasicStroke(1f)
+                        g2.draw(cardShape)
+
+                        val rowX = x0 + innerPad
+                        val rowW = w - innerPad * 2
+                        val showY = y0 + innerPad
+                        drawMenuRow(
+                            g2 = g2,
+                            x = rowX,
+                            y = showY,
+                            w = rowW,
+                            h = itemHeight.toDouble(),
+                            label = "显示主界面",
+                            hovered = hoveredIndex == 0,
+                        )
+
+                        val sepY = showY + itemHeight + sepHeight / 2.0
+                        g2.color = Color(0xEFEFEF)
+                        g2.stroke = BasicStroke(1f)
+                        g2.draw(Line2D.Double(x0 + 10.0, sepY, x0 + w - 10.0, sepY))
+
+                        val exitY = showY + itemHeight + sepHeight
+                        drawMenuRow(
+                            g2 = g2,
+                            x = rowX,
+                            y = exitY,
+                            w = rowW,
+                            h = itemHeight.toDouble(),
+                            label = "退出",
+                            hovered = hoveredIndex == 1,
+                        )
+                    } finally {
+                        g2.dispose()
+                    }
+                }
+            }
+
+            panel.addMouseMotionListener(
+                object : MouseAdapter() {
+                    override fun mouseMoved(e: MouseEvent) {
+                        val next = hitTestRow(e.x, e.y)
+                        if (next != hoveredIndex) {
+                            hoveredIndex = next
+                            panel.repaint()
+                        }
+                    }
+                }
+            )
+            panel.addMouseListener(
+                object : MouseAdapter() {
+                    override fun mouseExited(e: MouseEvent) {
+                        if (hoveredIndex != -1) {
+                            hoveredIndex = -1
+                            panel.repaint()
+                        }
+                    }
+
+                    override fun mousePressed(e: MouseEvent) {
+                        if (e.button != MouseEvent.BUTTON1) return
+                        when (hitTestRow(e.x, e.y)) {
+                            0 -> {
+                                isVisible = false
+                                onShow()
+                            }
+                            1 -> {
+                                isVisible = false
+                                onExit()
+                            }
+                        }
+                    }
+                }
+            )
+            contentPane = panel
+            pack()
+            addWindowFocusListener(
+                object : WindowAdapter() {
+                    override fun windowLostFocus(e: WindowEvent) {
+                        isVisible = false
+                    }
+                }
+            )
+            addKeyListener(
+                object : KeyAdapter() {
+                    override fun keyPressed(e: KeyEvent) {
+                        if (e.keyCode == KeyEvent.VK_ESCAPE) {
+                            isVisible = false
+                        }
+                    }
+                }
+            )
+        }
+
+        private fun hitTestRow(x: Int, y: Int): Int {
+            val minX = shadowPad + innerPad
+            val maxX = shadowPad + cardWidth - innerPad
+            if (x !in minX..maxX) return -1
+            val firstTop = shadowPad + innerPad
+            val firstBottom = firstTop + itemHeight
+            if (y in firstTop until firstBottom) return 0
+            val secondTop = firstBottom + sepHeight
+            val secondBottom = secondTop + itemHeight
+            if (y in secondTop until secondBottom) return 1
+            return -1
+        }
+
+        private fun drawMenuRow(
+            g2: Graphics2D,
+            x: Double,
+            y: Double,
+            w: Double,
+            h: Double,
+            label: String,
+            hovered: Boolean,
+        ) {
+            if (hovered) {
+                g2.color = Color(0xF0F0F0)
+                g2.fill(RoundRectangle2D.Double(x, y, w, h, 5.0, 5.0))
+            }
+            g2.font = menuFont
+            g2.color = Color(0x1F1F1F)
+            val fm = g2.fontMetrics
+            val textY = (y + (h - fm.height) / 2.0 + fm.ascent).toFloat()
+            g2.drawString(label, (x + 12.0).toFloat(), textY)
+        }
+
+        fun showNearPointer(fallbackX: Int, fallbackY: Int) {
+            val pointer: Point = runCatching { MouseInfo.getPointerInfo()?.location }.getOrNull()
+                ?: Point(fallbackX, fallbackY)
+            val gc = graphicsConfiguration
+            val screenBounds = gc.bounds
+            val insets = runCatching { Toolkit.getDefaultToolkit().getScreenInsets(gc) }.getOrNull()
+            val minX = screenBounds.x + (insets?.left ?: 0)
+            val minY = screenBounds.y + (insets?.top ?: 0)
+            val maxX = screenBounds.x + screenBounds.width - (insets?.right ?: 0) - width
+            val maxY = screenBounds.y + screenBounds.height - (insets?.bottom ?: 0) - height
+
+            val desiredX = pointer.x - cardWidth / 2
+            val desiredY = pointer.y - height + shadowPad - 6
+            val clampedX = desiredX.coerceIn(minX, maxOf(minX, maxX))
+            val clampedY = desiredY.coerceIn(minY, maxOf(minY, maxY))
+            hoveredIndex = -1
+            setLocation(clampedX, clampedY)
+            if (!isVisible) isVisible = true
+            toFront()
+            requestFocus()
+            repaint()
         }
     }
 

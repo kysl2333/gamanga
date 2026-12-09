@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -66,6 +67,8 @@ import androidx.compose.ui.unit.sp
 import app.gamanga.desktop.model.ReaderBgPreset
 import app.gamanga.desktop.model.ReaderDirection
 import app.gamanga.desktop.model.ReaderFilterPreset
+import app.gamanga.desktop.model.READER_DISPLAY_MAX_PIXELS
+import app.gamanga.desktop.model.READER_DISPLAY_MAX_SIDE
 import app.gamanga.desktop.model.ReaderMode
 import app.gamanga.desktop.model.ReaderSettings
 import app.gamanga.desktop.model.ReaderVisualSettings
@@ -137,10 +140,12 @@ internal fun ReaderBar(
     onOpenDetail: () -> Unit = {},
     pageRangeLabel: String? = null,
     onPageEditingChanged: (Boolean) -> Unit = {},
+    showBrowser: Boolean = true,
 ) {
     Row(
         Modifier
             .fillMaxWidth()
+            .height(48.dp)
             .background(Tokens.Color.ReaderSurface)
             // 白底与深色画布之间只留 1px 细线（「上面加了一层 UI 风格不好看」，
             // 所以不做阴影、不做圆角，就是一条干净的白色横条）。
@@ -177,13 +182,14 @@ internal fun ReaderBar(
                 maxDecodeSide = ImageCache.COVER_MAX_SIDE,
             )
         }
-        Column(Modifier.width(230.dp)) {
+        Column(Modifier.widthIn(min = 200.dp, max = 340.dp)) {
             Text(
                 title,
                 color = Tokens.Color.ReaderInk,
                 fontSize = 13.5.sp,
                 fontWeight = FontWeight.Medium,
                 maxLines = 1,
+                softWrap = false,
                 overflow = TextOverflow.Ellipsis,
             )
             var editing by remember { mutableStateOf(false) }
@@ -197,10 +203,12 @@ internal fun ReaderBar(
                     color = Tokens.Color.ReaderInkSecondary,
                     fontSize = 11.5.sp,
                     maxLines = 1,
+                    softWrap = false,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
                 )
                 if (pageCount > 0) {
-                    Text(" · ", color = Tokens.Color.ReaderInkTertiary, fontSize = 11.5.sp)
+                    Text(" · ", color = Tokens.Color.ReaderInkTertiary, fontSize = 11.5.sp, maxLines = 1, softWrap = false)
                     if (editing) {
                         // 点页码变输入框，回车跳转、Esc 取消
                         BasicTextField(
@@ -232,6 +240,8 @@ internal fun ReaderBar(
                             "/$pageCount",
                             color = Tokens.Color.ReaderInkSecondary,
                             fontSize = 11.5.sp,
+                            maxLines = 1,
+                            softWrap = false,
                         )
                     } else {
                         val interaction = remember { MutableInteractionSource() }
@@ -246,6 +256,8 @@ internal fun ReaderBar(
                             pageRangeLabel ?: "${page + 1}/$pageCount",
                             color = ink,
                             fontSize = 11.5.sp,
+                            maxLines = 1,
+                            softWrap = false,
                             modifier = Modifier
                                 .clip(RoundedCornerShape(4.dp))
                                 .hoverable(interaction)
@@ -264,7 +276,9 @@ internal fun ReaderBar(
         // 高度 40 → 34dp：它是顶栏里最高的一颗（撑起整条的高度），
         // 不跟着收窄的话，上面 6 → 3dp 的收窄等于白做。
         WindowDragHandle(Modifier.weight(1f).padding(horizontal = 18.dp), height = 42.dp, onDoubleClick = onDoubleClickDrag)
-        ReaderTextAction(text = "浏览器查看", onClick = onBrowser)
+        if (showBrowser) {
+            ReaderTextAction(text = "浏览器查看", onClick = onBrowser)
+        }
         ReaderIconButton(
             icon = DockIcons.Close,
             contentDescription = "关闭阅读器",
@@ -286,7 +300,7 @@ private fun ReaderTextAction(text: String, onClick: () -> Unit) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val bg by animateColorAsState(
-        targetValue = if (hovered) Tokens.Color.ReaderSurfaceHover else Color.Transparent,
+        targetValue = if (hovered) Tokens.Color.HoverNeutral else Tokens.Color.HoverNeutral.copy(alpha = 0f),
         animationSpec = tween(140),
         label = "textActionBg",
     )
@@ -321,7 +335,7 @@ private fun ReaderIconButton(
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val bg by animateColorAsState(
-        targetValue = if (hovered) Tokens.Color.ReaderSurfaceHover else Color.Transparent,
+        targetValue = if (hovered) Tokens.Color.HoverNeutral else Tokens.Color.HoverNeutral.copy(alpha = 0f),
         animationSpec = tween(140),
         label = "iconBtnBg",
     )
@@ -445,6 +459,7 @@ internal fun ReaderChapterPanel(
     bookmarks: List<LibraryRepository.BookmarkEntry> = emptyList(),
     onSelectBookmark: (LibraryRepository.BookmarkEntry) -> Unit = {},
     onDeleteBookmark: (String) -> Unit = {},
+    formatName: (SourceChapter) -> String = { it.name },
 ) {
     val list = rememberLazyListState(initialFirstVisibleItemIndex = currentIndex.coerceIn(0, chapters.lastIndex.coerceAtLeast(0)))
     LaunchedEffect(currentIndex) { list.requestScrollToItem(currentIndex.coerceIn(0, chapters.lastIndex.coerceAtLeast(0))) }
@@ -479,7 +494,7 @@ internal fun ReaderChapterPanel(
                             .testTag("reader-chapter-$i")
                             .semantics { selected = active }
                             .primaryPress { onSelect(i) }.padding(horizontal = Tokens.Space.Md), verticalAlignment = Alignment.CenterVertically) {
-                            Text(chapter.name, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            Text(formatName(chapter), Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
                                 style = Tokens.Type.Body.toTextStyle(), color = if (active) Tokens.Color.ReaderInkAccent else Tokens.Color.ReaderInk)
                             if (active) Icon(DockIcons.Check, "当前章节", Modifier.size(Tokens.ReaderChrome.IconSize), tint = Tokens.Color.ReaderInkAccent)
                         }
@@ -540,17 +555,33 @@ internal fun ReaderChapterPanel(
 
 @Composable
 private fun ReaderPanelTabChip(text: String, selected: Boolean, onClick: () -> Unit) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val bg by animateColorAsState(
+        targetValue = when {
+            selected -> Tokens.Color.Accent
+            hovered -> Tokens.Color.HoverNeutral
+            else -> Tokens.Color.HoverNeutral.copy(alpha = 0f)
+        },
+        animationSpec = tween(140),
+        label = "readerTabBg",
+    )
     Box(
         Modifier
             .clip(RoundedCornerShape(Tokens.Radius.Capsule))
-            .background(if (selected) Tokens.Color.AccentSoft else Color.Transparent)
+            .background(bg)
+            .hoverable(interaction)
             .primaryPress(onClick)
             .padding(horizontal = 10.dp, vertical = 4.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text = text,
-            color = if (selected) Tokens.Color.ReaderInkAccent else Tokens.Color.ReaderInkSecondary,
+            color = when {
+                selected -> Tokens.Color.OnAccent
+                hovered -> Tokens.Color.ReaderInk
+                else -> Tokens.Color.ReaderInkSecondary
+            },
             fontSize = 12.sp,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
         )
@@ -585,14 +616,25 @@ internal fun ReaderSeekBar(
                 previewPage?.let { p ->
                     val headers = p.requestHeaders()
                     if (mode == ReaderMode.VERTICAL) {
-                        ImageCache.peekTiles(p.url, headers, allowVerticalTiling = true)?.primary
+                        ImageCache.peekTiles(
+                            p.url,
+                            headers,
+                            maxSide = READER_DISPLAY_MAX_SIDE,
+                            maxPixels = READER_DISPLAY_MAX_PIXELS,
+                            allowVerticalTiling = true,
+                        )?.primary
                     } else {
-                        ImageCache.peek(p.url, headers)
+                        ImageCache.peek(
+                            p.url,
+                            headers,
+                            maxSide = READER_DISPLAY_MAX_SIDE,
+                            maxPixels = READER_DISPLAY_MAX_PIXELS,
+                        )
                     }
                 }
             }
-            val thumbShape = RoundedCornerShape(10.dp)
-            val bubbleW = 104.dp
+            val bubbleW = if (cachedBmp != null) 104.dp else 96.dp
+            val thumbShape = RoundedCornerShape(if (cachedBmp != null) 10.dp else Tokens.Radius.Capsule)
             val bubbleWidthPx = with(density) { bubbleW.toPx() }
             val centerX = hoverFraction * trackWidthPx
             val offsetX = (centerX - trackWidthPx / 2f).coerceIn(
@@ -603,12 +645,15 @@ internal fun ReaderSeekBar(
             Column(
                 Modifier
                     .offset { IntOffset(offsetX, with(density) { (-44).dp.roundToPx() }) }
-                    .width(bubbleW)
+                    .then(if (cachedBmp != null) Modifier.width(bubbleW) else Modifier.widthIn(min = 84.dp))
                     .shadow(14.dp, thumbShape, clip = false)
                     .clip(thumbShape)
                     .background(Tokens.Color.ReaderSurface)
                     .border(1.dp, Tokens.Color.ReaderSurfaceBorder, thumbShape)
-                    .padding(6.dp)
+                    .padding(
+                        horizontal = if (cachedBmp != null) 6.dp else 10.dp,
+                        vertical = if (cachedBmp != null) 6.dp else 5.dp,
+                    )
                     .testTag("reader-seek-preview"),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -623,21 +668,6 @@ internal fun ReaderSeekBar(
                             .clip(RoundedCornerShape(6.dp)),
                         contentScale = ContentScale.Crop,
                     )
-                } else {
-                    Box(
-                        Modifier
-                            .fillMaxWidth()
-                            .height(72.dp)
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(Tokens.Color.BgSunken),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            "未缓存",
-                            color = Tokens.Color.ReaderInkSecondary,
-                            fontSize = 11.sp,
-                        )
-                    }
                 }
                 Text(
                     "第 ${previewIdx + 1} / ${pages.size} 页",
@@ -645,6 +675,7 @@ internal fun ReaderSeekBar(
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Medium,
                     maxLines = 1,
+                    softWrap = false,
                 )
             }
         }
@@ -735,7 +766,7 @@ private fun ReaderPillText(text: String, enabled: Boolean, onClick: () -> Unit) 
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val bg by animateColorAsState(
-        targetValue = if (hovered && enabled) Tokens.Color.ReaderSurfaceHover else Color.Transparent,
+        targetValue = if (hovered && enabled) Tokens.Color.HoverNeutral else Tokens.Color.HoverNeutral.copy(alpha = 0f),
         animationSpec = tween(140),
         label = "pillTextBg",
     )
@@ -775,16 +806,19 @@ private fun ReaderPillIcon(
     val hovered by interaction.collectIsHoveredAsState()
     val bg by animateColorAsState(
         targetValue = when {
-            active -> Tokens.Color.AccentSoft
-            hovered -> Tokens.Color.ReaderSurfaceHover
-            else -> Color.Transparent
+            active -> Tokens.Color.Accent
+            hovered -> Tokens.Color.HoverNeutral
+            else -> Tokens.Color.HoverNeutral.copy(alpha = 0f)
         },
         animationSpec = tween(140),
         label = "pillIconBg",
     )
     val tint by animateColorAsState(
-        targetValue = if (active || hovered) Tokens.Color.ReaderInkAccent
-        else Tokens.Color.ReaderInkSecondary,
+        targetValue = when {
+            active -> Tokens.Color.OnAccent
+            hovered -> Tokens.Color.ReaderInk
+            else -> Tokens.Color.ReaderInkSecondary
+        },
         animationSpec = tween(140),
         label = "pillIconTint",
     )
@@ -1174,16 +1208,16 @@ private fun ReaderChoice(
     val shape = RoundedCornerShape(Tokens.Radius.Capsule)
     val bg by animateColorAsState(
         targetValue = when {
-            selected -> Tokens.Color.ReaderInkAccent.copy(alpha = 0.12f)
-            hovered && enabled -> Tokens.Color.ReaderSurfaceHover
-            else -> Color.Transparent
+            selected -> Tokens.Color.Accent
+            hovered && enabled -> Tokens.Color.HoverNeutral
+            else -> Tokens.Color.HoverNeutral.copy(alpha = 0f)
         },
         animationSpec = tween(140),
         label = "choiceBg",
     )
     val ink by animateColorAsState(
         targetValue = when {
-            selected -> Tokens.Color.ReaderInkAccent
+            selected -> Tokens.Color.OnAccent
             !enabled -> Tokens.Color.ReaderInkTertiary
             hovered -> Tokens.Color.ReaderInk
             else -> Tokens.Color.ReaderInkSecondary

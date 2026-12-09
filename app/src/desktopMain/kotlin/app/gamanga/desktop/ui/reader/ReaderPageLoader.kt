@@ -7,6 +7,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import app.gamanga.desktop.model.DECODE_MAX_PIXELS
+import app.gamanga.desktop.model.DECODE_MAX_SIDE
 import app.gamanga.desktop.model.ReaderMode
 import app.gamanga.desktop.model.prefetchWindowAfter
 import app.gamanga.desktop.source.PageImage
@@ -118,9 +120,11 @@ private fun CompactReaderPrefetch(
     mode: ReaderMode,
     listState: LazyListState,
     pageKeys: List<Any>? = null,
+    maxDecodeSide: Int = DECODE_MAX_SIDE,
+    maxDecodePixels: Long = DECODE_MAX_PIXELS,
     currentPage: () -> Int,
 ) {
-    LaunchedEffect(pages, mode, listState, pageKeys) {
+    LaunchedEffect(pages, mode, listState, pageKeys, maxDecodeSide, maxDecodePixels) {
         val list = pages
         if (list.isEmpty()) return@LaunchedEffect
         val keyToPage = pageKeys?.takeIf { it.size == list.size }
@@ -157,8 +161,8 @@ private fun CompactReaderPrefetch(
                     if (i !in jobs) jobs[i] = launch {
                         val page = list[i]
                         val headers = page.requestHeaders()
-                        if (!ImageCache.hasTiles(page.url, headers, allowVerticalTiling = mode == ReaderMode.VERTICAL)) delay(VISIBLE_IMAGE_SETTLE_MILLIS)
-                        ImageCache.loadTiles(page.url, headers, allowVerticalTiling = mode == ReaderMode.VERTICAL)
+                        if (!ImageCache.hasTiles(page.url, headers, maxSide = maxDecodeSide, maxPixels = maxDecodePixels, allowVerticalTiling = mode == ReaderMode.VERTICAL)) delay(VISIBLE_IMAGE_SETTLE_MILLIS)
+                        ImageCache.loadTiles(page.url, headers, maxSide = maxDecodeSide, maxPixels = maxDecodePixels, allowVerticalTiling = mode == ReaderMode.VERTICAL)
                     }
                 }
             }
@@ -187,61 +191,72 @@ internal fun ReaderPrefetch(
     mode: ReaderMode,
     listState: LazyListState,
     visibleOnly: Boolean = false,
+    isLocal: Boolean = false,
+    maxDecodeSide: Int = DECODE_MAX_SIDE,
+    maxDecodePixels: Long = DECODE_MAX_PIXELS,
     pageKeys: List<Any>? = null,
     currentPage: () -> Int,
 ) {
     // 只补足三页，不恢复前3后8/12的大窗口；退出窗口取消本等待者。
     if (visibleOnly) {
-        CompactReaderPrefetch(pages, mode, listState, pageKeys, currentPage)
+        CompactReaderPrefetch(pages, mode, listState, pageKeys, maxDecodeSide, maxDecodePixels, currentPage)
         return
     }
     val prefetchStart = remember { MutableStateFlow(0) }
 
-    LaunchedEffect(pages, mode) {
+    LaunchedEffect(pages, mode, isLocal, maxDecodeSide, maxDecodePixels) {
         // **必须先把 pages 快照成本地 val**：它是 Compose state，在长生命周期的
         // 循环里读会拿到"未来值"——换话瞬间被清空，`coerceIn(0, lastIndex=-1)`
         // 直接抛 "Cannot coerce value to an empty range"（23:16 线上崩溃 ）。
         val list = pages
         if (list.isEmpty()) return@LaunchedEffect
-        // 单一常驻 worker，每轮都**重新按当前窗口**挑最近的一张：
-        // 旧实现（每页一个协程 / collectLatest 整批取消）在快速滚动时要么压垮队列、
-        // 要么不停取消重来，结果一页也烘不出来（用户实测「预加载像失效了」）。
-        // 现在窗口移动不需要取消任何东西——下一轮自然从新窗口的最近页开始。
+        val aheadCount = when {
+            isLocal && mode == ReaderMode.DOUBLE -> 4
+            isLocal -> 3
+            mode == ReaderMode.DOUBLE -> PREFETCH_AHEAD + 4
+            else -> PREFETCH_AHEAD
+        }
+        val backCount = if (isLocal) 1 else PREFETCH_BACK
+        val parallel = if (isLocal) 2 else PREFETCH_PARALLEL
         while (isActive) {
+            if (isLocal && mode == ReaderMode.VERTICAL && listState.isScrollInProgress) {
+                delay(60)
+                continue
+            }
             val start = prefetchStart.value
-            // 当前页由可见的 RemoteImage 自己加载；预加载从**下一页**开始，
-            // 同图请求由ImageCache合并，可见页等待时会提升前台优先级。
-            // 双页一次吃两张、翻页又最密，窗口给大一点（8 → 12，约 3 屏），
-            // 否则连翻两下就把预热吃光，第三下开始等图（用户实测双页最慢）。
-            val ahead = if (mode == ReaderMode.DOUBLE) PREFETCH_AHEAD + 4 else PREFETCH_AHEAD
-            val window = prefetchWindowAfter(start, list.size, ahead)
-            // **往回也预热**（十一轮）：只往后预热的话，往上滑进入的页永远是"没缓存的新页"，
-            // 必然先按猜的比例布局再变高 —— 而顶部项一变高，下面全部位移，就是回弹。
-            // 往回预热的页数不用多（3 页 ≈ 1.5 屏），够覆盖一次回翻即可。
-            val backCandidates = ((start - 1) downTo (start - PREFETCH_BACK))
+            val window = prefetchWindowAfter(start, list.size, aheadCount)
+            val backCandidates = ((start - 1) downTo (start - backCount))
                 .filter { it in list.indices }
-            // **并行烘 3 张**（实测也同时加载 2-3 页」）：
-            // 原来一张一张串行，用户翻一屏要等两轮 RTT；条漫之所以显得"同时加载"，
-            // 是因为同一屏里多个 RemoteImage 各自并发。这里补上同样的并发度。
-            // 先往回（近的优先），再往后
             val batch = (backCandidates + window.toList()).filterNot {
-                ImageCache.hasTiles(list[it].url, list[it].requestHeaders(), allowVerticalTiling = mode == ReaderMode.VERTICAL)
+                ImageCache.hasTiles(
+                    list[it].url,
+                    list[it].requestHeaders(),
+                    maxSide = maxDecodeSide,
+                    maxPixels = maxDecodePixels,
+                    allowVerticalTiling = mode == ReaderMode.VERTICAL,
+                )
             }.filter {
                 ImageCache.canPrefetch(list[it].url, list[it].requestHeaders())
-            }.take(PREFETCH_PARALLEL)
+            }.take(parallel)
             if (batch.isEmpty()) {
                 delay(120) // 窗口已烘满：等滚动/翻页把窗口挪走
                 continue
             }
-            // 可见页在下载/解码时让路：单页/双页每次翻页都要现下两张，
-            // 预加载占着连接会让「翻页卡、像在等图」（反馈）。
             if (ImageCache.isForegroundBusy()) {
                 delay(40)
                 continue
             }
             coroutineScope {
                 batch.forEach { i ->
-                    launch { ImageCache.loadTiles(list[i].url, list[i].requestHeaders(), allowVerticalTiling = mode == ReaderMode.VERTICAL) }
+                    launch {
+                        ImageCache.loadTiles(
+                            list[i].url,
+                            list[i].requestHeaders(),
+                            maxSide = maxDecodeSide,
+                            maxPixels = maxDecodePixels,
+                            allowVerticalTiling = mode == ReaderMode.VERTICAL,
+                        )
+                    }
                 }
             }
         }

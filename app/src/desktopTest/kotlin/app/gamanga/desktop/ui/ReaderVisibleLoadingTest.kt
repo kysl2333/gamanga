@@ -13,6 +13,8 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.unit.dp
+import app.gamanga.desktop.model.READER_DISPLAY_MAX_PIXELS
+import app.gamanga.desktop.model.READER_DISPLAY_MAX_SIDE
 import app.gamanga.desktop.model.ReaderMode
 import app.gamanga.desktop.source.PageImage
 import app.gamanga.desktop.ui.reader.ReaderPrefetch
@@ -298,7 +300,10 @@ class ReaderVisibleLoadingTest {
                 }
                 rule.waitUntil(3000) { entered.count == 0L }
                 release.countDown()
-                rule.waitUntil(3000) { ImageCache.has("${f.base}/one") && ImageCache.has("${f.base}/two") }
+                rule.waitUntil(3000) {
+                    ImageCache.has("${f.base}/one", maxSide = READER_DISPLAY_MAX_SIDE, maxPixels = READER_DISPLAY_MAX_PIXELS) &&
+                        ImageCache.has("${f.base}/two", maxSide = READER_DISPLAY_MAX_SIDE, maxPixels = READER_DISPLAY_MAX_PIXELS)
+                }
             } finally { release.countDown() }
         }
     }

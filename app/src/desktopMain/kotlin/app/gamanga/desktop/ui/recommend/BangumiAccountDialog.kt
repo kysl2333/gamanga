@@ -3,6 +3,9 @@ package app.gamanga.desktop.ui.recommend
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.hoverable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -16,6 +19,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import app.gamanga.desktop.ui.theme.Tokens
@@ -68,7 +72,17 @@ internal fun BangumiAccountDialog(state: RecommendState, access: String, onAcces
                 Chip(if (reveal) "隐藏" else "显示") { reveal = !reveal }
                 }
                 Copy("令牌在本机加密保存，关闭面板后清空本次输入。", small = true, color = RecommendTokens.Muted)
-                Chip("创建访问令牌", onClick = onCreate)
+                val createInteraction = remember { MutableInteractionSource() }
+                val createHovered by createInteraction.collectIsHoveredAsState()
+                Copy(
+                    text = "创建访问令牌",
+                    small = true,
+                    color = if (createHovered) RecommendTokens.Bright else RecommendTokens.Pink,
+                    modifier = Modifier
+                        .hoverable(createInteraction)
+                        .primaryPress(onCreate)
+                        .padding(vertical = 2.dp),
+                )
             }
             state.message?.let { Copy(it, small = true, color = RecommendTokens.Pink) }
             if (state.syncing) Copy("正在同步 · ${state.syncProgress} 部", small = true, color = RecommendTokens.Pink)

@@ -33,6 +33,8 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import app.gamanga.desktop.model.READER_DISPLAY_MAX_PIXELS
+import app.gamanga.desktop.model.READER_DISPLAY_MAX_SIDE
 import app.gamanga.desktop.model.inCenterTapBand
 import app.gamanga.desktop.model.panLimit
 import app.gamanga.desktop.source.PageImage
@@ -206,6 +208,8 @@ internal fun PageSpread(
                         filterQuality = FilterQuality.Medium,
                         headers = page.requestHeaders(),
                         loadDelayMillis = loadDelayMillis,
+                        maxDecodeSide = READER_DISPLAY_MAX_SIDE,
+                        maxDecodePixels = READER_DISPLAY_MAX_PIXELS,
                         colorFilter = colorFilter,
                         onRatioKnown = { r -> onPageRatioKnown(actualIdx, r) },
                     )

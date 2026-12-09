@@ -61,22 +61,17 @@ import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.isPrimaryPressed
 import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.IntOffset
-import androidx.compose.ui.unit.IntRect
-import androidx.compose.ui.unit.IntSize
-import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Popup
-import androidx.compose.ui.window.PopupPositionProvider
-import androidx.compose.ui.window.PopupProperties
-import app.gamanga.desktop.core.suspendRunCatching
 import app.gamanga.desktop.data.AppGraph
 import app.gamanga.desktop.data.ChapterRefresh
 import app.gamanga.desktop.data.CustomCoverStore
 import app.gamanga.desktop.data.DownloadManager
 import app.gamanga.desktop.data.LibraryRepository
+import app.gamanga.desktop.data.ShelfCategoryFilter
+import app.gamanga.desktop.data.filterShelfByCategory
 import app.gamanga.desktop.model.MangaEntry
+import app.gamanga.desktop.model.SourceType
 import app.gamanga.desktop.source.Http
 import app.gamanga.desktop.source.SourceManga
 import app.gamanga.desktop.source.browserUrl
@@ -84,6 +79,10 @@ import app.gamanga.desktop.source.domainOf
 import app.gamanga.desktop.ui.ReaderTarget
 import app.gamanga.desktop.ui.detail.DetailHost
 import app.gamanga.desktop.ui.detail.rememberDetailHostState
+import app.gamanga.desktop.ui.local.LocalLibraryWindows
+import app.gamanga.desktop.ui.local.RegisterFileDropTarget
+import app.gamanga.desktop.ui.local.batchInspectAndImport
+import app.gamanga.desktop.ui.local.collectImportableTargets
 import app.gamanga.desktop.ui.search.SearchBarTopInset
 import app.gamanga.desktop.ui.search.SearchTopBar
 import app.gamanga.desktop.ui.stats.StatsButton
@@ -106,12 +105,12 @@ import app.gamanga.desktop.ui.theme.AppFont
 import app.gamanga.desktop.ui.theme.BaselineAtBottom
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
+import app.gamanga.desktop.core.suspendRunCatching
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.File
 
 /**
  * 书架页（正常模式）。
@@ -158,14 +157,28 @@ fun BookshelfScreen(
     downloadManager: DownloadManager = AppGraph.downloadManager,
 ) {
     val all by repository.shelfItems.collectAsState()
+    val categories by repository.categories.collectAsState()
+    val mangaCategoryMap by repository.mangaCategoryMap.collectAsState()
+    val updateFeed by repository.updateFeed.collectAsState()
     // 章节刷新：每本书「有几话是没看过的」（key = 本地漫画 id），以及是否正在刷新
     val chapterUpdates by ChapterRefresh.pending.collectAsState()
     val refreshing by ChapterRefresh.running.collectAsState()
     val focus = androidx.compose.ui.platform.LocalFocusManager.current
 
     var query by remember { mutableStateOf("") }
+    var selectedCategoryFilter by remember { mutableStateOf<ShelfCategoryFilter>(ShelfCategoryFilter.All) }
+    var showUpdateFeed by remember { mutableStateOf(false) }
+    var categoryManagerOpen by remember { mutableStateOf(false) }
+    var assignCategoryTargetIds by remember { mutableStateOf<List<String>?>(null) }
     var multi by remember { mutableStateOf(false) }
     var picked by remember { mutableStateOf(emptySet<String>()) }
+
+    LaunchedEffect(categories) {
+        val current = selectedCategoryFilter
+        if (current is ShelfCategoryFilter.Category && categories.none { it.id == current.id }) {
+            selectedCategoryFilter = ShelfCategoryFilter.All
+        }
+    }
     /** 右键菜单：目标条目 + 按下点的窗口坐标（null = 关）。 */
     var ctx by remember { mutableStateOf<CtxTarget?>(null) }
     /**
@@ -199,9 +212,12 @@ fun BookshelfScreen(
      */
     val detail = rememberDetailHostState(repository, downloadManager)
 
-    val filtered = remember(all, query) {
-        if (query.isBlank()) all
-        else all.filter { it.entry.title.contains(query.trim(), ignoreCase = true) }
+    val categoryScoped = remember(all, mangaCategoryMap, selectedCategoryFilter) {
+        filterShelfByCategory(all, mangaCategoryMap, selectedCategoryFilter)
+    }
+    val filtered = remember(categoryScoped, query) {
+        if (query.isBlank()) categoryScoped
+        else categoryScoped.filter { it.entry.title.contains(query.trim(), ignoreCase = true) }
     }
     // 继续阅读：有阅读记录的前 4 部，按最近阅读时间倒序。搜索时不出这一区（结果就是一区）
     val continueItems = remember(filtered, query) {
@@ -302,6 +318,40 @@ fun BookshelfScreen(
         undo.show(UndoRequest("已取消自定义封面") { CustomCoverStore.setToPath(id, prevPath) })
     }
 
+    fun importDroppedToLocalLibrary(files: List<java.io.File>) {
+        val targets = collectImportableTargets(files)
+        if (targets.isEmpty()) {
+            undo.dismiss()
+            coverHint = "请拖入漫画文件夹或 CBZ / ZIP 压缩包"
+            return
+        }
+        scope.launch {
+            var lastTitle = ""
+            val count = withContext(Dispatchers.IO) {
+                batchInspectAndImport(
+                    targets = targets,
+                    onImport = { manga, chapters ->
+                        lastTitle = manga.title
+                        repository.importToLocalLibrary(manga, chapters, addToShelf = false)
+                    },
+                )
+            }
+            undo.dismiss()
+            coverHint = when (count) {
+                0 -> "所选内容中未找到可用的漫画图片"
+                1 -> "《$lastTitle》已加入本地书库，可在本地书库选择放入书架"
+                else -> "已将 $count 本漫画加入本地书库"
+            }
+        }
+    }
+
+    var draggingFiles by remember { mutableStateOf(false) }
+    RegisterFileDropTarget(
+        enabled = coverPickerFor == null && detail.selected == null,
+        onDragStateChange = { draggingFiles = it },
+        onFilesDropped = ::importDroppedToLocalLibrary,
+    )
+
     // 「点搜索框外面就失焦」：按下点落在搜索栏矩形外 → clearFocus。
     // 卡片用的是自定义 onPointerEvent 且会 consume，焦点系统收不到「点到别处了」，
     // 所以必须自己判一次几何。
@@ -311,10 +361,83 @@ fun BookshelfScreen(
         // 「菜单按钮是悬浮在主菜单的，现在漫画封面无法穿过底部和顶部；
         //   搜索栏和按钮是虚浮在书架上的，正常情况封面可以从他们下面经过」
         // 所以内容层**铺满整页**，顶栏是浮在上面的遮罩层，滚动时封面从它下面滑过。
-        if (all.isEmpty()) {
-            EmptyShelf(onOpenRecommend = onOpenRecommend)
+        if (showUpdateFeed) {
+            UpdateFeedScreen(
+                entries = updateFeed,
+                refreshing = refreshing,
+                onBack = { showUpdateFeed = false },
+                onRefresh = {
+                    scope.launch {
+                        val found = ChapterRefresh.run(repository, "更新流刷新")
+                        coverHint = found.message
+                    }
+                },
+                onClear = { repository.clearUpdateFeed() },
+                onOpenDetail = { feedItem ->
+                    ChapterRefresh.clear(repository, feedItem.mangaId)
+                    detail.open(
+                        SourceManga(
+                            sourceId = feedItem.sourceMangaId,
+                            title = feedItem.title,
+                            coverUrl = feedItem.coverUrl,
+                            author = feedItem.author,
+                        ),
+                        feedItem.source,
+                    )
+                },
+                onRead = { feedItem ->
+                    ChapterRefresh.clear(repository, feedItem.mangaId)
+                    val matchedShelf = all.firstOrNull { it.entry.id == feedItem.mangaId }
+                    if (matchedShelf != null) {
+                        onResume(matchedShelf)
+                    } else {
+                        detail.open(
+                            SourceManga(
+                                sourceId = feedItem.sourceMangaId,
+                                title = feedItem.title,
+                                coverUrl = feedItem.coverUrl,
+                                author = feedItem.author,
+                            ),
+                            feedItem.source,
+                        )
+                    }
+                },
+            )
+        } else if (all.isEmpty()) {
+            EmptyShelf(
+                onOpenRecommend = onOpenRecommend,
+                onOpenLocalLibrary = { LocalLibraryWindows.open() },
+            )
         } else if (filtered.isEmpty()) {
-            EmptyShelf(text = "书架里没有「${query.trim()}」")
+            if (query.isNotBlank()) {
+                EmptyShelf(text = "当前分类下没有「${query.trim()}」")
+            } else {
+                Column(Modifier.fillMaxSize()) {
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = Tokens.Grid.ContentPaddingH)
+                            .padding(top = 96.dp),
+                    ) {
+                        ShelfCategoryBar(
+                            allItems = all,
+                            categories = categories,
+                            categoryMap = mangaCategoryMap,
+                            selected = selectedCategoryFilter,
+                            hasUnreadUpdates = chapterUpdates.isNotEmpty(),
+                            onSelect = { selectedCategoryFilter = it },
+                            onManageCategories = { categoryManagerOpen = true },
+                            onOpenUpdateFeed = { showUpdateFeed = true },
+                        )
+                    }
+                    Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            MixText("该分类下暂无漫画", color = Tokens.Color.TextSecondary, fontSize = Tokens.Type.Subtitle.size)
+                            EmptyShelfAction(text = "查看全部", onClick = { selectedCategoryFilter = ShelfCategoryFilter.All })
+                        }
+                    }
+                }
+            }
         } else {
                 ShelfGrid(
                     continueItems = continueItems,
@@ -330,6 +453,18 @@ fun BookshelfScreen(
                             val found = ChapterRefresh.run(repository, "书架手动刷新")
                             coverHint = found.message
                         }
+                    },
+                    topBarContent = {
+                        ShelfCategoryBar(
+                            allItems = all,
+                            categories = categories,
+                            categoryMap = mangaCategoryMap,
+                            selected = selectedCategoryFilter,
+                            hasUnreadUpdates = chapterUpdates.isNotEmpty(),
+                            onSelect = { selectedCategoryFilter = it },
+                            onManageCategories = { categoryManagerOpen = true },
+                            onOpenUpdateFeed = { showUpdateFeed = true },
+                        )
                     },
                     onCardClick = { item ->
                         // 搜索框有焦点时，第一下点击会先被输入框拿去「失焦」，
@@ -373,8 +508,6 @@ fun BookshelfScreen(
             },
             onSearch = { onSearch(query.trim()) },
             bounds = searchBounds,
-            // 统计入口（UI 落地）：贴在搜索栏最左侧，只有图标没有文字。
-            // 和 dock 一样浮在书架之上，点开是一个悬浮小框。
             leading = {
                 StatsButton(statsProvider = { repository.readingStats() })
             },
@@ -389,8 +522,9 @@ fun BookshelfScreen(
         // 里 dock 的实测矩形决定（纵向 = dock 顶边 + 20dp，横向 = dock 中心线）。
         // dock 尺寸以后怎么改，这两个圆钮都不会再被盖住或偏一边。
         MultiActions(
-            visible = multi,
+            visible = multi && !showUpdateFeed,
             count = picked.size,
+            onAssignCategory = { assignCategoryTargetIds = picked.toList() },
             onDelete = { removeItems(picked.toList()) },
             onExit = {
                 multi = false
@@ -490,6 +624,10 @@ fun BookshelfScreen(
                     // 而 `repository.togglePin` 一直在，只是没入口
                     repository.togglePin(target.item.entry.id)
                 },
+                onSetCategories = {
+                    ctx = null
+                    assignCategoryTargetIds = listOf(target.item.entry.id)
+                },
                 onToggleCustomCover = {
                     ctx = null
                     // 有自定义封面 → 「取消自定义封面」；没有 → 「自定义封面」。
@@ -531,6 +669,82 @@ fun BookshelfScreen(
             onRead = onRead,
             onOpenBrowser = onOpenBrowser,
         )
+
+        if (categoryManagerOpen) {
+            CategoryManagerDialog(
+                categories = categories,
+                onCreate = { repository.createCategory(it) },
+                onRename = { id, name -> repository.renameCategory(id, name) },
+                onDelete = { repository.deleteCategory(it) },
+                onDismiss = { categoryManagerOpen = false },
+            )
+        }
+
+        assignCategoryTargetIds?.let { targetIds ->
+            val singleId = targetIds.singleOrNull()
+            val initialCats = if (singleId != null) {
+                mangaCategoryMap[singleId].orEmpty()
+            } else {
+                emptySet()
+            }
+            val dialogTitle = if (singleId != null) {
+                val title = all.firstOrNull { it.entry.id == singleId }?.entry?.title ?: "漫画"
+                "设置分类 · $title"
+            } else {
+                "批量归类 ${targetIds.size} 部漫画"
+            }
+            AssignCategoryDialog(
+                title = dialogTitle,
+                categories = categories,
+                initialSelectedIds = initialCats,
+                onCreateCategory = { repository.createCategory(it) },
+                onSave = { chosen ->
+                    if (singleId != null) {
+                        repository.setMangaCategories(singleId, chosen)
+                    } else {
+                        chosen.forEach { catId -> repository.assignCategoryToManga(targetIds, catId) }
+                    }
+                    assignCategoryTargetIds = null
+                    if (multi) {
+                        multi = false
+                        picked = emptySet()
+                    }
+                    coverHint = "已更新分类"
+                },
+                onDismiss = { assignCategoryTargetIds = null },
+            )
+        }
+
+        if (draggingFiles) {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(Color(0xDDF4F7FC)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Icon(
+                        imageVector = DockIcons.FolderPlus,
+                        contentDescription = null,
+                        tint = Tokens.Color.Accent,
+                        modifier = Modifier.size(34.dp),
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    MixText(
+                        text = "松手将漫画添加到本地书库",
+                        color = Tokens.Color.Accent,
+                        fontSize = Tokens.Type.Subtitle.size,
+                        style = Tokens.Type.Subtitle.toTextStyle(),
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    MixText(
+                        text = "支持漫画文件夹或 CBZ / ZIP，添加后可在本地书库放入书架",
+                        color = Tokens.Color.TextSecondary,
+                        fontSize = Tokens.Type.Caption.size,
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -600,6 +814,7 @@ private fun TopBarOverlay(
     bounds: app.gamanga.desktop.ui.search.SearchBarBounds? = null,
     /** 搜索栏左端外侧的槽位（统计入口）。 */
     leading: (@Composable () -> Unit)? = null,
+    trailing: (@Composable () -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     Box(
@@ -621,6 +836,7 @@ private fun TopBarOverlay(
             onSearch = onSearch,
             bounds = bounds,
             leading = leading,
+            trailing = trailing,
         )
     }
 }
@@ -690,6 +906,7 @@ private fun SearchField(
 internal fun EmptyShelf(
     text: String = "书架还是空的",
     onOpenRecommend: (() -> Unit)? = null,
+    onOpenLocalLibrary: (() -> Unit)? = null,
 ) {
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -702,26 +919,25 @@ internal fun EmptyShelf(
             if (onOpenRecommend != null) {
                 Spacer(Modifier.height(Tokens.Space.Sm))
                 MixText(
-                    text = "推荐页里挑一本，点开就能加入书架",
+                    text = "推荐页里挑一本，或从本地书库挑选放入书架",
                     color = Tokens.Color.TextTertiary,
                     fontSize = 13.sp,
                 )
                 Spacer(Modifier.height(Tokens.Space.Lg))
-                EmptyShelfAction(onClick = onOpenRecommend)
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    EmptyShelfAction(text = "去推荐页看看", onClick = onOpenRecommend)
+                    if (onOpenLocalLibrary != null) {
+                        EmptyShelfAction(text = "打开本地书库", onClick = onOpenLocalLibrary)
+                    }
+                }
             }
         }
     }
 }
 
-/**
- * 空书架的引导按钮：白卡 + 细描边 + hover 浮起，和设置页按钮同一套手感。
- *
- * 点击必须用 [onPointerEvent] 判主键（`clickable` 会把右键也算点击，教训）；
- * 这里没有复用设置页的 `primaryPress`——它是各文件里的 private 扩展，不跨文件可见。
- */
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
-private fun EmptyShelfAction(onClick: () -> Unit) {
+private fun EmptyShelfAction(text: String = "去推荐页看看", onClick: () -> Unit) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val shape = RoundedCornerShape(999.dp)
@@ -753,9 +969,11 @@ private fun EmptyShelfAction(onClick: () -> Unit) {
             .padding(horizontal = 18.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        MixText("去推荐页看看", fontSize = 13.sp, color = Tokens.Color.TextPrimary)
+        MixText(text, fontSize = 13.sp, color = Tokens.Color.TextPrimary)
     }
 }
+
+
 
 /**
  * 封面墙：继续阅读（最多 4 部）+ 全部漫画。
@@ -774,6 +992,7 @@ private fun ShelfGrid(
     chapterUpdates: Map<String, Int>,
     refreshing: Boolean,
     onRefreshChapters: () -> Unit,
+    topBarContent: (@Composable () -> Unit)? = null,
     onCardClick: (LibraryRepository.ShelfItem) -> Unit,
     onCardContextMenu: (LibraryRepository.ShelfItem, Offset) -> Unit,
 ) {
@@ -799,6 +1018,11 @@ private fun ShelfGrid(
             horizontalArrangement = Arrangement.spacedBy(Tokens.Grid.CoverGapH),
             verticalArrangement = Arrangement.spacedBy(Tokens.Grid.CoverGapV),
         ) {
+            if (topBarContent != null) {
+                item(span = { GridItemSpan(maxLineSpan) }, key = "sec-category-bar") {
+                    topBarContent()
+                }
+            }
             if (continueItems.isNotEmpty()) {
                 item(span = { GridItemSpan(maxLineSpan) }, key = "sec-continue") {
                     SectionHeader(
@@ -928,26 +1152,24 @@ private fun ChapterRefreshButton(refreshing: Boolean, updates: Int, onClick: () 
     // （用户）：「刷新图标多了半点绿色的点」——绿点画在 24dp 方框的右上角，
     // 而那个方框自己 `clip(CircleShape)` → 角上的点被圆裁掉一半，看着像半个绿点。
     // 拆成两层：外层不裁（只做定位），内层才是圆形按钮本体，绿点挂在外层上。
-    Box(Modifier.size(24.dp)) {
+    Box(Modifier.size(24.dp).offset(y = 2.dp)) {
         Box(
             Modifier
                 .fillMaxSize()
                 .clip(CircleShape)
-                .background(if (hovered) Tokens.Color.AccentSoft else Color.Transparent)
+                .background(if (hovered) Tokens.Color.HoverNeutral else Color.Transparent)
                 .hoverable(interaction)
                 .clickable(enabled = !refreshing, interactionSource = interaction, indication = null, onClick = onClick),
-            contentAlignment = Alignment.BottomCenter,
+            contentAlignment = Alignment.Center,
         ) {
             Icon(
                 imageVector = DockIcons.Refresh,
                 contentDescription = if (refreshing) "正在刷新章节" else "刷新章节",
                 tint = when {
                     refreshing -> Tokens.Color.Accent
-                    hovered -> Tokens.Color.Accent
+                    hovered -> Tokens.Color.TextPrimary
                     else -> Tokens.Color.TextTertiary
                 },
-                // 起不再自己补 1dp 找平：外层 [BaselineAtBottom] 已经把「按钮底边」
-                // 当成基线报给这一行，图标贴住按钮底边就等于贴住文字基线。
                 modifier = Modifier
                     .size(15.dp)
                     .graphicsLayer { rotationZ = if (refreshing) angle else 0f },
@@ -977,6 +1199,7 @@ private fun ChapterRefreshButton(refreshing: Boolean, updates: Int, onClick: () 
 private fun MultiActions(
     visible: Boolean,
     count: Int,
+    onAssignCategory: () -> Unit,
     onDelete: () -> Unit,
     onExit: () -> Unit,
     modifier: Modifier = Modifier,
@@ -996,6 +1219,14 @@ private fun MultiActions(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         val enabled = visible && count > 0
+        RoundAction(
+            icon = DockIcons.Folder,
+            description = "归类所选",
+            danger = false,
+            enabled = enabled,
+            badge = null,
+            onClick = onAssignCategory,
+        )
         RoundAction(
             icon = DockIcons.Trash,
             description = "删除所选",
@@ -1072,6 +1303,7 @@ private fun ShelfContextMenu(
     onToggleRead: () -> Unit,
     onEnterMulti: () -> Unit,
     onTogglePin: () -> Unit,
+    onSetCategories: () -> Unit,
     onToggleCustomCover: () -> Unit,
     onMigrate: () -> Unit,
     onOpenBrowser: () -> Unit,
@@ -1085,12 +1317,16 @@ private fun ShelfContextMenu(
             danger = false,
             onClick = onToggleRead,
         )
+        MenuSeparator()
         CtxItem(
             label = if (target.item.pinned) "取消置顶" else "置顶",
             icon = DockIcons.Pin,
             danger = false,
             onClick = onTogglePin,
         )
+        CtxItem("设置分类…", DockIcons.Folder, danger = false, onClick = onSetCategories)
+        CtxItem("多选", DockIcons.Pick, danger = false, onClick = onEnterMulti)
+        MenuSeparator()
         // 「自定义封面 / 取消自定义封面」共用一颗图标：语义是「这本的封面图」，
         // 换文案已经说清是设置还是取消，换图标反而要用户重新认一遍。
         CtxItem(
@@ -1099,10 +1335,11 @@ private fun ShelfContextMenu(
             danger = false,
             onClick = onToggleCustomCover,
         )
-        // 换源：源站 404 / 改版 / 被风控时，把这本书整本搬到别的源（章节与进度按对齐关系迁移）
-        CtxItem("换源…", DockIcons.Globe, danger = false, onClick = onMigrate)
-        CtxItem("在浏览器打开", DockIcons.External, danger = false, onClick = onOpenBrowser)
-        CtxItem("多选", DockIcons.Pick, danger = false, onClick = onEnterMulti)
+        if (target.item.entry.source != SourceType.LOCAL) {
+            // 换源：源站 404 / 改版 / 被风控时，把这本书整本搬到别的源（章节与进度按对齐关系迁移）
+            CtxItem("换源…", DockIcons.Globe, danger = false, onClick = onMigrate)
+            CtxItem("在浏览器打开", DockIcons.External, danger = false, onClick = onOpenBrowser)
+        }
         MenuSeparator()
         CtxItem("移出书架", DockIcons.Trash, danger = true, onClick = onRemove)
     }

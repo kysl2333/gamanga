@@ -3,6 +3,7 @@ package app.gamanga.desktop.model
 import kotlin.math.abs
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -302,5 +303,13 @@ class AutoScrollDtSmoothingTest {
         val (dropEff, dropAvg) = app.gamanga.desktop.ui.reader.smoothAutoScrollDt(0.025, jitterAvg)
         assertEquals(0.025, dropEff, 1e-6)
         assertEquals(jitterAvg, dropAvg, 1e-9)
+    }
+
+    @Test
+    fun `shouldKeepEndPanelVisible dismisses end panel when leaving last page`() {
+        assertFalse(shouldKeepEndPanelVisible(showEndPanel = false, currentPage = 9, pageCount = 10))
+        assertTrue(shouldKeepEndPanelVisible(showEndPanel = true, currentPage = 9, pageCount = 10))
+        assertFalse(shouldKeepEndPanelVisible(showEndPanel = true, currentPage = 8, pageCount = 10))
+        assertFalse(shouldKeepEndPanelVisible(showEndPanel = true, currentPage = 0, pageCount = 10))
     }
 }

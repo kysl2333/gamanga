@@ -153,23 +153,24 @@ internal fun ChapterKindSwitch(
                 .offset(x = inset + thumbOffset)
                 .width(thumbWidth)
                 .height(trackHeight - inset * 2)
-                .shadow(
-                    elevation = 2.dp,
-                    shape = pill,
-                    clip = false,
-                    ambientColor = Color(0x1A000000),
-                    spotColor = Color(0x26000000),
-                )
                 .background(Color.White, pill)
                 .border(1.dp, Color(0x0F000000), pill),
         )
+        val leftInteraction = remember { MutableInteractionSource() }
+        val rightInteraction = remember { MutableInteractionSource() }
         Row(Modifier.fillMaxSize()) {
             Box(
-                Modifier.weight(1f).fillMaxHeight().clickable { onChange(false) },
+                Modifier.weight(1f).fillMaxHeight().clickable(
+                    interactionSource = leftInteraction,
+                    indication = null,
+                ) { onChange(false) },
                 contentAlignment = Alignment.Center,
             ) { ChapterKindText("话", !showVolumes) }
             Box(
-                Modifier.weight(1f).fillMaxHeight().clickable { onChange(true) },
+                Modifier.weight(1f).fillMaxHeight().clickable(
+                    interactionSource = rightInteraction,
+                    indication = null,
+                ) { onChange(true) },
                 contentAlignment = Alignment.Center,
             ) { ChapterKindText("卷", showVolumes) }
         }
@@ -208,6 +209,7 @@ internal fun ChapterCell(
     onContext: (Offset) -> Unit,
     onRetry: () -> Unit,
     menu: @Composable () -> Unit,
+    displayName: String = chapter.name,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
@@ -226,7 +228,7 @@ internal fun ChapterCell(
     val outline by animateColorAsState(
         targetValue = when {
             current -> Tokens.Color.Accent.copy(alpha = 0.45f)
-            hovered && !downloadMode -> Tokens.Color.Accent.copy(alpha = 0.28f)
+            hovered && !downloadMode -> Color(0x18000000)
             else -> Color(0x0A000000)
         },
         animationSpec = tween(Tokens.Motion.HoverMs),
@@ -272,7 +274,7 @@ internal fun ChapterCell(
         Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.SpaceBetween) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 MixText(
-                    text = chapter.name,
+                    text = displayName,
                     style = Tokens.Type.Body.toTextStyle().copy(
                         fontWeight = if (current) FontWeight.Medium else FontWeight.Normal
                     ),
@@ -348,7 +350,7 @@ internal fun ChapterCell(
 @Composable
 private fun SelectRing(checked: Boolean) {
     val fill by animateColorAsState(
-        targetValue = if (checked) Tokens.Color.Accent else Color.Transparent,
+        targetValue = if (checked) Tokens.Color.Accent else Tokens.Color.Accent.copy(alpha = 0f),
         animationSpec = tween(Tokens.Motion.HoverMs),
         label = "selectRingFill",
     )

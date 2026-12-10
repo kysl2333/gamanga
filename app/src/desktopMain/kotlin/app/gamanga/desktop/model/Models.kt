@@ -1,9 +1,9 @@
 package app.gamanga.desktop.model
 
 /**
- * 首发源标识（ADLocked details：Komiic + GoDa 首发，Komga 二期，Mangabz/拷贝漫画三期）。
+ * 漫画源标识：含在线源、自建书库协议（Komga / Kavita / OPDS）与本地书库。
  */
-enum class SourceType { KOMIIC, GODA, KOMGA, MANGABZ, COPYMANGA, LOCAL }
+enum class SourceType { KOMIIC, GODA, KOMGA, KAVITA, OPDS, MANGABZ, COPYMANGA, LOCAL }
 
 /** 书架条目：一本被收藏的漫画（与源站的对应关系由 [source] + [sourceMangaId] 决定）。 */
 data class MangaEntry(

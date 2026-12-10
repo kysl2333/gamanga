@@ -413,7 +413,16 @@ object Http {
         if (headers.keys.none { it.equals("User-Agent", ignoreCase = true) }) {
             builder.header("User-Agent", userAgentFor(type))
         }
-        headers.forEach { (k, v) -> builder.header(k, v) }
+        val mergedHeaders = buildMap {
+            if (type != null) {
+                SourceConfig.authHeaders(type).forEach { (k, v) -> put(k, v) }
+            }
+            headers.forEach { (k, v) ->
+                keys.firstOrNull { it.equals(k, ignoreCase = true) }?.let { remove(it) }
+                put(k, v)
+            }
+        }
+        mergedHeaders.forEach { (k, v) -> builder.header(k, v) }
         if (body == null) builder.GET() else builder.POST(HttpRequest.BodyPublishers.ofString(body))
         return builder.build()
     }

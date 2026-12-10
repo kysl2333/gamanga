@@ -126,7 +126,7 @@ class SettingsUiTest {
             }
         }
         rule.onNodeWithText("去推荐页看看").assertExists()
-        rule.onNodeWithText("推荐页里挑一本，或从本地书库挑选放入书架").assertExists()
+        rule.onNodeWithText("推荐页里挑一本，或从书库浏览器挑选放入书架").assertExists()
         rule.onNodeWithText("去推荐页看看").performMouseInput { click() }
         rule.runOnIdle { assertTrue(clicked, "点「去推荐页看看」应触发回调") }
     }

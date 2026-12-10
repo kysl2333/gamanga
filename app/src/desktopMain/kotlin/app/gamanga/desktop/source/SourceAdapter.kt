@@ -60,11 +60,26 @@ data class PageImage(
     val ticket: String? = null,
     val width: Int = 0,
     val height: Int = 0,
-    val referer: String? = null
+    val referer: String? = null,
+    val headers: Map<String, String> = emptyMap(),
 )
 
-/** 加载/下载这一页要带的请求头（票据 + 防盗链 Referer）。 */
+/** 自建书库远端分区/子库描述（如 Komga / Kavita Library）。 */
+data class RemoteLibrary(
+    val id: String,
+    val name: String,
+)
+
+/** 自建书库直览分页结果。 */
+data class RemoteBrowsePage(
+    val items: List<SourceManga>,
+    val hasMore: Boolean = false,
+    val totalCount: Int? = null,
+)
+
+/** 加载/下载这一页要带的请求头（鉴权头 + 票据 + 防盗链 Referer）。 */
 fun PageImage.requestHeaders(): Map<String, String> = buildMap {
+    putAll(headers)
     ticket?.let { put("X-Image-Ticket", it) }
     referer?.let { put("Referer", it) }
 }
@@ -106,6 +121,20 @@ interface SourceAdapter {
 
     /** 某章的全部图片，按页序。 */
     suspend fun pages(chapterId: String): List<PageImage>
+
+    /** 自建书库分区/子库列表（默认空）。 */
+    suspend fun remoteLibraries(): List<RemoteLibrary> = emptyList()
+
+    /** 自建书库直览分页（默认退回 search）。 */
+    suspend fun browseLibrary(
+        libraryId: String? = null,
+        keyword: String = "",
+        page: Int = 0,
+        pageSize: Int = 24,
+    ): RemoteBrowsePage {
+        val list = search(keyword, page = page, pageSize = pageSize)
+        return RemoteBrowsePage(items = list, hasMore = list.size >= pageSize)
+    }
 
     /**
      * 自检探针用的搜索词（/）。
@@ -212,38 +241,76 @@ object Sources {
     }
 
     // 统一套一层 CachedPages：取图是整条链路里最贵、最容易触发配额的一步。
-    private fun build(): List<SourceAdapter> = listOf(
-        CachedPages(
-            KomiicSource(
-                siteBases = SourceConfig.bases(SourceType.KOMIIC),
-                cookies = { cookieProvider(SourceConfig.domain(SourceType.KOMIIC)) },
+    private fun build(): List<SourceAdapter> = buildList {
+        add(
+            CachedPages(
+                KomiicSource(
+                    siteBases = SourceConfig.bases(SourceType.KOMIIC),
+                    cookies = { cookieProvider(SourceConfig.domain(SourceType.KOMIIC)) },
+                )
             )
-        ),
-        CachedPages(
-            GodaSource(
-                siteBases = SourceConfig.bases(SourceType.GODA),
-                apiBases = SourceConfig.apiBaseUrls(SourceType.GODA),
-                cookies = { cookieProvider(SourceConfig.domain(SourceType.GODA)) },
+        )
+        add(
+            CachedPages(
+                GodaSource(
+                    siteBases = SourceConfig.bases(SourceType.GODA),
+                    apiBases = SourceConfig.apiBaseUrls(SourceType.GODA),
+                    cookies = { cookieProvider(SourceConfig.domain(SourceType.GODA)) },
+                )
             )
-        ),
-        // MangaBZ + 拷贝漫画。两个站当前开发网络不可达
-        // （DNS 异常），接口按公开资料实现、未实测；用户在可访问
-        // 环境（或配合设置页 HTTP 代理）下首次使用，异常会进
-        // logs/gamanga.log，按日志修字段即可。
-        CachedPages(
-            MangabzSource(
-                siteBases = SourceConfig.bases(SourceType.MANGABZ),
-                paths = SourceConfig.paths(SourceType.MANGABZ),
+        )
+        add(
+            CachedPages(
+                MangabzSource(
+                    siteBases = SourceConfig.bases(SourceType.MANGABZ),
+                    paths = SourceConfig.paths(SourceType.MANGABZ),
+                )
             )
-        ),
-        CachedPages(
-            CopymangaSource(
-                webBase = SourceConfig.baseUrl(SourceType.COPYMANGA),
-                apiBases = SourceConfig.apiBaseUrls(SourceType.COPYMANGA),
-                nativeApiEnabled = { System.getProperty("gamanga.copy.nativeApi") == "1" },
-                guard = CopyGuard.shared,
-                pacer = CopyPacer.shared,
+        )
+        add(
+            CachedPages(
+                CopymangaSource(
+                    webBase = SourceConfig.baseUrl(SourceType.COPYMANGA),
+                    apiBases = SourceConfig.apiBaseUrls(SourceType.COPYMANGA),
+                    nativeApiEnabled = { System.getProperty("gamanga.copy.nativeApi") == "1" },
+                    guard = CopyGuard.shared,
+                    pacer = CopyPacer.shared,
+                )
             )
-        ),
-    )
+        )
+        // 自建书库协议（Komga / Kavita / OPDS）：仅在用户填写服务地址后挂载，未配置时不干扰主界面。
+        val komgaBase = SourceConfig.baseUrl(SourceType.KOMGA)
+        if (komgaBase.isNotBlank()) {
+            add(
+                CachedPages(
+                    KomgaSource(
+                        baseUrl = komgaBase,
+                        authHeaders = { SourceConfig.authHeaders(SourceType.KOMGA) },
+                    )
+                )
+            )
+        }
+        val kavitaBase = SourceConfig.baseUrl(SourceType.KAVITA)
+        if (kavitaBase.isNotBlank()) {
+            add(
+                CachedPages(
+                    KavitaSource(
+                        baseUrl = kavitaBase,
+                        apiKey = SourceConfig.effective(SourceType.KAVITA).apiKey,
+                    )
+                )
+            )
+        }
+        val opdsBase = SourceConfig.baseUrl(SourceType.OPDS)
+        if (opdsBase.isNotBlank()) {
+            add(
+                CachedPages(
+                    OpdsSource(
+                        baseUrl = opdsBase,
+                        authHeaders = { SourceConfig.authHeaders(SourceType.OPDS) },
+                    )
+                )
+            )
+        }
+    }
 }

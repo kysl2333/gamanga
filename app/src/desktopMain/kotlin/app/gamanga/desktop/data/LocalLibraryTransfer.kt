@@ -233,10 +233,10 @@ internal object LocalLibraryTransfer {
         val newPath = newRoot.toAbsolutePath().normalize()
         if (newPath == oldPath) return@runCatching 0
         require(!newPath.startsWith(oldPath) && !oldPath.startsWith(newPath)) {
-            "新旧本地书库目录不能互相包含"
+            "新旧书库浏览器目录不能互相包含"
         }
         require(!newPath.isDangerousLocalLibraryRoot()) {
-            "已拒绝：${newPath} 是系统或个人公共根目录，不能作为本地书库位置"
+            "已拒绝：${newPath} 是系统或个人公共根目录，不能作为书库浏览器位置"
         }
 
         Files.createDirectories(newPath)

@@ -99,7 +99,9 @@ object BossKeyTray {
         if (!trayEnabled) {
             removeTrayIcon()
         }
-        if (wasHidden || trayEnabled) {
+        // CONSTRAINT: 从隐藏态恢复时由 Main.kt 的 LaunchedEffect(BossKeyTray.hidden) 等待首帧提交后再置前，
+        // 避免 AWT 同步 setVisible(true) 抢跑于 Compose 绘制前闪现旧缓存画面。
+        if (!wasHidden && trayEnabled) {
             restoreHandler?.invoke()
         }
     }

@@ -240,7 +240,7 @@ private fun DownloadsContent(
                 fileDialog?.open(
                     AppFileDialogRequest(
                         mode = AppFileDialogMode.OPEN_DIRECTORY,
-                        title = "选择本地书库保存文件夹",
+                        title = "选择书库浏览器保存文件夹",
                         confirmText = "保存到此文件夹",
                         initialDir = cur,
                         scopeKey = "local-transfer-target",
@@ -252,7 +252,7 @@ private fun DownloadsContent(
             onTransfer = { targetRoot, removeOriginal ->
                 pendingTransfer = null
                 val entry = metadata[mangaId]
-                exportNotice = "正在将《$title》放入本地书库…"
+                exportNotice = "正在将《$title》放入书库浏览器…"
                 transferredNotice = false
                 AppGraph.ioScope.launch {
                     val res = LocalLibraryTransfer.transferDownloadedToLocalLibrary(
@@ -270,14 +270,14 @@ private fun DownloadsContent(
                             onSuccess = { r ->
                                 transferredNotice = true
                                 exportNotice = if (r.deletedDownloads) {
-                                    "已移动《${r.title}》（${r.exportedChapters} 话）到本地书库，并清理原下载缓存"
+                                    "已移动《${r.title}》（${r.exportedChapters} 话）到书库浏览器，并清理原下载缓存"
                                 } else {
-                                    "已将《${r.title}》（${r.exportedChapters} 话）放入本地书库"
+                                    "已将《${r.title}》（${r.exportedChapters} 话）放入书库浏览器"
                                 }
                             },
                             onFailure = { err ->
                                 transferredNotice = false
-                                exportNotice = "放入本地书库失败：${err.message ?: "未知错误"}"
+                                exportNotice = "放入书库浏览器失败：${err.message ?: "未知错误"}"
                             },
                         )
                     }
@@ -391,7 +391,7 @@ private fun DownloadsContent(
                     fontSize = 12.5.sp,
                 )
                 if (transferredNotice) {
-                    TextAction("打开本地书库", onClick = { LocalLibraryWindows.open() }, idleColor = Tokens.Color.Accent)
+                    TextAction("打开书库浏览器", onClick = { LocalLibraryWindows.open() }, idleColor = Tokens.Color.Accent)
                 }
             }
         }
@@ -581,10 +581,10 @@ private fun ConfirmMoveToLocalLibrary(
         containerColor = Color.White,
         titleContentColor = Tokens.Color.TextPrimary,
         textContentColor = Tokens.Color.TextSecondary,
-        title = { Text("放入本地书库") },
+        title = { Text("放入书库浏览器") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("将《$title》已下载的 $completedCount 话打包为 CBZ 并加入本地书库。")
+                Text("将《$title》已下载的 $completedCount 话打包为 CBZ 并加入书库浏览器。")
                 Row(
                     Modifier
                         .fillMaxWidth()
@@ -672,7 +672,7 @@ internal fun DownloadGroupHeader(
             Text("$count 话  ${if (expanded) "⌃" else "⌄"}", color = Tokens.Color.TextSecondary, fontSize = Tokens.Type.Caption.size)
         }
         if (onMoveToLocal != null) {
-            TextAction("移至本地书库", onClick = onMoveToLocal, idleColor = Tokens.Color.Accent)
+            TextAction("移至书库浏览器", onClick = onMoveToLocal, idleColor = Tokens.Color.Accent)
         }
         if (onExportAll != null) {
             TextAction("导出整本 CBZ", onClick = onExportAll, idleColor = Tokens.Color.Accent)

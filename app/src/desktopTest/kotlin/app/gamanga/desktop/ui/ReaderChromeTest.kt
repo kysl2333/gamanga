@@ -78,7 +78,7 @@ class ReaderChromeTest {
             ReaderChapterPanel((0..999).map { SourceChapter("$it", "第${it + 1}话", it) }, 700, { selected = it })
         } } }
         val close = rule.onNodeWithContentDescription("关闭阅读器").fetchSemanticsNode().boundsInRoot
-        val browser = rule.onNodeWithText("浏览器查看").fetchSemanticsNode().boundsInRoot
+        val browser = rule.onNodeWithContentDescription("在浏览器查看").fetchSemanticsNode().boundsInRoot
         assertTrue(close.left > browser.right)
         rule.onNodeWithTag("reader-chapter-700").performSemanticsAction(SemanticsActions.OnClick) { it() }
         assertEquals(700, selected)

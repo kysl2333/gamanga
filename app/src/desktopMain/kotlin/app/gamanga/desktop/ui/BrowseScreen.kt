@@ -5,6 +5,7 @@ import app.gamanga.desktop.data.BrowseHistoryEntry
 import app.gamanga.desktop.data.BrowseHistoryStore
 import app.gamanga.desktop.data.DownloadManager
 import app.gamanga.desktop.data.LibraryRepository
+import app.gamanga.desktop.data.SearchHistoryStore
 import app.gamanga.desktop.data.ZhSearch
 import app.gamanga.desktop.model.SourceType
 import app.gamanga.desktop.source.SourceManga
@@ -81,6 +82,7 @@ fun BrowseScreen(
     downloadManager: DownloadManager = AppGraph.downloadManager,
     /** 浏览历史（首屏内容 + 点击记录）。 */
     historyStore: BrowseHistoryStore = AppGraph.browseHistory,
+    searchHistoryStore: SearchHistoryStore = AppGraph.searchHistory,
     /**
      * dock 里「浏览」按钮被点了几次（自增计数）。
      *
@@ -106,6 +108,7 @@ fun BrowseScreen(
     val shelfItems by repository.shelfItems.collectAsState()
     /** 浏览历史：只在浏览页点过的封面，与阅读进度历史无关。 */
     val browseHistory by historyStore.items.collectAsState()
+    val searchHistory by searchHistoryStore.items.collectAsState()
     val shelfHits = remember(shelfItems, keyword) {
         if (keyword.isBlank()) emptyList()
         else shelfItems.filter { ZhSearch.matches(it.entry.title, keyword) }
@@ -140,7 +143,9 @@ fun BrowseScreen(
      * （拷贝漫画 6~8 秒，等全部回来再渲染会让用户以为卡死）。
      */
     fun search() {
-        if (keyword.isBlank()) return
+        val submitted = keyword.trim()
+        if (submitted.isEmpty()) return
+        searchHistoryStore.record(submitted)
         sourceSearchStarted = true
         sourceStates = emptyMap()
         // 重复搜索先取消上一批，否则两批结果会混进同一个 map
@@ -299,9 +304,9 @@ fun BrowseScreen(
             onSearch = { search() },
             // 从书架跳过来要能直接接着打字（「跳转后搜索框就没激活」）
             autoFocus = true,
-            // 有内容、还没提交 → 搜索栏最右端浮出回车小图标（第四版：
-            // 用户把「气泡提示」整个否掉了，要的是框内的一个图标）
+            // 有内容、还没提交 → 搜索栏最右端浮出回车小图标；提交后切换为 × 一键清除搜索词
             showEnterAction = keyword.isNotBlank() && !sourceSearchStarted,
+            showClearAction = keyword.isNotBlank() && sourceSearchStarted,
             bounds = searchBounds,
             // 三页共用一个顶距常量：浏览页 / 书架页 / 推荐页的搜索栏从此落在同一条水平线上
             modifier = Modifier.padding(top = app.gamanga.desktop.ui.search.SearchBarTopInset),
@@ -324,6 +329,14 @@ fun BrowseScreen(
                     // ① 搜索框空 → 浏览历史（首屏）
                     keyword.isBlank() -> BrowseHistoryPane(
                         items = browseHistory,
+                        searchHistory = searchHistory,
+                        onPickSearchKeyword = { picked ->
+                            keyword = picked
+                            search()
+                        },
+                        onDeleteSearchKeyword = { kw -> searchHistoryStore.remove(kw) },
+                        onClearSearchHistory = { searchHistoryStore.clear() },
+                        onRestoreSearchHistory = { kws -> searchHistoryStore.restore(kws) },
                         onOpen = { entry -> openHistoryEntry(entry) },
                         onDelete = { keys -> historyStore.removeAll(keys) },
                         onClearAll = { historyStore.clear() },

@@ -34,7 +34,9 @@ import app.gamanga.desktop.source.KOMIIC_DEFAULT_ANON_LIMIT
 import app.gamanga.desktop.source.KOMIIC_DEFAULT_LOGIN_LIMIT
 import app.gamanga.desktop.source.KomiicQuotaLevel
 import app.gamanga.desktop.source.KomiicQuotaTracker
+import app.gamanga.desktop.source.KomiicSource
 import app.gamanga.desktop.source.RateLimiterRegistry
+import app.gamanga.desktop.source.Sources
 import app.gamanga.desktop.source.defaultKomiicDailyLimit
 import app.gamanga.desktop.source.formatKomiicQuotaBanner
 import app.gamanga.desktop.ui.common.AppFileDialogMode
@@ -80,9 +82,22 @@ internal fun GeneralSettingsSection(
             LibraryRepository.cookiePrefKey(SourceConfig.domain(SourceType.KOMIIC))
         ).isNullOrBlank()
         KomiicQuotaTracker.refreshDayAndLogin(loggedIn)
+        withContext(Dispatchers.IO) {
+            val adapter = Sources.of(SourceType.KOMIIC)
+            val komiic = (adapter as? KomiicSource)
+                ?: (adapter as? app.gamanga.desktop.source.CachedPages)?.let { null }
+            if (komiic != null) {
+                komiic.fetchDailyQuota()
+            } else {
+                KomiicSource(
+                    siteBases = SourceConfig.bases(SourceType.KOMIIC),
+                    cookies = { repository.getPref(LibraryRepository.cookiePrefKey(SourceConfig.domain(SourceType.KOMIIC))) },
+                ).fetchDailyQuota()
+            }
+        }
     }
 
-    SettingsPageHeader("通用", "配置窗口关闭行为、本地书库存储位置、截图保存目录、安全请求限制与 Komiic 配额。")
+    SettingsPageHeader("通用", "配置窗口关闭行为、书库浏览器存储位置、截图保存目录、安全请求限制与 Komiic 配额。")
 
     SettingsGroup("窗口与托盘") {
         SettingsCard {
@@ -115,7 +130,7 @@ internal fun GeneralSettingsSection(
         }
     }
 
-    SettingsGroup("本地书库") {
+    SettingsGroup("书库浏览器") {
         SettingsCard {
             fun applyRelocate(target: File) {
                 relocating = true
@@ -128,13 +143,13 @@ internal fun GeneralSettingsSection(
                             onSuccess = { count ->
                                 localRootText = LocalLibraryTransfer.localLibraryRoot(repository).toString()
                                 say(
-                                    if (count > 0) "已更改本地书库文件夹，并迁移 $count 部本地漫画"
-                                    else "本地书库文件夹已设为 $localRootText",
+                                    if (count > 0) "已更改书库浏览器文件夹，并迁移 $count 部本地漫画"
+                                    else "书库浏览器文件夹已设为 $localRootText",
                                     false,
                                 )
                             },
                             onFailure = { err ->
-                                say(err.message ?: "更改本地书库位置失败", true)
+                                say(err.message ?: "更改书库浏览器位置失败", true)
                             },
                         )
                     } finally {
@@ -144,8 +159,8 @@ internal fun GeneralSettingsSection(
             }
 
             SettingsRow(
-                title = "本地书库文件夹",
-                desc = "放入此文件夹的漫画目录或 CBZ / ZIP 在本地书库点击刷新即可自动收录，下载转存也默认存放在这里。\n当前位置：$localRootText",
+                title = "书库浏览器文件夹",
+                desc = "放入此文件夹的漫画目录或 CBZ / ZIP 在书库浏览器点击刷新即可自动收录，下载转存也默认存放在这里。\n当前位置：$localRootText",
             ) {
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -172,7 +187,7 @@ internal fun GeneralSettingsSection(
                                 dlg.open(
                                     AppFileDialogRequest(
                                         mode = AppFileDialogMode.OPEN_DIRECTORY,
-                                        title = "选择本地书库文件夹",
+                                        title = "选择书库浏览器文件夹",
                                         confirmText = "更改并迁移",
                                         initialDir = File(localRootText),
                                         scopeKey = "local-library-root",
@@ -180,7 +195,7 @@ internal fun GeneralSettingsSection(
                                     )
                                 )
                             } else {
-                                showDirectoryDialog("选择本地书库文件夹")?.let(::applyRelocate)
+                                showDirectoryDialog("选择书库浏览器文件夹")?.let(::applyRelocate)
                             }
                         },
                     ) { MixText(if (relocating) "迁移中…" else "更改位置…", fontSize = 12.5.sp) }
@@ -191,7 +206,7 @@ internal fun GeneralSettingsSection(
                 SettingsDivider()
                 SettingsRow(
                     title = "已忽略的本地项目",
-                    desc = "从托管本地书库或刷新目录中移出的 $ignoredCount 项路径会在刷新时跳过；也可在本地书库的「导入 ▾ → 忽略清单」多选还原。",
+                    desc = "从托管书库浏览器或刷新目录中移出的 $ignoredCount 项路径会在刷新时跳过；也可在书库浏览器的「导入 ▾ → 忽略清单」多选还原。",
                 ) {
                     SettingsButton(
                         onClick = {
@@ -294,7 +309,8 @@ internal fun GeneralSettingsSection(
             SettingsStackRow(
                 "Komiic 今日票据消耗",
                 "已取 ${quota.usedPages} / ${quota.effectiveLimit} 页（${quota.usedChapters} 章）· " +
-                    if (quota.loggedIn) "已登录账号" else "匿名模式（额度较小）",
+                    (if (quota.loggedIn) "已登录账号" else "匿名模式（额度较小）") +
+                    if (quota.serverSynced) " · 已同步站方额度" else " · 本地估算",
             ) {
                 Row(
                     Modifier.fillMaxWidth(),

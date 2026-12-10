@@ -66,8 +66,10 @@ import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.Dp
@@ -237,15 +239,18 @@ fun GlobalSearchPane(
     }
 }
 
+/** 折叠态下每个源默认优先展示的条目上限，超出部分收进「+N」折叠卡片，减少首屏并发封面请求。 */
+private const val MaxCollapsedSearchItems = 7
+
 /**
- * 一个源的卡片网格：**最多两排**，超出部分折叠成第 2 排末位的「+N」卡。
+ * 一个源的卡片网格：默认优先展示前 7 部，超出部分折叠成末位的「+N」卡。
  *
  * ## 为什么不用 LazyVerticalGrid
  *
  * 外层已经是 `LazyColumn`（每个源一个 item），LazyGrid 套在 Lazy 里高度不可知
- * （无限高度约束会崩）。这里每源最多两排，用 `Row + weight` 手工排更稳、也更好控制折叠。
+ * （无限高度约束会崩）。这里用 `Row + weight` 手工排更稳、也更好控制折叠。
  *
- * 展开状态存在本组件内（`remember(items.size)`）：换关键词时结果变了就自动收回到两排。
+ * 展开状态存在本组件内（`remember(items.size, columns)`）：换关键词时结果变了就自动收回。
  */
 @Composable
 private fun <T> SourceGrid(
@@ -255,10 +260,8 @@ private fun <T> SourceGrid(
     card: @Composable (T) -> Unit,
 ) {
     var expanded by remember(items.size, columns) { mutableStateOf(false) }
-    val capacity = columns * 2
-    // 超出容量时，最后一格留给「+N」，所以可见卡 = capacity - 1
-    val collapsed = !expanded && items.size > capacity
-    val visible = if (expanded || !collapsed) items else items.take(capacity - 1)
+    val collapsed = !expanded && items.size > MaxCollapsedSearchItems
+    val visible = if (expanded || !collapsed) items else items.take(MaxCollapsedSearchItems)
     val hidden = items.size - visible.size
 
     Column(verticalArrangement = Arrangement.spacedBy(Tokens.Grid.CoverGapV)) {
@@ -355,13 +358,16 @@ private fun SkeletonGrid(columns: Int) {
         ),
         label = "skeletonBreath",
     )
+    val totalSlots = MaxCollapsedSearchItems + 1
     Column(verticalArrangement = Arrangement.spacedBy(Tokens.Grid.CoverGapV)) {
-        repeat(2) {
+        var remaining = totalSlots
+        while (remaining > 0) {
+            val rowCount = minOf(columns, remaining)
             Row(
                 Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(Tokens.Grid.CoverGapH),
             ) {
-                repeat(columns) {
+                repeat(rowCount) {
                     Box(
                         Modifier
                             .weight(1f)
@@ -375,7 +381,11 @@ private fun SkeletonGrid(columns: Int) {
                             )
                     )
                 }
+                repeat(columns - rowCount) {
+                    Spacer(Modifier.weight(1f))
+                }
             }
+            remaining -= rowCount
         }
     }
 }
@@ -702,14 +712,25 @@ fun SearchTopBar(
     modifier: Modifier = Modifier,
     autoFocus: Boolean = false,
     showEnterAction: Boolean = false,
+    showClearAction: Boolean = false,
+    onClear: (() -> Unit)? = null,
     bounds: SearchBarBounds? = null,
     leading: (@Composable () -> Unit)? = null,
     trailing: (@Composable () -> Unit)? = null,
     accent: Color = Tokens.Color.Accent,
+    deferWhileComposing: Boolean = false,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
     val focusRequester = remember { FocusRequester() }
+    var fieldValue by remember {
+        mutableStateOf(TextFieldValue(text = query, selection = TextRange(query.length)))
+    }
+    // CONSTRAINT: 仅在非中文输入法组合态时同步外部 query，并将光标置于末尾；
+    // 防止书架→浏览页跳转或输入法首字母拼音时重置光标到第 0 位或打断候选框。
+    if (fieldValue.text != query && (!deferWhileComposing || fieldValue.composition == null)) {
+        fieldValue = TextFieldValue(text = query, selection = TextRange(query.length))
+    }
     LaunchedEffect(autoFocus) {
         if (autoFocus) runCatching { focusRequester.requestFocus() }
     }
@@ -747,7 +768,7 @@ fun SearchTopBar(
                     modifier = Modifier.size(16.dp),
                 )
                 Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-                    if (query.isEmpty()) {
+                    if (fieldValue.text.isEmpty()) {
                         MixText(
                             text = "搜索漫画",
                             color = Tokens.Color.TextTertiary,
@@ -756,19 +777,35 @@ fun SearchTopBar(
                         )
                     }
                     BasicTextField(
-                        value = query,
-                        onValueChange = onQueryChange,
+                        value = fieldValue,
+                        onValueChange = { next ->
+                            fieldValue = next
+                            if (!deferWhileComposing || next.composition == null) {
+                                if (next.text != query) onQueryChange(next.text)
+                            }
+                        },
                         singleLine = true,
                         textStyle = Tokens.Type.Body.toTextStyle(AppFont.Ui).copy(color = Tokens.Color.TextPrimary),
                         cursorBrush = SolidColor(accent),
                         interactionSource = interaction,
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                        keyboardActions = KeyboardActions(onSearch = { onSearch() }),
+                        keyboardActions = KeyboardActions(onSearch = {
+                            if (fieldValue.text != query) onQueryChange(fieldValue.text)
+                            onSearch()
+                        }),
                         modifier = Modifier.fillMaxWidth().focusRequester(focusRequester),
                     )
                 }
-                // 回车小图标：搜索栏**内部最右端**，与输入框同高的一条，属于搜索栏本身
-                EnterActionIcon(visible = showEnterAction, onClick = onSearch)
+                // 右端内嵌操作图标：未提交时显示回车图标，提交后切换为 × 一键清除搜索词
+                TrailingSearchActionIcon(
+                    showEnter = showEnterAction,
+                    showClear = showClearAction,
+                    onSearch = onSearch,
+                    onClear = {
+                        fieldValue = TextFieldValue("")
+                        if (onClear != null) onClear() else onQueryChange("")
+                    },
+                )
             }
             WaveIconButton(
                 icon = DockIcons.Search,
@@ -823,28 +860,28 @@ private val LeadingGap = 8.dp
 private val LeadingSize = 44.dp
 
 /**
- * 搜索栏右端的回车小图标。
- *
- * ## 为什么要占位 26dp 而不是「有才占」
- *
- * 用户输入第一个字时图标才出现。若用 `if (visible)` 直接插入/移除，
- * 输入框宽度会突然少/多 26dp —— 正在打字的人会看到光标和文字**横跳一下**。
- * 所以外壳恒定 26dp，只有里面的圆钮做透明度 + 缩放进出（160ms）。
- *
- * 视觉：与源分区标题里的「登录小地球」同构（24dp 圆、hover 变 AccentSoft 底 + Accent 色），
- * 保证整页只有一种小图标语言。
+ * 搜索栏右端内嵌图标槽位（恒定 26dp 占位，避免打字时光标与文字横跳）：
+ * - `showEnter = true`：显示回车图标（点击触发搜索）
+ * - `showClear = true`：显示 `×` 图标（点击清空搜索框）
  */
 @Composable
-private fun EnterActionIcon(visible: Boolean, onClick: () -> Unit) {
+private fun TrailingSearchActionIcon(
+    showEnter: Boolean,
+    showClear: Boolean,
+    onSearch: () -> Unit,
+    onClear: () -> Unit,
+) {
+    val visible = showEnter || showClear
     val appear by animateFloatAsState(
         targetValue = if (visible) 1f else 0f,
         animationSpec = tween(160, easing = Tokens.Motion.DrawerEasing),
-        label = "enterActionAppear",
+        label = "searchTrailingActionAppear",
     )
     Box(Modifier.size(26.dp), contentAlignment = Alignment.Center) {
         if (appear <= 0.01f) return@Box
         val interaction = remember { MutableInteractionSource() }
         val hovered by interaction.collectIsHoveredAsState()
+        val isClear = showClear && !showEnter
         Box(
             Modifier
                 .size(24.dp)
@@ -857,14 +894,18 @@ private fun EnterActionIcon(visible: Boolean, onClick: () -> Unit) {
                 .clip(CircleShape)
                 .background(if (hovered) Tokens.Color.HoverNeutral else Color.Transparent)
                 .hoverable(interaction)
-                .clickable(interactionSource = interaction, indication = null, onClick = onClick),
+                .clickable(
+                    interactionSource = interaction,
+                    indication = null,
+                    onClick = if (isClear) onClear else onSearch,
+                ),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
-                imageVector = DockIcons.Enter,
-                contentDescription = "按回车搜索",
+                imageVector = if (isClear) DockIcons.Close else DockIcons.Enter,
+                contentDescription = if (isClear) "清除搜索内容" else "按回车搜索",
                 tint = if (hovered) Tokens.Color.TextPrimary else Tokens.Color.TextTertiary,
-                modifier = Modifier.size(14.dp),
+                modifier = Modifier.size(if (isClear) 12.dp else 14.dp),
             )
         }
     }

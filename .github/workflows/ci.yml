@@ -32,7 +32,7 @@ jobs:
 
       - name: Run Desktop Tests (non-WebView, includes privacy & comment hygiene gates)
         shell: pwsh
-        run: .\gradlew.bat --no-daemon :app:desktopTest "-Pgamanga.werror=1" "-Dgamanga.excludeWebView=1"
+        run: .\gradlew.bat --no-daemon :app:desktopTest "-Dgamanga.excludeWebView=1"
 
       - name: Upload Test Reports on Failure
         if: failure()

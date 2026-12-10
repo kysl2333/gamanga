@@ -1,7 +1,11 @@
-@file:OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
+@file:OptIn(
+    androidx.compose.ui.ExperimentalComposeUiApi::class,
+    androidx.compose.foundation.ExperimentalFoundationApi::class,
+)
 package app.gamanga.desktop.ui.reader
 
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.TooltipArea
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
@@ -37,6 +41,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.Icon
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -277,7 +282,36 @@ internal fun ReaderBar(
         // 不跟着收窄的话，上面 6 → 3dp 的收窄等于白做。
         WindowDragHandle(Modifier.weight(1f).padding(horizontal = 18.dp), height = 42.dp, onDoubleClick = onDoubleClickDrag)
         if (showBrowser) {
-            ReaderTextAction(text = "浏览器查看", onClick = onBrowser)
+            TooltipArea(
+                tooltip = {
+                    Surface(
+                        shadowElevation = 4.dp,
+                        shape = RoundedCornerShape(Tokens.Radius.Control),
+                        color = Tokens.Color.ReaderSurface,
+                        modifier = Modifier.border(
+                            1.dp,
+                            Tokens.Color.ReaderSurfaceBorder,
+                            RoundedCornerShape(Tokens.Radius.Control),
+                        ),
+                    ) {
+                        Text(
+                            text = "在浏览器查看",
+                            color = Tokens.Color.ReaderInk,
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        )
+                    }
+                },
+                delayMillis = 320,
+            ) {
+                ReaderIconButton(
+                    icon = DockIcons.Globe,
+                    contentDescription = "在浏览器查看",
+                    size = Tokens.ReaderChrome.ControlSize,
+                    iconSize = Tokens.ReaderChrome.IconSize,
+                    onClick = onBrowser,
+                )
+            }
         }
         ReaderIconButton(
             icon = DockIcons.Close,
@@ -286,40 +320,6 @@ internal fun ReaderBar(
             iconSize = Tokens.ReaderChrome.IconSize,
             onClick = onClose,
         )
-    }
-}
-
-/**
- * 白卡上的文字按钮（顶栏「浏览器查看」）：hover 时浅灰底 + 主色字。
- *
- * 不用 Material3 `TextButton`：它在白底上自带一层紫色 ripple 与内边距，
- * 和这套「白卡 + 细边 + 140ms 渐变」的语言对不上。
- */
-@Composable
-private fun ReaderTextAction(text: String, onClick: () -> Unit) {
-    val interaction = remember { MutableInteractionSource() }
-    val hovered by interaction.collectIsHoveredAsState()
-    val bg by animateColorAsState(
-        targetValue = if (hovered) Tokens.Color.HoverNeutral else Tokens.Color.HoverNeutral.copy(alpha = 0f),
-        animationSpec = tween(140),
-        label = "textActionBg",
-    )
-    val ink by animateColorAsState(
-        targetValue = if (hovered) Tokens.Color.ReaderInk else Tokens.Color.ReaderInkSecondary,
-        animationSpec = tween(140),
-        label = "textActionInk",
-    )
-    Box(
-        Modifier
-            .height(32.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .background(bg)
-            .hoverable(interaction)
-            .primaryPress(onClick)
-            .padding(horizontal = 10.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(text = text, color = ink, fontSize = 12.5.sp)
     }
 }
 

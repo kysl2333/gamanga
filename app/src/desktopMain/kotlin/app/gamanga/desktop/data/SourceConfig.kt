@@ -3,6 +3,9 @@ package app.gamanga.desktop.data
 import app.gamanga.desktop.core.AppLog
 import app.gamanga.desktop.model.SourceType
 import app.gamanga.desktop.source.Sources
+import com.sun.jna.platform.win32.Crypt32Util
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -13,6 +16,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import java.io.File
+import java.util.Base64
 
 /**
  * 单个源的地址配置。
@@ -36,10 +40,17 @@ data class SourceEndpoint(
      * 占位符只允许 `{kw}` `{id}` `{manga}` `{chapter}` `{page}`（空 = 内置默认）。
      */
     val paths: Map<String, String> = emptyMap(),
+    /** 自建书库 API Key / Auth Key（Komga `X-API-Key`、Kavita `x-api-key`、OPDS Bearer）。 */
+    val apiKey: String = "",
+    /** 自建书库 HTTP Basic Auth 用户名（Komga / OPDS 可选）。 */
+    val username: String = "",
+    /** 自建书库 HTTP Basic Auth 密码（Komga / OPDS 可选）。 */
+    val password: String = "",
 ) {
     /** 全部字段都没设置（UI 用来判断「这一项是默认值」）。 */
     val isEmpty: Boolean
         get() = baseUrl.isBlank() && userAgent.isBlank() && paths.isEmpty() &&
+            apiKey.isBlank() && username.isBlank() && password.isBlank() &&
             backupBaseUrls.none { it.isNotBlank() } && apiBaseUrls.none { it.isNotBlank() }
 }
 
@@ -76,6 +87,18 @@ data class SourceEndpoint(
 object SourceConfig {
 
     const val FILE_NAME = "sources.json"
+
+    /** 支持按需配置的自建书库协议源。 */
+    val SELF_HOSTED_TYPES: List<SourceType> = listOf(
+        SourceType.KOMGA,
+        SourceType.KAVITA,
+        SourceType.OPDS,
+    )
+
+    fun isSelfHosted(type: SourceType): Boolean = type in SELF_HOSTED_TYPES
+
+    fun isConfigured(type: SourceType): Boolean =
+        if (isSelfHosted(type)) baseUrl(type).isNotBlank() else true
 
     /**
      * 内置默认（**运行期唯一的来源**：`Sources` 装配适配器、`SourceLinks`、设置页占位符都取这里）。
@@ -133,6 +156,10 @@ object SourceConfig {
     @Volatile
     private var raw: Map<SourceType, SourceEndpoint> = emptyMap()
 
+    private val _revision = MutableStateFlow(0)
+    /** 配置变更版本号：设置页保存自建书库后递增，供书库浏览器等界面即时刷新。 */
+    val revision: StateFlow<Int> = _revision
+
     /** 是否已从磁盘读过（没读过时 [raw] 为空 = 全部默认）。 */
     @Volatile
     var loaded: Boolean = false
@@ -167,6 +194,7 @@ object SourceConfig {
         }
         raw = parsed
         loaded = true
+        _revision.value++
         AppLog.i("SourceConfig", "已加载 ${from.absolutePath}：" + describe())
         return parsed
     }
@@ -175,6 +203,7 @@ object SourceConfig {
     fun reset() {
         raw = emptyMap()
         loaded = false
+        _revision.value++
     }
 
     /**
@@ -222,7 +251,46 @@ object SourceConfig {
             userAgent = cur.userAgent.ifBlank { def.userAgent },
             // 逐 key 覆盖：只改 search 时，detail/chapter 仍用默认
             paths = def.paths + cur.paths,
+            apiKey = cur.apiKey.ifBlank { def.apiKey },
+            username = cur.username.ifBlank { def.username },
+            password = cur.password.ifBlank { def.password },
         )
+    }
+
+    /** 自建书库鉴权请求头（未配置时返回空 Map）。 */
+    fun authHeaders(type: SourceType): Map<String, String> = buildAuthHeaders(type, effective(type))
+
+    /** UI 测试连接预览鉴权头（使用当前编辑中的草稿）。 */
+    fun previewAuthHeaders(type: SourceType, endpoint: SourceEndpoint): Map<String, String> =
+        buildAuthHeaders(type, endpoint)
+
+    private fun buildAuthHeaders(type: SourceType, endpoint: SourceEndpoint): Map<String, String> {
+        val key = endpoint.apiKey.trim()
+        val user = endpoint.username.trim()
+        val pass = endpoint.password
+        return when (type) {
+            SourceType.KOMGA -> when {
+                key.isNotEmpty() -> mapOf("X-API-Key" to key)
+                user.isNotEmpty() -> mapOf("Authorization" to basicAuthHeader(user, pass))
+                else -> emptyMap()
+            }
+            SourceType.KAVITA -> when {
+                key.isNotEmpty() -> mapOf("x-api-key" to key)
+                user.isNotEmpty() -> mapOf("Authorization" to basicAuthHeader(user, pass))
+                else -> emptyMap()
+            }
+            SourceType.OPDS -> when {
+                key.isNotEmpty() -> mapOf("Authorization" to "Bearer $key")
+                user.isNotEmpty() -> mapOf("Authorization" to basicAuthHeader(user, pass))
+                else -> emptyMap()
+            }
+            else -> emptyMap()
+        }
+    }
+
+    private fun basicAuthHeader(username: String, password: String): String {
+        val encoded = Base64.getEncoder().encodeToString("$username:$password".toByteArray(Charsets.UTF_8))
+        return "Basic $encoded"
     }
 
     /** 主站地址（永远非空、无结尾斜杠）。 */
@@ -284,18 +352,63 @@ object SourceConfig {
                 apiBaseUrls = normalizeBases(e.apiBaseUrls),
                 userAgent = e.userAgent.trim(),
                 paths = normalizePaths(e.paths),
+                apiKey = e.apiKey.trim(),
+                username = e.username.trim(),
+                password = e.password,
             )
         }.filterValues { !it.isEmpty }
         to.parentFile?.mkdirs()
         to.writeText(encode(normalized), Charsets.UTF_8)
         raw = normalized
         loaded = true
+        _revision.value++
         AppLog.i("SourceConfig", "已保存并生效 ${to.absolutePath}：" + describe(normalized))
         Sources.rebuild()
         return normalized
     }
 
-    /** 序列化成人可读 JSON（只写设置过的字段，空字段不落地）。 */
+    internal const val DPAPI_PREFIX = "dpapi:v1:"
+
+    private fun isWindowsOs(): Boolean =
+        System.getProperty("os.name").orEmpty().startsWith("Windows", ignoreCase = true)
+
+    /** 使用 Windows DPAPI（CurrentUser）加密敏感凭据；非 Windows 环境原样透传。 */
+    internal fun protectSecret(plain: String): String {
+        if (plain.isBlank() || plain.startsWith(DPAPI_PREFIX)) return plain
+        if (!isWindowsOs()) return plain
+        val bytes = plain.toByteArray(Charsets.UTF_8)
+        return try {
+            val encrypted = Crypt32Util.cryptProtectData(bytes)
+            DPAPI_PREFIX + Base64.getEncoder().encodeToString(encrypted)
+        } catch (e: Throwable) {
+            AppLog.w("SourceConfig", "DPAPI 加密凭据失败，回退原值", e)
+            plain
+        } finally {
+            bytes.fill(0)
+        }
+    }
+
+    /** 解密 Windows DPAPI 密文；兼容读取历史明文（下次保存时自动升级为密文）。 */
+    internal fun unprotectSecret(stored: String): String {
+        if (stored.isBlank()) return ""
+        if (!stored.startsWith(DPAPI_PREFIX)) return stored
+        if (!isWindowsOs()) return ""
+        val payload = stored.removePrefix(DPAPI_PREFIX).trim()
+        if (payload.isEmpty()) return ""
+        return try {
+            val plain = Crypt32Util.cryptUnprotectData(Base64.getDecoder().decode(payload))
+            try {
+                String(plain, Charsets.UTF_8)
+            } finally {
+                plain.fill(0)
+            }
+        } catch (e: Throwable) {
+            AppLog.w("SourceConfig", "DPAPI 解密凭据失败，忽略已损坏密文", e)
+            ""
+        }
+    }
+
+    /** 序列化成人可读 JSON（只写设置过的字段，空字段不落地；敏感凭据落盘加密）。 */
     fun encode(map: Map<SourceType, SourceEndpoint>): String {
         val root = buildJsonObject {
             map.toSortedMap(compareBy { it.name }).forEach { (type, e) ->
@@ -305,6 +418,9 @@ object SourceConfig {
                     if (e.backupBaseUrls.isNotEmpty()) put("backupBaseUrls", JsonArray(e.backupBaseUrls.map(::JsonPrimitive)))
                     if (e.apiBaseUrls.isNotEmpty()) put("apiBaseUrls", JsonArray(e.apiBaseUrls.map(::JsonPrimitive)))
                     if (e.userAgent.isNotBlank()) put("userAgent", e.userAgent)
+                    if (e.apiKey.isNotBlank()) put("apiKey", protectSecret(e.apiKey))
+                    if (e.username.isNotBlank()) put("username", e.username)
+                    if (e.password.isNotBlank()) put("password", protectSecret(e.password))
                     if (e.paths.isNotEmpty()) put("paths", buildJsonObject {
                         e.paths.toSortedMap().forEach { (k, v) -> put(k, v) }
                     })
@@ -314,7 +430,7 @@ object SourceConfig {
         return prettyJson.encodeToString(JsonObject.serializer(), root) + "\n"
     }
 
-    /** 解析 JSON（坏字段跳过，不影响其它源）。 */
+    /** 解析 JSON（坏字段跳过，不影响其它源；自动解密 DPAPI 凭据并兼容旧明文）。 */
     fun decode(text: String): Map<SourceType, SourceEndpoint> {
         val root = Json.parseToJsonElement(text).jsonObject
         val out = mutableMapOf<SourceType, SourceEndpoint>()
@@ -331,6 +447,9 @@ object SourceConfig {
                 apiBaseUrls = normalizeBases(obj["apiBaseUrls"].asStringList()),
                 userAgent = obj["userAgent"].asString().trim(),
                 paths = normalizePaths((obj["paths"] as? JsonObject)?.mapValues { it.value.asString() }.orEmpty()),
+                apiKey = unprotectSecret(obj["apiKey"].asString()).trim(),
+                username = obj["username"].asString().trim(),
+                password = unprotectSecret(obj["password"].asString()),
             )
         }
         return out

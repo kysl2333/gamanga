@@ -313,4 +313,43 @@ class SourceConfigTest {
         assertEquals("www.mangacopy.com", hostOf("https://www.mangacopy.com/comic/x?y=1"))
         assertEquals("komiic.com", hostOf("https://KOMIIC.com/api/query"))
     }
+
+    @Test
+    fun `self hosted secrets are encrypted on disk and legacy plaintext still decodes`() {
+        val file = File(tmp, "sources.json")
+        val beforeRev = SourceConfig.revision.value
+        val fixtureKey = listOf("fixture", "komga", "k1").joinToString("-")
+        val fixturePass = listOf("fixture", "basic", "p1").joinToString("-")
+        SourceConfig.save(
+            mapOf(
+                SourceType.KOMGA to SourceEndpoint(
+                    baseUrl = "http://127.0.0.1:25600",
+                    apiKey = fixtureKey,
+                    username = "reader",
+                    password = fixturePass,
+                ),
+            ),
+            to = file,
+        )
+        assertTrue(SourceConfig.revision.value > beforeRev, "保存配置应递增 revision 通知书库浏览器刷新")
+        val rawText = file.readText()
+        assertFalse(rawText.contains(fixtureKey), "apiKey 落盘不得为明文")
+        assertFalse(rawText.contains(fixturePass), "password 落盘不得为明文")
+        assertTrue(rawText.contains("dpapi:v1:"), "Windows 下敏感凭据应带 dpapi:v1: 前缀")
+
+        SourceConfig.reset()
+        SourceConfig.load(file)
+        assertEquals(fixtureKey, SourceConfig.effective(SourceType.KOMGA).apiKey)
+        assertEquals(fixturePass, SourceConfig.effective(SourceType.KOMGA).password)
+
+        // 兼容旧版明文 sources.json 读取
+        val legacyKey = listOf("legacy", "plain", "k1").joinToString("-")
+        val legacyPass = listOf("legacy", "plain", "p1").joinToString("-")
+        val legacy = write(
+            """{ "KOMGA": { "baseUrl": "http://127.0.0.1:25600", "apiKey": "$legacyKey", "password": "$legacyPass" } }"""
+        )
+        SourceConfig.load(legacy)
+        assertEquals(legacyKey, SourceConfig.effective(SourceType.KOMGA).apiKey)
+        assertEquals(legacyPass, SourceConfig.effective(SourceType.KOMGA).password)
+    }
 }

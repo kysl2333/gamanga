@@ -498,12 +498,18 @@ internal fun SourceConfigSection(onNotice: (String, Boolean) -> Unit) {
 
     val dirty = editing.filterValues { !it.isEmpty } != saved.filterValues { !it.isEmpty }
 
-    SettingsPageHeader("源站更换", "站点换域名时在这里修改，保存后立即生效。平时只填主站地址就够了。")
+    SettingsPageHeader("源站更换", "修改内置源域名，或接入 Komga / Kavita / OPDS 自建漫画书库；保存后立即生效。")
 
-    SettingsGroup("源站地址") {
+    val builtInTypes = listOf(
+        SourceType.KOMIIC,
+        SourceType.GODA,
+        SourceType.MANGABZ,
+        SourceType.COPYMANGA,
+    )
+
+    SettingsGroup("内置源站地址") {
         SettingsCard {
-            Sources.all().forEachIndexed { index, adapter ->
-                val type = adapter.type
+            builtInTypes.forEachIndexed { index, type ->
                 val def = SourceConfig.DEFAULTS[type] ?: SourceEndpoint()
                 val e = endpointOf(type)
                 val more = type in expanded
@@ -571,6 +577,122 @@ internal fun SourceConfigSection(onNotice: (String, Boolean) -> Unit) {
                             e.userAgent,
                             { v -> update(type) { it.copy(userAgent = v) } },
                             "浏览器标识 UA（留空 = 内置桌面 Chrome）",
+                        )
+                    }
+                    testResult?.takeIf { it.first == type }?.let { (_, msg) ->
+                        Spacer(Modifier.height(8.dp))
+                        MixText(
+                            msg,
+                            color = if (msg.startsWith("连通")) Tokens.Color.Success else Tokens.Color.Danger,
+                            fontSize = 11.5.sp,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    SettingsGroup("自建书库协议（Komga / Kavita / OPDS）") {
+        SettingsCard {
+            SourceConfig.SELF_HOSTED_TYPES.forEachIndexed { index, type ->
+                val e = endpointOf(type)
+                val more = type in expanded
+                val activeBase = SourceConfig.baseUrl(type)
+                val placeholder = when (type) {
+                    SourceType.KOMGA -> "http://192.168.1.10:25600"
+                    SourceType.KAVITA -> "http://192.168.1.10:5000"
+                    SourceType.OPDS -> "http://192.168.1.10:8080/opds/v1.2/catalog"
+                    else -> "http://localhost:8080"
+                }
+                val keyPlaceholder = when (type) {
+                    SourceType.KOMGA -> "X-API-Key（可选，优先于账号密码）"
+                    SourceType.KAVITA -> "Kavita Auth Key（用户设置 → Manage Auth Keys）"
+                    SourceType.OPDS -> "Bearer Token（可选）"
+                    else -> "API Key"
+                }
+                val probePath = when (type) {
+                    SourceType.KOMGA -> "/api/v1/series?size=1"
+                    SourceType.KAVITA -> "/api/Search/search?queryString=a"
+                    else -> ""
+                }
+                if (index > 0) SettingsDivider()
+                SettingsStackRow(
+                    sourceNameOf(type),
+                    if (activeBase.isNotBlank()) "已启用：$activeBase" else "未配置（填写地址并保存后即挂载到浏览与全局搜索）",
+                ) {
+                    SettingsField(e.baseUrl, { v -> update(type) { it.copy(baseUrl = v) } }, placeholder)
+                    Spacer(Modifier.height(8.dp))
+                    SettingsField(
+                        e.apiKey,
+                        { v -> update(type) { it.copy(apiKey = v) } },
+                        keyPlaceholder,
+                        password = true,
+                        passwordToggle = true,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        SettingsButton(
+                            enabled = testing != type && e.baseUrl.isNotBlank(),
+                            onClick = {
+                                testing = type
+                                testResult = null
+                                scope.launch {
+                                    try {
+                                        val draft = endpointOf(type)
+                                        val base = SourceConfig.previewBase(type, draft.baseUrl)
+                                        val headers = buildMap {
+                                            putAll(SourceConfig.previewAuthHeaders(type, draft))
+                                            SourceConfig.previewUserAgent(type, draft.userAgent)?.let { put("User-Agent", it) }
+                                        }
+                                        val targetUrl = if (probePath.isNotEmpty()) "$base$probePath" else base
+                                        val msg = try {
+                                            val code = withContext(Dispatchers.IO) { Http.statusOf(targetUrl, headers, type) }
+                                            when (code) {
+                                                in 200..399 -> "连通 · HTTP $code · $base"
+                                                401, 403 -> "地址可达但鉴权失败（HTTP $code），请检查 API Key 或账号密码"
+                                                in 400..499 -> "地址可达，HTTP $code · $targetUrl"
+                                                else -> "服务异常 · HTTP $code · $targetUrl"
+                                            }
+                                        } catch (e: CancellationException) {
+                                            throw e
+                                        } catch (e: Exception) {
+                                            "连不上 · ${e.message ?: e::class.simpleName ?: "未知错误"} · $base"
+                                        }
+                                        testResult = type to "$msg · 仅测试，未保存"
+                                    } finally {
+                                        if (testing == type) testing = null
+                                    }
+                                }
+                            },
+                        ) { MixText("测试连接", fontSize = 12.5.sp) }
+                        SettingsTextButton(
+                            enabled = !e.isEmpty,
+                            onClick = { update(type) { SourceEndpoint() }; testResult = null },
+                        ) { MixText("清空", color = Tokens.Color.TextSecondary, fontSize = 12.5.sp) }
+                        if (type != SourceType.KAVITA) {
+                            SettingsTextButton(
+                                onClick = { expanded = if (more) expanded - type else expanded + type },
+                            ) { MixText(if (more) "收起账号密码" else "账号密码", color = Tokens.Color.TextSecondary, fontSize = 12.5.sp) }
+                        }
+                        if (testing == type) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Accent)
+                    }
+                    if (more && type != SourceType.KAVITA) {
+                        Spacer(Modifier.height(10.dp))
+                        SettingsField(
+                            e.username,
+                            { v -> update(type) { it.copy(username = v) } },
+                            "HTTP Basic 用户名（可选）",
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        SettingsField(
+                            e.password,
+                            { v -> update(type) { it.copy(password = v) } },
+                            "HTTP Basic 密码（可选）",
+                            password = true,
+                            passwordToggle = true,
                         )
                     }
                     testResult?.takeIf { it.first == type }?.let { (_, msg) ->

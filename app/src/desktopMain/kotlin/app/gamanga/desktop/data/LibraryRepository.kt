@@ -776,7 +776,7 @@ class LibraryRepository(private val db: GamangaDatabase) {
         }
 
         val oldManga = queries.selectMangaById(oldLocalId).executeAsOneOrNull()
-            ?: error("本地书库中找不到原漫画记录")
+            ?: error("书库浏览器中找不到原漫画记录")
         val oldChapters = chaptersOf(oldLocalId)
         val oldProgress = progressOf(oldLocalId)
         val oldReaderPref = readerPrefOf(oldLocalId)
@@ -1616,6 +1616,8 @@ class LibraryRepository(private val db: GamangaDatabase) {
          */
         const val PREF_BROWSE_HISTORY = "browse.history"
 
+        const val PREF_SEARCH_HISTORY = "search.history"
+
         // ---- HTTP 代理----
 
         /** 全局代理开关（"1" 开 / 其他关）。 */
@@ -1769,6 +1771,10 @@ object AppGraph {
     /** 浏览页的「浏览历史」（与阅读进度历史独立，存 appPrefs）。 */
     val browseHistory: BrowseHistoryStore by lazy {
         BrowseHistoryStore(libraryRepository)
+    }
+
+    val searchHistory: SearchHistoryStore by lazy {
+        SearchHistoryStore(libraryRepository)
     }
 }
 

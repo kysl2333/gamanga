@@ -78,4 +78,30 @@ class KomiicQuotaTest {
         assertFalse(nextDay.serverExhausted)
         assertEquals(500, nextDay.effectiveLimit)
     }
+
+    @Test
+    fun `server quota payload parsing and applyServerQuota syncs real limit without blocking`() {
+        val payload = kotlinx.serialization.json.Json.parseToJsonElement(
+            """{"getImageLimit":{"limit":1200,"usage":960}}"""
+        ) as kotlinx.serialization.json.JsonObject
+        assertEquals(960 to 1200, parseKomiicImageLimitPayload(payload))
+
+        var persisted: String? = null
+        KomiicQuotaTracker.installStorage(
+            load = { persisted },
+            save = { persisted = it },
+            loggedIn = true,
+            todayProvider = { "2026-12-10" },
+            nowMsProvider = { 2000L },
+        )
+        val synced = KomiicQuotaTracker.applyServerQuota(usedPages = 960, dailyLimit = 1200, loggedIn = true)
+        assertTrue(synced.serverSynced)
+        assertEquals(1200, synced.effectiveLimit)
+        assertEquals(960, synced.usedPages)
+        assertEquals(KomiicQuotaLevel.WARNING, synced.level)
+
+        val over = KomiicQuotaTracker.applyServerQuota(usedPages = 1200, dailyLimit = 1200, loggedIn = true)
+        assertEquals(KomiicQuotaLevel.EXHAUSTED, over.level)
+        assertTrue(formatKomiicQuotaBanner(over)?.contains("1200 / 1200") == true)
+    }
 }

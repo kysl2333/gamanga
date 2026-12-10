@@ -57,9 +57,13 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.isPrimaryPressed
 import androidx.compose.ui.input.pointer.onPointerEvent
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -339,8 +343,8 @@ fun BookshelfScreen(
             undo.dismiss()
             coverHint = when (count) {
                 0 -> "所选内容中未找到可用的漫画图片"
-                1 -> "《$lastTitle》已加入本地书库，可在本地书库选择放入书架"
-                else -> "已将 $count 本漫画加入本地书库"
+                1 -> "《$lastTitle》已加入书库浏览器，可在书库浏览器选择放入书架"
+                else -> "已将 $count 本漫画加入书库浏览器"
             }
         }
     }
@@ -356,6 +360,24 @@ fun BookshelfScreen(
     // 卡片用的是自定义 onPointerEvent 且会 consume，焦点系统收不到「点到别处了」，
     // 所以必须自己判一次几何。
     val searchBounds = rememberSearchBarBounds()
+    val density = LocalDensity.current
+    val topBarHidePx = remember(density) { with(density) { (SearchBarTopInset + 68.dp).toPx() } }
+    var topBarOffsetPx by remember { mutableStateOf(0f) }
+    LaunchedEffect(showUpdateFeed, all.isEmpty(), filtered.isEmpty()) {
+        if (showUpdateFeed || all.isEmpty() || filtered.isEmpty()) topBarOffsetPx = 0f
+    }
+    val topBarNestedScroll = remember(topBarHidePx) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                val dy = available.y
+                if (dy != 0f) {
+                    topBarOffsetPx = (topBarOffsetPx + dy).coerceIn(-topBarHidePx, 0f)
+                }
+                return Offset.Zero
+            }
+        }
+    }
+    val topBarAlpha = if (topBarHidePx > 0f) (1f + topBarOffsetPx / topBarHidePx).coerceIn(0f, 1f) else 1f
     Box(Modifier.fillMaxSize().dismissSearchFocusOnOutsidePress(searchBounds)) {
         // ---- 沉浸式布局----
         // 「菜单按钮是悬浮在主菜单的，现在漫画封面无法穿过底部和顶部；
@@ -458,6 +480,7 @@ fun BookshelfScreen(
                             coverHint = found.message
                         }
                     },
+                    modifier = Modifier.nestedScroll(topBarNestedScroll),
                     topBarContent = {
                         ShelfCategoryBar(
                             allItems = all,
@@ -517,7 +540,13 @@ fun BookshelfScreen(
             leading = {
                 StatsButton(statsProvider = { repository.readingStats() })
             },
-            modifier = Modifier.align(Alignment.TopCenter),
+            deferWhileComposing = true,
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .graphicsLayer {
+                    translationY = topBarOffsetPx
+                    alpha = topBarAlpha
+                },
         )
 
         // 多选操作组：浮在内容之上、**dock 之上**。
@@ -737,14 +766,14 @@ fun BookshelfScreen(
                     )
                     Spacer(Modifier.height(10.dp))
                     MixText(
-                        text = "松手将漫画添加到本地书库",
+                        text = "松手将漫画添加到书库浏览器",
                         color = Tokens.Color.Accent,
                         fontSize = Tokens.Type.Subtitle.size,
                         style = Tokens.Type.Subtitle.toTextStyle(),
                     )
                     Spacer(Modifier.height(4.dp))
                     MixText(
-                        text = "支持漫画文件夹或 CBZ / ZIP，添加后可在本地书库放入书架",
+                        text = "支持漫画文件夹或 CBZ / ZIP，添加后可在书库浏览器放入书架",
                         color = Tokens.Color.TextSecondary,
                         fontSize = Tokens.Type.Caption.size,
                     )
@@ -821,6 +850,7 @@ private fun TopBarOverlay(
     /** 搜索栏左端外侧的槽位（统计入口）。 */
     leading: (@Composable () -> Unit)? = null,
     trailing: (@Composable () -> Unit)? = null,
+    deferWhileComposing: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     Box(
@@ -843,6 +873,7 @@ private fun TopBarOverlay(
             bounds = bounds,
             leading = leading,
             trailing = trailing,
+            deferWhileComposing = deferWhileComposing,
         )
     }
 }
@@ -925,7 +956,7 @@ internal fun EmptyShelf(
             if (onOpenRecommend != null) {
                 Spacer(Modifier.height(Tokens.Space.Sm))
                 MixText(
-                    text = "推荐页里挑一本，或从本地书库挑选放入书架",
+                    text = "推荐页里挑一本，或从书库浏览器挑选放入书架",
                     color = Tokens.Color.TextTertiary,
                     fontSize = 13.sp,
                 )
@@ -933,7 +964,7 @@ internal fun EmptyShelf(
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     EmptyShelfAction(text = "去推荐页看看", onClick = onOpenRecommend)
                     if (onOpenLocalLibrary != null) {
-                        EmptyShelfAction(text = "打开本地书库", onClick = onOpenLocalLibrary)
+                        EmptyShelfAction(text = "打开书库浏览器", onClick = onOpenLocalLibrary)
                     }
                 }
             }
@@ -998,11 +1029,12 @@ private fun ShelfGrid(
     chapterUpdates: Map<String, Int>,
     refreshing: Boolean,
     onRefreshChapters: () -> Unit,
+    modifier: Modifier = Modifier,
     topBarContent: (@Composable () -> Unit)? = null,
     onCardClick: (LibraryRepository.ShelfItem) -> Unit,
     onCardContextMenu: (LibraryRepository.ShelfItem, Offset) -> Unit,
 ) {
-    BoxWithConstraints(Modifier.fillMaxSize()) {
+    BoxWithConstraints(modifier.fillMaxSize()) {
         val available = maxWidth - Tokens.Grid.ContentPaddingH * 2
         val columns = Tokens.Grid.columnsFor(available)
         LazyVerticalGrid(

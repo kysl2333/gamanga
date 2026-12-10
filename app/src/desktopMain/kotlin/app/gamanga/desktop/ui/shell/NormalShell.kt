@@ -564,7 +564,7 @@ private fun LocalLibraryDockButton(active: Boolean, onClick: () -> Unit) {
         )
         Icon(
             imageVector = DockIcons.Folder,
-            contentDescription = "本地书库",
+            contentDescription = "书库浏览器",
             tint = tint,
             modifier = Modifier.size(22.dp),
         )

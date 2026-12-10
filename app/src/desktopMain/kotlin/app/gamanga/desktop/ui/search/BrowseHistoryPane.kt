@@ -13,6 +13,8 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -27,7 +29,9 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -41,7 +45,9 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import app.gamanga.desktop.data.BrowseHistoryEntry
 import app.gamanga.desktop.source.sourceNameOf
 import app.gamanga.desktop.ui.shell.DockIcons
@@ -90,9 +96,15 @@ import app.gamanga.desktop.ui.theme.Tokens
  * 所以整页最外层是一个不依赖 `items` 的 `Box`，空态 / 网格都是它的子节点，回撤条与多选条
  * 同级叠在底部。
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun BrowseHistoryPane(
     items: List<BrowseHistoryEntry>,
+    searchHistory: List<String> = emptyList(),
+    onPickSearchKeyword: (String) -> Unit = {},
+    onDeleteSearchKeyword: (String) -> Unit = {},
+    onClearSearchHistory: () -> Unit = {},
+    onRestoreSearchHistory: (List<String>) -> Unit = {},
     onOpen: (BrowseHistoryEntry) -> Unit,
     /** 删除若干条（按 [BrowseHistoryEntry.key]）。 */
     onDelete: (List<String>) -> Unit = {},
@@ -123,7 +135,7 @@ fun BrowseHistoryPane(
 
     // 外层 Box 与 items 是否为空无关：清空全部之后要靠它继续承载回撤条
     Box(modifier.fillMaxSize()) {
-        if (items.isEmpty()) {
+        if (items.isEmpty() && searchHistory.isEmpty()) {
             EmptyHistory()
         } else {
             BoxWithConstraints(Modifier.fillMaxSize()) {
@@ -141,38 +153,72 @@ fun BrowseHistoryPane(
                     horizontalArrangement = Arrangement.spacedBy(Tokens.Grid.CoverGapH),
                     verticalArrangement = Arrangement.spacedBy(Tokens.Grid.CoverGapV),
                 ) {
-                    item(span = { GridItemSpan(maxLineSpan) }, key = "sec-browse-history") {
-                        HistoryHeader(
-                            count = items.size,
-                            multi = multi,
-                            onClearAll = {
-                                // 快照必须在清空之前取（清完 items 就是空列表了）
-                                val snapshot = items
-                                multi = false
-                                picked = emptySet()
-                                onClearAll()
-                                undo.show(UndoRequest("已清空浏览历史") { onRestore(snapshot) })
-                            },
-                        )
+                    if (searchHistory.isNotEmpty()) {
+                        item(span = { GridItemSpan(maxLineSpan) }, key = "sec-search-history") {
+                            SearchHistorySection(
+                                keywords = searchHistory,
+                                multi = multi,
+                                onPick = onPickSearchKeyword,
+                                onDelete = { kw ->
+                                    onDeleteSearchKeyword(kw)
+                                    undo.show(UndoRequest("已删除搜索记录") { onRestoreSearchHistory(listOf(kw)) })
+                                },
+                                onClearAll = {
+                                    val snapshot = searchHistory
+                                    onClearSearchHistory()
+                                    undo.show(UndoRequest("已清空搜索历史") { onRestoreSearchHistory(snapshot) })
+                                },
+                            )
+                        }
                     }
-                    items(items, key = { it.key }) { entry ->
-                        SearchCard(
-                            title = entry.title,
-                            coverUrl = entry.coverUrl,
-                            placeholderColor = Tokens.Color.BgSunken,
-                            subtitle = sourceNameOf(entry.source),
-                            multi = multi,
-                            picked = entry.key in picked,
-                            onClick = {
-                                if (multi) {
-                                    picked = if (entry.key in picked) picked - entry.key
-                                    else picked + entry.key
-                                } else {
-                                    onOpen(entry)
-                                }
-                            },
-                            onContextMenu = { pos -> if (!multi) ctx = CtxTarget(entry, pos) },
-                        )
+                    if (items.isNotEmpty()) {
+                        item(span = { GridItemSpan(maxLineSpan) }, key = "sec-browse-history") {
+                            HistoryHeader(
+                                count = items.size,
+                                multi = multi,
+                                onClearAll = {
+                                    // 快照必须在清空之前取（清完 items 就是空列表了）
+                                    val snapshot = items
+                                    multi = false
+                                    picked = emptySet()
+                                    onClearAll()
+                                    undo.show(UndoRequest("已清空浏览历史") { onRestore(snapshot) })
+                                },
+                            )
+                        }
+                        items(items, key = { it.key }) { entry ->
+                            SearchCard(
+                                title = entry.title,
+                                coverUrl = entry.coverUrl,
+                                placeholderColor = Tokens.Color.BgSunken,
+                                subtitle = sourceNameOf(entry.source),
+                                multi = multi,
+                                picked = entry.key in picked,
+                                onClick = {
+                                    if (multi) {
+                                        picked = if (entry.key in picked) picked - entry.key
+                                        else picked + entry.key
+                                    } else {
+                                        onOpen(entry)
+                                    }
+                                },
+                                onContextMenu = { pos -> if (!multi) ctx = CtxTarget(entry, pos) },
+                            )
+                        }
+                    } else {
+                        item(span = { GridItemSpan(maxLineSpan) }, key = "sec-browse-empty") {
+                            Box(
+                                Modifier.fillMaxWidth().padding(top = 48.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                MixText(
+                                    text = "在浏览页点开过的漫画会出现在这里",
+                                    color = Tokens.Color.TextTertiary,
+                                    fontSize = Tokens.Type.Subtitle.size,
+                                    style = Tokens.Type.Subtitle.toTextStyle(),
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -238,6 +284,122 @@ fun BrowseHistoryPane(
 
 /** 右键菜单的目标（条目 + 按下的窗口坐标）。 */
 private data class CtxTarget(val entry: BrowseHistoryEntry, val position: Offset)
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SearchHistorySection(
+    keywords: List<String>,
+    multi: Boolean,
+    onPick: (String) -> Unit,
+    onDelete: (String) -> Unit,
+    onClearAll: () -> Unit,
+) {
+    androidx.compose.foundation.layout.Column(Modifier.fillMaxWidth().padding(bottom = 10.dp)) {
+        Row(
+            Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            MixText(
+                text = "搜索历史",
+                color = Tokens.Color.TextPrimary,
+                fontSize = Tokens.Type.Subtitle.size,
+                style = Tokens.Type.Subtitle.copy(weight = FontWeight.SemiBold).toTextStyle(),
+            )
+            Spacer(Modifier.width(10.dp))
+            MixText(
+                text = "${keywords.size} 条",
+                color = Tokens.Color.TextSecondary,
+                fontSize = Tokens.Type.Caption.size,
+                style = Tokens.Type.Caption.toTextStyle().copy(fontFeatureSettings = "tnum"),
+            )
+            Spacer(Modifier.weight(1f))
+            if (!multi) {
+                TextAction(text = "清除全部", danger = false, onClick = onClearAll)
+            }
+        }
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            keywords.forEach { kw ->
+                SearchHistoryChip(
+                    keyword = kw,
+                    onClick = { onPick(kw) },
+                    onDelete = { onDelete(kw) },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SearchHistoryChip(
+    keyword: String,
+    onClick: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val chipInteraction = remember { MutableInteractionSource() }
+    val chipHovered by chipInteraction.collectIsHoveredAsState()
+    val delInteraction = remember { MutableInteractionSource() }
+    val delHovered by delInteraction.collectIsHoveredAsState()
+    val chipBg by animateColorAsState(
+        targetValue = if (chipHovered && !delHovered) Tokens.Color.HoverNeutral else Tokens.Color.BgElevatedSolid,
+        animationSpec = tween(140),
+        label = "searchChipBg",
+    )
+    val delBg by animateColorAsState(
+        targetValue = if (delHovered) Tokens.Color.HoverNeutral else Tokens.Color.HoverNeutral.copy(alpha = 0f),
+        animationSpec = tween(140),
+        label = "searchChipDelBg",
+    )
+    val delBorder by animateColorAsState(
+        targetValue = if (delHovered) Tokens.Color.TextTertiary.copy(alpha = 0.55f) else Color.Transparent,
+        animationSpec = tween(140),
+        label = "searchChipDelBorder",
+    )
+    val delTint by animateColorAsState(
+        targetValue = if (delHovered) Tokens.Color.TextPrimary else Tokens.Color.TextTertiary,
+        animationSpec = tween(140),
+        label = "searchChipDelTint",
+    )
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(Tokens.Radius.Capsule))
+            .background(chipBg)
+            .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(Tokens.Radius.Capsule))
+            .hoverable(chipInteraction)
+            .clickable(interactionSource = chipInteraction, indication = null, onClick = onClick)
+            .padding(start = 12.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        MixText(
+            text = keyword,
+            color = Tokens.Color.TextPrimary,
+            fontSize = 12.5.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Box(
+            modifier = Modifier
+                .size(18.dp)
+                .clip(CircleShape)
+                .background(delBg)
+                .border(1.dp, delBorder, CircleShape)
+                .hoverable(delInteraction)
+                .clickable(interactionSource = delInteraction, indication = null, onClick = onDelete),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = DockIcons.Close,
+                contentDescription = "删除搜索记录",
+                tint = delTint,
+                modifier = Modifier.size(10.dp),
+            )
+        }
+    }
+}
 
 /** 分区标题：浏览历史 + 计数 + 右侧「清除全部」。与书架页 `SectionHeader` 同一套字号/间距。 */
 @Composable

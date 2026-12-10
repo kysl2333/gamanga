@@ -1795,7 +1795,7 @@ private fun quickPlaces(includeSlowNetworkDiscovery: Boolean = false): List<Quic
         QuickPlace("下载", File(home, "Downloads"), DockIcons.Download, QuickPlaceGroup.COMMON),
         QuickPlace("图片", File(home, "Pictures"), DockIcons.Picture, QuickPlaceGroup.COMMON),
         QuickPlace("文档", File(home, "Documents"), DockIcons.Toc, QuickPlaceGroup.COMMON),
-        if (localLibDir.isDirectory) QuickPlace("本地书库", localLibDir, DockIcons.Shelf, QuickPlaceGroup.COMMON) else null,
+        if (localLibDir.isDirectory) QuickPlace("书库浏览器", localLibDir, DockIcons.Shelf, QuickPlaceGroup.COMMON) else null,
     ).filter { it.file.isDirectory }.distinctBy { it.file.absolutePath }
 
     val fsv = runCatching { javax.swing.filechooser.FileSystemView.getFileSystemView() }.getOrNull()

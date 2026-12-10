@@ -11,10 +11,17 @@ fun browserUrl(type: SourceType, sourceMangaId: String): String {
     return when (type) {
         SourceType.KOMIIC -> "$base/comic/$sourceMangaId"
         SourceType.GODA -> "$base/manga/$sourceMangaId"
+        SourceType.KOMGA -> if (base.isNotBlank()) "$base/series/$sourceMangaId" else SourceConfig.baseUrl(SourceType.KOMIIC)
+        SourceType.KAVITA -> if (base.isNotBlank()) "$base/library/0/series/$sourceMangaId" else SourceConfig.baseUrl(SourceType.KOMIIC)
+        SourceType.OPDS -> when {
+            sourceMangaId.startsWith("http://", ignoreCase = true) ||
+                sourceMangaId.startsWith("https://", ignoreCase = true) -> sourceMangaId
+            base.isNotBlank() -> base
+            else -> SourceConfig.baseUrl(SourceType.KOMIIC)
+        }
         SourceType.MANGABZ -> "$base/${sourceMangaId}bz/"
         SourceType.COPYMANGA -> "$base/comic/$sourceMangaId"
         SourceType.LOCAL -> SourceConfig.baseUrl(SourceType.KOMIIC)
-        else -> SourceConfig.baseUrl(SourceType.KOMIIC)
     }
 }
 
@@ -43,6 +50,8 @@ fun sourceNameOf(type: SourceType): String = when (type) {
     SourceType.KOMIIC -> "Komiic"
     SourceType.GODA -> "包子漫画"
     SourceType.KOMGA -> "Komga"
+    SourceType.KAVITA -> "Kavita"
+    SourceType.OPDS -> "OPDS"
     SourceType.MANGABZ -> "Mangabz"
     SourceType.COPYMANGA -> "拷贝漫画"
     SourceType.LOCAL -> "本地漫画"

@@ -9,7 +9,9 @@ import androidx.compose.foundation.VerticalScrollbar
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.hoverable
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -29,6 +31,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
@@ -37,9 +40,12 @@ import androidx.compose.foundation.rememberScrollbarAdapter
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -73,6 +79,7 @@ import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
@@ -92,17 +99,24 @@ import app.gamanga.desktop.data.CustomCoverStore
 import app.gamanga.desktop.data.DownloadManager
 import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.data.LocalLibraryTransfer
+import app.gamanga.desktop.data.SourceConfig
 import app.gamanga.desktop.model.SourceType
 import app.gamanga.desktop.source.FolderImportMode
 import app.gamanga.desktop.source.Http
+import app.gamanga.desktop.source.RemoteBrowsePage
 import app.gamanga.desktop.source.LocalMangaSource
+import app.gamanga.desktop.source.RemoteLibrary
 import app.gamanga.desktop.source.SmbConnectOutcome
 import app.gamanga.desktop.source.SmbLibraryConnector
 import app.gamanga.desktop.source.SmbShareEntry
 import app.gamanga.desktop.source.SourceChapter
 import app.gamanga.desktop.source.SourceManga
+import app.gamanga.desktop.source.Sources
+import app.gamanga.desktop.source.browserUrl
+import app.gamanga.desktop.source.domainOf
 import app.gamanga.desktop.source.formatLocalTitleDisplayName
 import app.gamanga.desktop.source.naturalCompare
+import app.gamanga.desktop.source.sourceNameOf
 import app.gamanga.desktop.ui.ImageCache
 import app.gamanga.desktop.ui.ReaderTarget
 import app.gamanga.desktop.ui.RemoteImage
@@ -130,6 +144,7 @@ import app.gamanga.desktop.ui.theme.AppFont
 import app.gamanga.desktop.ui.theme.AppTheme
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -207,7 +222,7 @@ fun LocalLibraryWindowLayer(repository: LibraryRepository) {
         onCloseRequest = { LocalLibraryWindows.close() },
         state = state,
         visible = !BossKeyTray.hidden,
-        title = "本地书库 · Gaaa漫画",
+        title = "书库浏览器 · Gaaa漫画",
         undecorated = true,
         transparent = true,
         icon = brandPainter("brand/logo-mark-512.png"),
@@ -290,6 +305,21 @@ private fun LocalLibraryScreen(
     onCloseWindow: () -> Unit,
 ) {
     val allItems by repository.localLibraryItems.collectAsState()
+    val shelfItems by repository.libraryItems.collectAsState()
+    val shelfKeySet = remember(shelfItems) {
+        shelfItems.map { it.entry.source to it.entry.sourceMangaId }.toSet()
+    }
+    val sourceRev by SourceConfig.revision.collectAsState()
+    val configuredSelfHosted = remember(sourceRev) {
+        SourceConfig.SELF_HOSTED_TYPES.filter { SourceConfig.isConfigured(it) }
+    }
+    var activeSource by remember { mutableStateOf(SourceType.LOCAL) }
+    LaunchedEffect(configuredSelfHosted) {
+        if (activeSource != SourceType.LOCAL && activeSource !in configuredSelfHosted) {
+            activeSource = SourceType.LOCAL
+        }
+    }
+
     val window = LocalComposeWindow.current
     val fileDialog = LocalFileDialogState.current
     val scope = rememberCoroutineScope()
@@ -302,7 +332,113 @@ private fun LocalLibraryScreen(
     var multi by remember { mutableStateOf(false) }
     var picked by remember { mutableStateOf(emptySet<String>()) }
     var ctxTarget by remember { mutableStateOf<LocalCtxTarget?>(null) }
+    var remoteCtxTarget by remember { mutableStateOf<Pair<SourceManga, Offset>?>(null) }
     var notice by remember { mutableStateOf<String?>(null) }
+
+    // 远端自建书库（Komga / Kavita / OPDS）浏览状态
+    var remoteLibraries by remember { mutableStateOf<List<RemoteLibrary>>(emptyList()) }
+    var selectedRemoteLibId by remember { mutableStateOf<String?>(null) }
+    var remoteQuery by remember { mutableStateOf("") }
+    var remoteSubmittedQuery by remember { mutableStateOf("") }
+    var remoteItems by remember { mutableStateOf<List<SourceManga>>(emptyList()) }
+    var remotePage by remember { mutableIntStateOf(0) }
+    var remoteHasMore by remember { mutableStateOf(false) }
+    var remoteTotalCount by remember { mutableStateOf<Int?>(null) }
+    var remoteLoading by remember { mutableStateOf(false) }
+    var remoteLoadingMore by remember { mutableStateOf(false) }
+    var remoteError by remember { mutableStateOf<String?>(null) }
+    var remoteReloadTick by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(activeSource, sourceRev) {
+        if (activeSource == SourceType.LOCAL) {
+            remoteLibraries = emptyList()
+            return@LaunchedEffect
+        }
+        remoteLibraries = withContext(Dispatchers.IO) {
+            runCatching { Sources.of(activeSource)?.remoteLibraries().orEmpty() }.getOrDefault(emptyList())
+        }
+    }
+
+    LaunchedEffect(activeSource, selectedRemoteLibId, remoteSubmittedQuery, remoteReloadTick, sourceRev) {
+        if (activeSource == SourceType.LOCAL) return@LaunchedEffect
+        remoteLoading = true
+        remoteLoadingMore = false
+        remoteError = null
+        try {
+            val pageData = withContext(Dispatchers.IO) {
+                Sources.of(activeSource)?.browseLibrary(
+                    libraryId = selectedRemoteLibId,
+                    keyword = remoteSubmittedQuery,
+                    page = 0,
+                    pageSize = 36,
+                ) ?: RemoteBrowsePage(emptyList(), false, 0)
+            }
+            remoteItems = pageData.items
+            remotePage = 0
+            remoteHasMore = pageData.hasMore
+            remoteTotalCount = pageData.totalCount
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            remoteItems = emptyList()
+            remoteHasMore = false
+            remoteTotalCount = null
+            remoteError = e.message ?: e::class.simpleName ?: "读取远端书库失败"
+        } finally {
+            remoteLoading = false
+        }
+    }
+
+    fun loadMoreRemote() {
+        val src = activeSource
+        if (src == SourceType.LOCAL || remoteLoading || remoteLoadingMore || !remoteHasMore) return
+        val nextPage = remotePage + 1
+        val libId = selectedRemoteLibId
+        val kw = remoteSubmittedQuery
+        remoteLoadingMore = true
+        scope.launch {
+            try {
+                val pageData = withContext(Dispatchers.IO) {
+                    Sources.of(src)?.browseLibrary(
+                        libraryId = libId,
+                        keyword = kw,
+                        page = nextPage,
+                        pageSize = 36,
+                    ) ?: RemoteBrowsePage(emptyList(), false, null)
+                }
+                if (activeSource == src && selectedRemoteLibId == libId && remoteSubmittedQuery == kw) {
+                    val existingIds = remoteItems.mapTo(HashSet()) { it.sourceId }
+                    remoteItems = remoteItems + pageData.items.filter { it.sourceId !in existingIds }
+                    remotePage = nextPage
+                    remoteHasMore = pageData.hasMore
+                    remoteTotalCount = pageData.totalCount ?: remoteTotalCount
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                notice = "加载更多失败：${e.message ?: "未知错误"}"
+            } finally {
+                remoteLoadingMore = false
+            }
+        }
+    }
+
+    fun switchSource(target: SourceType) {
+        if (target == activeSource) return
+        activeSource = target
+        multi = false
+        picked = emptySet()
+        ctxTarget = null
+        remoteCtxTarget = null
+        selectedRemoteLibId = null
+        remoteQuery = ""
+        remoteSubmittedQuery = ""
+        remoteItems = emptyList()
+        remotePage = 0
+        remoteHasMore = false
+        remoteTotalCount = null
+        remoteError = null
+    }
 
     var coverPickerFor by remember { mutableStateOf<String?>(null) }
     var coverBusy by remember { mutableStateOf(false) }
@@ -384,8 +520,8 @@ private fun LocalLibraryScreen(
             }
             notice = when (count) {
                 0 -> "所选目录或压缩包内没有可用的漫画图片"
-                1 -> "已加入本地书库：《$lastTitle》"
-                else -> "已批量导入 $count 本漫画到本地书库"
+                1 -> "已加入书库浏览器：《$lastTitle》"
+                else -> "已批量导入 $count 本漫画到书库浏览器"
             }
         }
     }
@@ -419,7 +555,7 @@ private fun LocalLibraryScreen(
             AppFileDialogRequest(
                 mode = AppFileDialogMode.OPEN_FILE,
                 title = "导入 CBZ / ZIP 漫画包",
-                confirmText = "导入到本地书库",
+                confirmText = "导入到书库浏览器",
                 extensions = setOf("cbz", "zip"),
                 scopeKey = "local-import-archive",
                 onPickFiles = { files ->
@@ -609,9 +745,9 @@ private fun LocalLibraryScreen(
         }
     }
 
-    // 注册窗口文件拖放监听
+    // 注册窗口文件拖放监听（仅本地视图启用）
     RegisterFileDropTarget(
-        enabled = coverPickerFor == null && fileDialog?.current == null,
+        enabled = activeSource == SourceType.LOCAL && coverPickerFor == null && fileDialog?.current == null,
         onDragStateChange = { draggingFiles = it },
         onFilesDropped = { dropped ->
             importTargets(collectImportableTargets(dropped))
@@ -630,13 +766,72 @@ private fun LocalLibraryScreen(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 MixText(
-                    text = "本地书库",
+                    text = "书库浏览器",
                     style = Tokens.Type.Subtitle.toTextStyle().copy(fontWeight = FontWeight.SemiBold),
                     color = Tokens.Color.TextPrimary,
                 )
+                if (configuredSelfHosted.isNotEmpty()) {
+                    Spacer(Modifier.width(12.dp))
+                    Row(
+                        Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Tokens.Color.BgBase)
+                            .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(10.dp))
+                            .padding(3.dp),
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        val tabs = listOf(SourceType.LOCAL) + configuredSelfHosted
+                        tabs.forEach { src ->
+                            val active = src == activeSource
+                            val label = if (src == SourceType.LOCAL) "本地" else sourceNameOf(src)
+                            val srcInteraction = remember(src) { MutableInteractionSource() }
+                            val srcHovered by srcInteraction.collectIsHoveredAsState()
+                            val bg by animateColorAsState(
+                                when {
+                                    active -> Tokens.Color.Accent
+                                    srcHovered -> Tokens.Color.HoverNeutral
+                                    else -> Tokens.Color.HoverNeutral.copy(alpha = 0f)
+                                },
+                                tween(Tokens.Motion.HoverMs),
+                                label = "sourceSwitchBg",
+                            )
+                            Box(
+                                Modifier
+                                    .clip(RoundedCornerShape(7.dp))
+                                    .background(bg)
+                                    .hoverable(srcInteraction)
+                                    .clickable(interactionSource = srcInteraction, indication = null) {
+                                        switchSource(src)
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                            ) {
+                                MixText(
+                                    text = label,
+                                    style = Tokens.Type.Caption.toTextStyle().copy(
+                                        fontWeight = if (active) FontWeight.Medium else FontWeight.Normal,
+                                    ),
+                                    color = when {
+                                        active -> Tokens.Color.OnAccent
+                                        srcHovered -> Tokens.Color.TextPrimary
+                                        else -> Tokens.Color.TextSecondary
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
                 Spacer(Modifier.width(10.dp))
+                val headerSummary = if (activeSource == SourceType.LOCAL) {
+                    "${allItems.size} 本 · 已入书架 $inShelfCount 本"
+                } else {
+                    when {
+                        remoteLoading && remoteItems.isEmpty() -> "加载中…"
+                        remoteTotalCount != null -> "已载入 ${remoteItems.size} / $remoteTotalCount 部"
+                        else -> "${remoteItems.size} 部"
+                    }
+                }
                 MixText(
-                    text = "${allItems.size} 本 · 已入书架 $inShelfCount 本",
+                    text = headerSummary,
                     style = Tokens.Type.Caption.toTextStyle().copy(fontFeatureSettings = "tnum"),
                     color = Tokens.Color.TextTertiary,
                 )
@@ -657,6 +852,7 @@ private fun LocalLibraryScreen(
             }
             HorizontalDivider(color = Tokens.Color.BorderHairline)
 
+            if (activeSource == SourceType.LOCAL) {
             // 二级控制条：筛选 + 搜索 + 排序 + 导入操作
             Row(
                 Modifier
@@ -724,7 +920,7 @@ private fun LocalLibraryScreen(
                     Icon(DockIcons.Browse, null, tint = Tokens.Color.TextTertiary, modifier = Modifier.size(14.dp))
                     Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
                         if (query.isEmpty()) {
-                            MixText("搜索本地书库（书名 / 作者）…", style = Tokens.Type.Caption.toTextStyle(), color = Tokens.Color.TextTertiary)
+                            MixText("搜索书库浏览器（书名 / 作者）…", style = Tokens.Type.Caption.toTextStyle(), color = Tokens.Color.TextTertiary)
                         }
                         BasicTextField(
                             value = query,
@@ -849,6 +1045,228 @@ private fun LocalLibraryScreen(
                                 adapter = rememberScrollbarAdapter(gridState),
                                 modifier = Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(8.dp).padding(end = 4.dp),
                             )
+                        }
+                    }
+                }
+            }
+            } else {
+                // 自建书库协议（Komga / Kavita / OPDS）控制条与内容网格
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 32.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(
+                            Modifier
+                                .weight(1f)
+                                .height(34.dp)
+                                .clip(RoundedCornerShape(Tokens.Radius.Capsule))
+                                .background(Tokens.Color.BgElevatedSolid)
+                                .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(Tokens.Radius.Capsule))
+                                .padding(horizontal = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(DockIcons.Browse, null, tint = Tokens.Color.TextTertiary, modifier = Modifier.size(14.dp))
+                            Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                                if (remoteQuery.isEmpty()) {
+                                    MixText(
+                                        "搜索 ${sourceNameOf(activeSource)}（按回车提交）…",
+                                        style = Tokens.Type.Caption.toTextStyle(),
+                                        color = Tokens.Color.TextTertiary,
+                                    )
+                                }
+                                BasicTextField(
+                                    value = remoteQuery,
+                                    onValueChange = { remoteQuery = it },
+                                    singleLine = true,
+                                    textStyle = Tokens.Type.Caption.toTextStyle(AppFont.Ui).copy(color = Tokens.Color.TextPrimary),
+                                    cursorBrush = SolidColor(Tokens.Color.Accent),
+                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                                    keyboardActions = KeyboardActions(onSearch = {
+                                        remoteSubmittedQuery = remoteQuery.trim()
+                                    }),
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                            if (remoteQuery.isNotEmpty() || remoteSubmittedQuery.isNotEmpty()) {
+                                MixText(
+                                    text = "清空",
+                                    style = Tokens.Type.Micro.toTextStyle(),
+                                    color = Tokens.Color.Accent,
+                                    modifier = Modifier.clickable {
+                                        remoteQuery = ""
+                                        remoteSubmittedQuery = ""
+                                    },
+                                )
+                            }
+                        }
+                        ToolbarPillButton(
+                            icon = DockIcons.Search,
+                            text = "搜索",
+                            primary = true,
+                            onClick = { remoteSubmittedQuery = remoteQuery.trim() },
+                        )
+                        ToolbarPillButton(
+                            icon = DockIcons.Refresh,
+                            text = if (remoteLoading) "刷新中…" else "刷新",
+                            enabled = !remoteLoading,
+                            onClick = { remoteReloadTick++ },
+                        )
+                    }
+                    if (remoteLibraries.size > 1) {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            val entries = listOf(null to "全部书库") + remoteLibraries.map { it.id to it.name }
+                            entries.forEach { (libId, libName) ->
+                                val active = selectedRemoteLibId == libId
+                                val libInteraction = remember(libId) { MutableInteractionSource() }
+                                val libHovered by libInteraction.collectIsHoveredAsState()
+                                val bg by animateColorAsState(
+                                    when {
+                                        active -> Tokens.Color.Accent
+                                        libHovered -> Tokens.Color.HoverNeutral
+                                        else -> Tokens.Color.BgElevatedSolid
+                                    },
+                                    tween(Tokens.Motion.HoverMs),
+                                    label = "remoteLibBg",
+                                )
+                                Box(
+                                    Modifier
+                                        .clip(RoundedCornerShape(Tokens.Radius.Capsule))
+                                        .background(bg)
+                                        .border(
+                                            1.dp,
+                                            if (active) Tokens.Color.Accent else Tokens.Color.BorderHairline,
+                                            RoundedCornerShape(Tokens.Radius.Capsule),
+                                        )
+                                        .hoverable(libInteraction)
+                                        .clickable(interactionSource = libInteraction, indication = null) {
+                                            selectedRemoteLibId = libId
+                                        }
+                                        .padding(horizontal = 12.dp, vertical = 5.dp),
+                                ) {
+                                    MixText(
+                                        text = libName,
+                                        style = Tokens.Type.Caption.toTextStyle().copy(
+                                            fontWeight = if (active) FontWeight.Medium else FontWeight.Normal,
+                                        ),
+                                        color = if (active) Tokens.Color.OnAccent else Tokens.Color.TextSecondary,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Box(Modifier.fillMaxSize()) {
+                    when {
+                        remoteLoading && remoteItems.isEmpty() -> {
+                            Column(
+                                Modifier.align(Alignment.Center),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(24.dp),
+                                    strokeWidth = 2.2.dp,
+                                    color = Tokens.Color.Accent,
+                                )
+                                MixText(
+                                    text = "正在读取 ${sourceNameOf(activeSource)} 书库…",
+                                    style = Tokens.Type.Caption.toTextStyle(),
+                                    color = Tokens.Color.TextSecondary,
+                                )
+                            }
+                        }
+                        remoteError != null && remoteItems.isEmpty() -> {
+                            Column(
+                                Modifier.align(Alignment.Center).padding(horizontal = 32.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                MixText(
+                                    text = "无法加载 ${sourceNameOf(activeSource)}：${remoteError}",
+                                    style = Tokens.Type.Body.toTextStyle(),
+                                    color = Tokens.Color.Danger,
+                                    textAlign = TextAlign.Center,
+                                )
+                                ToolbarPillButton(
+                                    icon = DockIcons.Refresh,
+                                    text = "重试",
+                                    onClick = { remoteReloadTick++ },
+                                )
+                            }
+                        }
+                        remoteItems.isEmpty() -> {
+                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                MixText(
+                                    text = "${sourceNameOf(activeSource)} 当前条件下暂无作品",
+                                    style = Tokens.Type.Body.toTextStyle(),
+                                    color = Tokens.Color.TextTertiary,
+                                )
+                            }
+                        }
+                        else -> {
+                            BoxWithConstraints(Modifier.fillMaxSize()) {
+                                val available = maxWidth - 64.dp
+                                val columns = Tokens.Grid.columnsFor(available).coerceAtLeast(4)
+                                val gridState = rememberLazyGridState()
+                                LazyVerticalGrid(
+                                    columns = GridCells.Fixed(columns),
+                                    state = gridState,
+                                    contentPadding = PaddingValues(
+                                        start = 32.dp,
+                                        end = 40.dp,
+                                        top = 4.dp,
+                                        bottom = 32.dp,
+                                    ),
+                                    horizontalArrangement = Arrangement.spacedBy(Tokens.Grid.CoverGapH),
+                                    verticalArrangement = Arrangement.spacedBy(Tokens.Grid.CoverGapV),
+                                    modifier = Modifier.fillMaxSize(),
+                                ) {
+                                    items(remoteItems, key = { "${activeSource.name}:${it.sourceId}" }) { manga ->
+                                        val inShelf = (activeSource to manga.sourceId) in shelfKeySet
+                                        RemoteLibraryCard(
+                                            source = activeSource,
+                                            manga = manga,
+                                            inShelf = inShelf,
+                                            onClick = { detail.open(manga, activeSource) },
+                                            onContextMenu = { pos -> remoteCtxTarget = manga to pos },
+                                        )
+                                    }
+                                    if (remoteHasMore) {
+                                        item(span = { GridItemSpan(maxLineSpan) }, key = "remote-load-more") {
+                                            Box(
+                                                Modifier.fillMaxWidth().padding(vertical = 14.dp),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                ToolbarPillButton(
+                                                    icon = null,
+                                                    text = if (remoteLoadingMore) "加载中…" else "加载更多",
+                                                    enabled = !remoteLoadingMore,
+                                                    onClick = ::loadMoreRemote,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                VerticalScrollbar(
+                                    adapter = rememberScrollbarAdapter(gridState),
+                                    modifier = Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(8.dp).padding(end = 4.dp),
+                                )
+                            }
                         }
                     }
                 }
@@ -998,7 +1416,7 @@ private fun LocalLibraryScreen(
                         }
                         Spacer(Modifier.height(14.dp))
                         MixText(
-                            text = "松手立即添加到本地书库",
+                            text = "松手立即添加到书库浏览器",
                             style = Tokens.Type.Title.toTextStyle(),
                             color = Tokens.Color.Accent,
                         )
@@ -1116,7 +1534,7 @@ private fun LocalLibraryScreen(
                     ctxTarget = null
                     if (target.item.inShelf) {
                         repository.hideFromLibrary(listOf(entry.id))
-                        notice = "已将《${entry.title}》移出书架（仍保留在本地书库）"
+                        notice = "已将《${entry.title}》移出书架（仍保留在书库浏览器）"
                     } else {
                         repository.restoreToLibrary(listOf(entry.id))
                         notice = "已将《${entry.title}》放入主书架"
@@ -1158,9 +1576,58 @@ private fun LocalLibraryScreen(
                     }
                 }
                 MenuSeparator()
-                MenuItemRow("从本地书库移出", DockIcons.Trash, true) {
+                MenuItemRow("从书库浏览器移出", DockIcons.Trash, true) {
                     ctxTarget = null
                     pendingDeleteIds = listOf(entry.id)
+                }
+            }
+        }
+
+        // 远端自建书库卡片右键菜单
+        remoteCtxTarget?.let { (manga, pos) ->
+            val src = activeSource
+            val matchedShelf = shelfItems.firstOrNull {
+                it.entry.source == src && it.entry.sourceMangaId == manga.sourceId
+            }
+            val inShelf = matchedShelf != null
+            WindowMenu(position = pos, onDismiss = { remoteCtxTarget = null }, width = 188.dp) {
+                MenuItemRow("查看详情", DockIcons.Browse, false) {
+                    remoteCtxTarget = null
+                    detail.open(manga, src)
+                }
+                MenuItemRow(
+                    label = if (inShelf) "移出书架" else "放入书架",
+                    icon = DockIcons.Shelf,
+                    danger = false,
+                ) {
+                    remoteCtxTarget = null
+                    if (matchedShelf != null) {
+                        repository.hideFromLibrary(listOf(matchedShelf.entry.id))
+                        notice = "已将《${manga.title}》移出书架"
+                    } else {
+                        scope.launch {
+                            runCatching {
+                                val chapters = withContext(Dispatchers.IO) {
+                                    runCatching { Sources.of(src)?.chapters(manga.sourceId).orEmpty() }.getOrDefault(emptyList())
+                                }
+                                withContext(Dispatchers.IO) {
+                                    repository.importFromSource(src, manga, chapters)
+                                }
+                            }.onSuccess {
+                                notice = "已将《${manga.title}》放入主书架"
+                            }.onFailure { err ->
+                                notice = "加入书架失败：${err.message ?: "未知错误"}"
+                            }
+                        }
+                    }
+                }
+                val webUrl = browserUrl(src, manga.sourceId)
+                if (webUrl.isNotBlank()) {
+                    MenuSeparator()
+                    MenuItemRow("在浏览器中打开", DockIcons.Globe, false) {
+                        remoteCtxTarget = null
+                        onOpenBrowser(webUrl, domainOf(src))
+                    }
                 }
             }
         }
@@ -1235,7 +1702,7 @@ private fun LocalLibraryScreen(
             )
         }
 
-        // 从本地书库移出二次确认
+        // 从书库浏览器移出二次确认
         pendingDeleteIds?.let { ids ->
             val canTrashAll = trashEligibleCount > 0 && trashEligibleCount == ids.size
             val moveTrash = deleteMoveToTrash && canTrashAll
@@ -1244,7 +1711,7 @@ private fun LocalLibraryScreen(
                 containerColor = Color.White,
                 titleContentColor = Tokens.Color.TextPrimary,
                 textContentColor = Tokens.Color.TextSecondary,
-                title = { Text("从本地书库移出 ${ids.size} 部漫画？") },
+                title = { Text("从书库浏览器移出 ${ids.size} 部漫画？") },
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text(
@@ -1380,7 +1847,7 @@ private fun LocalLibraryEmptyDropZone(
                 )
                 Spacer(Modifier.height(6.dp))
                 MixText(
-                    text = "支持单部文件夹、多部漫画合集目录、CBZ/ZIP 及 SMB 网络共享；\n导入后留在本地书库，由您选择「放入书架」后在主页面显示。",
+                    text = "支持单部文件夹、多部漫画合集目录、CBZ/ZIP 及 SMB 网络共享；\n导入后留在书库浏览器，由您选择「放入书架」后在主页面显示。",
                     style = Tokens.Type.Caption.toTextStyle(),
                     color = Tokens.Color.TextSecondary,
                     textAlign = TextAlign.Center,
@@ -1994,7 +2461,7 @@ private fun IgnoredLocalPathsDialog(
         text = {
             Column(Modifier.width(440.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 MixText(
-                    "仅记录从托管书库或刷新目录中移出的路径；勾选项可还原并重新加入本地书库。",
+                    "仅记录从托管书库或刷新目录中移出的路径；勾选项可还原并重新加入书库浏览器。",
                     style = Tokens.Type.Caption.toTextStyle(),
                     color = Tokens.Color.TextSecondary,
                 )
@@ -2163,9 +2630,111 @@ private fun WindowCloseButton(onClick: () -> Unit) {
     ) {
         Icon(
             imageVector = DockIcons.Close,
-            contentDescription = "关闭本地书库",
+            contentDescription = "关闭书库浏览器",
             tint = if (hovered) Tokens.Color.Danger else Tokens.Color.TextSecondary,
             modifier = Modifier.size(14.dp),
+        )
+    }
+}
+
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+private fun RemoteLibraryCard(
+    source: SourceType,
+    manga: SourceManga,
+    inShelf: Boolean,
+    onClick: () -> Unit,
+    onContextMenu: (Offset) -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val lift by animateDpAsState(if (hovered) 3.dp else 0.dp, tween(170), label = "remoteLift")
+    val elevation by animateDpAsState(if (hovered) 18.dp else 5.dp, tween(170), label = "remoteElev")
+    var originInWindow by remember { mutableStateOf(IntOffset.Zero) }
+
+    Column(
+        Modifier
+            .onGloballyPositioned { coords ->
+                val o = coords.localToWindow(Offset.Zero)
+                originInWindow = IntOffset(o.x.roundToInt(), o.y.roundToInt())
+            }
+            .onPointerEvent(PointerEventType.Press) { event ->
+                when {
+                    event.buttons.isSecondaryPressed -> {
+                        val press = event.changes.first().position
+                        event.changes.forEach { it.consume() }
+                        onContextMenu(Offset(originInWindow.x + press.x, originInWindow.y + press.y))
+                    }
+                    event.buttons.isPrimaryPressed -> {
+                        event.changes.forEach { it.consume() }
+                        onClick()
+                    }
+                }
+            }
+            .hoverable(interaction),
+    ) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .graphicsLayer { translationY = -lift.toPx() }
+                .shadow(
+                    elevation = elevation,
+                    shape = RoundedCornerShape(Tokens.Radius.Card),
+                    clip = false,
+                    ambientColor = Color(0x14000000),
+                    spotColor = Color(0x1F000000),
+                )
+                .clip(RoundedCornerShape(Tokens.Radius.Card))
+                .aspectRatio(3f / 4f)
+                .background(Tokens.Color.BgSunken),
+        ) {
+            val remoteCover = manga.coverUrl
+            var coverUri by remember(remoteCover) { mutableStateOf(CoverCache.localUri(remoteCover)) }
+            LaunchedEffect(remoteCover, source) {
+                if (remoteCover != null) coverUri = CoverCache.resolve(remoteCover, source)
+            }
+            val cover = coverUri ?: remoteCover
+            if (cover != null) {
+                RemoteImage(
+                    url = cover,
+                    contentDescription = manga.title,
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = ContentScale.Crop,
+                    maxDecodeSide = ImageCache.COVER_MAX_SIDE,
+                )
+            }
+            if (inShelf) {
+                Box(
+                    Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(7.dp)
+                        .clip(RoundedCornerShape(Tokens.Radius.Capsule))
+                        .background(Tokens.Color.Accent)
+                        .padding(horizontal = 7.dp, vertical = 2.dp),
+                ) {
+                    MixText(
+                        text = "已在书架",
+                        style = Tokens.Type.Micro.toTextStyle().copy(fontWeight = FontWeight.Medium),
+                        color = Tokens.Color.OnAccent,
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.height(7.dp))
+        MixText(
+            text = manga.title,
+            style = Tokens.Type.Body.toTextStyle().copy(fontWeight = FontWeight.Medium),
+            color = Tokens.Color.TextPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        val sub = manga.author?.takeIf { it.isNotBlank() } ?: sourceNameOf(source)
+        MixText(
+            text = sub,
+            style = Tokens.Type.Micro.toTextStyle(),
+            color = Tokens.Color.TextTertiary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }

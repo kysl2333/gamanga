@@ -3,9 +3,11 @@ package app.gamanga.desktop.ui.settings
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
@@ -35,15 +37,21 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.isPrimaryPressed
@@ -173,10 +181,12 @@ internal fun SettingsField(
     placeholder: String,
     modifier: Modifier = Modifier,
     password: Boolean = false,
+    passwordToggle: Boolean = false,
     enabled: Boolean = true,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
+    var revealed by remember(password, passwordToggle) { mutableStateOf(false) }
     val shape = RoundedCornerShape(9.dp)
     BasicTextField(
         value = value,
@@ -184,7 +194,7 @@ internal fun SettingsField(
         enabled = enabled,
         singleLine = true,
         textStyle = TextStyle(fontSize = 12.5.sp, color = Tokens.Color.TextPrimary, fontFamily = AppFont.Ui),
-        visualTransformation = if (password) PasswordVisualTransformation() else VisualTransformation.None,
+        visualTransformation = if (password && !revealed) PasswordVisualTransformation() else VisualTransformation.None,
         cursorBrush = SolidColor(Tokens.Color.Accent),
         interactionSource = interaction,
         modifier = modifier.fillMaxWidth().height(34.dp)
@@ -195,16 +205,66 @@ internal fun SettingsField(
                 if (focused) Tokens.Color.Accent.copy(alpha = .5f) else Tokens.Color.BorderHairline,
                 shape,
             )
-            .padding(horizontal = 10.dp),
+            .padding(start = 10.dp, end = if (password && passwordToggle) 6.dp else 10.dp),
         decorationBox = { inner ->
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.CenterStart) {
-                if (value.isEmpty()) {
-                    MixText(placeholder, color = Tokens.Color.TextTertiary, fontSize = 12.sp, maxLines = 1)
+            Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                    if (value.isEmpty()) {
+                        MixText(placeholder, color = Tokens.Color.TextTertiary, fontSize = 12.sp, maxLines = 1)
+                    }
+                    inner()
                 }
-                inner()
+                if (password && passwordToggle) {
+                    val eyeInteraction = remember { MutableInteractionSource() }
+                    val eyeHovered by eyeInteraction.collectIsHoveredAsState()
+                    Box(
+                        Modifier
+                            .size(24.dp)
+                            .clip(CircleShape)
+                            .background(if (eyeHovered) Tokens.Color.HoverNeutral else Color.Transparent)
+                            .hoverable(eyeInteraction)
+                            .clickable(
+                                interactionSource = eyeInteraction,
+                                indication = null,
+                                onClick = { revealed = !revealed },
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        PasswordEyeIcon(
+                            revealed = revealed,
+                            tint = if (eyeHovered || revealed) Tokens.Color.TextSecondary else Tokens.Color.TextTertiary,
+                        )
+                    }
+                }
             }
         },
     )
+}
+
+@Composable
+private fun PasswordEyeIcon(revealed: Boolean, tint: Color) {
+    Canvas(Modifier.size(14.dp)) {
+        val w = size.width
+        val h = size.height
+        val stroke = Stroke(width = 1.4.dp.toPx(), cap = StrokeCap.Round)
+        val eye = Path().apply {
+            moveTo(w * 0.1f, h * 0.5f)
+            quadraticTo(w * 0.5f, h * 0.12f, w * 0.9f, h * 0.5f)
+            quadraticTo(w * 0.5f, h * 0.88f, w * 0.1f, h * 0.5f)
+            close()
+        }
+        drawPath(eye, color = tint, style = stroke)
+        drawCircle(color = tint, radius = w * 0.14f, center = Offset(w * 0.5f, h * 0.5f), style = stroke)
+        if (!revealed) {
+            drawLine(
+                color = tint,
+                start = Offset(w * 0.18f, h * 0.82f),
+                end = Offset(w * 0.82f, h * 0.18f),
+                strokeWidth = 1.4.dp.toPx(),
+                cap = StrokeCap.Round,
+            )
+        }
+    }
 }
 
 @Composable

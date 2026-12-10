@@ -107,27 +107,45 @@ fun main() {
     }
     application {
     val repository: LibraryRepository = AppGraph.libraryRepository
-    // ---- 渲染后端必须在第一个 Window（也就是第一个 SkiaLayer）之前定下来 ----
-    //
-    // skiko 在 `SkiaLayer` 初始化时读 `skiko.renderApi`，
-    // 之后再设**完全无效**。`application { }` 的内容是组合期执行的，
-    // 第一个 `Window(...)` 出现在后面，所以放在这里仍然早于任何 Skia 组件。
-    runCatching {
-        RenderBackend.apply(hwAccel = repository.getPref(RenderBackend.PREF_HW_ACCEL) != "0")
-    }.onFailure { AppLog.w("Render", "读取渲染偏好失败，按默认（硬件加速）启动", it) }
-    // **不再回填示例数据**：首次安装、以及「清空所有数据」
-    // 之后重启，书架和阅读历史都必须是真的空的。以前这里调 seedIfEmpty() 塞 6 本假漫画
-    // + 1 条假进度，导致清空数据后一重启又是满屏测试封面。
-    // 需要造数据的场景（单测）显式调 `seedDemoData()`，生产路径不再调用。
-    // 老版本已经装过/跑过的机器，库里还留着那 6 本 → 这里一次性清掉（判据保守：
-    // id 是种子 id 且没有封面，用户自己补过封面的不动）。
-    runCatching { repository.purgeDemoData() }
-        .onSuccess { n -> if (n > 0) AppLog.i("Library", "已清理 $n 本历史示例数据") }
-    // 源站地址配置（sources.json）。**必须在任何 Sources.all() / of() 之前**——
-    // 适配器是惰性单例，第一次构造时就把 baseUrl / UA 读进去了，之后再改配置要重启。
-    // remember：`application { }` 的内容会随重组再执行，不能每次重组都重读文件。
-    remember { SourceConfig.loadOnce() }
-    remember { ShortcutStore.loadFrom(repository) }
+    // CONSTRAINT: application {} 会在 BossKeyTray.hidden 切换时重组，
+    // 全部一次性启动初始化必须包进 remember {}，避免托盘隐藏/恢复时重复执行启动副作用并卡顿闪帧。
+    remember {
+        // ---- 渲染后端必须在第一个 Window（也就是第一个 SkiaLayer）之前定下来 ----
+        runCatching {
+            RenderBackend.apply(hwAccel = repository.getPref(RenderBackend.PREF_HW_ACCEL) != "0")
+        }.onFailure { AppLog.w("Render", "读取渲染偏好失败，按默认（硬件加速）启动", it) }
+        runCatching { repository.purgeDemoData() }
+            .onSuccess { n -> if (n > 0) AppLog.i("Library", "已清理 $n 本历史示例数据") }
+        SourceConfig.loadOnce()
+        ShortcutStore.loadFrom(repository)
+        Sources.installCookieProvider { domain ->
+            repository.getPref(LibraryRepository.cookiePrefKey(domain))
+        }
+        app.gamanga.desktop.source.KomiicQuotaTracker.installStorage(
+            load = { repository.getPref(app.gamanga.desktop.source.KomiicQuotaTracker.PREF_STATE) },
+            save = { raw -> repository.setPrefAsync(app.gamanga.desktop.source.KomiicQuotaTracker.PREF_STATE, raw) },
+            loggedIn = !repository.getPref(LibraryRepository.cookiePrefKey(SourceConfig.domain(app.gamanga.desktop.model.SourceType.KOMIIC))).isNullOrBlank(),
+        )
+        app.gamanga.desktop.source.CopyGuard.shared.installStorage(
+            load = { repository.getPref(app.gamanga.desktop.source.CopyGuard.PREF_STATE) },
+            save = { raw -> repository.setPrefAsync(app.gamanga.desktop.source.CopyGuard.PREF_STATE, raw.orEmpty()) },
+        )
+        AppGraph.downloadManager.resumeInterrupted()
+        Http.configureProxy(
+            enabled = repository.getPref(LibraryRepository.PREF_PROXY_ENABLED) == "1",
+            host = repository.getPref(LibraryRepository.PREF_PROXY_HOST),
+            port = repository.getPref(LibraryRepository.PREF_PROXY_PORT)?.toIntOrNull() ?: 0,
+            protocol = repository.getPref(LibraryRepository.PREF_PROXY_PROTOCOL) ?: "HTTP",
+        )
+        Http.configureSourceProxies(repository.loadSourceProxyOverrides())
+        app.gamanga.desktop.source.RateLimiterRegistry.enabled = repository.isRateLimitEnabled()
+        app.gamanga.desktop.data.PageDiskCache.setMaxMb(
+            repository.getPref(app.gamanga.desktop.data.PageDiskCache.PREF_MAX_MB)
+                ?.toIntOrNull()
+                ?: app.gamanga.desktop.data.PageDiskCache.DEFAULT_MAX_MB
+        )
+        Unit
+    }
     var mainWindowRef by remember { mutableStateOf<java.awt.Window?>(null) }
 
     fun activateMainWindow() {
@@ -140,38 +158,6 @@ fun main() {
             onRestore = ::activateMainWindow,
         )
     }
-    // 源适配器借内嵌浏览器导出的登录态（Komiic 图片配额按账号算，登录后额度才够用）。
-    // 必须在任何 Sources.all() / of() 之前装好——适配器是惰性创建的。
-    Sources.installCookieProvider { domain ->
-        repository.getPref(LibraryRepository.cookiePrefKey(domain))
-    }
-    app.gamanga.desktop.source.KomiicQuotaTracker.installStorage(
-        load = { repository.getPref(app.gamanga.desktop.source.KomiicQuotaTracker.PREF_STATE) },
-        save = { raw -> repository.setPrefAsync(app.gamanga.desktop.source.KomiicQuotaTracker.PREF_STATE, raw) },
-        loggedIn = !repository.getPref(LibraryRepository.cookiePrefKey(SourceConfig.domain(app.gamanga.desktop.model.SourceType.KOMIIC))).isNullOrBlank(),
-    )
-    app.gamanga.desktop.source.CopyGuard.shared.installStorage(
-        load = { repository.getPref(app.gamanga.desktop.source.CopyGuard.PREF_STATE) },
-        save = { raw -> repository.setPrefAsync(app.gamanga.desktop.source.CopyGuard.PREF_STATE, raw.orEmpty()) },
-    )
-    // 上次进程被杀时停在一半的下载任务退回队列续跑（借登录态之后才能取图）
-    AppGraph.downloadManager.resumeInterrupted()
-
-    // 恢复 HTTP 代理配置（全局开关 + 协议 + 分源独立策略）及分源请求限速护栏
-    Http.configureProxy(
-        enabled = repository.getPref(LibraryRepository.PREF_PROXY_ENABLED) == "1",
-        host = repository.getPref(LibraryRepository.PREF_PROXY_HOST),
-        port = repository.getPref(LibraryRepository.PREF_PROXY_PORT)?.toIntOrNull() ?: 0,
-        protocol = repository.getPref(LibraryRepository.PREF_PROXY_PROTOCOL) ?: "HTTP",
-    )
-    Http.configureSourceProxies(repository.loadSourceProxyOverrides())
-    app.gamanga.desktop.source.RateLimiterRegistry.enabled = repository.isRateLimitEnabled()
-
-    app.gamanga.desktop.data.PageDiskCache.setMaxMb(
-        repository.getPref(app.gamanga.desktop.data.PageDiskCache.PREF_MAX_MB)
-            ?.toIntOrNull()
-            ?: app.gamanga.desktop.data.PageDiskCache.DEFAULT_MAX_MB
-    )
 
     // 后台预热浏览器内核：原生库已下载过就直接起 CEF，第一次开内嵌浏览器不再等那 2 秒
     LaunchedEffect(Unit) {
@@ -187,11 +173,14 @@ fun main() {
     // 窗口尺寸：存过就用存的（用户缩成什么样就是什么样）；没存过用 3:2 作初始值。
     // **不再强制锁定 3:2**——「固定 3:2 比例是最初打开程序的一个状态」，
     // 也就是只作初始尺寸，之后上下左右都能自由缩放。
-    val savedSize = repository.getPref(LibraryRepository.PREF_WINDOW_SIZE)
-    val savedWidth = savedSize?.substringBefore(',')?.toIntOrNull()
-    val savedHeight = savedSize?.substringAfter(',')?.toIntOrNull()
-    val initialWidth = savedWidth ?: 1280
-    val initialHeight = savedHeight ?: (initialWidth / Chrome.ASPECT).roundToInt()
+    val (initialWidth, initialHeight) = remember {
+        val savedSize = repository.getPref(LibraryRepository.PREF_WINDOW_SIZE)
+        val savedWidth = savedSize?.substringBefore(',')?.toIntOrNull()
+        val savedHeight = savedSize?.substringAfter(',')?.toIntOrNull()
+        val w = savedWidth ?: 1280
+        val h = savedHeight ?: (w / Chrome.ASPECT).roundToInt()
+        w to h
+    }
     val windowState = rememberWindowState(
         width = initialWidth.dp,
         height = initialHeight.dp,
@@ -219,13 +208,16 @@ fun main() {
     DisposableEffect(singleInstanceGuard) {
         singleInstanceGuard?.setActivateHandler {
             SwingUtilities.invokeLater {
+                val wasHidden = BossKeyTray.hidden
                 BossKeyTray.restore()
-                activateMainWindow()
-                javax.swing.Timer(80) {
+                if (!wasHidden) {
                     activateMainWindow()
-                }.apply {
-                    isRepeats = false
-                    start()
+                    javax.swing.Timer(80) {
+                        activateMainWindow()
+                    }.apply {
+                        isRepeats = false
+                        start()
+                    }
                 }
             }
         }
@@ -270,6 +262,17 @@ fun main() {
             }
         },
     ) {
+        var wasTrayHidden by remember { mutableStateOf(false) }
+        LaunchedEffect(BossKeyTray.hidden, window) {
+            if (BossKeyTray.hidden) {
+                wasTrayHidden = true
+            } else if (wasTrayHidden) {
+                wasTrayHidden = false
+                androidx.compose.runtime.withFrameNanos { }
+                app.gamanga.desktop.ui.reader.ReaderWindows.activateWindow(window)
+            }
+        }
+
         // 窗口自身背景刷透明（AWT 默认浅灰会在圆角外露出一圈）
         LaunchedEffect(window) {
             mainWindowRef = window

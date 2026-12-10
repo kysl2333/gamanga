@@ -127,6 +127,20 @@ class KomiicSource(
         return list
     }
 
+    // CONSTRAINT: Best-effort server quota query; failures silently fall back to local counter and never block reading.
+    suspend fun fetchDailyQuota(): Pair<Int, Int>? = try {
+        val data = gql(IMAGE_LIMIT, buildJsonObject {})
+        val parsed = parseKomiicImageLimitPayload(data)
+        if (parsed != null) {
+            KomiicQuotaTracker.applyServerQuota(parsed.first, parsed.second, loggedIn)
+        }
+        parsed
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        null
+    }
+
     // ---- GraphQL ----
 
     private suspend fun gql(query: String, variables: JsonObject): JsonObject {
@@ -194,6 +208,9 @@ class KomiicSource(
 
         const val TICKETS =
             "query(${'$'}c:ID!){ imageTicketsByChapterId(chapterId:${'$'}c){ kid url ticket width height } }"
+
+        const val IMAGE_LIMIT =
+            "query{ getImageLimit{ limit usage } }"
     }
 }
 

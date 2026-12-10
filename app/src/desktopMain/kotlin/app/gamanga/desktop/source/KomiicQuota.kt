@@ -31,9 +31,11 @@ data class KomiicQuotaSnapshot(
     val loggedIn: Boolean,
     val serverExhausted: Boolean,
     val lastUpdatedAt: Long = 0L,
+    val serverLimit: Int? = null,
+    val serverSynced: Boolean = false,
 ) {
     val effectiveLimit: Int
-        get() = (customLimit?.takeIf { it > 0 } ?: dailyLimit).coerceAtLeast(1)
+        get() = (customLimit?.takeIf { it > 0 } ?: serverLimit?.takeIf { it > 0 } ?: dailyLimit).coerceAtLeast(1)
 
     val ratio: Float
         get() = (usedPages.toFloat() / effectiveLimit.toFloat()).coerceIn(0f, 1.5f)
@@ -81,6 +83,8 @@ internal fun rolloverQuotaSnapshot(
             dailyLimit = defaultLimit,
             loggedIn = loggedIn,
             serverExhausted = false,
+            serverLimit = null,
+            serverSynced = false,
         )
     }
 }
@@ -108,6 +112,8 @@ internal fun serializeKomiicQuotaState(snapshot: KomiicQuotaSnapshot): String = 
     put("loggedIn", snapshot.loggedIn)
     put("serverExhausted", snapshot.serverExhausted)
     snapshot.customLimit?.takeIf { it > 0 }?.let { put("customLimit", it) }
+    snapshot.serverLimit?.takeIf { it > 0 }?.let { put("serverLimit", it) }
+    put("serverSynced", snapshot.serverSynced)
     put("lastUpdatedAt", snapshot.lastUpdatedAt)
 }.toString()
 
@@ -133,8 +139,24 @@ internal fun deserializeKomiicQuotaState(raw: String?, todayKey: String, loggedI
         loggedIn = (obj["loggedIn"] as? kotlinx.serialization.json.JsonPrimitive)?.booleanOrNull ?: loggedIn,
         serverExhausted = (obj["serverExhausted"] as? kotlinx.serialization.json.JsonPrimitive)?.booleanOrNull ?: false,
         lastUpdatedAt = (obj["lastUpdatedAt"] as? kotlinx.serialization.json.JsonPrimitive)?.longOrNull ?: 0L,
+        serverLimit = (obj["serverLimit"] as? kotlinx.serialization.json.JsonPrimitive)?.intOrNull?.takeIf { it > 0 },
+        serverSynced = (obj["serverSynced"] as? kotlinx.serialization.json.JsonPrimitive)?.booleanOrNull ?: false,
     )
     return rolloverQuotaSnapshot(parsed, todayKey, loggedIn)
+}
+
+internal fun parseKomiicImageLimitPayload(data: JsonObject): Pair<Int, Int>? {
+    val node = (data["getImageLimit"] as? JsonObject)
+        ?: (data["imageLimit"] as? JsonObject)
+        ?: return null
+    val limit = (node["limit"] as? kotlinx.serialization.json.JsonPrimitive)?.intOrNull
+        ?: (node["dailyLimit"] as? kotlinx.serialization.json.JsonPrimitive)?.intOrNull
+        ?: return null
+    if (limit <= 0) return null
+    val usage = (node["usage"] as? kotlinx.serialization.json.JsonPrimitive)?.intOrNull
+        ?: (node["used"] as? kotlinx.serialization.json.JsonPrimitive)?.intOrNull
+        ?: return null
+    return usage.coerceAtLeast(0) to limit
 }
 
 internal fun isKomiicQuotaMessage(message: String?): Boolean {
@@ -220,6 +242,25 @@ object KomiicQuotaTracker {
         next
     }
 
+    // CONSTRAINT: Server quota sync is informational only; never block or throttle requests on exhaustion.
+    fun applyServerQuota(usedPages: Int, dailyLimit: Int, loggedIn: Boolean): KomiicQuotaSnapshot = synchronized(lock) {
+        val safeLimit = dailyLimit.coerceAtLeast(1)
+        val safeUsed = usedPages.coerceAtLeast(0)
+        val current = rolloverQuotaSnapshot(_state.value, dayProvider(), loggedIn)
+        val next = current.copy(
+            usedPages = safeUsed,
+            dailyLimit = defaultKomiicDailyLimit(loggedIn),
+            serverLimit = safeLimit,
+            serverSynced = true,
+            loggedIn = loggedIn,
+            serverExhausted = safeUsed >= safeLimit,
+            lastUpdatedAt = clockProvider(),
+        )
+        _state.value = next
+        persistLocked(next)
+        next
+    }
+
     fun markServerExhausted(loggedIn: Boolean): KomiicQuotaSnapshot = synchronized(lock) {
         val current = rolloverQuotaSnapshot(_state.value, dayProvider(), loggedIn)
         val next = current.copy(
@@ -251,6 +292,7 @@ object KomiicQuotaTracker {
             usedPages = 0,
             usedChapters = 0,
             serverExhausted = false,
+            serverSynced = false,
             lastUpdatedAt = clockProvider(),
         )
         _state.value = next

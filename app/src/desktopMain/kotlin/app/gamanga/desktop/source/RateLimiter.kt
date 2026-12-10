@@ -133,13 +133,47 @@ object RateLimiterRegistry {
         ),
     )
 
+    /** 封面缩略图独立令牌桶策略：静态 CDN 封面不与站方 API 争抢令牌，提速同时保持克制。 */
+    val COVER_POLICIES: Map<SourceType, TokenBucketPolicy> = mapOf(
+        SourceType.COPYMANGA to TokenBucketPolicy(
+            capacity = 4.0,
+            refillPerSec = 3.0,
+            minJitterMs = 20L,
+            maxJitterMs = 60L,
+        ),
+        SourceType.MANGABZ to TokenBucketPolicy(
+            capacity = 6.0,
+            refillPerSec = 5.0,
+            minJitterMs = 10L,
+            maxJitterMs = 40L,
+        ),
+        SourceType.KOMIIC to TokenBucketPolicy(
+            capacity = 6.0,
+            refillPerSec = 5.0,
+            minJitterMs = 10L,
+            maxJitterMs = 40L,
+        ),
+        SourceType.GODA to TokenBucketPolicy(
+            capacity = 6.0,
+            refillPerSec = 6.0,
+            minJitterMs = 10L,
+            maxJitterMs = 40L,
+        ),
+    )
+
     private val buckets = ConcurrentHashMap<SourceType, SourceTokenBucket>()
+    private val coverBuckets = ConcurrentHashMap<SourceType, SourceTokenBucket>()
 
     fun policyFor(type: SourceType): TokenBucketPolicy? = DEFAULT_POLICIES[type]
 
     fun bucketFor(type: SourceType): SourceTokenBucket? {
         val policy = DEFAULT_POLICIES[type] ?: return null
         return buckets.computeIfAbsent(type) { SourceTokenBucket(policy) }
+    }
+
+    fun coverBucketFor(type: SourceType): SourceTokenBucket? {
+        val policy = COVER_POLICIES[type] ?: return null
+        return coverBuckets.computeIfAbsent(type) { SourceTokenBucket(policy) }
     }
 
     suspend fun acquire(type: SourceType?, applyJitter: Boolean = true) {
@@ -151,7 +185,14 @@ object RateLimiterRegistry {
         }
     }
 
+    suspend fun acquireCover(type: SourceType?, applyJitter: Boolean = true) {
+        if (!enabled || type == null || type == SourceType.LOCAL) return
+        val bucket = coverBucketFor(type) ?: return
+        bucket.acquire(applyJitter = applyJitter)
+    }
+
     fun reset() {
         buckets.clear()
+        coverBuckets.clear()
     }
 }

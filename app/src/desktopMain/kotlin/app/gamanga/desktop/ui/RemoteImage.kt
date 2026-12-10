@@ -640,19 +640,19 @@ object ImageCache {
                             val err = decodedFromDisk.exceptionOrNull()!!
                             if (err is OutOfMemoryError || err is kotlinx.coroutines.CancellationException) throw err
                             PageDiskCache.remove(url)
-                            val netBytes = fetchImageBytes(url, headers)
+                            val netBytes = fetchImageBytes(url, headers, isCover = isCoverRequest(maxSide))
                             decodeGuarded(netBytes, maxSide, maxPixels, allowVerticalTiling, pool).also {
                                 runCatching { PageDiskCache.put(url, netBytes) }
                             }
                         }
                     } else {
-                        val netBytes = fetchImageBytes(url, headers)
+                        val netBytes = fetchImageBytes(url, headers, isCover = isCoverRequest(maxSide))
                         decodeGuarded(netBytes, maxSide, maxPixels, allowVerticalTiling, pool).also {
                             runCatching { PageDiskCache.put(url, netBytes) }
                         }
                     }
                 } else {
-                    val bytes = fetchImageBytes(url, headers)
+                    val bytes = fetchImageBytes(url, headers, isCover = isCoverRequest(maxSide))
                     decodeGuarded(bytes, maxSide, maxPixels, allowVerticalTiling, pool)
                 }
             }
@@ -678,9 +678,13 @@ object ImageCache {
         }
     }
 
-    private suspend fun fetchImageBytes(url: String, headers: Map<String, String>): ByteArray {
+    private suspend fun fetchImageBytes(
+        url: String,
+        headers: Map<String, String>,
+        isCover: Boolean = false,
+    ): ByteArray {
         val started = System.nanoTime()
-        val bytes = Http.getImageBytes(url, headers)
+        val bytes = Http.getImageBytes(url, headers, isCover = isCover)
         val elapsed = (System.nanoTime() - started) / 1_000_000
         if (elapsed >= 3000) {
             val host = runCatching { java.net.URI(url).host }.getOrNull() ?: "unknown"

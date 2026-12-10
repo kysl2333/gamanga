@@ -342,18 +342,20 @@ object Http {
         sourceType: SourceType? = null,
     ): ByteArray = request(url, headers, null, sourceType ?: inferSourceType(url, headers))
 
-    /** 漫画单图一次完整等待30秒，避免慢CDN被15秒切断后重发。 */
+    /** 漫画单图一次完整等待30秒，避免慢CDN被15秒切断后重发；封面缩略图走独立宽松限速桶。 */
     internal suspend fun getImageBytes(
         url: String,
         headers: Map<String, String>,
         timeoutSeconds: Long = 30,
         sourceType: SourceType? = null,
+        isCover: Boolean = false,
     ): ByteArray = request(
         url = url,
         headers = headers,
         body = null,
         type = sourceType ?: inferSourceType(url, headers),
         timeoutMillis = timeoutSeconds * 1000,
+        isCover = isCover,
     )
 
     /** 可取消的缩略图请求：离开页面时立即取消传输、释放推荐队列许可。 */
@@ -433,12 +435,17 @@ object Http {
         body: String?,
         type: SourceType?,
         timeoutMillis: Long = 30_000,
+        isCover: Boolean = false,
     ): ByteArray {
         val resolvedType = type ?: inferSourceType(url, headers)
         if (resolvedType == SourceType.COPYMANGA) {
             CopyGuard.shared.checkOrThrow()
         }
-        RateLimiterRegistry.acquire(resolvedType)
+        if (isCover) {
+            RateLimiterRegistry.acquireCover(resolvedType)
+        } else {
+            RateLimiterRegistry.acquire(resolvedType)
+        }
         return withTransferDeadline(timeoutMillis) {
             kotlinx.coroutines.suspendCancellableCoroutine { continuation ->
                 val request = buildRequest(url, headers, body, resolvedType, Duration.ofMillis(timeoutMillis))

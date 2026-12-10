@@ -222,18 +222,19 @@ internal object SmbLibraryConnector {
     internal fun decodeWindowsCommandOutput(bytes: ByteArray): String {
         if (bytes.isEmpty()) return ""
         // CONSTRAINT: JDK 21 下 Charset.defaultCharset() 恒为 UTF-8，直接解码中文 Windows 的 OEM/GBK 字节流会触发替换字符乱码。
-        // 必须先按严格 UTF-8 解码检查，仅无非法字节序列时才采用 UTF-8；否则按 native.encoding -> sun.jnu.encoding -> GB18030/GBK 顺序探测。
+        // 必须先按严格 UTF-8 解码检查；失败后若系统编码为单字节西文（如英文 Windows 的 Cp1252/windows-1252，
+        // 几乎对任意字节流都“严格”通过导致 GBK 被误判成乱码），需先尝试 GB18030/GBK 再回退到系统编码。
         decodeStrictly(bytes, StandardCharsets.UTF_8)?.let { return it }
-        val candidates = linkedSetOf<Charset>()
-        listOfNotNull(
+        val nativeNames = listOfNotNull(
             System.getProperty("native.encoding"),
             System.getProperty("sun.jnu.encoding"),
-            "GB18030",
-            "GBK",
-            Charset.defaultCharset().name(),
-        ).forEach { name ->
-            runCatching { Charset.forName(name.trim()) }.getOrNull()?.let { candidates.add(it) }
-        }
+        ).map { it.trim() }.filter { it.isNotEmpty() }
+        val (multiByteNative, singleByteNative) = nativeNames.partition { !isSingleByteWesternCharset(it) }
+        val candidates = linkedSetOf<Charset>()
+        (multiByteNative + listOf("GB18030", "GBK") + singleByteNative + listOf(Charset.defaultCharset().name()))
+            .forEach { name ->
+                runCatching { Charset.forName(name) }.getOrNull()?.let { candidates.add(it) }
+            }
         candidates.forEach { charset ->
             decodeStrictly(bytes, charset)?.let { return it }
         }
@@ -241,6 +242,15 @@ internal object SmbLibraryConnector {
             .map { String(bytes, it) }
             .minByOrNull { text -> text.count { it == '\uFFFD' } }
             ?: String(bytes, Charset.defaultCharset())
+    }
+
+    private fun isSingleByteWesternCharset(name: String): Boolean {
+        val lower = name.lowercase()
+        return lower.startsWith("cp125") ||
+            lower.startsWith("windows-125") ||
+            lower.startsWith("iso-8859-") ||
+            lower == "us-ascii" ||
+            lower == "ascii"
     }
 
     private fun decodeStrictly(bytes: ByteArray, charset: Charset): String? = runCatching {

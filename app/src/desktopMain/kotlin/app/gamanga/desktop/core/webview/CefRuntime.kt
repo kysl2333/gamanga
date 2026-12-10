@@ -211,9 +211,11 @@ object CefRuntime {
         }.getOrNull()
         if (attrs != null && (attrs.isSymbolicLink || attrs.isOther)) return true
         if (dir.exists()) {
-            val normalized = runCatching { path.toAbsolutePath().normalize().toString() }.getOrNull()
+            // 用 NOFOLLOW_LINKS 归一化父路径（消除 Windows 8.3 短路径如 RUNNER~1 与真实长名的差异），
+            // 再与跟随链接后的 toRealPath() 对比，仅当 dir 本身为链接/联结时才返回 true。
+            val noFollowReal = runCatching { path.toRealPath(LinkOption.NOFOLLOW_LINKS).toString() }.getOrNull()
             val real = runCatching { path.toRealPath().toString() }.getOrNull()
-            if (normalized != null && real != null && !normalized.equals(real, ignoreCase = true)) {
+            if (noFollowReal != null && real != null && !noFollowReal.equals(real, ignoreCase = true)) {
                 return true
             }
         }

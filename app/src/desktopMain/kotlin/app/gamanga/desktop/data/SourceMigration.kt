@@ -265,8 +265,8 @@ object SourceMigration {
 
     // ---- 内部实现 ----
 
-    /** 单个源的候选：搜索 → 打分 → 对 score≥2 的补章节。 */
-    private suspend fun candidatesFrom(
+    /** 单个源的候选：搜索 → 打分 → 对 score≥2 的补章节（拷贝源最多只拉 1 本避免连续导航）。 */
+    internal suspend fun candidatesFrom(
         adapter: SourceAdapter,
         entry: MangaEntry,
         keyword: String,
@@ -275,6 +275,24 @@ object SourceMigration {
         val scored = found.mapNotNull { manga ->
             val score = scoreOf(entry.title, entry.author, manga)
             if (score <= 0) null else MigrateCandidate(adapter.type, manga, emptyList(), score, labelOf(score))
+        }
+        // CONSTRAINT: 拷贝源换源候选最多只为匹配度最高的 1 本预拉章节，避免一次打开弹窗触发多轮连续浏览器导航。
+        if (adapter.type == SourceType.COPYMANGA) {
+            val bestIdx = scored.indices
+                .filter { scored[it].score >= 2 }
+                .maxByOrNull { scored[it].score }
+            return@withContext scored.mapIndexed { idx, cand ->
+                if (idx != bestIdx) return@mapIndexed cand
+                val chapters = try {
+                    adapter.chapters(cand.manga.sourceId)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    AppLog.w(TAG, "拉章节失败 ${adapter.type}/${cand.manga.sourceId}：${e.message}")
+                    emptyList()
+                }
+                cand.copy(chapters = chapters.sortedBy { it.index })
+            }
         }
         // 仅作者匹配（1）不拉章节：多半是不同作品，拉章节只是白烧配额（Komiic 取图有配额）
         coroutineScope {

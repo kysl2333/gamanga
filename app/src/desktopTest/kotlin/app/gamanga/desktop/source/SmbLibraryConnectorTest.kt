@@ -87,4 +87,22 @@ class SmbLibraryConnectorTest {
         assertFalse('\uFFFD' in utf8Decoded)
         assertEquals(4, SmbLibraryConnector.parseNetUseOutput(utf8Decoded).size)
     }
+
+    @Test
+    fun `parseNetUseOutput keeps disconnected drives and share names with spaces`() {
+        val sample = """
+            不可用       R:        \\nas-demo\My Comics      Microsoft Windows Network
+            Unavailable  W:        \\nas-demo\影音           Microsoft Windows Network
+            OK           X:        \\nas-demo\GAGA_temp      Microsoft Windows Network
+        """.trimIndent()
+        val parsed = SmbLibraryConnector.parseNetUseOutput(sample)
+        assertEquals(
+            listOf(
+                "R:" to """\\nas-demo\My Comics""",
+                "W:" to """\\nas-demo\影音""",
+                "X:" to """\\nas-demo\GAGA_temp""",
+            ),
+            parsed.map { it.localDrive to it.remoteUnc },
+        )
+    }
 }

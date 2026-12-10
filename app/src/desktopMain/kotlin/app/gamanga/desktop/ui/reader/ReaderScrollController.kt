@@ -201,16 +201,16 @@ internal class ReaderScrollController(
         recordEdge(edge, requested, consumed = 0f, tag = "page")
     }
 
-    /** 按钮、键盘或页码跳转的平滑跳页，先打断已有惯性与滚轮。 */
-    fun animateToItem(scope: CoroutineScope, targetIndex: Int) {
+    /** 进度条、按钮或页码跳转的瞬时定位，先打断已有惯性与滚轮，避免长话数平滑滚动耗时过久。 */
+    fun jumpToItem(scope: CoroutineScope, targetIndex: Int) {
         stopAll()
         jumpAnimJob = scope.launch {
             try {
-                listState.animateScrollToItem(targetIndex)
+                listState.scrollToItem(targetIndex)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
-                AppLog.w("Reader", "animateScrollToItem failed", e)
+                AppLog.w("Reader", "scrollToItem failed", e)
             }
         }
     }

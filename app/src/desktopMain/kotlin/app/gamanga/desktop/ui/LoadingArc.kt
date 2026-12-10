@@ -1,6 +1,8 @@
 package app.gamanga.desktop.ui
 
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
@@ -18,6 +20,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import kotlin.math.floor
 
 /**
  * 匀速旋转的加载弧线。
@@ -60,6 +63,55 @@ fun LoadingArc(
             topLeft = Offset(left, top),
             size = Size(diameter - stroke, diameter - stroke),
             style = Stroke(width = stroke, cap = StrokeCap.Round)
+        )
+    }
+}
+
+private val SmoothArcEasing = CubicBezierEasing(0.4f, 0.0f, 0.2f, 1.0f)
+
+/**
+ * 追尾式不封闭加载圈：前端先柔和加速伸出，后端略延迟再顺滑追上，周期衔接无跳变。
+ */
+@Composable
+fun SmoothLoadingArc(
+    modifier: Modifier = Modifier,
+    size: Dp = 20.dp,
+    color: Color = MaterialTheme.colorScheme.primary,
+    strokeWidth: Dp = 2.dp,
+) {
+    val transition = rememberInfiniteTransition(label = "smooth-loading-arc")
+    val phase by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 4f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 5000, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "phase",
+    )
+    Canvas(modifier.size(size)) {
+        val stroke = strokeWidth.toPx()
+        val diameter = minOf(this.size.width, this.size.height)
+        if (diameter <= stroke) return@Canvas
+        val cycleIndex = floor(phase).toInt().coerceIn(0, 3)
+        val t = (phase - cycleIndex).coerceIn(0f, 1f)
+        val head = SmoothArcEasing.transform((t / 0.68f).coerceIn(0f, 1f))
+        val tail = SmoothArcEasing.transform(((t - 0.28f) / 0.72f).coerceIn(0f, 1f))
+        val baseSpin = phase * 90f
+        val stepOffset = cycleIndex * 270f
+        val startAngle = (baseSpin + stepOffset + tail * 270f - 90f) % 360f
+        val sweepAngle = 20f + (head - tail).coerceAtLeast(0f) * 270f
+        val inset = stroke / 2f
+        val left = (this.size.width - diameter) / 2f + inset
+        val top = (this.size.height - diameter) / 2f + inset
+        drawArc(
+            color = color,
+            startAngle = startAngle,
+            sweepAngle = sweepAngle,
+            useCenter = false,
+            topLeft = Offset(left, top),
+            size = Size(diameter - stroke, diameter - stroke),
+            style = Stroke(width = stroke, cap = StrokeCap.Round),
         )
     }
 }

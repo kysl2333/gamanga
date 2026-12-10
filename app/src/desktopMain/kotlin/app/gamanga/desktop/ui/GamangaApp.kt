@@ -30,6 +30,9 @@ import app.gamanga.desktop.source.Sources
 import app.gamanga.desktop.ui.common.AppFileDialogHost
 import app.gamanga.desktop.ui.common.LocalFileDialogState
 import app.gamanga.desktop.ui.common.rememberAppFileDialogState
+import app.gamanga.desktop.ui.detail.CoverPreviewRequest
+import app.gamanga.desktop.ui.detail.DetailCoverPreview
+import app.gamanga.desktop.ui.detail.LocalCoverPreview
 import app.gamanga.desktop.ui.library.BookshelfScreen
 import app.gamanga.desktop.ui.local.LocalLibraryWindows
 import app.gamanga.desktop.ui.reader.ReaderWindows
@@ -84,8 +87,12 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
     val scope = rememberCoroutineScope()
     val recommendState = remember { app.gamanga.desktop.ui.recommend.RecommendState(scope) }
     var recommendPreview by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var detailCoverPreview by remember { mutableStateOf<CoverPreviewRequest?>(null) }
     LaunchedEffect(selected, recommendState.stack.size) {
         if (selected != NavItem.RECOMMEND || recommendState.stack.isEmpty()) recommendPreview = null
+    }
+    LaunchedEffect(selected) {
+        detailCoverPreview = null
     }
     LaunchedEffect(recommendState) { recommendState.initialize() }
     val snackbar = remember { SnackbarHostState() }
@@ -121,7 +128,10 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
             runCatching { app.gamanga.desktop.data.ChapterRefresh.run(repository, "启动自动刷新") }
         }
     }
-    CompositionLocalProvider(LocalFileDialogState provides fileDialogState) {
+    CompositionLocalProvider(
+        LocalFileDialogState provides fileDialogState,
+        LocalCoverPreview provides { detailCoverPreview = it },
+    ) {
     Box(Modifier.fillMaxSize()) {
         AppShell(
             selected = selected,
@@ -272,6 +282,12 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
                 url = imgUrl,
                 title = imgTitle,
                 onDismiss = { recommendPreview = null },
+            )
+        }
+        detailCoverPreview?.let { req ->
+            DetailCoverPreview(
+                request = req,
+                onDismiss = { detailCoverPreview = null },
             )
         }
         browserTarget?.let { (url, domain) ->

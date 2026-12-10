@@ -159,7 +159,6 @@ internal object LocalLibraryTransfer {
                 return@forEach
             }
             if (!needsDeepRescan(path, item.chapterCount)) {
-                updated++
                 return@forEach
             }
             val inspected = runCatching { LocalMangaSource.inspectPath(path) }.getOrNull()

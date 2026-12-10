@@ -207,7 +207,7 @@ private val DockPadding = 8.dp
 private val DockWidth = DockPadding * 2 + DockButtonSize * 5 + DockGap * 4 // = 260dp
 private val DockStep = DockButtonSize + DockGap                             // = 50dp
 
-/** 窗口关闭键：圆形 / 触碰时 X 顺时针转一整圈、移开反向转回 / 按下缩到 .9。 */
+/** 窗口关闭键：无底圆圈，触碰时直接变为亮红 X 并顺时针转一整圈，移开反向转回，按下微缩。 */
 @Composable
 private fun WindowCloseButton(onClose: () -> Unit, modifier: Modifier = Modifier) {
     val interaction = remember { MutableInteractionSource() }
@@ -221,26 +221,16 @@ private fun WindowCloseButton(onClose: () -> Unit, modifier: Modifier = Modifier
         label = "closeSpin",
     )
     val scale by animateFloatAsState(
-        targetValue = if (pressed) 0.90f else 1f,
+        targetValue = when {
+            pressed -> 0.88f
+            hovered -> 1.12f
+            else -> 1f
+        },
         animationSpec = tween(Tokens.Motion.HoverMs),
         label = "closeScale",
     )
-    // 三态：按住 = 亮红实心 + 白 X；悬停 = 淡红底红 X；常态 = 淡灰
-    val bg by animateColorAsState(
-        targetValue = when {
-            pressed -> Tokens.Color.Danger
-            hovered -> Tokens.Color.DangerSoft
-            else -> Tokens.Color.DangerSoft.copy(alpha = 0f)
-        },
-        animationSpec = tween(140),
-        label = "closeBg",
-    )
     val tint by animateColorAsState(
-        targetValue = when {
-            pressed -> Color.White
-            hovered -> Tokens.Color.Danger
-            else -> Tokens.Color.TextTertiary
-        },
+        targetValue = if (hovered || pressed) Tokens.Color.Danger else Tokens.Color.TextTertiary,
         animationSpec = tween(140),
         label = "closeTint",
     )
@@ -253,7 +243,6 @@ private fun WindowCloseButton(onClose: () -> Unit, modifier: Modifier = Modifier
                 scaleY = scale
             }
             .clip(CircleShape)
-            .background(bg)
             .hoverable(interaction)
             .clickable(interactionSource = interaction, indication = null, onClick = onClose),
         contentAlignment = Alignment.Center,

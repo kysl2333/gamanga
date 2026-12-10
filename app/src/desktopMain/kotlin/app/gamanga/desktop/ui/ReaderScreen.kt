@@ -870,7 +870,7 @@ fun ReaderScreen(
             } else {
                 clamped
             }
-            scrollController.animateToItem(scope, targetRow)
+            scrollController.jumpToItem(scope, targetRow)
         } else {
             pageIndex = spreadRangeForPage(currentSpreads, clamped)?.first ?: clamped
         }
@@ -1470,7 +1470,9 @@ fun ReaderScreen(
                             modifier = Modifier.clickable {
                                 val abs = savedPath.toAbsolutePath().normalize().toString()
                                 scope.launch(Dispatchers.IO) {
-                                    runCatching { ProcessBuilder("explorer.exe", "/select,$abs").start() }
+                                    // CONSTRAINT: Windows explorer.exe /select, 必须与路径拆成独立参数，
+                                    // 否则文件名含空格时 JDK 会把 "/select,..." 整体加引号导致 Explorer 退回 Documents。
+                                    runCatching { ProcessBuilder("explorer.exe", "/select,", abs).start() }
                                 }
                                 screenshotToastPath = null
                             },

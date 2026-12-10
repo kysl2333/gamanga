@@ -307,9 +307,10 @@ private fun AppFileDialogBody(
     var newFolderName by remember { mutableStateOf("") }
     var localError by remember(request.error) { mutableStateOf<String?>(request.error) }
     var dirRefreshSeed by remember { mutableStateOf(0) }
+    var placesRefreshSeed by remember { mutableStateOf(0) }
 
     var places by remember { mutableStateOf(quickPlaces(includeSlowNetworkDiscovery = false)) }
-    LaunchedEffect(Unit) {
+    LaunchedEffect(placesRefreshSeed) {
         places = withContext(Dispatchers.IO) { quickPlaces(includeSlowNetworkDiscovery = true) }
     }
     val normalizedExts = remember(request.extensions) {
@@ -334,7 +335,10 @@ private fun AppFileDialogBody(
 
     fun navigateTo(target: File) {
         val norm = runCatching { target.toPath().toAbsolutePath().normalize().toFile() }.getOrDefault(target)
-        if (!norm.isDirectory) return
+        if (!norm.isDirectory) {
+            localError = "无法访问路径：${norm.path}（请确认磁盘或 SMB 网络共享已连接）"
+            return
+        }
         if (norm.absolutePath == dir.absolutePath) return
         while (history.size - 1 > historyIdx) {
             history.removeAt(history.lastIndex)
@@ -510,68 +514,79 @@ private fun AppFileDialogBody(
             )
         } else {
             Row(Modifier.weight(1f)) {
-                // 左侧常用位置、本地磁盘与网络位置（可垂直滚动）
-                Column(
+                // 左侧常用位置、网络位置与本地磁盘（网络位置置前，带滚动条）
+                val sidebarScroll = rememberScrollState()
+                Box(
                     Modifier
-                        .width(184.dp)
+                        .width(196.dp)
                         .fillMaxHeight()
                         .clip(RoundedCornerShape(Tokens.Radius.Control))
-                        .background(Tokens.Color.BgSunken)
-                        .verticalScroll(rememberScrollState())
-                        .padding(vertical = Tokens.Space.Sm),
+                        .background(Tokens.Color.BgSunken),
                 ) {
-                    val quickList = places.filter { it.group == QuickPlaceGroup.COMMON }
-                    val driveList = places.filter { it.group == QuickPlaceGroup.LOCAL_DRIVE }
-                    val networkList = places.filter { it.group == QuickPlaceGroup.NETWORK }
-                    MixText(
-                        text = "常用位置",
-                        style = Tokens.Type.Micro.toTextStyle(),
-                        color = Tokens.Color.TextTertiary,
-                        modifier = Modifier.padding(horizontal = Tokens.Space.Md, vertical = 4.dp),
+                    Column(
+                        Modifier
+                            .fillMaxSize()
+                            .verticalScroll(sidebarScroll)
+                            .padding(vertical = Tokens.Space.Sm)
+                            .padding(end = 6.dp),
+                    ) {
+                        val quickList = places.filter { it.group == QuickPlaceGroup.COMMON }
+                        val networkList = places.filter { it.group == QuickPlaceGroup.NETWORK }
+                        val driveList = places.filter { it.group == QuickPlaceGroup.LOCAL_DRIVE }
+                        MixText(
+                            text = "常用位置",
+                            style = Tokens.Type.Micro.toTextStyle(),
+                            color = Tokens.Color.TextTertiary,
+                            modifier = Modifier.padding(horizontal = Tokens.Space.Md, vertical = 4.dp),
+                        )
+                        quickList.forEach { place ->
+                            SidebarPlaceRow(
+                                place = place,
+                                active = place.file.absolutePath.equals(dir.absolutePath, ignoreCase = true),
+                                onClick = { navigateTo(place.file) },
+                            )
+                        }
+                        if (networkList.isNotEmpty()) {
+                            Spacer(Modifier.height(Tokens.Space.Sm))
+                            HorizontalDivider(Modifier.padding(horizontal = Tokens.Space.Md), color = Tokens.Color.BorderHairline)
+                            Spacer(Modifier.height(Tokens.Space.Sm))
+                            MixText(
+                                text = "网络位置",
+                                style = Tokens.Type.Micro.toTextStyle(),
+                                color = Tokens.Color.TextTertiary,
+                                modifier = Modifier.padding(horizontal = Tokens.Space.Md, vertical = 4.dp),
+                            )
+                            networkList.forEach { place ->
+                                SidebarPlaceRow(
+                                    place = place,
+                                    active = place.file.absolutePath.equals(dir.absolutePath, ignoreCase = true),
+                                    onClick = { navigateTo(place.file) },
+                                )
+                            }
+                        }
+                        if (driveList.isNotEmpty()) {
+                            Spacer(Modifier.height(Tokens.Space.Sm))
+                            HorizontalDivider(Modifier.padding(horizontal = Tokens.Space.Md), color = Tokens.Color.BorderHairline)
+                            Spacer(Modifier.height(Tokens.Space.Sm))
+                            MixText(
+                                text = "本地磁盘",
+                                style = Tokens.Type.Micro.toTextStyle(),
+                                color = Tokens.Color.TextTertiary,
+                                modifier = Modifier.padding(horizontal = Tokens.Space.Md, vertical = 4.dp),
+                            )
+                            driveList.forEach { place ->
+                                SidebarPlaceRow(
+                                    place = place,
+                                    active = place.file.absolutePath.equals(dir.absolutePath, ignoreCase = true),
+                                    onClick = { navigateTo(place.file) },
+                                )
+                            }
+                        }
+                    }
+                    VerticalScrollbar(
+                        adapter = rememberScrollbarAdapter(sidebarScroll),
+                        modifier = Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(6.dp).padding(vertical = 4.dp),
                     )
-                    quickList.forEach { place ->
-                        SidebarPlaceRow(
-                            place = place,
-                            active = place.file.absolutePath.equals(dir.absolutePath, ignoreCase = true),
-                            onClick = { navigateTo(place.file) },
-                        )
-                    }
-                    if (driveList.isNotEmpty()) {
-                        Spacer(Modifier.height(Tokens.Space.Sm))
-                        HorizontalDivider(Modifier.padding(horizontal = Tokens.Space.Md), color = Tokens.Color.BorderHairline)
-                        Spacer(Modifier.height(Tokens.Space.Sm))
-                        MixText(
-                            text = "本地磁盘",
-                            style = Tokens.Type.Micro.toTextStyle(),
-                            color = Tokens.Color.TextTertiary,
-                            modifier = Modifier.padding(horizontal = Tokens.Space.Md, vertical = 4.dp),
-                        )
-                        driveList.forEach { place ->
-                            SidebarPlaceRow(
-                                place = place,
-                                active = place.file.absolutePath.equals(dir.absolutePath, ignoreCase = true),
-                                onClick = { navigateTo(place.file) },
-                            )
-                        }
-                    }
-                    if (networkList.isNotEmpty()) {
-                        Spacer(Modifier.height(Tokens.Space.Sm))
-                        HorizontalDivider(Modifier.padding(horizontal = Tokens.Space.Md), color = Tokens.Color.BorderHairline)
-                        Spacer(Modifier.height(Tokens.Space.Sm))
-                        MixText(
-                            text = "网络位置",
-                            style = Tokens.Type.Micro.toTextStyle(),
-                            color = Tokens.Color.TextTertiary,
-                            modifier = Modifier.padding(horizontal = Tokens.Space.Md, vertical = 4.dp),
-                        )
-                        networkList.forEach { place ->
-                            SidebarPlaceRow(
-                                place = place,
-                                active = place.file.absolutePath.equals(dir.absolutePath, ignoreCase = true),
-                                onClick = { navigateTo(place.file) },
-                            )
-                        }
-                    }
                 }
 
                 Spacer(Modifier.width(Tokens.Space.Md))
@@ -670,6 +685,16 @@ private fun AppFileDialogBody(
                                 creatingFolder = !creatingFolder
                                 newFolderName = ""
                             }
+                        }
+
+                        SmallToolButton(
+                            icon = DockIcons.Refresh,
+                            contentDescription = "刷新目录与网络驱动器",
+                            enabled = !request.busy,
+                        ) {
+                            localError = null
+                            dirRefreshSeed++
+                            placesRefreshSeed++
                         }
 
                         SmallToolButton(
@@ -1822,6 +1847,15 @@ private fun quickPlaces(includeSlowNetworkDiscovery: Boolean = false): List<Quic
         }
 
     if (includeSlowNetworkDiscovery) {
+        // 补回当前暂时断连但仍由 Windows 记录的映射网络驱动器，避免掉盘后侧边栏直接消失
+        mappedByDrive.forEach { (driveKey, remoteUnc) ->
+            val root = File("$driveKey\\")
+            if (seenNetworkPaths.add(root.absolutePath.lowercase(Locale.ROOT))) {
+                val shareTail = remoteUnc.substringAfterLast('\\').takeIf { it.isNotBlank() }
+                val label = if (!shareTail.isNullOrBlank()) "$driveKey ($shareTail)" else root.path
+                networkPlaces += QuickPlace(label, root, DockIcons.Globe, QuickPlaceGroup.NETWORK)
+            }
+        }
         val unmappedUnc = mappedEntries
             .filter { it.localDrive.isNullOrBlank() }
             .map { it.remoteUnc }
@@ -1831,10 +1865,8 @@ private fun quickPlaces(includeSlowNetworkDiscovery: Boolean = false): List<Quic
             val key = norm.lowercase(Locale.ROOT)
             if (seenNetworkPaths.add(key)) {
                 val file = File(norm)
-                if (runCatching { file.isDirectory }.getOrDefault(false)) {
-                    val tail = norm.removePrefix("\\\\").replace('\\', '/')
-                    networkPlaces += QuickPlace(tail, file, DockIcons.Globe, QuickPlaceGroup.NETWORK)
-                }
+                val tail = norm.removePrefix("\\\\").replace('\\', '/')
+                networkPlaces += QuickPlace(tail, file, DockIcons.Globe, QuickPlaceGroup.NETWORK)
             }
         }
     }

@@ -92,6 +92,10 @@ fun RemoteImage(
     maxDecodePixels: Long = DECODE_MAX_PIXELS,
     /** 可选画面滤镜（亮度/对比度/护眼/反色）。 */
     colorFilter: androidx.compose.ui.graphics.ColorFilter? = null,
+    /** 外部显式刷新信号（递增时绕过失败缓存重新加载，例如本地书库/详情页点击刷新）。 */
+    reloadKey: Int = 0,
+    /** 图片加载完成且有像素内容时回调一次，便于宿主同步刷新关联状态。 */
+    onLoadSuccess: (() -> Unit)? = null,
 ) {
     // CONSTRAINT: state 必须按 (url, headers, maxDecodeSide, maxDecodePixels, allowVerticalTiling) 重建，避免换页或切档位复用上一张位图。
     val cached = remember(url, headers, maxDecodeSide, maxDecodePixels, allowVerticalTiling) {
@@ -102,45 +106,7 @@ fun RemoteImage(
     var finished by remember(url, headers, maxDecodeSide, maxDecodePixels, allowVerticalTiling) { mutableStateOf(cached != null) }
     var retryKey by remember(url, headers, maxDecodeSide, maxDecodePixels, allowVerticalTiling) { androidx.compose.runtime.mutableIntStateOf(0) }
     var consumedRetryKey by remember(url, headers, maxDecodeSide, maxDecodePixels, allowVerticalTiling) { androidx.compose.runtime.mutableIntStateOf(0) }
-    LaunchedEffect(url, headers, maxDecodeSide, maxDecodePixels, allowVerticalTiling, retryKey, loadEnabled, loadDelayMillis) {
-        if (!loadEnabled) return@LaunchedEffect
-        val hit = payloadState.value ?: if (allowVerticalTiling) {
-            ImageCache.peekTiles(url, headers, maxDecodeSide, maxDecodePixels, allowVerticalTiling = true)
-        } else {
-            ImageCache.peek(url, headers, maxDecodeSide, maxDecodePixels)?.let { PageBitmapPayload(listOf(it)) }
-        }
-        if (hit != null) {
-            payloadState.value = hit
-            finished = true
-            return@LaunchedEffect
-        }
-        if (finished && consumedRetryKey == retryKey) return@LaunchedEffect
-        finished = false
-        if (loadDelayMillis > 0) kotlinx.coroutines.delay(loadDelayMillis)
-        val retry = retryKey != consumedRetryKey
-        consumedRetryKey = retryKey
-        payloadState.value = if (allowVerticalTiling) {
-            ImageCache.loadTiles(
-                url,
-                headers,
-                foreground = true,
-                retryFailed = retry,
-                maxSide = maxDecodeSide,
-                maxPixels = maxDecodePixels,
-            )
-        } else {
-            ImageCache.load(
-                url,
-                headers,
-                foreground = true,
-                retryFailed = retry,
-                maxSide = maxDecodeSide,
-                maxPixels = maxDecodePixels,
-            )?.let { PageBitmapPayload(listOf(it)) }
-        }
-        finished = true
-    }
-    val payload by payloadState
+    var consumedReloadKey by remember(url, headers, maxDecodeSide, maxDecodePixels, allowVerticalTiling) { androidx.compose.runtime.mutableIntStateOf(reloadKey) }
     var ratio by remember(url) {
         mutableFloatStateOf(
             cached?.takeIf { it.totalWidth > 0 && it.totalHeight > 0 }
@@ -148,15 +114,67 @@ fun RemoteImage(
                 ?: fallbackRatio
         )
     }
-    val loaded = payload
-    LaunchedEffect(loaded) {
-        val p = loaded
+    fun reportRatio(p: PageBitmapPayload?) {
         if (p != null && p.totalWidth > 0 && p.totalHeight > 0) {
             val real = p.totalWidth.toFloat() / p.totalHeight
             if (dynamicRatio) ratio = real
             onRatioKnown?.invoke(real)
         }
     }
+    LaunchedEffect(url, headers, maxDecodeSide, maxDecodePixels, allowVerticalTiling, retryKey, reloadKey, loadEnabled, loadDelayMillis) {
+        if (!loadEnabled) return@LaunchedEffect
+        val hit = payloadState.value ?: if (allowVerticalTiling) {
+            ImageCache.peekTiles(url, headers, maxDecodeSide, maxDecodePixels, allowVerticalTiling = true)
+        } else {
+            ImageCache.peek(url, headers, maxDecodeSide, maxDecodePixels)?.let { PageBitmapPayload(listOf(it)) }
+        }
+        if (hit != null) {
+            // CONSTRAINT: 先同步上报真实宽高比再写入 payload，确保同一帧完成布局与绘制，
+            // 避免双页窗口化翻到未加载页时按默认比例闪出一帧偏大画面。
+            reportRatio(hit)
+            payloadState.value = hit
+            finished = true
+            onLoadSuccess?.invoke()
+            return@LaunchedEffect
+        }
+        val manualRetry = retryKey != consumedRetryKey || reloadKey != consumedReloadKey
+        if (finished && !manualRetry) return@LaunchedEffect
+        finished = false
+        if (loadDelayMillis > 0 && !manualRetry) kotlinx.coroutines.delay(loadDelayMillis)
+        consumedRetryKey = retryKey
+        consumedReloadKey = reloadKey
+        val loadedPayload = try {
+            if (allowVerticalTiling) {
+                ImageCache.loadTiles(
+                    url,
+                    headers,
+                    foreground = true,
+                    retryFailed = manualRetry,
+                    maxSide = maxDecodeSide,
+                    maxPixels = maxDecodePixels,
+                )
+            } else {
+                ImageCache.load(
+                    url,
+                    headers,
+                    foreground = true,
+                    retryFailed = manualRetry,
+                    maxSide = maxDecodeSide,
+                    maxPixels = maxDecodePixels,
+                )?.let { PageBitmapPayload(listOf(it)) }
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+        reportRatio(loadedPayload)
+        payloadState.value = loadedPayload
+        finished = true
+        if (loadedPayload != null) onLoadSuccess?.invoke()
+    }
+    val payload by payloadState
+    val loaded = payload
     Box(
         modifier
             // clipToBounds：比例收敛前图片可能高于盒子，不裁会画到下一格上
@@ -391,6 +409,26 @@ object ImageCache {
 
     internal fun coverCachedBytesForTest(): Long = synchronized(coverPool) { coverPool.cachedBytes }
 
+    /** 清除全部本地/SMB 图片失败记录（用于 SMB 重连或手动刷新后立即恢复加载）。 */
+    fun clearFailedLocal() {
+        failedAt.keys.removeIf { key ->
+            key.startsWith("file:") || key.startsWith("cbz://")
+        }
+    }
+
+    /** 清除指定图片地址（含不同解码尺寸变体）的失败记录。 */
+    fun clearFailedUrl(url: String?) {
+        if (url.isNullOrBlank()) return
+        val prefix = "$url|"
+        failedAt.keys.removeIf { it.startsWith(prefix) }
+    }
+
+    private const val LOCAL_FAIL_COOLDOWN_MS = 10_000L
+    private const val LOCAL_LOAD_TIMEOUT_MS = 15_000L
+
+    private fun isLocalUri(url: String): Boolean =
+        url.startsWith("file:") || app.gamanga.desktop.source.LocalArchiveImageReader.isLocalArchiveUri(url)
+
     internal fun clearAllForTest() {
         synchronized(pagePool) { pagePool.clearLocked() }
         synchronized(coverPool) { coverPool.clearLocked() }
@@ -528,7 +566,17 @@ object ImageCache {
         val flightKey = if (allowVerticalTiling && !isCoverRequest(maxSide)) tileKeyOf(baseKey) else baseKey
         val pool = poolFor(maxSide)
 
-        if (!retryFailed && failedAt.containsKey(baseKey)) return null
+        if (!retryFailed) {
+            val failedTs = failedAt[baseKey]
+            if (failedTs != null) {
+                // 本地/SMB 图片在断盘恢复后应可自动自愈，超过冷却期自动放行；远端 HTTP 仍保持需显式重试
+                if (isLocalUri(url) && System.currentTimeMillis() - failedTs >= LOCAL_FAIL_COOLDOWN_MS) {
+                    failedAt.remove(baseKey)
+                } else {
+                    return null
+                }
+            }
+        }
         val flight = synchronized(inFlight) {
             val active = inFlight[flightKey] ?: Flight(decodeScope.async(start = CoroutineStart.LAZY) {
                 peekTiles(url, headers, maxSide, maxPixels, allowVerticalTiling)
@@ -546,7 +594,11 @@ object ImageCache {
         if (trackForeground) foregroundLoads.incrementAndGet()
         try {
             flight.job.start()
-            return flight.job.await()
+            return if (isLocalUri(url)) {
+                kotlinx.coroutines.withTimeoutOrNull(LOCAL_LOAD_TIMEOUT_MS) { flight.job.await() }
+            } else {
+                flight.job.await()
+            }
         } finally {
             if (trackForeground) foregroundLoads.decrementAndGet()
             synchronized(inFlight) {

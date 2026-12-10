@@ -182,13 +182,14 @@ internal fun classifyCopyRestriction(
     status: Int?,
 ): Pair<CopyRestrictionKind, Long?>? {
     val body = text.orEmpty()
-    if (body.contains("評論") || body.contains("评论")) return null
+    // CONSTRAINT: 显式限制文案优先于评论词豁免，避免正文含导航“评论/評論”时漏判站点限制。
     if (LONG_MARKERS.any { body.contains(it) }) {
         return CopyRestrictionKind.LONG to null
     }
     EXPECTED_AVAILABLE_RX.find(body)?.groupValues?.getOrNull(1)?.toLongOrNull()?.let { rawSec ->
         return CopyRestrictionKind.SHORT to rawSec.coerceIn(10L, 600L)
     }
+    if (body.contains("評論") || body.contains("评论")) return null
     if (status == 210 || status == 429) {
         return CopyRestrictionKind.SHORT to null
     }

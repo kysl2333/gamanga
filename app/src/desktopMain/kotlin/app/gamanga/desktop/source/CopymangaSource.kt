@@ -552,7 +552,6 @@ private const val COPY_DOM_BLOCK_HELPER_JS = """
     try {
       var t = (document.body && document.body.innerText || '').slice(0, 4000);
       if (!t) return null;
-      if (t.indexOf('評論') >= 0 || t.indexOf('评论') >= 0) return null;
       if (t.indexOf('破解版') >= 0 || t.indexOf('破解版本') >= 0 ||
           t.indexOf('限制會自動解除') >= 0 || t.indexOf('限制会自动解除') >= 0 ||
           t.indexOf('等待1小時') >= 0 || t.indexOf('等待1小时') >= 0) return 'long';

@@ -50,6 +50,7 @@ import app.gamanga.desktop.source.resolveChapterKinds
 import app.gamanga.desktop.source.sourceNameOf
 import app.gamanga.desktop.ui.ChapterRow
 import app.gamanga.desktop.ui.ReaderTarget
+import app.gamanga.desktop.ui.SmoothLoadingArc
 import app.gamanga.desktop.ui.chapterDisplayIndex
 import app.gamanga.desktop.ui.chapterRows
 import app.gamanga.desktop.ui.rowIndexOfChapter
@@ -207,7 +208,16 @@ internal fun DetailPanel(
                     color = Tokens.Color.TextPrimary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
                 )
+                if (loading) {
+                    Spacer(Modifier.width(10.dp))
+                    SmoothLoadingArc(
+                        size = 18.dp,
+                        color = Tokens.Color.Accent,
+                        strokeWidth = 2.dp,
+                    )
+                }
             }
             Spacer(Modifier.height(12.dp))
 
@@ -218,6 +228,7 @@ internal fun DetailPanel(
                     width = coverWidth,
                     floatX = { floatDriver.x },
                     floatY = { floatDriver.y },
+                    reloadKey = state.coverReloadKey,
                     onSaved = { name ->
                         coverHint = "已保存封面：$name"
                         coverHintFailed = false

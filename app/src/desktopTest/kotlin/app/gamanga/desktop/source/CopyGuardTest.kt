@@ -45,6 +45,18 @@ class CopyGuardTest {
             classifyCopyRestriction("", 210),
         )
         assertNull(classifyCopyRestriction("注冊用戶一天可以發5條評論", 210))
+        assertEquals(
+            CopyRestrictionKind.LONG to null,
+            classifyCopyRestriction("熱門評論 曾經下載過破解版本 等待1小時", 210),
+        )
+        assertEquals(
+            CopyRestrictionKind.SHORT to 30L,
+            classifyCopyRestriction("评论区 Expected available in 30 seconds", 429),
+        )
+        assertEquals(
+            app.gamanga.desktop.model.SourceType.COPYMANGA,
+            inferSourceType("https://hi77-overseas.mangafuna.xyz/cover/test.jpg"),
+        )
         assertNull(classifyCopyRestriction("正常正文", 200))
     }
 

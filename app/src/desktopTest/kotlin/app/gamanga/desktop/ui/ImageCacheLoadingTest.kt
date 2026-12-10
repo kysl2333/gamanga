@@ -157,4 +157,30 @@ class ImageCacheLoadingTest {
             assertTrue(images.all { it != null }, "并发下载后图片应成功解码")
         } finally { release.countDown(); server.stop(0); executor.shutdownNow() }
     }
+
+    @Test
+    fun `clearFailedLocal allows immediate reload after local or SMB cover recovers`(): Unit = runBlocking {
+        ImageCache.clearAllForTest()
+        val tempDir = java.nio.file.Files.createTempDirectory("gamanga-img-recover")
+        val target = tempDir.resolve("cover.png")
+        val fileUrl = target.toUri().toString()
+        try {
+            assertNull(ImageCache.load(fileUrl, foreground = true, maxSide = ImageCache.COVER_MAX_SIDE))
+            java.nio.file.Files.write(target, png)
+            assertNull(
+                ImageCache.load(fileUrl, foreground = true, maxSide = ImageCache.COVER_MAX_SIDE),
+                "冷却期内未清除失败缓存时应继续短路",
+            )
+            ImageCache.clearFailedLocal()
+            assertNotNull(
+                ImageCache.load(fileUrl, foreground = true, maxSide = ImageCache.COVER_MAX_SIDE),
+                "清除本地失败记录后无需手动逐张重试即可立即重新加载",
+            )
+            Unit
+        } finally {
+            ImageCache.clearAllForTest()
+            runCatching { java.nio.file.Files.deleteIfExists(target) }
+            runCatching { java.nio.file.Files.deleteIfExists(tempDir) }
+        }
+    }
 }

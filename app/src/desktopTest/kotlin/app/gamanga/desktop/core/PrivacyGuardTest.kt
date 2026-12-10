@@ -18,7 +18,21 @@ class PrivacyGuardTest {
         "someone", "test", "public", "用户名", "name",
     )
 
+    /** 允许出现在界面占位符与单测夹具中的标准示例内网 IP。 */
+    private val allowedPrivateIps = setOf(
+        "192.168.1.1", "192.168.1.10", "192.168.0.1",
+        "10.0.0.1", "10.0.0.2", "172.16.0.1",
+    )
+
     private val userPath = Regex("""[Cc]:[\\/]Users[\\/]([^\\/\s"'`]+)""")
+    private val privateIpv4 = Regex(
+        """(?<![0-9.])(""" +
+            """10\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)""" +
+            """|172\.(?:1[6-9]|2\d|3[01])\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)""" +
+            """|192\.168\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)""" +
+            """|169\.254\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)""" +
+            """)(?![0-9.])""",
+    )
     private val email = Regex("""[\w.+-]+@(?:qq|gmail|163|outlook|126)\.com""")
     private val secretAssign = Regex(
         """(?i)(access[_-]?token|api[_-]?key|secret|password|passwd)\s*[=:]\s*["'][^"']{8,}""",
@@ -48,6 +62,12 @@ class PrivacyGuardTest {
                     val name = match.groupValues[1]
                     if (name !in allowedUsers) {
                         violations += "${file.path}:${index + 1} 含非占位用户路径「$name」"
+                    }
+                }
+                privateIpv4.findAll(line).forEach { match ->
+                    val ip = match.groupValues[1]
+                    if (ip !in allowedPrivateIps) {
+                        violations += "${file.path}:${index + 1} 含疑似真实内网 IP「$ip」"
                     }
                 }
                 email.find(line)?.let {

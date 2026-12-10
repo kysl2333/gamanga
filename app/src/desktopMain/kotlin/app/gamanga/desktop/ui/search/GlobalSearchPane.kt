@@ -198,7 +198,7 @@ fun GlobalSearchPane(
                             2 -> {
                                 val items = (state as? SourceSearchState.Success)?.items.orEmpty()
                                 if (items.isEmpty()) {
-                                    StateLine("这个源没有这本")
+                                    StateLine("这个源没有这本 · 可尝试简短关键词或点右上角在浏览器查看")
                                 } else {
                                     SourceGrid(
                                         columns = columns,

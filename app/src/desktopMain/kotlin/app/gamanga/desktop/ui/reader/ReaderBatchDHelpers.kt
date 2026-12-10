@@ -29,7 +29,7 @@ internal fun buildScreenshotFileName(
     ext: String = "png",
 ): String {
     val clean: (String) -> String = { raw ->
-        raw.replace(Regex("""[\\/:*?"<>|\r\n]+"""), "_").trim().trim('.')
+        raw.replace(Regex("""[\\/:*?"<>|,\r\n]+"""), "_").trim().trim('.')
     }
     val safeTitle = clean(title).ifBlank { "Manga" }.take(36)
     val safeChapter = clean(chapterName).ifBlank { "Chapter" }.take(28)

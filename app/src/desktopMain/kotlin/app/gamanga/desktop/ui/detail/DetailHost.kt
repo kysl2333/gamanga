@@ -20,10 +20,12 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -47,6 +49,7 @@ import app.gamanga.desktop.source.SourceAdapter
 import app.gamanga.desktop.source.SourceChapter
 import app.gamanga.desktop.source.SourceManga
 import app.gamanga.desktop.source.Sources
+import app.gamanga.desktop.ui.ImageCache
 import app.gamanga.desktop.ui.ReaderTarget
 import app.gamanga.desktop.ui.migrate.SourceMigrateDialog
 import app.gamanga.desktop.ui.theme.Tokens
@@ -133,6 +136,10 @@ class DetailHostState internal constructor(
     var loading by mutableStateOf(false)
         private set
 
+    /** 封面强制重载信号：点击详情页「刷新」时递增，联动封面清除失败缓存并重试。 */
+    var coverReloadKey by mutableIntStateOf(0)
+        private set
+
     var chapterNotice by mutableStateOf<String?>(null)
         private set
 
@@ -196,6 +203,12 @@ class DetailHostState internal constructor(
             .firstOrNull { it.entry.id == id }?.entry?.coverUrl
         val merged = mergeCachedDetail(manga, cachedMeta)
         val initialCover = merged.coverUrl ?: dbCover
+        coverReloadKey = 0
+        if (type == SourceType.LOCAL) {
+            ImageCache.clearFailedLocal()
+        } else {
+            ImageCache.clearFailedUrl(initialCover)
+        }
         selected = if (initialCover != null && initialCover != merged.coverUrl) {
             merged.copy(coverUrl = initialCover)
         } else {
@@ -257,6 +270,12 @@ class DetailHostState internal constructor(
         val type = sourceType ?: return
         val adapter = Sources.of(type) ?: return
         val id = localId ?: return
+        if (type == SourceType.LOCAL) {
+            ImageCache.clearFailedLocal()
+        } else {
+            ImageCache.clearFailedUrl(manga.coverUrl)
+        }
+        coverReloadKey++
         loading = true
         chapterNotice = null
         openJob = scope.launch {
@@ -692,6 +711,16 @@ fun DetailHost(
         }
     }
 
+    val externalCoverPreview = LocalCoverPreview.current
+    var fallbackCoverPreview by remember { mutableStateOf<CoverPreviewRequest?>(null) }
+    LaunchedEffect(visible) {
+        if (!visible) fallbackCoverPreview = null
+    }
+    val openCoverPreview: (CoverPreviewRequest) -> Unit = remember(externalCoverPreview) {
+        externalCoverPreview ?: { fallbackCoverPreview = it }
+    }
+
+    CompositionLocalProvider(LocalCoverPreview provides openCoverPreview) {
     BoxWithConstraints(modifier.fillMaxSize()) {
         // 宽度 62%，再夹到 [1/2, 2/3]
         val panelWidth = (maxWidth * PanelWidthFraction)
@@ -758,6 +787,14 @@ fun DetailHost(
                 },
             )
         }
+
+        fallbackCoverPreview?.let { req ->
+            DetailCoverPreview(
+                request = req,
+                onDismiss = { fallbackCoverPreview = null },
+            )
+        }
+    }
     }
 }
 

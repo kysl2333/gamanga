@@ -57,7 +57,13 @@ val generateBuildInfo by tasks.registering {
 
 kotlin {
     jvmToolchain(21)
-    jvm("desktop")
+    jvm("desktop") {
+        if (providers.gradleProperty("gamanga.werror").orNull == "1") {
+            compilerOptions {
+                allWarningsAsErrors.set(true)
+            }
+        }
+    }
     sourceSets {
         val desktopMain by getting {
             kotlin.srcDir(generateBuildInfo)
@@ -106,6 +112,10 @@ tasks.withType<Test>().configureEach {
     System.getProperty("gamanga.adblock")?.let { systemProperty("gamanga.adblock", it) }
     System.getProperty("gamanga.contract")?.let { systemProperty("gamanga.contract", it) }
     System.getProperty("gamanga.network")?.let { systemProperty("gamanga.network", it) }
+    System.getProperty("gamanga.perf")?.let { systemProperty("gamanga.perf", it) }
+    if (System.getProperty("gamanga.excludeWebView") == "1") {
+        exclude("**/WebViewIntegrationTest*")
+    }
 }
 
 // CONSTRAINT:

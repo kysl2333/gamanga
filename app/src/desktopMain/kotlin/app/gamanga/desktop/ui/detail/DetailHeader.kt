@@ -46,7 +46,10 @@ import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.input.pointer.isPrimaryPressed
 import androidx.compose.ui.input.pointer.isSecondaryPressed
+import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -183,11 +186,13 @@ internal fun DetailCover(
     width: Dp,
     floatX: () -> Float,
     floatY: () -> Float,
+    reloadKey: Int = 0,
     onSaved: (fileName: String) -> Unit,
     onFailed: (message: String) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val fileDialog = LocalFileDialogState.current
+    val openCoverPreview = LocalCoverPreview.current
     var coverUri by remember(manga.coverUrl) { mutableStateOf(CoverCache.localUri(manga.coverUrl)) }
     LaunchedEffect(manga.coverUrl, sourceType) { coverUri = CoverCache.resolve(manga.coverUrl, sourceType) }
 
@@ -240,19 +245,38 @@ internal fun DetailCover(
                     rotationZ = CoverFloatTilt * floatX()
                 }
                 .clip(RoundedCornerShape(Tokens.Radius.Card))
+                .pointerHoverIcon(PointerIcon.Hand)
                 .onGloballyPositioned { coords ->
                     val o = coords.localToWindow(Offset.Zero)
                     originInWindow = IntOffset(o.x.roundToInt(), o.y.roundToInt())
                 }
-                .pointerInput(manga.coverUrl, manga.title) {
+                .pointerInput(manga.coverUrl, manga.title, coverUri, sourceType, openCoverPreview) {
                     awaitPointerEventScope {
                         while (true) {
                             val e = awaitPointerEvent()
-                            if (e.type != PointerEventType.Press || !e.buttons.isSecondaryPressed) continue
-                            val at = e.changes.first().position
-                            menuAnchor = Offset(originInWindow.x + at.x, originInWindow.y + at.y)
-                            menuOpen = true
-                            e.changes.forEach { it.consume() }
+                            if (e.type != PointerEventType.Press) continue
+                            when {
+                                e.buttons.isSecondaryPressed -> {
+                                    val at = e.changes.first().position
+                                    menuAnchor = Offset(originInWindow.x + at.x, originInWindow.y + at.y)
+                                    menuOpen = true
+                                    e.changes.forEach { it.consume() }
+                                }
+                                e.buttons.isPrimaryPressed -> {
+                                    val previewUrl = coverUri ?: manga.coverUrl
+                                    if (!previewUrl.isNullOrBlank()) {
+                                        openCoverPreview?.invoke(
+                                            CoverPreviewRequest(
+                                                displayUrl = previewUrl,
+                                                rawCoverUrl = manga.coverUrl.orEmpty(),
+                                                sourceType = sourceType,
+                                                title = manga.title,
+                                            )
+                                        )
+                                        e.changes.forEach { it.consume() }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -263,6 +287,7 @@ internal fun DetailCover(
                 modifier = Modifier.fillMaxSize(),
                 contentScale = ContentScale.Crop,
                 maxDecodeSide = ImageCache.COVER_MAX_SIDE,
+                reloadKey = reloadKey,
             )
             if (menuOpen) {
                 WindowMenu(position = menuAnchor, onDismiss = { menuOpen = false }) {

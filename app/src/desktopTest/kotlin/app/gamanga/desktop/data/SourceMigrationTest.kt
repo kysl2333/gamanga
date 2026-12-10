@@ -80,4 +80,30 @@ class SourceMigrationTest {
         assertEquals(3, repo.progressOf("goda:new")?.totalPages)
         assertEquals("goda:new", repo.getPref(LibraryRepository.PREF_PINNED))
     }
+
+    @Test
+    fun `copymanga migration fetches chapters for at most one best candidate`() = kotlinx.coroutines.runBlocking {
+        val fetched = mutableListOf<String>()
+        val fakeCopy = object : app.gamanga.desktop.source.SourceAdapter {
+            override val type = SourceType.COPYMANGA
+            override val displayName = "拷贝漫画"
+            override suspend fun search(keyword: String, page: Int, pageSize: Int) = listOf(
+                SourceManga("a", "鬼灭之刃 外传"),
+                SourceManga("b", "鬼灭之刃"),
+                SourceManga("c", "鬼灭之刃 全彩版"),
+            )
+            override suspend fun detail(mangaId: String) = SourceManga(mangaId, mangaId)
+            override suspend fun chapters(mangaId: String): List<SourceChapter> {
+                fetched += mangaId
+                return listOf(SourceChapter("$mangaId#1", "第1话", 0))
+            }
+            override suspend fun pages(chapterId: String) = emptyList<app.gamanga.desktop.source.PageImage>()
+        }
+        val entry = MangaEntry("komiic:1", "鬼灭之刃", SourceType.KOMIIC, "1")
+        val results = SourceMigration.candidatesFrom(fakeCopy, entry, "鬼灭之刃")
+        assertEquals(3, results.size)
+        assertEquals(listOf("b"), fetched)
+        assertEquals(1, results.first { it.manga.sourceId == "b" }.chapters.size)
+        assertTrue(results.first { it.manga.sourceId == "a" }.chapters.isEmpty())
+    }
 }

@@ -306,6 +306,12 @@ internal object LocalArchiveImageReader {
                 return block(zip)
             }
         } catch (utf8Err: Throwable) {
+            // CONSTRAINT: 仅在文件存在且发生 ZIP 编码/CEN 头部异常时回退 GBK；SMB 断连等 IO 错误不得二次重开，避免超时翻倍。
+            val isEncodingErr = utf8Err is java.util.zip.ZipException ||
+                utf8Err is IllegalArgumentException ||
+                utf8Err is java.nio.charset.CharacterCodingException ||
+                utf8Err.cause is java.nio.charset.CharacterCodingException
+            if (!isEncodingErr || !Files.isRegularFile(zipPath)) throw utf8Err
             return ZipFile(file, Charset.forName("GBK")).use { zip ->
                 block(zip)
             }

@@ -35,7 +35,7 @@ internal object SmbLibraryConnector {
 
     private val HOST_VALID_REGEX = Regex("""^[A-Za-z0-9._-]+(?::\d+)?$""")
     private val NET_VIEW_DISK_REGEX = Regex("""^\s*(.+?)\s+(?:Disk|磁盘)(?:\s+.*)?$""", RegexOption.IGNORE_CASE)
-    private val NET_USE_ROW_REGEX = Regex("""^\s*(?:\S+\s+)?([A-Za-z]:)?\s*(\\\\[^\s]+)\s+.*$""")
+    private val NET_USE_ROW_REGEX = Regex("""^\s*(?:\S+\s+)?([A-Za-z]:)?\s*(\\\\[^\r\n]+?)(?:\s{2,}.*|\s+Microsoft Windows Network.*)?$""")
 
     fun isUncPath(path: Path?): Boolean {
         if (path == null) return false
@@ -158,7 +158,7 @@ internal object SmbLibraryConnector {
         val proc = ProcessBuilder("net", "use")
             .redirectErrorStream(true)
             .start()
-        if (!proc.waitFor(4, TimeUnit.SECONDS)) {
+        if (!proc.waitFor(6, TimeUnit.SECONDS)) {
             proc.destroyForcibly()
             return emptyList()
         }

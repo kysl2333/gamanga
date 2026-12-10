@@ -8,8 +8,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
@@ -29,6 +33,9 @@ import app.gamanga.desktop.brandPainter
 import app.gamanga.desktop.ui.ImageCache
 import app.gamanga.desktop.ui.ReaderScreen
 import app.gamanga.desktop.ui.ReaderTarget
+import app.gamanga.desktop.ui.detail.CoverPreviewRequest
+import app.gamanga.desktop.ui.detail.DetailCoverPreview
+import app.gamanga.desktop.ui.detail.LocalCoverPreview
 import app.gamanga.desktop.ui.shell.LocalComposeWindow
 import app.gamanga.desktop.ui.theme.AppTheme
 import app.gamanga.desktop.ui.theme.Tokens
@@ -184,11 +191,21 @@ fun ReaderWindowHost(entry: ReaderWindowEntry, repository: LibraryRepository) {
                 window.setLocation(loc.x + offset, loc.y + offset)
             }
         }
+        var coverPreview by remember { mutableStateOf<CoverPreviewRequest?>(null) }
         androidx.compose.runtime.CompositionLocalProvider(
-            LocalComposeWindow provides window
+            LocalComposeWindow provides window,
+            LocalCoverPreview provides { coverPreview = it },
         ) {
             AppTheme {
-                ReaderWindowSurface(entry = entry, repository = repository, window = window)
+                Box(Modifier.fillMaxSize()) {
+                    ReaderWindowSurface(entry = entry, repository = repository, window = window)
+                    coverPreview?.let { req ->
+                        DetailCoverPreview(
+                            request = req,
+                            onDismiss = { coverPreview = null },
+                        )
+                    }
+                }
             }
         }
     }

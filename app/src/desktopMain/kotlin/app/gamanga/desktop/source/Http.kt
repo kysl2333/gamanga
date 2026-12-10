@@ -516,7 +516,8 @@ internal fun inferSourceType(url: String, headers: Map<String, String> = emptyMa
         when {
             host.contains("komiic") -> return SourceType.KOMIIC
             host.contains("mangabz") -> return SourceType.MANGABZ
-            host.contains("mangacopy") || host.contains("copymanga") || host.contains("copy4000") -> return SourceType.COPYMANGA
+            host.contains("mangacopy") || host.contains("copymanga") || host.contains("copy4000") ||
+                host.contains("mangafuna") || host.contains("mangafunb") -> return SourceType.COPYMANGA
             host.contains("g-mh") || host.contains("godamh") || host.contains("baozimh") || host.contains("apikk") -> return SourceType.GODA
         }
         SourceType.entries.filter { it != SourceType.LOCAL }.forEach { t ->

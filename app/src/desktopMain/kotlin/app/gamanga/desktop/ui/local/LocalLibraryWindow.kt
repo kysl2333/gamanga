@@ -111,7 +111,10 @@ import app.gamanga.desktop.ui.common.AppFileDialogMode
 import app.gamanga.desktop.ui.common.AppFileDialogRequest
 import app.gamanga.desktop.ui.common.LocalFileDialogState
 import app.gamanga.desktop.ui.common.rememberAppFileDialogState
+import app.gamanga.desktop.ui.detail.CoverPreviewRequest
+import app.gamanga.desktop.ui.detail.DetailCoverPreview
 import app.gamanga.desktop.ui.detail.DetailHost
+import app.gamanga.desktop.ui.detail.LocalCoverPreview
 import app.gamanga.desktop.ui.detail.rememberDetailHostState
 import app.gamanga.desktop.ui.library.CoverPickerDialog
 import app.gamanga.desktop.ui.reader.ReaderWindows
@@ -187,10 +190,18 @@ object LocalLibraryWindows {
 @Composable
 fun LocalLibraryWindowLayer(repository: LibraryRepository) {
     if (!LocalLibraryWindows.isOpen) return
+    val initialPosition = remember {
+        runCatching {
+            val bounds = java.awt.GraphicsEnvironment.getLocalGraphicsEnvironment().maximumWindowBounds
+            val x = bounds.x + ((bounds.width - 1080) / 2).coerceAtLeast(0)
+            val y = bounds.y + ((bounds.height - 740) / 2).coerceAtLeast(0)
+            WindowPosition.Absolute(x.dp, y.dp)
+        }.getOrElse { WindowPosition(Alignment.Center) }
+    }
     val state = rememberWindowState(
         width = 1080.dp,
         height = 740.dp,
-        position = WindowPosition(Alignment.Center),
+        position = initialPosition,
     )
     Window(
         onCloseRequest = { LocalLibraryWindows.close() },
@@ -205,12 +216,15 @@ fun LocalLibraryWindowLayer(repository: LibraryRepository) {
             window.background = java.awt.Color(0, 0, 0, 0)
             window.minimumSize = Dimension(820, 560)
             LocalLibraryWindows.attachWindow(window)
-            ReaderWindows.activateWindow(window)
+            window.toFront()
+            window.requestFocus()
         }
         val fileDialogState = rememberAppFileDialogState()
+        var coverPreview by remember { mutableStateOf<CoverPreviewRequest?>(null) }
         CompositionLocalProvider(
             LocalComposeWindow provides window,
             LocalFileDialogState provides fileDialogState,
+            LocalCoverPreview provides { coverPreview = it },
         ) {
             AppTheme {
                 val shape = RoundedCornerShape(12.dp)
@@ -236,6 +250,12 @@ fun LocalLibraryWindowLayer(repository: LibraryRepository) {
                         onOpenBrowser = { u, d -> LocalLibraryWindows.launchBrowser(u, d) },
                         onCloseWindow = { LocalLibraryWindows.close() },
                     )
+                    coverPreview?.let { req ->
+                        DetailCoverPreview(
+                            request = req,
+                            onDismiss = { coverPreview = null },
+                        )
+                    }
                     AppFileDialogHost(fileDialogState)
                 }
             }
@@ -296,6 +316,7 @@ private fun LocalLibraryScreen(
     var smbDialogOpen by remember { mutableStateOf(false) }
     var ignoredDialogOpen by remember { mutableStateOf(false) }
     var refreshing by remember { mutableStateOf(false) }
+    var refreshSeed by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(pendingDeleteIds) {
         deleteMoveToTrash = false
@@ -413,12 +434,18 @@ private fun LocalLibraryScreen(
         refreshing = true
         scope.launch {
             try {
+                ImageCache.clearFailedLocal()
                 val report = withContext(Dispatchers.IO) {
                     LocalLibraryTransfer.scanRootIncrementally(repository)
                 }
-                notice = buildString {
-                    append("扫描完成：新增 ${report.addedCount} 本 · 更新 ${report.updatedCount} 本")
-                    if (report.missingCount > 0) append("（未找到源文件 ${report.missingCount} 本）")
+                refreshSeed++
+                notice = when {
+                    report.addedCount == 0 && report.updatedCount == 0 && report.missingCount == 0 ->
+                        "已是最新"
+                    else -> buildString {
+                        append("增量刷新完成：新增 ${report.addedCount} 本 · 变动更新 ${report.updatedCount} 本")
+                        if (report.missingCount > 0) append("（未找到源文件 ${report.missingCount} 本）")
+                    }
                 }
             } finally {
                 refreshing = false
@@ -428,9 +455,11 @@ private fun LocalLibraryScreen(
 
     fun relocateItemPath(item: LibraryRepository.LocalLibraryItem, newPath: Path) {
         scope.launch {
+            ImageCache.clearFailedLocal()
             val res = withContext(Dispatchers.IO) {
                 repository.relocateLocalManga(item.shelfItem.entry.id, newPath)
             }
+            if (res.isSuccess) refreshSeed++
             notice = res.fold(
                 onSuccess = { "已重新定位《${item.shelfItem.entry.title}》，进度与设置已保留" },
                 onFailure = { err -> "重新定位失败：${err.message ?: "路径无效"}" },
@@ -469,6 +498,7 @@ private fun LocalLibraryScreen(
 
     fun rescanOne(item: LibraryRepository.LocalLibraryItem) {
         scope.launch {
+            ImageCache.clearFailedLocal()
             val path = LocalMangaSource.decodePathId(item.shelfItem.entry.sourceMangaId)
             val inspected = if (path != null) {
                 withContext(Dispatchers.IO) {
@@ -481,6 +511,7 @@ private fun LocalLibraryScreen(
                 withContext(Dispatchers.IO) {
                     repository.importToLocalLibrary(inspected.first, inspected.second, addToShelf = item.inShelf)
                 }
+                refreshSeed++
                 notice = "已重新扫描《${inspected.first.title}》（${inspected.second.size} 话）"
             }
         }
@@ -535,7 +566,7 @@ private fun LocalLibraryScreen(
             runCatching {
                 val abs = path.toAbsolutePath().normalize().toString()
                 if (Files.isRegularFile(path)) {
-                    ProcessBuilder("explorer.exe", "/select,$abs").start()
+                    ProcessBuilder("explorer.exe", "/select,", abs).start()
                 } else {
                     ProcessBuilder("explorer.exe", abs).start()
                 }
@@ -782,6 +813,7 @@ private fun LocalLibraryScreen(
                                         item = item,
                                         multi = multi,
                                         picked = entryId in picked,
+                                        refreshSeed = refreshSeed,
                                         onClick = {
                                             if (multi) {
                                                 picked = if (entryId in picked) picked - entryId else picked + entryId
@@ -1369,6 +1401,7 @@ private fun LocalLibraryCard(
     item: LibraryRepository.LocalLibraryItem,
     multi: Boolean,
     picked: Boolean,
+    refreshSeed: Int,
     onClick: () -> Unit,
     onContextMenu: (Offset, Boolean) -> Unit,
 ) {
@@ -1376,17 +1409,23 @@ private fun LocalLibraryCard(
     val sourcePath = remember(entry.sourceMangaId) { LocalMangaSource.decodePathId(entry.sourceMangaId) }
     var existsOnDisk by remember(sourcePath) { mutableStateOf(sourcePath != null) }
     var isDirOnDisk by remember(sourcePath) { mutableStateOf(false) }
-    LaunchedEffect(sourcePath) {
+    var coverLoaded by remember(sourcePath) { mutableStateOf(false) }
+    var coverLoadedTick by remember(sourcePath) { mutableIntStateOf(0) }
+    LaunchedEffect(sourcePath, refreshSeed, coverLoadedTick) {
         if (sourcePath == null) {
             existsOnDisk = false
             isDirOnDisk = false
-        } else {
-            val (ex, isDir) = withContext(Dispatchers.IO) {
-                Files.exists(sourcePath) to Files.isDirectory(sourcePath)
-            }
-            existsOnDisk = ex
-            isDirOnDisk = isDir
+            return@LaunchedEffect
         }
+        // 增量刷新：已存在且封面正常的条目不重复触发磁盘/SMB IO，仅首次、缺失或加载失败的条目重检
+        if (refreshSeed > 0 && coverLoadedTick == 0 && existsOnDisk && coverLoaded) {
+            return@LaunchedEffect
+        }
+        val (ex, isDir) = withContext(Dispatchers.IO) {
+            Files.exists(sourcePath) to Files.isDirectory(sourcePath)
+        }
+        existsOnDisk = ex
+        isDirOnDisk = isDir
     }
     val isSmb = remember(sourcePath) { SmbLibraryConnector.isUncPath(sourcePath) }
     val kindLabel = remember(isSmb, isDirOnDisk, existsOnDisk) {
@@ -1461,6 +1500,11 @@ private fun LocalLibraryCard(
                     modifier = Modifier.fillMaxSize(),
                     contentScale = ContentScale.Crop,
                     maxDecodeSide = ImageCache.COVER_MAX_SIDE,
+                    reloadKey = refreshSeed,
+                    onLoadSuccess = {
+                        coverLoaded = true
+                        if (!existsOnDisk) coverLoadedTick++
+                    },
                 )
             }
 

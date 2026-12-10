@@ -2,6 +2,7 @@ package app.gamanga.desktop.ui.reader
 
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.drag
@@ -10,10 +11,12 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.requiredSize
+import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -24,6 +27,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.isSecondaryPressed
@@ -43,7 +47,8 @@ import app.gamanga.desktop.ui.RemoteImage
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-private const val PAGE_GAP_DP = 8f
+private const val PAGE_SEAM_DP = 1f
+private val PAGE_SEAM_COLOR = Color(0x45D8DCE2)
 private const val SWIPE_TURN_PX = 48f
 
 /**
@@ -86,13 +91,17 @@ internal fun PageSpread(
         label = "readerPageZoom",
     )
 
+    val fallbackRatio = remember(knownRatios) {
+        val portrait = knownRatios.values.filter { it in 0.45f..1.05f }.sorted()
+        if (portrait.isEmpty()) 0.7f else portrait[portrait.size / 2]
+    }
     val ratios = orderedIndices.map { idx ->
         val p = pages[idx]
         if (p.width > 0 && p.height > 0) p.width.toFloat() / p.height
-        else knownRatios[idx] ?: 0.7f
+        else knownRatios[idx] ?: fallbackRatio
     }
     val totalRatio = ratios.sum()
-    val gapTotal = if (ordered.size > 1) PAGE_GAP_DP * (ordered.size - 1) else 0f
+    val gapTotal = if (ordered.size > 1) PAGE_SEAM_DP * (ordered.size - 1) else 0f
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val baseCellHeight = if (totalRatio > 0f) {
@@ -189,14 +198,18 @@ internal fun PageSpread(
                     .offset { IntOffset(clampedPan.x.roundToInt(), clampedPan.y.roundToInt()) }
                     // CONSTRAINT: 必须用 requiredSize 忽略父约束，否则放大内容会被父容器压回视口尺寸。
                     .requiredSize(width = contentWidth.dp, height = contentHeight.dp),
-                horizontalArrangement = if (ordered.size > 1) {
-                    Arrangement.spacedBy(PAGE_GAP_DP.dp)
-                } else {
-                    Arrangement.Center
-                },
+                horizontalArrangement = Arrangement.Center,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 orderedIndices.forEachIndexed { i, actualIdx ->
+                    if (i > 0) {
+                        Box(
+                            Modifier
+                                .width(PAGE_SEAM_DP.dp)
+                                .fillMaxHeight()
+                                .background(PAGE_SEAM_COLOR)
+                        )
+                    }
                     val page = pages[actualIdx]
                     RemoteImage(
                         url = page.url,

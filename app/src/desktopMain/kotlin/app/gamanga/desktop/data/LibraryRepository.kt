@@ -18,6 +18,7 @@ import app.gamanga.desktop.model.ReaderSettings
 import app.gamanga.desktop.model.ReadingProgress
 import app.gamanga.desktop.model.SourceType
 import app.gamanga.desktop.model.UpdateFeedEntry
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -42,7 +43,11 @@ import kotlinx.coroutines.launch
 class LibraryRepository(private val db: GamangaDatabase) {
 
     private val queries: MangaQueries = db.mangaQueries
-    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    // CONSTRAINT: 兜底异步写库/流订阅异常，避免退出竞态或测试关闭内存库时将未捕获异常泄漏到全局 Handler。
+    private val asyncErrorHandler = CoroutineExceptionHandler { _, t ->
+        AppLog.w("LibraryRepository", "异步库操作失败: ${t.message}")
+    }
+    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob() + asyncErrorHandler)
 
     /**
      * 写库专用单线程作用域（prefs/progress 的异步写）。
@@ -51,7 +56,9 @@ class LibraryRepository(private val db: GamangaDatabase) {
     private val writeExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
         Thread(r, "db-write").apply { isDaemon = true }
     }
-    private val writeScope = CoroutineScope(writeExecutor.asCoroutineDispatcher() + SupervisorJob())
+    private val writeScope = CoroutineScope(
+        writeExecutor.asCoroutineDispatcher() + SupervisorJob() + asyncErrorHandler
+    )
 
     /** 书架条目（封面占位色随行返回，M3 有真实封面后改用 coverUrl）。 */
     data class LibraryItem(
@@ -1736,7 +1743,10 @@ internal fun togglePinnedId(ids: List<String>, id: String): List<String> =
 
 /** 全局服务定位器（自用规模，不引 DI 框架）。 */
 object AppGraph {
-    val ioScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val ioErrorHandler = CoroutineExceptionHandler { _, t ->
+        AppLog.w("AppGraph", "后台 IO 协程未捕获异常: ${t.message}")
+    }
+    val ioScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + ioErrorHandler)
     val database: GamangaDatabase by lazy { GamangaDatabaseFactory.create() }
     val libraryRepository: LibraryRepository by lazy { LibraryRepository(database) }
 

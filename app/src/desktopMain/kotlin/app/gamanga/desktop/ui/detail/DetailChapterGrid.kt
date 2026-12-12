@@ -234,6 +234,8 @@ internal fun ChapterCell(
         animationSpec = tween(Tokens.Motion.HoverMs),
         label = "chapterOutline",
     )
+    // 外层容器固定不动以承接 hover/点击命中区，内层承载上浮位移与阴影，
+    // 防止鼠标停在底边 1px 临界点时因卡片上移导致命中丢失→回落→再次命中的循环闪动。
     Box(
         Modifier
             .fillMaxWidth()
@@ -242,17 +244,6 @@ internal fun ChapterCell(
                 val o = coords.localToWindow(Offset.Zero)
                 originInWindow = IntOffset(o.x.roundToInt(), o.y.roundToInt())
             }
-            .offset(y = lift)
-            .shadow(
-                elevation = elevation,
-                shape = shape,
-                clip = false,
-                ambientColor = Color(0x1F000000),
-                spotColor = Color(0x42000000),
-            )
-            .clip(shape)
-            .background(Tokens.Color.BgElevatedSolid)
-            .border(1.dp, outline, shape)
             .hoverable(interaction)
             .clickable(interactionSource = interaction, indication = null) {
                 if (downloadMode) onToggle() else onOpen()
@@ -268,10 +259,25 @@ internal fun ChapterCell(
                         e.changes.forEach { it.consume() }
                     }
                 }
-            }
-            .padding(horizontal = 10.dp, vertical = 7.dp),
+            },
     ) {
-        Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.SpaceBetween) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .offset(y = lift)
+                .shadow(
+                    elevation = elevation,
+                    shape = shape,
+                    clip = false,
+                    ambientColor = Color(0x1F000000),
+                    spotColor = Color(0x42000000),
+                )
+                .clip(shape)
+                .background(Tokens.Color.BgElevatedSolid)
+                .border(1.dp, outline, shape)
+                .padding(horizontal = 10.dp, vertical = 7.dp),
+        ) {
+            Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.SpaceBetween) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 MixText(
                     text = displayName,
@@ -342,6 +348,7 @@ internal fun ChapterCell(
                     SelectRing(checked = checked)
                 }
             }
+        }
         }
         menu()
     }

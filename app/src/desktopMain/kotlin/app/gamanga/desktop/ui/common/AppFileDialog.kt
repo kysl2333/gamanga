@@ -1652,7 +1652,7 @@ internal fun resolveSaveTarget(dir: File, rawName: String, requiredExt: String?)
 }
 
 private val ImagePreviewExts = setOf("jpg", "jpeg", "png", "webp", "bmp", "gif")
-private val ArchivePreviewExts = setOf("cbz", "zip")
+private val ArchivePreviewExts = app.gamanga.desktop.source.SUPPORTED_ARCHIVE_EXTS
 
 private fun iconForFile(file: File): ImageVector = when {
     file.isDirectory -> DockIcons.Folder

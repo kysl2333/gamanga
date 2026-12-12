@@ -3,6 +3,7 @@ package app.gamanga.desktop.ui.settings
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.CircularProgressIndicator
@@ -64,20 +65,22 @@ internal fun BackupRestoreSection(
 
     val client = remember(url, user, pass, dir) { WebDavClient(url.trim(), user.trim(), pass, dir.trim()) }
 
-    fun refreshList() {
+    fun refreshList(silentError: Boolean = false) {
         if (url.isBlank()) return
         scope.launch {
             suspendRunCatching { withContext(Dispatchers.IO) { client.list() } }
                 .onSuccess { backups = it }
                 .onFailure {
                     backups = emptyList()
-                    say("读取云端列表失败：${it.message ?: "未知错误"}", true)
+                    if (!silentError) {
+                        say("读取云端列表失败：${it.message ?: "未知错误"}", true)
+                    }
                     AppLog.w("WebDav", "list failed url=${url.trim()}", it)
                 }
         }
     }
 
-    LaunchedEffect(Unit) { refreshList() }
+    LaunchedEffect(Unit) { refreshList(silentError = true) }
 
     fun doBackup(force: Boolean) {
         webdavBusy = true
@@ -103,340 +106,380 @@ internal fun BackupRestoreSection(
         }
     }
 
-    SettingsPageHeader("备份与恢复", "把书架、阅读进度和设置备份到本地文件或云端网盘。")
+    fun runExportBackup(target: java.io.File) {
+        localBusy = true
+        scope.launch {
+            try {
+                val bytes = backupManager.exportBackup()
+                withContext(Dispatchers.IO) { target.writeBytes(bytes) }
+                say("已导出到 ${target.absolutePath}", false)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                say("导出失败：${e.message ?: "未知错误"}", true)
+            } finally {
+                localBusy = false
+            }
+        }
+    }
 
-    SettingsGroup("云端备份") {
-        SettingsCard {
-            SettingsStackRow("WebDAV 地址", "坚果云、Nextcloud 等支持 Basic 认证的网盘。") {
-                SettingsField(url, { url = it }, "https://dav.jianguoyun.com/dav/")
+    fun runRestoreBackup(f: java.io.File) {
+        localBusy = true
+        scope.launch {
+            try {
+                val bytes = withContext(Dispatchers.IO) { f.readBytes() }
+                val report = backupManager.restoreBackup(bytes)
+                say(
+                    "已恢复：${report.mangaCount} 部漫画、${report.chapterCount} 章、" +
+                        "${report.progressCount} 条进度、${report.prefsCount} 项设置",
+                    false,
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                say("恢复失败：${e.message ?: "文件不是合法备份"}", true)
+            } finally {
+                localBusy = false
             }
-            SettingsDivider()
-            SettingsRow("账号与密码", "多数网盘要求填写应用专用密码，而不是登录密码。") {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SettingsField(user, { user = it }, "用户名", Modifier.width(148.dp))
-                    SettingsField(pass, { pass = it }, "密码 / 授权码", Modifier.width(148.dp), password = true)
-                }
+        }
+    }
+
+    fun runPreviewMihon(f: java.io.File) {
+        mihonBusy = true
+        scope.launch {
+            try {
+                val bytes = withContext(Dispatchers.IO) { f.readBytes() }
+                val preview = backupManager.previewMihonImport(bytes)
+                mihonBytes = bytes
+                mihonPreview = preview
+                mihonResult = null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                say("读取失败：${e.message ?: "文件不是合法 mihon 备份"}", true)
+            } finally {
+                mihonBusy = false
             }
-            SettingsDivider()
-            SettingsStackRow(
-                "备份子目录",
-                "留空表示直接放在上面的地址里。云端只保留最近 ${BackupManager.DEFAULT_KEEP} 份。",
-            ) {
-                SettingsField(dir, { dir = it }, "Gamanga")
+        }
+    }
+
+    SettingsPageHeader(
+        title = "备份与同步",
+        help = "把书架、阅读进度和设置备份到本地文件或 WebDAV 云端网盘，也支持从 Mihon / Tachiyomi 迁移。",
+    )
+
+    Spacer(Modifier.height(16.dp))
+
+    SettingsCollapsibleCard(
+        title = "本地备份与恢复",
+        cardKey = "backup.local",
+        summary = "导出或恢复 .zip 备份包",
+        help = "包含书架、章节、进度、历史与设置；恢复采用合并式策略，阅读进度以较新的为准。",
+        defaultExpanded = true,
+    ) {
+        SettingsRow(
+            title = "导出备份",
+            help = "生成一个 zip，包含书架、章节、进度、历史与设置。",
+        ) {
+            SettingsButton(
+                enabled = !localBusy,
+                onClick = {
+                    val dlg = fileDialog
+                    if (dlg != null) {
+                        dlg.open(
+                            AppFileDialogRequest(
+                                mode = AppFileDialogMode.SAVE_FILE,
+                                title = "导出应用备份",
+                                confirmText = "保存备份",
+                                extensions = setOf("zip"),
+                                defaultFileName = "gamanga-backup.zip",
+                                scopeKey = "backup",
+                                onPickFiles = { files -> files.firstOrNull()?.let(::runExportBackup) },
+                            )
+                        )
+                    } else {
+                        val target = showFileDialog(java.awt.FileDialog.SAVE, "gamanga-backup.zip") {
+                            it.lowercase().endsWith(".zip")
+                        } ?: return@SettingsButton
+                        runExportBackup(target)
+                    }
+                },
+            ) { MixText("导出到文件…", fontSize = 12.5.sp) }
+        }
+        SettingsDivider()
+        SettingsRow(
+            title = "从文件恢复",
+            help = "合并式恢复：备份内容覆盖本地，阅读进度以较新的为准。",
+        ) {
+            SettingsButton(
+                enabled = !localBusy,
+                onClick = {
+                    val dlg = fileDialog
+                    if (dlg != null) {
+                        dlg.open(
+                            AppFileDialogRequest(
+                                mode = AppFileDialogMode.OPEN_FILE,
+                                title = "选择本地备份文件",
+                                confirmText = "导入并恢复",
+                                extensions = setOf("zip"),
+                                scopeKey = "backup",
+                                onPickFiles = { files -> files.firstOrNull()?.let(::runRestoreBackup) },
+                            )
+                        )
+                    } else {
+                        val f = showFileDialog(java.awt.FileDialog.LOAD, null) {
+                            it.lowercase().endsWith(".zip")
+                        } ?: return@SettingsButton
+                        runRestoreBackup(f)
+                    }
+                },
+            ) { MixText("选择备份文件…", fontSize = 12.5.sp) }
+        }
+    }
+
+    Spacer(Modifier.height(12.dp))
+
+    val webdavConfigured = url.isNotBlank()
+    SettingsCollapsibleCard(
+        title = "WebDAV 云端同步",
+        cardKey = "backup.webdav",
+        summary = if (webdavConfigured) "${url.trim()} · ${backups.size} 份云端备份" else "未配置",
+        help = "支持坚果云、Nextcloud 等 Basic 认证网盘。双向合并同步会自动屏蔽本机路径与代理配置。",
+        statusColor = if (webdavConfigured) Tokens.Color.Success else Tokens.Color.TextTertiary,
+        defaultExpanded = webdavConfigured,
+    ) {
+        SettingsStackRow(
+            title = "WebDAV 地址",
+            help = "坚果云、Nextcloud 等支持 Basic 认证的网盘根地址。",
+        ) {
+            SettingsField(url, { url = it }, "https://dav.jianguoyun.com/dav/")
+        }
+        SettingsDivider()
+        SettingsRow(
+            title = "账号与密码",
+            help = "多数网盘要求填写应用专用密码 / 授权码，而不是登录密码。",
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                SettingsField(user, { user = it }, "用户名", Modifier.width(148.dp))
+                SettingsField(pass, { pass = it }, "密码 / 授权码", Modifier.width(148.dp), password = true)
             }
-            SettingsDivider()
-            SettingsRow("连接", "先测试连通性，再上传或恢复备份。") {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    SettingsButton(
-                        onClick = {
-                            repository.setPref(WebDavClient.PREF_URL, url.trim())
-                            repository.setPref(WebDavClient.PREF_USER, user.trim())
-                            repository.setPref(WebDavClient.PREF_PASS, pass)
-                            repository.setPref(WebDavClient.PREF_DIR, dir.trim())
-                            say("配置已保存", false)
-                        },
-                        primary = true,
-                        enabled = !webdavBusy && url.isNotBlank(),
-                    ) { MixText("保存配置", color = Color.White, fontSize = 12.5.sp) }
-                    SettingsButton(
-                        onClick = {
-                            webdavBusy = true
-                            say("正在连接…", false)
-                            scope.launch {
-                                try {
-                                    val n = withContext(Dispatchers.IO) { client.testConnection() }
-                                    say(
-                                        "连接正常：" + (if (dir.isBlank()) "根目录" else "$dir/") +
-                                            "下现有 $n 个备份",
-                                        false,
-                                    )
-                                    AppLog.i("WebDav", "test ok url=${url.trim()} backups=$n")
-                                    refreshList()
-                                } catch (e: CancellationException) {
-                                    throw e
-                                } catch (e: Exception) {
-                                    say("连接失败：${e.message ?: "未知错误"}", true)
-                                    AppLog.e("WebDav", "test failed url=${url.trim()}", e)
-                                } finally {
-                                    webdavBusy = false
-                                }
-                            }
-                        },
-                        enabled = !webdavBusy && url.isNotBlank(),
-                    ) { MixText("测试连接", fontSize = 12.5.sp) }
-                    SettingsButton(
-                        onClick = { refreshList() },
-                        enabled = !webdavBusy && url.isNotBlank(),
-                    ) { MixText("刷新", fontSize = 12.5.sp) }
-                    if (webdavBusy) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Accent)
-                }
-            }
-            SettingsDivider()
-            SettingsRow(
-                "双向合并同步",
-                "拉取云端与本机合并：书架与已读取并集、进度按最新时间、屏蔽本机路径与代理。",
-            ) {
+        }
+        SettingsDivider()
+        SettingsStackRow(
+            title = "备份子目录",
+            help = "留空表示直接放在上面的地址里。云端只保留最近 ${BackupManager.DEFAULT_KEEP} 份。",
+        ) {
+            SettingsField(dir, { dir = it }, "Gamanga")
+        }
+        SettingsDivider()
+        SettingsRow(
+            title = "连接与配置",
+            help = "先保存并测试连通性，再上传或恢复备份。",
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                SettingsButton(
+                    onClick = {
+                        repository.setPref(WebDavClient.PREF_URL, url.trim())
+                        repository.setPref(WebDavClient.PREF_USER, user.trim())
+                        repository.setPref(WebDavClient.PREF_PASS, pass)
+                        repository.setPref(WebDavClient.PREF_DIR, dir.trim())
+                        say("配置已保存", false)
+                        refreshList(silentError = true)
+                    },
+                    primary = true,
+                    enabled = !webdavBusy && url.isNotBlank(),
+                ) { MixText("保存配置", color = Color.White, fontSize = 12.5.sp) }
                 SettingsButton(
                     onClick = {
                         webdavBusy = true
-                        say("正在双向合并同步…", false)
+                        say("正在连接…", false)
                         scope.launch {
                             try {
-                                val report = withContext(Dispatchers.IO) {
-                                    backupManager.syncWithWebDav(client)
-                                }
-                                val msg = when {
-                                    !report.remoteExisted ->
-                                        "首次同步已上传（${report.totalMangaCount} 部漫画）"
-                                    report.stats.addedLocalMangaCount == 0 &&
-                                        report.stats.updatedLocalProgressCount == 0 &&
-                                        report.stats.newlyReadChaptersCount == 0 &&
-                                        !report.uploadedMerged ->
-                                        "已与云端保持一致（共 ${report.totalMangaCount} 部漫画）"
-                                    else -> buildString {
-                                        append("同步完成（共 ${report.totalMangaCount} 部）")
-                                        if (report.stats.addedLocalMangaCount > 0) {
-                                            append(" · 本机+${report.stats.addedLocalMangaCount}部")
-                                        }
-                                        if (report.stats.updatedLocalProgressCount > 0) {
-                                            append(" · 更新进度${report.stats.updatedLocalProgressCount}部")
-                                        }
-                                        if (report.uploadedMerged) append(" · 已更新云端")
-                                    }
-                                }
-                                say(msg, false)
+                                val n = withContext(Dispatchers.IO) { client.testConnection() }
+                                say(
+                                    "连接正常：" + (if (dir.isBlank()) "根目录" else "$dir/") +
+                                        "下现有 $n 个备份",
+                                    false,
+                                )
+                                AppLog.i("WebDav", "test ok url=${url.trim()} backups=$n")
                                 refreshList()
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (e: Exception) {
-                                say("同步失败：${e.message ?: "未知错误"}", true)
-                                AppLog.e("WebDav", "sync failed url=${url.trim()}", e)
+                                say("连接失败：${e.message ?: "未知错误"}", true)
+                                AppLog.e("WebDav", "test failed url=${url.trim()}", e)
                             } finally {
                                 webdavBusy = false
                             }
                         }
                     },
-                    primary = true,
                     enabled = !webdavBusy && url.isNotBlank(),
-                ) { MixText("合并同步", color = Color.White, fontSize = 12.5.sp) }
-            }
-            SettingsDivider()
-            SettingsRow(
-                "单向备份上传",
-                "覆盖式：云端保留最新与上一版；云端比本地新时会跳过，防止旧数据覆盖新数据。",
-            ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    SettingsButton(
-                        onClick = { doBackup(force = false) },
-                        enabled = !webdavBusy && url.isNotBlank(),
-                    ) { MixText("立即备份", fontSize = 12.5.sp) }
-                    SettingsTextButton(
-                        onClick = { doBackup(force = true) },
-                        enabled = !webdavBusy && url.isNotBlank(),
-                    ) { MixText("强制覆盖", color = Tokens.Color.TextSecondary, fontSize = 12.5.sp) }
-                }
+                ) { MixText("测试连接", fontSize = 12.5.sp) }
+                SettingsTextButton(
+                    onClick = { refreshList() },
+                    enabled = !webdavBusy && url.isNotBlank(),
+                ) { MixText("刷新", color = Tokens.Color.TextSecondary, fontSize = 12.5.sp) }
+                if (webdavBusy) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Accent)
             }
         }
-    }
-
-    SettingsGroup("本地文件") {
-        SettingsCard {
-            fun runExportBackup(target: java.io.File) {
-                localBusy = true
-                scope.launch {
-                    try {
-                        val bytes = backupManager.exportBackup()
-                        withContext(Dispatchers.IO) { target.writeBytes(bytes) }
-                        say("已导出到 ${target.absolutePath}", false)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        say("导出失败：${e.message ?: "未知错误"}", true)
-                    } finally {
-                        localBusy = false
-                    }
-                }
-            }
-            fun runRestoreBackup(f: java.io.File) {
-                localBusy = true
-                scope.launch {
-                    try {
-                        val bytes = withContext(Dispatchers.IO) { f.readBytes() }
-                        val report = backupManager.restoreBackup(bytes)
-                        say(
-                            "已恢复：${report.mangaCount} 部漫画、${report.chapterCount} 章、" +
-                                "${report.progressCount} 条进度、${report.prefsCount} 项设置",
-                            false,
-                        )
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        say("恢复失败：${e.message ?: "文件不是合法备份"}", true)
-                    } finally {
-                        localBusy = false
-                    }
-                }
-            }
-            fun runPreviewMihon(f: java.io.File) {
-                mihonBusy = true
-                scope.launch {
-                    try {
-                        val bytes = withContext(Dispatchers.IO) { f.readBytes() }
-                        val preview = backupManager.previewMihonImport(bytes)
-                        mihonBytes = bytes
-                        mihonPreview = preview
-                        mihonResult = null
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        say("读取失败：${e.message ?: "文件不是合法 mihon 备份"}", true)
-                    } finally {
-                        mihonBusy = false
-                    }
-                }
-            }
-            SettingsRow("导出备份", "生成一个 zip，包含书架、章节、进度、历史与设置。") {
-                SettingsButton(
-                    enabled = !localBusy,
-                    onClick = {
-                        val dlg = fileDialog
-                        if (dlg != null) {
-                            dlg.open(
-                                AppFileDialogRequest(
-                                    mode = AppFileDialogMode.SAVE_FILE,
-                                    title = "导出应用备份",
-                                    confirmText = "保存备份",
-                                    extensions = setOf("zip"),
-                                    defaultFileName = "gamanga-backup.zip",
-                                    scopeKey = "backup",
-                                    onPickFiles = { files -> files.firstOrNull()?.let(::runExportBackup) },
-                                )
-                            )
-                        } else {
-                            val target = showFileDialog(java.awt.FileDialog.SAVE, "gamanga-backup.zip") {
-                                it.lowercase().endsWith(".zip")
-                            } ?: return@SettingsButton
-                            runExportBackup(target)
+        SettingsDivider()
+        SettingsRow(
+            title = "双向合并同步",
+            help = "拉取云端与本机合并：书架与已读取并集、进度按最新时间、屏蔽本机路径与代理。",
+        ) {
+            SettingsButton(
+                onClick = {
+                    webdavBusy = true
+                    say("正在双向合并同步…", false)
+                    scope.launch {
+                        try {
+                            val report = withContext(Dispatchers.IO) {
+                                backupManager.syncWithWebDav(client)
+                            }
+                            val msg = when {
+                                !report.remoteExisted ->
+                                    "首次同步已上传（${report.totalMangaCount} 部漫画）"
+                                report.stats.addedLocalMangaCount == 0 &&
+                                    report.stats.updatedLocalProgressCount == 0 &&
+                                    report.stats.newlyReadChaptersCount == 0 &&
+                                    !report.uploadedMerged ->
+                                    "已与云端保持一致（共 ${report.totalMangaCount} 部漫画）"
+                                else -> buildString {
+                                    append("同步完成（共 ${report.totalMangaCount} 部）")
+                                    if (report.stats.addedLocalMangaCount > 0) {
+                                        append(" · 本机+${report.stats.addedLocalMangaCount}部")
+                                    }
+                                    if (report.stats.updatedLocalProgressCount > 0) {
+                                        append(" · 更新进度${report.stats.updatedLocalProgressCount}部")
+                                    }
+                                    if (report.uploadedMerged) append(" · 已更新云端")
+                                }
+                            }
+                            say(msg, false)
+                            refreshList()
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            say("同步失败：${e.message ?: "未知错误"}", true)
+                            AppLog.e("WebDav", "sync failed url=${url.trim()}", e)
+                        } finally {
+                            webdavBusy = false
                         }
-                    },
-                ) { MixText("导出到文件…", fontSize = 12.5.sp) }
-            }
-            SettingsDivider()
-            SettingsRow("从文件恢复", "合并式恢复：备份内容覆盖本地，阅读进度以较新的为准。") {
+                    }
+                },
+                primary = true,
+                enabled = !webdavBusy && url.isNotBlank(),
+            ) { MixText("合并同步", color = Color.White, fontSize = 12.5.sp) }
+        }
+        SettingsDivider()
+        SettingsRow(
+            title = "单向备份上传",
+            help = "覆盖式：云端保留最新与上一版；云端比本地新时会跳过，防止旧数据覆盖新数据。",
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 SettingsButton(
-                    enabled = !localBusy,
-                    onClick = {
-                        val dlg = fileDialog
-                        if (dlg != null) {
-                            dlg.open(
-                                AppFileDialogRequest(
-                                    mode = AppFileDialogMode.OPEN_FILE,
-                                    title = "选择本地备份文件",
-                                    confirmText = "导入并恢复",
-                                    extensions = setOf("zip"),
-                                    scopeKey = "backup",
-                                    onPickFiles = { files -> files.firstOrNull()?.let(::runRestoreBackup) },
-                                )
-                            )
-                        } else {
-                            val f = showFileDialog(java.awt.FileDialog.LOAD, null) {
-                                it.lowercase().endsWith(".zip")
-                            } ?: return@SettingsButton
-                            runRestoreBackup(f)
-                        }
-                    },
-                ) { MixText("选择备份文件…", fontSize = 12.5.sp) }
-            }
-            SettingsDivider()
-            SettingsRow("导入 mihon 备份", "支持 .tachibk：先列出每部（可直接导入 / 需要换源），可改搜索别称、换源后再导入；章节按名字对齐回填进度。") {
-                SettingsButton(
-                    enabled = !localBusy,
-                    onClick = {
-                        val dlg = fileDialog
-                        if (dlg != null) {
-                            dlg.open(
-                                AppFileDialogRequest(
-                                    mode = AppFileDialogMode.OPEN_FILE,
-                                    title = "选择 Mihon 备份文件",
-                                    confirmText = "解析备份",
-                                    extensions = setOf("tachibk", "gz"),
-                                    scopeKey = "mihon-backup",
-                                    onPickFiles = { files -> files.firstOrNull()?.let(::runPreviewMihon) },
-                                )
-                            )
-                        } else {
-                            val f = showFileDialog(java.awt.FileDialog.LOAD, null) {
-                                val n = it.lowercase()
-                                n.endsWith(".tachibk") || n.endsWith(".gz")
-                            } ?: return@SettingsButton
-                            runPreviewMihon(f)
-                        }
-                    },
-                ) { MixText("选择文件…", fontSize = 12.5.sp) }
+                    onClick = { doBackup(force = false) },
+                    enabled = !webdavBusy && url.isNotBlank(),
+                ) { MixText("立即备份", fontSize = 12.5.sp) }
+                SettingsTextButton(
+                    onClick = { doBackup(force = true) },
+                    enabled = !webdavBusy && url.isNotBlank(),
+                ) { MixText("强制覆盖", color = Tokens.Color.TextSecondary, fontSize = 12.5.sp) }
             }
         }
-    }
-
-    SettingsGroup("云端文件") {
-        SettingsCard {
-            if (backups.isEmpty()) {
-                SettingsRow("还没有云端备份", if (url.isBlank()) "先填写并保存 WebDAV 地址。" else "点上面的「立即备份」上传第一份。") {
-                    Spacer(Modifier.width(1.dp))
-                }
-            } else {
-                backups.forEachIndexed { index, entry ->
-                    if (index > 0) SettingsDivider()
-                    SettingsRow(entry.name, "${entry.sizeBytes / 1024} KB · ${entry.lastModified}") {
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                            SettingsButton(
-                                enabled = !webdavBusy,
-                                onClick = {
-                                    webdavBusy = true
-                                    scope.launch {
-                                        try {
-                                            val bytes = withContext(Dispatchers.IO) {
-                                                client.download(joinUrl(client.dir, entry.name))
+        if (backups.isNotEmpty()) {
+            backups.forEach { entry ->
+                SettingsDivider()
+                SettingsRow(entry.name, "${entry.sizeBytes / 1024} KB · ${entry.lastModified}") {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        SettingsButton(
+                            enabled = !webdavBusy,
+                            onClick = {
+                                webdavBusy = true
+                                scope.launch {
+                                    try {
+                                        val bytes = withContext(Dispatchers.IO) {
+                                            client.download(joinUrl(client.dir, entry.name))
+                                        }
+                                        val report = backupManager.restoreBackup(bytes, skipDeviceLocalPrefs = true)
+                                        say(
+                                            "已从 ${entry.name} 恢复：${report.mangaCount} 部漫画、" +
+                                                "${report.chapterCount} 章、${report.progressCount} 条进度",
+                                            false,
+                                        )
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (e: Exception) {
+                                        say("恢复失败：${e.message ?: "未知错误"}", true)
+                                        AppLog.e("WebDav", "restore failed name=${entry.name}", e)
+                                    } finally {
+                                        webdavBusy = false
+                                    }
+                                }
+                            },
+                        ) { MixText("恢复", fontSize = 12.5.sp) }
+                        SettingsTextButton(
+                            enabled = !webdavBusy,
+                            onClick = {
+                                webdavBusy = true
+                                scope.launch {
+                                    try {
+                                        val ok = suspendRunCatching {
+                                            withContext(Dispatchers.IO) {
+                                                client.delete(joinUrl(client.dir, entry.name))
                                             }
-                                            val report = backupManager.restoreBackup(bytes, skipDeviceLocalPrefs = true)
-                                            say(
-                                                "已从 ${entry.name} 恢复：${report.mangaCount} 部漫画、" +
-                                                    "${report.chapterCount} 章、${report.progressCount} 条进度",
-                                                false,
-                                            )
-                                        } catch (e: CancellationException) {
-                                            throw e
-                                        } catch (e: Exception) {
-                                            say("恢复失败：${e.message ?: "未知错误"}", true)
-                                            AppLog.e("WebDav", "restore failed name=${entry.name}", e)
-                                        } finally {
-                                            webdavBusy = false
-                                        }
+                                        }.getOrDefault(false)
+                                        say(if (ok) "已删除 ${entry.name}" else "删除失败", !ok)
+                                        refreshList()
+                                    } finally {
+                                        webdavBusy = false
                                     }
-                                },
-                            ) { MixText("恢复", fontSize = 12.5.sp) }
-                            SettingsTextButton(
-                                enabled = !webdavBusy,
-                                onClick = {
-                                    webdavBusy = true
-                                    scope.launch {
-                                        try {
-                                            val ok = suspendRunCatching {
-                                                withContext(Dispatchers.IO) {
-                                                    client.delete(joinUrl(client.dir, entry.name))
-                                                }
-                                            }.getOrDefault(false)
-                                            say(if (ok) "已删除 ${entry.name}" else "删除失败", !ok)
-                                            refreshList()
-                                        } finally {
-                                            webdavBusy = false
-                                        }
-                                    }
-                                },
-                            ) { MixText("删除", color = Tokens.Color.Danger, fontSize = 12.5.sp) }
-                        }
+                                }
+                            },
+                        ) { MixText("删除", color = Tokens.Color.Danger, fontSize = 12.5.sp) }
                     }
                 }
             }
+        }
+    }
+
+    Spacer(Modifier.height(12.dp))
+
+    SettingsCollapsibleCard(
+        title = "导入 Mihon / Tachiyomi 备份",
+        cardKey = "backup.mihon",
+        summary = "支持 .tachibk / .gz 迁移与换源",
+        help = "先预览每部漫画（可直接导入 / 需要换源），支持修改搜索别称、手动换源后再导入，章节按名称自动对齐回填进度。",
+        defaultExpanded = false,
+    ) {
+        SettingsRow(
+            title = "选择 Mihon 备份文件",
+            help = "支持 .tachibk 或 .gz 格式备份文件。",
+        ) {
+            SettingsButton(
+                enabled = !localBusy && !mihonBusy,
+                onClick = {
+                    val dlg = fileDialog
+                    if (dlg != null) {
+                        dlg.open(
+                            AppFileDialogRequest(
+                                mode = AppFileDialogMode.OPEN_FILE,
+                                title = "选择 Mihon 备份文件",
+                                confirmText = "解析备份",
+                                extensions = setOf("tachibk", "gz"),
+                                scopeKey = "mihon-backup",
+                                onPickFiles = { files -> files.firstOrNull()?.let(::runPreviewMihon) },
+                            )
+                        )
+                    } else {
+                        val f = showFileDialog(java.awt.FileDialog.LOAD, null) {
+                            val n = it.lowercase()
+                            n.endsWith(".tachibk") || n.endsWith(".gz")
+                        } ?: return@SettingsButton
+                        runPreviewMihon(f)
+                    }
+                },
+            ) { MixText(if (mihonBusy) "解析中…" else "选择文件…", fontSize = 12.5.sp) }
         }
     }
 

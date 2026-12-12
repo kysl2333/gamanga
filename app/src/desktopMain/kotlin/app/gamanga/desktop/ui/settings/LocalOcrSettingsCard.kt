@@ -1,0 +1,380 @@
+package app.gamanga.desktop.ui.settings
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import app.gamanga.desktop.core.translate.AiTranslateStore
+import app.gamanga.desktop.core.translate.LocalOcrClient
+import app.gamanga.desktop.core.translate.LocalOcrNativeBridge
+import app.gamanga.desktop.core.translate.LocalOcrPackId
+import app.gamanga.desktop.core.translate.LocalOcrPluginCatalog
+import app.gamanga.desktop.core.translate.LocalOcrPluginManager
+import app.gamanga.desktop.core.translate.LocalOcrSettings
+import app.gamanga.desktop.core.translate.LocalOcrStore
+import app.gamanga.desktop.core.translate.OcrDetectorTier
+import app.gamanga.desktop.core.translate.OcrRecognizerTier
+import app.gamanga.desktop.core.translate.PluginDownloadMirror
+import app.gamanga.desktop.data.DownloadManager
+import app.gamanga.desktop.data.LibraryRepository
+import app.gamanga.desktop.ui.theme.MixText
+import app.gamanga.desktop.ui.theme.Tokens
+import kotlinx.coroutines.launch
+
+/**
+ * 本地 OCR 与智能擦除（进程内 ONNX 引擎）可折叠设置与扩展包管理卡片。
+ *
+ * CONSTRAINT: 仅在 AI 翻译 API 已配置就绪且阅读器打开 AI 翻译时按需加载推理；
+ * 重新开启 GPU 加速时必须同步调用 [LocalOcrNativeBridge.gpuSentinel.resetSafeMode]，避免滞留在 CPU 安全模式。
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun LocalOcrSettingsCard(
+    repository: LibraryRepository,
+    confirm: (String, () -> Unit) -> Unit,
+    say: (String, Boolean) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val ocrSettings by LocalOcrStore.settings.collectAsState()
+    val aiSettings by AiTranslateStore.settings.collectAsState()
+    val downloadStates by LocalOcrPluginManager.downloads.collectAsState()
+    var refreshTick by remember { mutableIntStateOf(0) }
+    var modelsExpanded by remember { mutableStateOf(false) }
+
+    val baseReady = remember(refreshTick, downloadStates) { LocalOcrPluginManager.isBaseReady() }
+    val baseInstalledCount = remember(refreshTick, downloadStates) {
+        LocalOcrPluginCatalog.packs.count { it.requiredForBase && LocalOcrPluginManager.isPackInstalled(it.id) }
+    }
+    val baseTotalCount = remember { LocalOcrPluginCatalog.packs.count { it.requiredForBase } }
+    val balancedDetectorInstalled = remember(refreshTick, downloadStates) {
+        LocalOcrPluginManager.isPackInstalled(LocalOcrPackId.DETECTOR_BALANCED)
+    }
+    val hayaiInstalled = remember(refreshTick, downloadStates) {
+        LocalOcrPluginManager.isPackInstalled(LocalOcrPackId.OCR_HAYAI_V27_QUANT)
+    }
+    val inpaintInstalled = remember(refreshTick, downloadStates) {
+        LocalOcrPluginManager.isPackInstalled(LocalOcrPackId.INPAINT_LAMA_INT8)
+    }
+    val cpuSafeMode = remember(refreshTick, ocrSettings.gpuAcceleration) {
+        LocalOcrNativeBridge.gpuSentinel.isCpuSafeMode()
+    }
+
+    fun updateOcr(next: LocalOcrSettings, toast: String? = null) {
+        LocalOcrStore.save(next, repository)
+        if (!next.enabled) {
+            LocalOcrClient.shutdown()
+        }
+        if (toast != null) say(toast, false)
+    }
+
+    val summaryText = when {
+        ocrSettings.enabled -> "${ocrSettings.detectorTier.label} · ${ocrSettings.recognizerTier.label}"
+        !aiSettings.isReady -> "未启用（需先配置 AI 翻译）"
+        !baseReady -> "未启用（基础包 $baseInstalledCount/$baseTotalCount）"
+        else -> "未启用"
+    }
+
+    SettingsCollapsibleCard(
+        title = "本地 OCR 与智能擦除",
+        cardKey = "plugin.local_ocr",
+        summary = summaryText,
+        help = "使用进程内 Rust ONNX 引擎本地识别气泡文字并智能擦除背景，仅将文字发送给翻译模型；阅读器打开 AI 翻译时按需热加载，关闭即释放。",
+        statusColor = when {
+            ocrSettings.enabled && cpuSafeMode -> Tokens.Color.Warning
+            ocrSettings.enabled -> Tokens.Color.Success
+            else -> Tokens.Color.TextTertiary
+        },
+        defaultExpanded = ocrSettings.enabled,
+        headerTrailing = {
+            SettingsSwitch(
+                checked = ocrSettings.enabled,
+                enabled = aiSettings.isReady && (baseReady || ocrSettings.enabled),
+                onCheckedChange = { checked ->
+                    updateOcr(
+                        ocrSettings.copy(enabled = checked),
+                        if (checked) "已启用本地 OCR 协同翻译" else "已关闭本地 OCR（恢复云端直连识图）",
+                    )
+                },
+            )
+        },
+    ) {
+        SettingsRow(
+            title = "智能背景擦除（LaMa INT8）",
+            desc = if (!inpaintInstalled) "需在下方下载 57 MB 扩展包" else null,
+            help = "纯白气泡保持 0ms 纯色填充；遇到网点底或彩漫压图字时自动调用 LaMa INT8 修复背景。",
+        ) {
+            SettingsSwitch(
+                checked = ocrSettings.inpaintEnabled && inpaintInstalled,
+                enabled = inpaintInstalled,
+                onCheckedChange = { checked ->
+                    updateOcr(ocrSettings.copy(inpaintEnabled = checked))
+                },
+            )
+        }
+        SettingsDivider()
+        SettingsRow(
+            title = "硬件加速（DirectML GPU）",
+            desc = if (cpuSafeMode) "已触发闪退保护，当前处于 CPU 兼容模式" else null,
+            help = if (cpuSafeMode) {
+                "上次 GPU 推理异常中断，已自动切入 CPU 兼容模式；更新显卡驱动后重新开关此项即可清除保护并恢复 GPU 加速。"
+            } else {
+                "可用时使用 Windows DirectML GPU 加速（支持 N/A/I 显卡）；不可用时自动回退 CPU。"
+            },
+        ) {
+            SettingsSwitch(
+                checked = ocrSettings.gpuAcceleration,
+                onCheckedChange = { checked ->
+                    if (checked) {
+                        LocalOcrNativeBridge.gpuSentinel.resetSafeMode()
+                        refreshTick++
+                    }
+                    updateOcr(
+                        ocrSettings.copy(gpuAcceleration = checked),
+                        if (checked && cpuSafeMode) "已清除 GPU 保护模式，下次推理将重新尝试 DirectML" else null,
+                    )
+                },
+            )
+        }
+        SettingsDivider()
+        SettingsRow(
+            title = "模型选择与扩展包",
+            desc = "${ocrSettings.detectorTier.label} · ${ocrSettings.recognizerTier.label} · 基础包 $baseInstalledCount/$baseTotalCount",
+            help = "展开后可切换气泡检测 / 文字识别模型，以及通过国内镜像一键下载或卸载扩展包。",
+        ) {
+            SettingsButton(
+                primary = !baseReady && !modelsExpanded,
+                onClick = { modelsExpanded = !modelsExpanded },
+            ) {
+                MixText(
+                    if (modelsExpanded) "收起管理 ▴" else "展开管理 ▾",
+                    color = if (!baseReady && !modelsExpanded) Tokens.Color.OnAccent else Tokens.Color.TextPrimary,
+                    fontSize = 12.sp,
+                )
+            }
+        }
+
+        AnimatedVisibility(visible = modelsExpanded) {
+            Column(Modifier.fillMaxWidth()) {
+                SettingsDivider()
+                SettingsRow(
+                    title = "气泡检测模型",
+                    help = "轻快版（11.1 MB）开箱即用；下载均衡版（43.8 MB）后可在此切换。",
+                ) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        OcrDetectorTier.entries.forEach { tier ->
+                            val available = tier == OcrDetectorTier.FAST_INT8 || balancedDetectorInstalled
+                            SettingsSegmented(
+                                label = if (available) tier.label else "${tier.label}（未下载）",
+                                selected = ocrSettings.detectorTier == tier,
+                                onClick = {
+                                    if (!available) {
+                                        say("请先在下方扩展包列表中下载「气泡检测 · 均衡版」", true)
+                                    } else {
+                                        updateOcr(ocrSettings.copy(detectorTier = tier))
+                                    }
+                                },
+                            )
+                        }
+                    }
+                }
+                SettingsDivider()
+                SettingsRow(
+                    title = "文字识别引擎",
+                    help = "默认 PP-OCRv6 小型（中英日 50 语，魔搭直连）；重度日漫可下载 Hayai-OCR v2.7 量化版后切换。",
+                ) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        OcrRecognizerTier.entries.forEach { tier ->
+                            val available = tier == OcrRecognizerTier.PPOCR_V6_SMALL || hayaiInstalled
+                            SettingsSegmented(
+                                label = if (available) tier.label else "${tier.label}（未下载）",
+                                selected = ocrSettings.recognizerTier == tier,
+                                onClick = {
+                                    if (!available) {
+                                        say("请先在下方扩展包列表中下载「Hayai-OCR v2.7 量化版」", true)
+                                    } else {
+                                        updateOcr(ocrSettings.copy(recognizerTier = tier))
+                                    }
+                                },
+                            )
+                        }
+                    }
+                }
+                SettingsDivider()
+                SettingsRow(
+                    title = "模型下载镜像线路",
+                    help = "默认优先魔搭 ModelScope / hf-mirror 国内免费高速镜像，失败自动回退官方源。",
+                ) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        PluginDownloadMirror.entries.forEach { m ->
+                            SettingsSegmented(
+                                label = m.label,
+                                selected = ocrSettings.mirrorMode == m,
+                                onClick = { updateOcr(ocrSettings.copy(mirrorMode = m)) },
+                            )
+                        }
+                        SettingsTextButton(onClick = { refreshTick++ }) {
+                            MixText("刷新状态", color = Tokens.Color.TextSecondary, fontSize = 12.sp)
+                        }
+                    }
+                }
+
+                LocalOcrPluginCatalog.packs.forEach { spec ->
+                    SettingsDivider()
+                    val installed = remember(refreshTick, downloadStates) {
+                        LocalOcrPluginManager.isPackInstalled(spec.id)
+                    }
+                    val installedBytes = remember(refreshTick, downloadStates) {
+                        LocalOcrPluginManager.installedBytes(spec.id)
+                    }
+                    val dl = downloadStates[spec.id]
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 18.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    MixText(spec.title, color = Tokens.Color.TextPrimary, fontSize = 13.sp)
+                                    Box(
+                                        Modifier
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(Tokens.Color.BgSunken)
+                                            .padding(horizontal = 7.dp, vertical = 2.dp),
+                                    ) {
+                                        MixText(
+                                            "${spec.badge} · ${spec.approxSizeLabel}",
+                                            color = Tokens.Color.TextSecondary,
+                                            fontSize = 10.5.sp,
+                                        )
+                                    }
+                                    if (installed) {
+                                        MixText(
+                                            "已就绪 (${DownloadManager.formatBytes(installedBytes)})",
+                                            color = Tokens.Color.Accent,
+                                            fontSize = 11.sp,
+                                        )
+                                    }
+                                }
+                                MixText(
+                                    dl?.error?.let { "下载失败：$it" }
+                                        ?: dl?.statusText?.takeIf { dl.running && it.isNotBlank() }
+                                        ?: spec.description,
+                                    color = if (dl?.error != null) Tokens.Color.Danger else Tokens.Color.TextSecondary,
+                                    fontSize = 11.5.sp,
+                                )
+                            }
+                            if (installed) {
+                                SettingsButton(
+                                    danger = true,
+                                    enabled = dl?.running != true,
+                                    onClick = {
+                                        confirm("确认移除「${spec.title}」（约 ${DownloadManager.formatBytes(installedBytes)}）？") {
+                                            scope.launch {
+                                                val freed = LocalOcrPluginManager.uninstallPack(spec.id)
+                                                refreshTick++
+                                                say("已移除 ${spec.title}（释放 ${DownloadManager.formatBytes(freed)}）", false)
+                                            }
+                                        }
+                                    },
+                                ) {
+                                    MixText("卸载", color = Tokens.Color.Danger, fontSize = 12.sp)
+                                }
+                            } else if (spec.localBuildOnly) {
+                                SettingsButton(
+                                    onClick = {
+                                        val binDir = LocalOcrPluginManager.workerExecutable().parentFile
+                                        runCatching {
+                                            binDir?.mkdirs()
+                                            if (binDir != null) ProcessBuilder("explorer.exe", binDir.absolutePath).start()
+                                        }
+                                        say("已打开引擎目录，放入核心库后点「刷新状态」", false)
+                                    },
+                                ) {
+                                    MixText("打开引擎目录", fontSize = 12.sp)
+                                }
+                            } else {
+                                SettingsButton(
+                                    primary = spec.requiredForBase,
+                                    enabled = dl?.running != true,
+                                    onClick = {
+                                        scope.launch {
+                                            val res = LocalOcrPluginManager.downloadPack(spec.id, ocrSettings.mirrorMode)
+                                            refreshTick++
+                                            res.fold(
+                                                onSuccess = { say("「${spec.title}」下载完成", false) },
+                                                onFailure = { err -> say("下载失败：${err.message}", true) },
+                                            )
+                                        }
+                                    },
+                                ) {
+                                    MixText(
+                                        if (dl?.running == true) "下载中…" else "下载",
+                                        color = if (spec.requiredForBase) Tokens.Color.OnAccent else Tokens.Color.TextPrimary,
+                                        fontSize = 12.sp,
+                                    )
+                                }
+                            }
+                        }
+                        if (dl?.running == true) {
+                            val p = dl.progress
+                            if (p != null) {
+                                LinearProgressIndicator(
+                                    progress = { p },
+                                    modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(999.dp)),
+                                    color = Tokens.Color.Accent,
+                                    trackColor = Tokens.Color.BgSunken,
+                                )
+                            } else {
+                                LinearProgressIndicator(
+                                    modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(999.dp)),
+                                    color = Tokens.Color.Accent,
+                                    trackColor = Tokens.Color.BgSunken,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

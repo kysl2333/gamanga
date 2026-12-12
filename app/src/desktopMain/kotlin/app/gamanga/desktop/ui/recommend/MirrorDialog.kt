@@ -195,8 +195,28 @@ internal fun MirrorDialog(state: RecommendState, onDismiss: () -> Unit) {
                 ProbeButton(state)
             }
             Spacer(Modifier.height(Tokens.Space.Sm))
+            val orderedMirrors = remember(state.mirrors, state.probes) {
+                if (state.probes.isEmpty()) {
+                    state.mirrors
+                } else {
+                    state.mirrors.sortedWith(
+                        compareBy<BangumiMirror>(
+                            { if (it.id == BangumiMirrors.OFFICIAL_ID) 0 else 1 },
+                            {
+                                when (val p = state.probes[it.id]) {
+                                    is MirrorProbe.Ok -> if (p.imageOk) 0 else 1
+                                    MirrorProbe.Blocked -> 2
+                                    MirrorProbe.Down -> 3
+                                    null -> 2
+                                }
+                            },
+                            { (state.probes[it.id] as? MirrorProbe.Ok)?.latencyMs ?: Long.MAX_VALUE },
+                        ),
+                    )
+                }
+            }
             Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(Tokens.Space.Sm)) {
-                state.mirrors.forEachIndexed { index, mirror ->
+                orderedMirrors.forEachIndexed { index, mirror ->
                     MirrorRow(
                         mirror = mirror,
                         selected = !customOpen && pending.id == mirror.id,

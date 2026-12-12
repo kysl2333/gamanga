@@ -42,24 +42,57 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 
+internal data class AutoScrollFrameStep(
+    val effectiveDtSec: Double,
+    val nextAvgDtSec: Double,
+    val nextDebtSec: Double,
+)
+
 /**
- * 自动滚动帧间隔 EMA 平滑：抚平 Windows DWM / VSync 帧抖动，并在真实掉帧时追赶而不污染基准帧率。
- * 返回 `(本帧有效时间增量秒, 下一帧平滑均值秒)`。
+ * 带缓帧保护的自动滚动步进：
+ * - 正常帧与中度掉帧（<= 45ms，例如 DirectML 超分期间高刷屏掉至 30~60 FPS）保持 100% 真实时间步长，
+ *   避免把正常 30~60 FPS 误判为卡顿导致速度腰斩或时快时慢；
+ * - 仅对严重单帧卡顿（> 45ms，如纹理上传或 GC 停顿）限幅至 36ms，多余时间存入上限 80ms 的追赶池，
+ *   并在后续正常帧以柔和的 +12% 速率平滑消化。
  */
-internal fun smoothAutoScrollDt(rawDtSec: Double, avgDtSec: Double): Pair<Double, Double> {
+internal fun paceAutoScrollFrame(
+    rawDtSec: Double,
+    avgDtSec: Double,
+    debtSec: Double,
+): AutoScrollFrameStep {
     if (avgDtSec <= 0.0) {
-        val base = rawDtSec.coerceIn(1.0 / 240.0, 1.0 / 30.0)
-        return base to base
+        val base = rawDtSec.coerceIn(1.0 / 240.0, 1.0 / 20.0)
+        return AutoScrollFrameStep(base, base, 0.0)
+    }
+    if (rawDtSec > 0.045) {
+        val capped = 0.036
+        val missed = (rawDtSec.coerceAtMost(0.10) - capped).coerceAtLeast(0.0)
+        val nextDebt = (debtSec + missed).coerceAtMost(0.08)
+        return AutoScrollFrameStep(capped, avgDtSec, nextDebt)
     }
     if (rawDtSec > avgDtSec * 1.5) {
-        return rawDtSec.coerceAtMost(0.05) to avgDtSec
+        return AutoScrollFrameStep(rawDtSec, avgDtSec, debtSec)
     }
     if (rawDtSec < avgDtSec * 0.6) {
-        return (avgDtSec * 0.75) to avgDtSec
+        val nextAvg = (avgDtSec * 0.75 + rawDtSec * 0.25).coerceIn(1.0 / 240.0, 1.0 / 20.0)
+        return AutoScrollFrameStep(rawDtSec, nextAvg, debtSec)
     }
     val nextAvg = avgDtSec * 0.9 + rawDtSec * 0.1
-    val effective = nextAvg * 0.75 + rawDtSec * 0.25
-    return effective to nextAvg
+    val baseStep = nextAvg * 0.75 + rawDtSec * 0.25
+    val catchUp = minOf(debtSec, nextAvg * 0.12)
+    return AutoScrollFrameStep(
+        effectiveDtSec = baseStep + catchUp,
+        nextAvgDtSec = nextAvg,
+        nextDebtSec = (debtSec - catchUp).coerceAtLeast(0.0),
+    )
+}
+
+/**
+ * 自动滚动帧间隔 EMA 平滑：保留给既有单测与无状态调用点。
+ */
+internal fun smoothAutoScrollDt(rawDtSec: Double, avgDtSec: Double): Pair<Double, Double> {
+    val step = paceAutoScrollFrame(rawDtSec, avgDtSec, 0.0)
+    return step.effectiveDtSec to step.nextAvgDtSec
 }
 
 /**
@@ -351,11 +384,12 @@ internal class ReaderScrollController(
         }
     }
 
-    /** 保持单一 scroll 会话，以 EMA 帧间平滑与整数像素精确累加推进，杜绝亚像素采样振荡。 */
+    /** 保持单一 scroll 会话，以缓帧保护 + 柔顺追赶池与整数像素精确累加推进，消除超分/翻译并发时的画面突跳。 */
     private suspend fun runAutoScrollSession() {
         var carryPx = 0.0
         var lastNanos = 0L
         var avgDt = 0.0
+        var debtSec = 0.0
         var reachedEnd = false
         try {
             listState.scroll {
@@ -374,17 +408,19 @@ internal class ReaderScrollController(
                         continue
                     }
 
-                    val rawDt = if (lastNanos == 0L) {
-                        avgDt = 1.0 / 60.0
-                        avgDt
-                    } else {
-                        ((now - lastNanos) / 1_000_000_000.0).coerceIn(0.001, 0.05)
+                    if (lastNanos == 0L) {
+                        lastNanos = now
+                        avgDt = 0.0
+                        debtSec = 0.0
+                        continue
                     }
+                    val rawDt = ((now - lastNanos) / 1_000_000_000.0).coerceIn(0.001, 0.10)
                     lastNanos = now
-                    val (effectiveDt, nextAvg) = smoothAutoScrollDt(rawDt, avgDt)
-                    avgDt = nextAvg
+                    val paced = paceAutoScrollFrame(rawDt, avgDt, debtSec)
+                    avgDt = paced.nextAvgDtSec
+                    debtSec = paced.nextDebtSec
 
-                    carryPx += autoScrollSpeedPx.toDouble() * effectiveDt
+                    carryPx += autoScrollSpeedPx.toDouble() * paced.effectiveDtSec
                     val intStep = kotlin.math.floor(carryPx + 1e-6).toFloat()
                     if (intStep >= 1f) {
                         val consumed = scrollBy(intStep)
@@ -547,10 +583,14 @@ internal fun Modifier.readerVerticalDragAndTap(
             val velocityTracker = VelocityTracker()
             velocityTracker.addPosition(down.uptimeMillis, down.position)
 
+            var upConsumed = false
             while (true) {
                 val event = awaitPointerEvent(PointerEventPass.Initial)
                 val change = event.changes.firstOrNull { it.id == down.id } ?: continue
-                if (!change.pressed) break
+                if (!change.pressed) {
+                    upConsumed = change.isConsumed
+                    break
+                }
                 val delta = change.position - last
                 if (delta == Offset.Zero) continue
                 last = change.position
@@ -567,7 +607,7 @@ internal fun Modifier.readerVerticalDragAndTap(
 
             if (dragged) {
                 controller.startFling(velocityTracker.calculateVelocity().y, lastDy)
-            } else {
+            } else if (!down.isConsumed && !upConsumed) {
                 val w = size.width.toFloat()
                 val x = down.position.x
                 when {

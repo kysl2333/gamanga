@@ -3,11 +3,18 @@ package app.gamanga.desktop.source
 import app.gamanga.desktop.core.AppLog
 import app.gamanga.desktop.model.SourceType
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.coroutines.CoroutineContext
 import kotlin.math.ceil
 import kotlin.math.min
 import kotlin.random.Random
+
+/** 标记当前协程属于多源交互式搜索：首包有余量令牌时免去无意义的固定 Jitter 等待，直接并发发出。 */
+internal object SearchRequestTag : CoroutineContext.Key<SearchRequestTag>, CoroutineContext.Element {
+    override val key: CoroutineContext.Key<*> get() = this
+}
 
 /**
  * 单个源站的令牌桶限速策略。
@@ -75,10 +82,10 @@ class SourceTokenBucket(
         waitMs
     }
 
-    /** 获取一个请求许可；开启抖动时会叠加随机延迟以打散规则性请求特征。 */
-    suspend fun acquire(applyJitter: Boolean = true): Long {
+    /** 获取一个请求许可；开启抖动时会叠加随机延迟以打散规则性请求特征。[skipJitterOnBurst] 为 true 且桶内有余量令牌时免去首包抖动。 */
+    suspend fun acquire(applyJitter: Boolean = true, skipJitterOnBurst: Boolean = false): Long {
         val baseWaitMs = reserveWaitMs()
-        val jitterMs = if (applyJitter && policy.maxJitterMs > 0L) {
+        val jitterMs = if (applyJitter && policy.maxJitterMs > 0L && (!skipJitterOnBurst || baseWaitMs > 0L)) {
             jitterProvider(policy.minJitterMs, policy.maxJitterMs).coerceAtLeast(0L)
         } else {
             0L
@@ -179,7 +186,11 @@ object RateLimiterRegistry {
     suspend fun acquire(type: SourceType?, applyJitter: Boolean = true) {
         if (!enabled || type == null || type == SourceType.LOCAL) return
         val bucket = bucketFor(type) ?: return
-        val waitedMs = bucket.acquire(applyJitter = applyJitter)
+        val isInteractiveSearch = currentCoroutineContext()[SearchRequestTag] != null
+        val waitedMs = bucket.acquire(
+            applyJitter = applyJitter,
+            skipJitterOnBurst = isInteractiveSearch,
+        )
         if (waitedMs >= 600L) {
             AppLog.i("RateLimit", "source=${type.name} smoothedWait=${waitedMs}ms")
         }

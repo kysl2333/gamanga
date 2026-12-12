@@ -66,6 +66,7 @@ import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -74,6 +75,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupProperties
 import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.data.SourceSearchState
 import app.gamanga.desktop.model.SourceType
@@ -89,6 +92,9 @@ import app.gamanga.desktop.ui.shell.WaveIconButton
 import app.gamanga.desktop.ui.theme.AppFont
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
+import kotlinx.coroutines.delay
+import java.awt.Toolkit
+import java.awt.datatransfer.StringSelection
 import kotlin.math.roundToInt
 
 /**
@@ -142,8 +148,8 @@ fun GlobalSearchPane(
             contentPadding = PaddingValues(
                 start = Tokens.Grid.ContentPaddingH,
                 end = Tokens.Grid.ContentPaddingH,
-                // 顶部让出「拖拽带 36 + 顶栏 60」= 96dp，与书架页的 contentPadding.top 同值
-                top = 96.dp,
+                // 外层 BrowseScreen 已排列 SearchTopBar + 10.dp 间距，顶部仅留轻量呼吸空隙，与书架/浏览历史对齐
+                top = 4.dp,
                 // 底部让出 dock（浮层），否则最后一行被永久遮住
                 bottom = 96.dp,
             ),
@@ -467,7 +473,7 @@ private fun SourceSectionTitle(
             fontSize = Tokens.Type.Subtitle.size,
             style = Tokens.Type.Subtitle.copy(weight = FontWeight.SemiBold).toTextStyle(),
         )
-        Spacer(Modifier.width(8.dp))
+        Spacer(Modifier.width(6.dp))
         // 登录入口：圆形小图标，hover 标准中性灰
         Box(
             Modifier
@@ -485,17 +491,24 @@ private fun SourceSectionTitle(
                 modifier = Modifier.size(15.dp),
             )
         }
-        Spacer(Modifier.width(10.dp))
-        // 需要登录态的源（拷贝漫画 / Komiic）在浏览器图标旁挂一个灰字提示：
-        // 用户不知道「点地球图标」是要先登录，搜不到就以为是源坏了。
+        Spacer(Modifier.width(8.dp))
+        // 需要登录态的源（拷贝漫画 / Komiic）在浏览器图标旁挂一个轻胶囊徽章
         if (LoginUrls.forType(type) != null && !hovered) {
-            MixText(
-                text = "需登录",
-                color = Tokens.Color.TextTertiary,
-                fontSize = Tokens.Type.Micro.size,
-                style = Tokens.Type.Micro.toTextStyle(),
-            )
-            Spacer(Modifier.width(10.dp))
+            Box(
+                Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(Tokens.Color.BgSunken)
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                MixText(
+                    text = "需登录",
+                    color = Tokens.Color.TextSecondary,
+                    fontSize = Tokens.Type.Micro.size,
+                    style = Tokens.Type.Micro.toTextStyle(),
+                )
+            }
+            Spacer(Modifier.width(8.dp))
         }
         when {
             hovered -> MixText(
@@ -521,7 +534,7 @@ private fun SourceSectionTitle(
                 style = Tokens.Type.Micro.toTextStyle(),
             )
             state is SourceSearchState.Success -> MixText(
-                text = "${state.items.size} 部 · ${state.elapsedMs} ms",
+                text = "${state.items.size} 部",
                 color = Tokens.Color.TextTertiary,
                 fontSize = Tokens.Type.Micro.size,
                 style = Tokens.Type.Micro.toTextStyle().copy(fontFeatureSettings = "tnum"),
@@ -588,6 +601,7 @@ internal fun SearchCard(
             // 右键必须在点击之前截胡并 consume：`clickable` 不区分左右键，
             // 右键会既弹菜单又打开详情页（书架页踩过，这里同一套写法）
             .onPointerEvent(PointerEventType.Press) { event ->
+                if (event.changes.any { it.isConsumed }) return@onPointerEvent
                 when {
                     event.buttons.isSecondaryPressed && onContextMenu != null -> {
                         val press = event.changes.first().position
@@ -664,14 +678,24 @@ internal fun SearchCard(
         // 卡片总高就参差不齐，视觉上像「封面比例不同」。固定 36dp = 标题 22 + 间隙 2 + 副标题 16。
         Box(Modifier.height(36.dp).fillMaxWidth()) {
             Column {
-                MixText(
-                    text = title,
-                    color = Tokens.Color.TextPrimary,
-                    fontSize = Tokens.Type.Body.size,
-                    style = Tokens.Type.Body.copy(weight = FontWeight.Medium).toTextStyle(),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    MixText(
+                        text = title,
+                        color = Tokens.Color.TextPrimary,
+                        fontSize = Tokens.Type.Body.size,
+                        style = Tokens.Type.Body.copy(weight = FontWeight.Medium).toTextStyle(),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (!multi && title.isNotBlank()) {
+                        Spacer(Modifier.width(4.dp))
+                        CopyTitleIconButton(title = title)
+                    }
+                }
                 if (!subtitle.isNullOrBlank()) {
                     Spacer(Modifier.height(2.dp))
                     MixText(
@@ -684,6 +708,75 @@ internal fun SearchCard(
                     )
                 }
             }
+        }
+    }
+}
+
+/** 书名旁轻量复制图标按钮，悬停弹出简洁气泡提示，点击复制书名不触发卡片打开。 */
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+private fun CopyTitleIconButton(title: String) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    var copied by remember(title) { mutableStateOf(false) }
+    val density = LocalDensity.current
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1_400)
+            copied = false
+        }
+    }
+    Box(contentAlignment = Alignment.Center) {
+        if (hovered || copied) {
+            val bubbleShape = RoundedCornerShape(6.dp)
+            Popup(
+                alignment = Alignment.TopCenter,
+                offset = IntOffset(0, with(density) { (-28).dp.roundToPx() }),
+                properties = PopupProperties(focusable = false),
+            ) {
+                Box(
+                    Modifier
+                        .shadow(6.dp, bubbleShape, clip = false)
+                        .clip(bubbleShape)
+                        .background(Tokens.Color.TextPrimary)
+                        .padding(horizontal = 7.dp, vertical = 3.dp),
+                ) {
+                    MixText(
+                        text = if (copied) "已复制" else "复制书名",
+                        color = Color.White,
+                        fontSize = Tokens.Type.Micro.size,
+                        style = Tokens.Type.Micro.toTextStyle(),
+                    )
+                }
+            }
+        }
+        Box(
+            Modifier
+                .size(20.dp)
+                .clip(RoundedCornerShape(5.dp))
+                .background(if (hovered) Tokens.Color.HoverNeutral else Color.Transparent)
+                .hoverable(interaction)
+                .onPointerEvent(PointerEventType.Press) { event ->
+                    if (event.buttons.isPrimaryPressed) {
+                        event.changes.forEach { it.consume() }
+                        runCatching {
+                            Toolkit.getDefaultToolkit().systemClipboard.setContents(StringSelection(title), null)
+                            copied = true
+                        }
+                    }
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = if (copied) DockIcons.Check else DockIcons.Copy,
+                contentDescription = if (copied) "已复制书名" else "复制书名",
+                tint = when {
+                    copied -> Tokens.Color.Accent
+                    hovered -> Tokens.Color.TextPrimary
+                    else -> Tokens.Color.TextTertiary
+                },
+                modifier = Modifier.size(12.dp),
+            )
         }
     }
 }

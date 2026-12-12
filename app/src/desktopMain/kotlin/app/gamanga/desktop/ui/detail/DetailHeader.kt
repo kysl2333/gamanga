@@ -4,6 +4,8 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.TooltipArea
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -27,6 +29,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -58,6 +62,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import app.gamanga.desktop.data.CoverCache
 import app.gamanga.desktop.model.SourceType
 import app.gamanga.desktop.source.SourceManga
@@ -352,6 +357,70 @@ private fun CoverDropShadow(floatX: () -> Float, modifier: Modifier = Modifier) 
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+internal fun DetailHeaderIconButton(
+    icon: ImageVector,
+    tooltip: String,
+    onClick: () -> Unit,
+    iconSize: Dp = 17.dp,
+    hoverTint: Color = Tokens.Color.Accent,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    // CONSTRAINT: 零透明端必须使用 HoverNeutral.copy(alpha = 0f)，禁止 Color.Transparent，
+    // 否则透明黑到浅灰的插值中途会闪现深灰。
+    val bg by animateColorAsState(
+        targetValue = if (hovered) Tokens.Color.HoverNeutral else Tokens.Color.HoverNeutral.copy(alpha = 0f),
+        animationSpec = tween(Tokens.Motion.HoverMs),
+        label = "detailHeaderIconBg",
+    )
+    val tint by animateColorAsState(
+        targetValue = if (hovered) hoverTint else Tokens.Color.TextSecondary,
+        animationSpec = tween(Tokens.Motion.HoverMs),
+        label = "detailHeaderIconTint",
+    )
+    TooltipArea(
+        tooltip = {
+            Surface(
+                shadowElevation = 4.dp,
+                shape = RoundedCornerShape(Tokens.Radius.Control),
+                color = Tokens.Color.BgElevatedSolid,
+                modifier = Modifier.border(
+                    1.dp,
+                    Tokens.Color.BorderHairline,
+                    RoundedCornerShape(Tokens.Radius.Control),
+                ),
+            ) {
+                Text(
+                    text = tooltip,
+                    color = Tokens.Color.TextPrimary,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                )
+            }
+        },
+        delayMillis = 280,
+    ) {
+        Box(
+            Modifier
+                .size(32.dp)
+                .clip(RoundedCornerShape(Tokens.Radius.Control))
+                .background(bg)
+                .hoverable(interaction)
+                .clickable(interactionSource = interaction, indication = null, onClick = onClick),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = tooltip,
+                tint = tint,
+                modifier = Modifier.size(iconSize),
+            )
+        }
+    }
+}
+
 @Composable
 internal fun DetailActions(
     inShelf: Boolean,
@@ -365,7 +434,6 @@ internal fun DetailActions(
     onRemove: () -> Unit,
     onDownload: () -> Unit,
     onCancelDownload: () -> Unit,
-    onBrowser: () -> Unit,
     onMigrate: () -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.Sm)) {
@@ -406,7 +474,6 @@ internal fun DetailActions(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(Tokens.Space.Xs),
             ) {
-                TextAction(text = "浏览器查看", onClick = onBrowser)
                 TextAction(text = "换源…", onClick = onMigrate)
             }
         }

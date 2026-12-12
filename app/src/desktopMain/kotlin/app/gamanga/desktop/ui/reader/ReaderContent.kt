@@ -27,6 +27,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.input.pointer.PointerIcon
@@ -34,11 +35,17 @@ import androidx.compose.ui.input.pointer.isSecondaryPressed
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import app.gamanga.desktop.core.translate.AiTranslateItem
+import app.gamanga.desktop.core.upscale.UpscaleModelId
+import app.gamanga.desktop.model.CropMode
 import app.gamanga.desktop.model.READER_DISPLAY_MAX_PIXELS
 import app.gamanga.desktop.model.READER_DISPLAY_MAX_SIDE
+import app.gamanga.desktop.model.ReaderCropSettings
 import app.gamanga.desktop.model.inCenterTapBand
 import app.gamanga.desktop.model.panLimit
 import app.gamanga.desktop.source.PageImage
@@ -71,6 +78,13 @@ internal fun PageSpread(
     knownRatios: Map<Int, Float> = emptyMap(),
     onPageRatioKnown: (pageIndex: Int, ratio: Float) -> Unit = { _, _ -> },
     colorFilter: androidx.compose.ui.graphics.ColorFilter? = null,
+    cropSettings: ReaderCropSettings = ReaderCropSettings(),
+    rotationDegrees: Int = 0,
+    upscaleModel: UpscaleModelId? = null,
+    upscaleGpu: Boolean = true,
+    onPageBoundsChanged: (pageIndex: Int, boundsInRoot: Rect) -> Unit = { _, _ -> },
+    pageTranslations: Map<Int, List<AiTranslateItem>> = emptyMap(),
+    showTranslationOverlay: Boolean = false,
 ) {
     val indices = (0 until count).mapNotNull { offset ->
         val idx = startIndex + offset
@@ -95,10 +109,19 @@ internal fun PageSpread(
         val portrait = knownRatios.values.filter { it in 0.45f..1.05f }.sorted()
         if (portrait.isEmpty()) 0.7f else portrait[portrait.size / 2]
     }
+    val manualCropScale = if (cropSettings.mode == CropMode.MANUAL) {
+        cropSettings.manualCropRect()?.let { it.width / it.height } ?: 1f
+    } else {
+        1f
+    }
+    val quarterTurn = ((rotationDegrees % 360) + 360) % 360 in setOf(90, 270)
     val ratios = orderedIndices.map { idx ->
         val p = pages[idx]
-        if (p.width > 0 && p.height > 0) p.width.toFloat() / p.height
-        else knownRatios[idx] ?: fallbackRatio
+        // CONSTRAINT: 优先采用实际解码比例 knownRatios，避免元数据宽高不准导致 ContentScale.Fit 产生黑边使气泡覆盖层错位。
+        val base = knownRatios[idx]
+            ?: if (p.width > 0 && p.height > 0) p.width.toFloat() / p.height else fallbackRatio
+        val cropped = (base * manualCropScale).coerceIn(0.15f, 4.0f)
+        if (quarterTurn) (1f / cropped).coerceIn(0.15f, 4.0f) else cropped
     }
     val totalRatio = ratios.sum()
     val gapTotal = if (ordered.size > 1) PAGE_SEAM_DP * (ordered.size - 1) else 0f
@@ -140,12 +163,13 @@ internal fun PageSpread(
                     else Modifier
                 )
                 // CONSTRAINT: 拖拽平移与轻点翻页必须在同一 awaitEachGesture 内以累积位移区分，
-                // 不可叠加 clickable 热区或按单帧 delta 判定 touchSlop（慢拖会被误判为轻点翻页）。
+                // 不可叠加 clickable 热区或按单帧 delta 判定 touchSlop（慢拖会被误判为轻点翻页）；
+                // 必须使用 requireUnconsumed = true 避让子层翻译气泡透视按压，避免松手误触发翻页或中心菜单。
                 .pointerInput(Unit) {
                     val touchSlop = viewConfiguration.touchSlop
                     awaitEachGesture {
-                        val down = awaitFirstDown(requireUnconsumed = false)
-                        if (currentEvent.buttons.isSecondaryPressed) return@awaitEachGesture
+                        val down = awaitFirstDown(requireUnconsumed = true)
+                        if (down.isConsumed || currentEvent.buttons.isSecondaryPressed) return@awaitEachGesture
                         var moved = false
                         var last = down.position
                         var totalDx = 0f
@@ -211,21 +235,39 @@ internal fun PageSpread(
                         )
                     }
                     val page = pages[actualIdx]
-                    RemoteImage(
-                        url = page.url,
-                        contentDescription = "第 ${actualIdx + 1} 页",
-                        modifier = Modifier
+                    Box(
+                        Modifier
                             .height(cellHeight.dp)
-                            .aspectRatio(ratios[i], matchHeightConstraintsFirst = true),
-                        contentScale = ContentScale.Fit,
-                        filterQuality = FilterQuality.Medium,
-                        headers = page.requestHeaders(),
-                        loadDelayMillis = loadDelayMillis,
-                        maxDecodeSide = READER_DISPLAY_MAX_SIDE,
-                        maxDecodePixels = READER_DISPLAY_MAX_PIXELS,
-                        colorFilter = colorFilter,
-                        onRatioKnown = { r -> onPageRatioKnown(actualIdx, r) },
-                    )
+                            .aspectRatio(ratios[i], matchHeightConstraintsFirst = true)
+                            .onGloballyPositioned { coords ->
+                                onPageBoundsChanged(actualIdx, coords.boundsInRoot())
+                            }
+                    ) {
+                        RemoteImage(
+                            url = page.url,
+                            contentDescription = "第 ${actualIdx + 1} 页",
+                            modifier = Modifier.fillMaxSize(),
+                            contentScale = ContentScale.Fit,
+                            filterQuality = FilterQuality.Medium,
+                            headers = page.requestHeaders(),
+                            loadDelayMillis = loadDelayMillis,
+                            maxDecodeSide = READER_DISPLAY_MAX_SIDE,
+                            maxDecodePixels = READER_DISPLAY_MAX_PIXELS,
+                            colorFilter = colorFilter,
+                            cropSettings = cropSettings,
+                            rotationDegrees = rotationDegrees,
+                            upscaleModel = upscaleModel,
+                            upscaleGpu = upscaleGpu,
+                            onRatioKnown = { r -> onPageRatioKnown(actualIdx, r) },
+                        )
+                        val overlayItems = pageTranslations[actualIdx]
+                        if (showTranslationOverlay && !overlayItems.isNullOrEmpty()) {
+                            PageBubbleOverlay(
+                                items = overlayItems,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
+                    }
                 }
             }
         }

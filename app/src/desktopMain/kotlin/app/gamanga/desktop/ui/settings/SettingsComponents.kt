@@ -1,10 +1,19 @@
 package app.gamanga.desktop.ui.settings
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.TooltipArea
+import androidx.compose.foundation.TooltipPlacement
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -13,6 +22,8 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -36,6 +47,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -44,6 +56,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
@@ -51,6 +64,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventType
@@ -60,11 +74,16 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.unit.DpOffset
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupProperties
 import app.gamanga.desktop.ui.theme.AppFont
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
+import kotlinx.coroutines.delay
 import java.io.File
 
 private val SettingsCardShape = RoundedCornerShape(16.dp)
@@ -86,14 +105,246 @@ internal fun SettingsContentFrame(
 }
 
 @Composable
-internal fun SettingsPageHeader(title: String, subtitle: String) {
+internal fun SettingsPageHeader(
+    title: String,
+    subtitle: String? = null,
+    help: String? = null,
+) {
     Column(Modifier.padding(start = 2.dp, bottom = 2.dp)) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            MixText(
+                title,
+                style = Tokens.Type.Title.toTextStyle().copy(fontWeight = FontWeight.SemiBold),
+            )
+            if (!help.isNullOrBlank()) {
+                SettingsHelpTip(help)
+            }
+        }
+        if (!subtitle.isNullOrBlank()) {
+            Spacer(Modifier.height(5.dp))
+            MixText(subtitle, color = Tokens.Color.TextSecondary, fontSize = 12.sp)
+        }
+    }
+}
+
+/** 标题旁圆形 `?` 帮助气泡：悬停 ~180ms 浮现轻量说明卡，点击可临时固定细看。 */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+internal fun SettingsHelpTip(
+    text: String,
+    modifier: Modifier = Modifier,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    var pinned by remember(text) { mutableStateOf(false) }
+
+    Box(modifier) {
+        TooltipArea(
+            tooltip = {
+                if (!pinned) {
+                    SettingsHelpBubble(text)
+                }
+            },
+            delayMillis = 180,
+            tooltipPlacement = TooltipPlacement.CursorPoint(offset = DpOffset(0.dp, 14.dp)),
+        ) {
+            val active = hovered || pinned
+            Box(
+                Modifier
+                    .size(16.dp)
+                    .clip(CircleShape)
+                    .background(if (active) Tokens.Color.AccentSoft else Tokens.Color.BgSunken)
+                    .border(
+                        width = 1.dp,
+                        color = if (active) Tokens.Color.Accent.copy(alpha = 0.4f) else Tokens.Color.BorderHairline,
+                        shape = CircleShape,
+                    )
+                    .hoverable(interaction)
+                    .primaryPress { pinned = !pinned },
+                contentAlignment = Alignment.Center,
+            ) {
+                MixText(
+                    "?",
+                    color = if (active) Tokens.Color.Accent else Tokens.Color.TextTertiary,
+                    fontSize = 10.sp,
+                    style = Tokens.Type.Caption.toTextStyle().copy(fontWeight = FontWeight.SemiBold),
+                )
+            }
+        }
+        if (pinned) {
+            Popup(
+                alignment = Alignment.TopStart,
+                offset = IntOffset(0, 22),
+                onDismissRequest = { pinned = false },
+                properties = PopupProperties(focusable = false),
+            ) {
+                SettingsHelpBubble(text)
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsHelpBubble(text: String) {
+    Box(
+        Modifier
+            .widthIn(min = 120.dp, max = 300.dp)
+            .shadow(
+                10.dp,
+                RoundedCornerShape(10.dp),
+                clip = false,
+                ambientColor = Color(0x14000000),
+                spotColor = Color(0x20000000),
+            )
+            .clip(RoundedCornerShape(10.dp))
+            .background(Tokens.Color.BgElevatedSolid)
+            .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(10.dp))
+            .padding(horizontal = 11.dp, vertical = 8.dp),
+    ) {
         MixText(
-            title,
-            style = Tokens.Type.Title.toTextStyle().copy(fontWeight = FontWeight.SemiBold),
+            text = text,
+            color = Tokens.Color.TextSecondary,
+            fontSize = 11.5.sp,
+            style = Tokens.Type.Caption.toTextStyle().copy(lineHeight = 17.sp),
         )
-        Spacer(Modifier.height(6.dp))
-        MixText(subtitle, color = Tokens.Color.TextSecondary, fontSize = 12.5.sp)
+    }
+}
+
+/**
+ * 可折叠分层设置卡：
+ * - 外层仅展示标题、`?` 帮助、状态圆点、摘要与可选快捷控件（如总开关），未启用模块默认收起；
+ * - 命中行级全文搜索时自动展开、滚入视口并短暂高亮边框。
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+internal fun SettingsCollapsibleCard(
+    title: String,
+    cardKey: String? = null,
+    summary: String? = null,
+    help: String? = null,
+    statusColor: Color? = null,
+    defaultExpanded: Boolean = false,
+    headerTrailing: (@Composable RowScope.() -> Unit)? = null,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    var expanded by remember(cardKey) { mutableStateOf(defaultExpanded) }
+    var highlighted by remember(cardKey) { mutableStateOf(false) }
+    val focus = LocalSettingsFocus.current
+    val bringIntoView = remember { BringIntoViewRequester() }
+
+    LaunchedEffect(focus?.nonce) {
+        if (focus != null && cardKey != null && focus.cardKey == cardKey) {
+            expanded = true
+            highlighted = true
+            delay(60)
+            runCatching { bringIntoView.bringIntoView() }
+            delay(1500)
+            highlighted = false
+        }
+    }
+
+    val borderColor by animateColorAsState(
+        targetValue = if (highlighted) Tokens.Color.Accent else Color.Transparent,
+        animationSpec = tween(220),
+        label = "collapsibleHighlightBorder",
+    )
+    val chevronRotation by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = tween(180),
+        label = "collapsibleChevron",
+    )
+    val headerInteraction = remember { MutableInteractionSource() }
+    val headerHovered by headerInteraction.collectIsHoveredAsState()
+
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .bringIntoViewRequester(bringIntoView)
+            .shadow(
+                3.dp, SettingsCardShape, clip = false,
+                ambientColor = Color(0x08000000), spotColor = Color(0x0F000000),
+            )
+            .clip(SettingsCardShape)
+            .background(Tokens.Color.BgElevatedSolid)
+            .border(
+                width = if (highlighted) 1.5.dp else 0.dp,
+                color = borderColor,
+                shape = SettingsCardShape,
+            ),
+    ) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .background(if (headerHovered) Tokens.Color.HoverNeutral.copy(alpha = 0.55f) else Color.Transparent)
+                .hoverable(headerInteraction)
+                .primaryPress { expanded = !expanded }
+                .padding(horizontal = 18.dp, vertical = 13.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (statusColor != null) {
+                Box(
+                    Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(statusColor),
+                )
+                Spacer(Modifier.width(8.dp))
+            }
+            Column(Modifier.weight(1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    MixText(
+                        title,
+                        color = Tokens.Color.TextPrimary,
+                        fontSize = 13.5.sp,
+                        style = Tokens.Type.Body.toTextStyle().copy(fontWeight = FontWeight.Medium),
+                    )
+                    if (!help.isNullOrBlank()) {
+                        SettingsHelpTip(help)
+                    }
+                }
+                if (!summary.isNullOrBlank()) {
+                    Spacer(Modifier.height(2.dp))
+                    MixText(summary, color = Tokens.Color.TextTertiary, fontSize = 11.5.sp, maxLines = 1)
+                }
+            }
+            if (headerTrailing != null) {
+                Spacer(Modifier.width(12.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    content = headerTrailing,
+                )
+            }
+            Spacer(Modifier.width(10.dp))
+            Canvas(Modifier.size(14.dp).rotate(chevronRotation)) {
+                val p = Path().apply {
+                    moveTo(size.width * 0.22f, size.height * 0.36f)
+                    lineTo(size.width * 0.50f, size.height * 0.66f)
+                    lineTo(size.width * 0.78f, size.height * 0.36f)
+                }
+                drawPath(
+                    p,
+                    color = Tokens.Color.TextTertiary,
+                    style = Stroke(width = 1.6.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
+                )
+            }
+        }
+        AnimatedVisibility(
+            visible = expanded,
+            enter = expandVertically(tween(180)) + fadeIn(tween(140)),
+            exit = shrinkVertically(tween(160)) + fadeOut(tween(120)),
+        ) {
+            Column(Modifier.fillMaxWidth().padding(bottom = 2.dp)) {
+                SettingsDivider()
+                content()
+            }
+        }
     }
 }
 
@@ -133,20 +384,29 @@ internal fun SettingsDivider() {
     )
 }
 
-/** 左标题右控件的一行设置。 */
+/** 左标题右控件的一行设置；可选 [help] 渲染标题旁 `?` 问号气泡。 */
 @Composable
 internal fun SettingsRow(
     title: String,
     desc: String? = null,
+    help: String? = null,
     trailing: @Composable () -> Unit,
 ) {
     Row(
-        Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 13.dp),
+        Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
-            MixText(title, color = Tokens.Color.TextPrimary, fontSize = 13.sp)
-            if (desc != null) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                MixText(title, color = Tokens.Color.TextPrimary, fontSize = 13.sp)
+                if (!help.isNullOrBlank()) {
+                    SettingsHelpTip(help)
+                }
+            }
+            if (!desc.isNullOrBlank()) {
                 Spacer(Modifier.height(3.dp))
                 MixText(desc, color = Tokens.Color.TextSecondary, fontSize = 11.5.sp)
             }
@@ -156,16 +416,25 @@ internal fun SettingsRow(
     }
 }
 
-/** 标题在上、宽控件占满整行的一行设置。 */
+/** 标题在上、宽控件占满整行的一行设置；可选 [help] 渲染标题旁 `?` 问号气泡。 */
 @Composable
 internal fun SettingsStackRow(
     title: String,
     desc: String? = null,
+    help: String? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 13.dp)) {
-        MixText(title, color = Tokens.Color.TextPrimary, fontSize = 13.sp)
-        if (desc != null) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp)) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            MixText(title, color = Tokens.Color.TextPrimary, fontSize = 13.sp)
+            if (!help.isNullOrBlank()) {
+                SettingsHelpTip(help)
+            }
+        }
+        if (!desc.isNullOrBlank()) {
             Spacer(Modifier.height(3.dp))
             MixText(desc, color = Tokens.Color.TextSecondary, fontSize = 11.5.sp)
         }

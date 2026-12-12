@@ -434,36 +434,8 @@ fun BookshelfScreen(
                 onOpenRecommend = onOpenRecommend,
                 onOpenLocalLibrary = { LocalLibraryWindows.open() },
             )
-        } else if (filtered.isEmpty()) {
-            if (query.isNotBlank()) {
-                EmptyShelf(text = "当前分类下没有「${query.trim()}」")
-            } else {
-                Column(Modifier.fillMaxSize()) {
-                    Box(
-                        Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = Tokens.Grid.ContentPaddingH)
-                            .padding(top = 96.dp),
-                    ) {
-                        ShelfCategoryBar(
-                            allItems = all,
-                            categories = categories,
-                            categoryMap = mangaCategoryMap,
-                            selected = selectedCategoryFilter,
-                            hasUnreadUpdates = chapterUpdates.isNotEmpty(),
-                            onSelect = { selectedCategoryFilter = it },
-                            onManageCategories = { categoryManagerOpen = true },
-                            onOpenUpdateFeed = { showUpdateFeed = true },
-                        )
-                    }
-                    Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            MixText("该分类下暂无漫画", color = Tokens.Color.TextSecondary, fontSize = Tokens.Type.Subtitle.size)
-                            EmptyShelfAction(text = "查看全部", onClick = { selectedCategoryFilter = ShelfCategoryFilter.All })
-                        }
-                    }
-                }
-            }
+        } else if (filtered.isEmpty() && query.isNotBlank()) {
+            EmptyShelf(text = "当前分类下没有「${query.trim()}」")
         } else {
                 ShelfGrid(
                     continueItems = continueItems,
@@ -493,6 +465,29 @@ fun BookshelfScreen(
                             onOpenUpdateFeed = { showUpdateFeed = true },
                         )
                     },
+                    emptyContent = if (filtered.isEmpty()) {
+                        {
+                            Box(
+                                Modifier.fillMaxWidth().padding(vertical = 120.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    MixText(
+                                        "该分类下暂无漫画",
+                                        color = Tokens.Color.TextSecondary,
+                                        fontSize = Tokens.Type.Subtitle.size,
+                                    )
+                                    EmptyShelfAction(
+                                        text = "查看全部",
+                                        onClick = { selectedCategoryFilter = ShelfCategoryFilter.All },
+                                    )
+                                }
+                            }
+                        }
+                    } else null,
                     onCardClick = { item ->
                         // 搜索框有焦点时，第一下点击会先被输入框拿去「失焦」，
                         // 卡片收不到事件。
@@ -706,8 +701,14 @@ fun BookshelfScreen(
         )
 
         if (categoryManagerOpen) {
+            val counts = remember(all, categories, mangaCategoryMap) {
+                categories.associate { cat ->
+                    cat.id to all.count { cat.id in mangaCategoryMap[it.entry.id].orEmpty() }
+                }
+            }
             CategoryManagerDialog(
                 categories = categories,
+                categoryCounts = counts,
                 onCreate = { repository.createCategory(it) },
                 onRename = { id, name -> repository.renameCategory(id, name) },
                 onDelete = { repository.deleteCategory(it) },
@@ -1031,6 +1032,7 @@ private fun ShelfGrid(
     onRefreshChapters: () -> Unit,
     modifier: Modifier = Modifier,
     topBarContent: (@Composable () -> Unit)? = null,
+    emptyContent: (@Composable () -> Unit)? = null,
     onCardClick: (LibraryRepository.ShelfItem) -> Unit,
     onCardContextMenu: (LibraryRepository.ShelfItem, Offset) -> Unit,
 ) {
@@ -1083,28 +1085,34 @@ private fun ShelfGrid(
                     )
                 }
             }
-            item(span = { GridItemSpan(maxLineSpan) }, key = "sec-all") {
-                SectionHeader(
-                    title = "全部漫画",
-                    count = allItems.size,
-                    action = null,
-                    onAction = null,
-                    // 「如果有更新章节，就在书架页全部漫画 N 部灰字旁边加个
-                    // 章节刷新小图标按钮」——按钮常驻（手动档也要能点），有更新时带绿点数字。
-                    refreshing = refreshing,
-                    updates = chapterUpdates.size,
-                    onRefresh = onRefreshChapters,
-                )
-            }
-            items(allItems, key = { "all-${it.entry.id}" }) { item ->
-                ShelfCard(
-                    item = item,
-                    multi = multi,
-                    picked = item.entry.id in picked,
-                    newChapters = chapterUpdates[item.entry.id] ?: 0,
-                    onClick = { onCardClick(item) },
-                    onContextMenu = { pos -> onCardContextMenu(item, pos) },
-                )
+            if (emptyContent != null && allItems.isEmpty()) {
+                item(span = { GridItemSpan(maxLineSpan) }, key = "sec-empty-category") {
+                    emptyContent()
+                }
+            } else {
+                item(span = { GridItemSpan(maxLineSpan) }, key = "sec-all") {
+                    SectionHeader(
+                        title = "全部漫画",
+                        count = allItems.size,
+                        action = null,
+                        onAction = null,
+                        // 「如果有更新章节，就在书架页全部漫画 N 部灰字旁边加个
+                        // 章节刷新小图标按钮」——按钮常驻（手动档也要能点），有更新时带绿点数字。
+                        refreshing = refreshing,
+                        updates = chapterUpdates.size,
+                        onRefresh = onRefreshChapters,
+                    )
+                }
+                items(allItems, key = { "all-${it.entry.id}" }) { item ->
+                    ShelfCard(
+                        item = item,
+                        multi = multi,
+                        picked = item.entry.id in picked,
+                        newChapters = chapterUpdates[item.entry.id] ?: 0,
+                        onClick = { onCardClick(item) },
+                        onContextMenu = { pos -> onCardContextMenu(item, pos) },
+                    )
+                }
             }
         }
     }

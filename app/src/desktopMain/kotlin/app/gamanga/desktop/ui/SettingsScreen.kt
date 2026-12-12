@@ -31,25 +31,20 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
@@ -59,23 +54,23 @@ import androidx.compose.ui.unit.sp
 import app.gamanga.desktop.data.AppGraph
 import app.gamanga.desktop.data.DownloadManager
 import app.gamanga.desktop.data.LibraryRepository
-import app.gamanga.desktop.data.SourceHealth
-import app.gamanga.desktop.data.SourceStatus
 import app.gamanga.desktop.data.backup.BackupManager
-import app.gamanga.desktop.model.SourceType
-import app.gamanga.desktop.source.CopyGuard
-import app.gamanga.desktop.source.Sources
 import app.gamanga.desktop.ui.settings.AboutSettingsSection
 import app.gamanga.desktop.ui.settings.BackupRestoreSection
 import app.gamanga.desktop.ui.settings.CacheSettingsSection
-import app.gamanga.desktop.ui.settings.ChapterRefreshSection
 import app.gamanga.desktop.ui.settings.GeneralSettingsSection
-import app.gamanga.desktop.ui.settings.ProxySettingsSection
+import app.gamanga.desktop.ui.settings.LocalSettingsFocus
+import app.gamanga.desktop.ui.settings.PluginSettingsSection
+import app.gamanga.desktop.ui.settings.SettingsCategory
 import app.gamanga.desktop.ui.settings.SettingsConfirm
 import app.gamanga.desktop.ui.settings.SettingsContentFrame
+import app.gamanga.desktop.ui.settings.SettingsFocusTarget
+import app.gamanga.desktop.ui.settings.SettingsNavMemory
+import app.gamanga.desktop.ui.settings.SettingsSearchIndex
+import app.gamanga.desktop.ui.settings.SettingsSearchItem
 import app.gamanga.desktop.ui.settings.SettingsToast
 import app.gamanga.desktop.ui.settings.ShortcutSettingsSection
-import app.gamanga.desktop.ui.settings.SourceConfigSection
+import app.gamanga.desktop.ui.settings.SourceAndNetworkSection
 import app.gamanga.desktop.ui.settings.primaryPress
 import app.gamanga.desktop.ui.settings.warmUpCacheStats
 import app.gamanga.desktop.ui.shell.DockIcons
@@ -83,20 +78,37 @@ import app.gamanga.desktop.ui.theme.AppFont
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 
-/** 设置页外壳：左侧导航与源状态浮卡 + 右侧 6 分类路由 + 底部提示与二次确认弹窗。 */
+/** 设置页外壳：7 项 4 组左侧导航 + 行级全文搜索跳转 + 右侧分类路由 + 底部提示与二次确认弹窗。 */
 @Composable
 fun SettingsScreen(
     repository: LibraryRepository,
     backupManager: BackupManager,
     downloadManager: DownloadManager = AppGraph.downloadManager,
 ) {
-    var category by remember { mutableStateOf("通用") }
+    var category by remember { mutableStateOf(SettingsNavMemory.lastCategory) }
     var query by remember { mutableStateOf("") }
+    var focusTarget by remember { mutableStateOf<SettingsFocusTarget?>(null) }
+    var focusNonce by remember { mutableStateOf(0) }
     var notice by remember { mutableStateOf("") }
     var noticeError by remember { mutableStateOf(false) }
     var confirmation by remember { mutableStateOf<Pair<String, () -> Unit>?>(null) }
+
+    fun selectCategory(next: SettingsCategory) {
+        category = next
+        SettingsNavMemory.lastCategory = next
+    }
+
+    fun jumpToSearchItem(item: SettingsSearchItem) {
+        selectCategory(item.category)
+        focusNonce += 1
+        focusTarget = SettingsFocusTarget(
+            category = item.category,
+            cardKey = item.cardKey,
+            itemId = item.id,
+            nonce = focusNonce,
+        )
+    }
 
     fun say(msg: String, error: Boolean = false) {
         notice = msg
@@ -124,32 +136,50 @@ fun SettingsScreen(
                 category = category,
                 query = query,
                 onQuery = { query = it },
-                onSelect = { category = it },
+                onSelect = ::selectCategory,
+                onSelectSearchItem = ::jumpToSearchItem,
             )
 
             Box(Modifier.weight(1f).fillMaxHeight()) {
                 val scroll = rememberScrollState()
-                SettingsContentFrame(scroll) {
-                    when (category) {
-                        "通用" -> GeneralSettingsSection(repository = repository, say = ::say)
-                        "备份与恢复" -> BackupRestoreSection(
-                            repository = repository,
-                            backupManager = backupManager,
-                            say = ::say,
-                        )
-                        "源站更换" -> SourceConfigSection(onNotice = ::say)
-                        "书架刷新" -> ChapterRefreshSection(repository = repository, say = ::say)
-                        "缓存与清理" -> CacheSettingsSection(
-                            repository = repository,
-                            downloadManager = downloadManager,
-                            confirm = ::confirm,
-                            say = ::say,
-                        )
-                        "网络代理" -> ProxySettingsSection(repository = repository, say = ::say)
-                        "快捷键" -> ShortcutSettingsSection(repository = repository, say = ::say)
-                        else -> AboutSettingsSection(repository = repository, onNotice = ::say)
+                CompositionLocalProvider(LocalSettingsFocus provides focusTarget) {
+                    SettingsContentFrame(scroll) {
+                        when (category) {
+                            SettingsCategory.GENERAL -> GeneralSettingsSection(
+                                repository = repository,
+                                say = ::say,
+                            )
+                            SettingsCategory.READING -> ShortcutSettingsSection(
+                                repository = repository,
+                                say = ::say,
+                            )
+                            SettingsCategory.LIBRARY_STORAGE -> CacheSettingsSection(
+                                repository = repository,
+                                downloadManager = downloadManager,
+                                confirm = ::confirm,
+                                say = ::say,
+                            )
+                            SettingsCategory.SOURCE_NETWORK -> SourceAndNetworkSection(
+                                repository = repository,
+                                say = ::say,
+                            )
+                            SettingsCategory.AI_PLUGINS -> PluginSettingsSection(
+                                repository = repository,
+                                confirm = ::confirm,
+                                say = ::say,
+                            )
+                            SettingsCategory.BACKUP_SYNC -> BackupRestoreSection(
+                                repository = repository,
+                                backupManager = backupManager,
+                                say = ::say,
+                            )
+                            SettingsCategory.ABOUT -> AboutSettingsSection(
+                                repository = repository,
+                                onNotice = ::say,
+                            )
+                        }
+                        Spacer(Modifier.height(28.dp))
                     }
-                    Spacer(Modifier.height(28.dp))
                 }
                 VerticalScrollbar(
                     adapter = rememberScrollbarAdapter(scroll),
@@ -181,38 +211,25 @@ fun SettingsScreen(
     }
 }
 
-private val SettingsGroups = listOf(
-    "设置" to listOf("通用", "备份与恢复"),
-    "功能" to listOf("源站更换", "书架刷新", "网络代理", "快捷键"),
-    "数据与安全" to listOf("缓存与清理", "应用信息"),
-)
-
-private val SettingsIcons = mapOf(
-    "通用" to DockIcons.Settings,
-    "备份与恢复" to DockIcons.Shelf,
-    "源站更换" to DockIcons.Globe,
-    "书架刷新" to DockIcons.Refresh,
-    "网络代理" to DockIcons.External,
-    "快捷键" to DockIcons.Keyboard,
-    "缓存与清理" to DockIcons.Trash,
-    "应用信息" to DockIcons.Settings,
-)
-
-private val SettingsSearchAliases = mapOf(
-    "通用" to listOf("限速", "护栏", "安全请求限制", "访问与限额", "jitter", "配额", "komiic"),
-    "网络代理" to listOf("独立代理", "全局代理", "socks5"),
-    "备份与恢复" to listOf("webdav", "同步", "合并", "mihon"),
-    "应用信息" to listOf("更新", "release", "诊断", "版本"),
-)
+private fun iconForCategory(category: SettingsCategory): ImageVector = when (category) {
+    SettingsCategory.GENERAL -> DockIcons.Settings
+    SettingsCategory.READING -> DockIcons.Keyboard
+    SettingsCategory.LIBRARY_STORAGE -> DockIcons.Trash
+    SettingsCategory.SOURCE_NETWORK -> DockIcons.Globe
+    SettingsCategory.AI_PLUGINS -> DockIcons.Plug
+    SettingsCategory.BACKUP_SYNC -> DockIcons.Shelf
+    SettingsCategory.ABOUT -> DockIcons.Settings
+}
 
 @Composable
 internal fun SettingsSidebar(
-    category: String,
+    category: SettingsCategory,
     query: String,
     onQuery: (String) -> Unit,
-    onSelect: (String) -> Unit,
-    showHealth: Boolean = true,
+    onSelect: (SettingsCategory) -> Unit,
+    onSelectSearchItem: (SettingsSearchItem) -> Unit = { onSelect(it.category) },
 ) {
+    val searchHits = remember(query) { SettingsSearchIndex.search(query) }
     Column(
         Modifier.width(238.dp).fillMaxHeight()
             .padding(start = 22.dp, end = 12.dp, top = 26.dp, bottom = 18.dp)
@@ -225,23 +242,41 @@ internal fun SettingsSidebar(
         SettingsSearchField(query, onQuery)
         Spacer(Modifier.height(6.dp))
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
-            SettingsGroups.forEach { (group, items) ->
-                val visible = items.filter { item ->
-                    query.isBlank() ||
-                        item.contains(query, ignoreCase = true) ||
-                        (SettingsSearchAliases[item]?.any { alias -> alias.contains(query, ignoreCase = true) } == true)
+            if (query.isNotBlank()) {
+                MixText(
+                    "匹配项（${searchHits.size}）",
+                    color = Tokens.Color.TextTertiary,
+                    fontSize = 11.sp,
+                    modifier = Modifier.padding(start = 10.dp, top = 12.dp, bottom = 6.dp),
+                )
+                if (searchHits.isEmpty()) {
+                    MixText(
+                        "没有匹配的设置项",
+                        color = Tokens.Color.TextTertiary,
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(start = 10.dp, top = 6.dp),
+                    )
+                } else {
+                    searchHits.forEach { hit ->
+                        SettingsSearchResultRow(
+                            item = hit,
+                            active = category == hit.category,
+                            onClick = { onSelectSearchItem(hit) },
+                        )
+                    }
                 }
-                if (visible.isNotEmpty()) {
+            } else {
+                SettingsSearchIndex.groups.forEach { (group, items) ->
                     MixText(
                         group,
                         color = Tokens.Color.TextTertiary,
                         fontSize = 11.sp,
                         modifier = Modifier.padding(start = 10.dp, top = 14.dp, bottom = 5.dp),
                     )
-                    visible.forEach { item ->
+                    items.forEach { item ->
                         SettingsNavRow(
-                            label = item,
-                            icon = SettingsIcons[item] ?: DockIcons.Settings,
+                            label = item.label,
+                            icon = iconForCategory(item),
                             selected = category == item,
                             onClick = { onSelect(item) },
                         )
@@ -249,7 +284,45 @@ internal fun SettingsSidebar(
                 }
             }
         }
-        if (showHealth) SettingsSourceHealth()
+    }
+}
+
+@Composable
+private fun SettingsSearchResultRow(
+    item: SettingsSearchItem,
+    active: Boolean,
+    onClick: () -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(
+                when {
+                    hovered -> Tokens.Color.HoverNeutral
+                    active -> Tokens.Color.AccentSoft
+                    else -> Color.Transparent
+                },
+            )
+            .hoverable(interaction)
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 7.dp),
+    ) {
+        MixText(
+            item.title,
+            color = if (active) Tokens.Color.Accent else Tokens.Color.TextPrimary,
+            fontSize = 12.5.sp,
+            maxLines = 1,
+        )
+        Spacer(Modifier.height(1.dp))
+        MixText(
+            item.category.label,
+            color = Tokens.Color.TextTertiary,
+            fontSize = 10.5.sp,
+            maxLines = 1,
+        )
     }
 }
 
@@ -339,78 +412,5 @@ internal fun SettingsNavRow(
                 fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal
             ),
         )
-    }
-}
-
-@Composable
-private fun SettingsSourceHealth() {
-    val reports by SourceHealth.reports.collectAsState()
-    val copyRestriction by CopyGuard.shared.state.collectAsState()
-    val activeCopyRestriction = copyRestriction?.takeIf { System.currentTimeMillis() < it.until }
-    val scope = rememberCoroutineScope()
-    var checking by remember { mutableStateOf(false) }
-    Column(
-        Modifier.fillMaxWidth().padding(top = 12.dp)
-            .shadow(3.dp, RoundedCornerShape(12.dp), clip = false, ambientColor = Color(0x0A000000), spotColor = Color(0x12000000))
-            .clip(RoundedCornerShape(12.dp))
-            .background(Tokens.Color.BgElevatedSolid)
-            .padding(horizontal = 11.dp, vertical = 9.dp)
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            MixText("源状态", Modifier.weight(1f), color = Tokens.Color.TextSecondary, fontSize = 11.sp)
-            IconButton(
-                enabled = !checking,
-                onClick = {
-                    checking = true
-                    scope.launch { try { SourceHealth.checkAll() } finally { checking = false } }
-                },
-                modifier = Modifier.size(22.dp),
-            ) {
-                if (checking) {
-                    CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 1.5.dp, color = Tokens.Color.Accent)
-                } else {
-                    MixText(
-                        "↻",
-                        color = Tokens.Color.TextTertiary,
-                        fontSize = 13.sp,
-                        modifier = Modifier.semantics { contentDescription = "检测全部源" },
-                    )
-                }
-            }
-        }
-        Spacer(Modifier.height(4.dp))
-        Sources.all().forEach { source ->
-            val pausedUntil = if (source.type == SourceType.COPYMANGA) activeCopyRestriction?.until else null
-            Row(Modifier.padding(vertical = 3.dp), verticalAlignment = Alignment.CenterVertically) {
-                Box(
-                    Modifier.size(6.dp).background(
-                        when {
-                            pausedUntil != null -> Tokens.Color.Warning
-                            else -> when (reports[source.type]?.status) {
-                                SourceStatus.OK -> Tokens.Color.Success
-                                SourceStatus.SUSPECT -> Tokens.Color.Warning
-                                SourceStatus.FAIL -> Tokens.Color.Danger
-                                null -> Tokens.Color.TextTertiary
-                            }
-                        },
-                        CircleShape,
-                    )
-                )
-                Spacer(Modifier.width(7.dp))
-                MixText(source.displayName, color = Tokens.Color.TextPrimary, fontSize = 11.5.sp)
-                if (pausedUntil != null) {
-                    Spacer(Modifier.width(6.dp))
-                    val untilText = remember(pausedUntil) {
-                        java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault())
-                            .format(java.util.Date(pausedUntil))
-                    }
-                    MixText(
-                        "已暂停至 $untilText",
-                        color = Tokens.Color.TextTertiary,
-                        fontSize = 10.sp,
-                    )
-                }
-            }
-        }
     }
 }

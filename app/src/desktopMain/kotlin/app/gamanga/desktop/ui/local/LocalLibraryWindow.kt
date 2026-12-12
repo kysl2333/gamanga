@@ -101,11 +101,13 @@ import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.data.LocalLibraryTransfer
 import app.gamanga.desktop.data.SourceConfig
 import app.gamanga.desktop.model.SourceType
+import app.gamanga.desktop.model.shouldTriggerAutoLibraryScan
 import app.gamanga.desktop.source.FolderImportMode
 import app.gamanga.desktop.source.Http
 import app.gamanga.desktop.source.RemoteBrowsePage
 import app.gamanga.desktop.source.LocalMangaSource
 import app.gamanga.desktop.source.RemoteLibrary
+import app.gamanga.desktop.source.SUPPORTED_ARCHIVE_EXTS
 import app.gamanga.desktop.source.SmbConnectOutcome
 import app.gamanga.desktop.source.SmbLibraryConnector
 import app.gamanga.desktop.source.SmbShareEntry
@@ -163,6 +165,8 @@ object LocalLibraryWindows {
 
     var isOpen by mutableStateOf(false)
         private set
+
+    internal var lastAutoScanAtMs: Long = 0L
 
     private var windowRef: java.awt.Window? = null
     private var openReaderCallback: ((ReaderTarget) -> Unit)? = null
@@ -554,9 +558,9 @@ private fun LocalLibraryScreen(
         fileDialog?.open(
             AppFileDialogRequest(
                 mode = AppFileDialogMode.OPEN_FILE,
-                title = "导入 CBZ / ZIP 漫画包",
+                title = "导入漫画压缩包 / 电子书",
                 confirmText = "导入到书库浏览器",
-                extensions = setOf("cbz", "zip"),
+                extensions = SUPPORTED_ARCHIVE_EXTS,
                 scopeKey = "local-import-archive",
                 onPickFiles = { files ->
                     importTargets(collectImportableTargets(files, FolderImportMode.AUTO_SMART))
@@ -574,6 +578,7 @@ private fun LocalLibraryScreen(
                 val report = withContext(Dispatchers.IO) {
                     LocalLibraryTransfer.scanRootIncrementally(repository)
                 }
+                LocalLibraryWindows.lastAutoScanAtMs = System.currentTimeMillis()
                 refreshSeed++
                 notice = when {
                     report.addedCount == 0 && report.updatedCount == 0 && report.missingCount == 0 ->
@@ -586,6 +591,38 @@ private fun LocalLibraryScreen(
             } finally {
                 refreshing = false
             }
+        }
+    }
+
+    // 打开书库浏览器或切回本地视图时，延迟一帧后台执行轻量增量扫描（45s 冷却，无变化静默不打扰）
+    LaunchedEffect(activeSource) {
+        if (activeSource != SourceType.LOCAL) return@LaunchedEffect
+        delay(260L)
+        val now = System.currentTimeMillis()
+        if (!shouldTriggerAutoLibraryScan(LocalLibraryWindows.lastAutoScanAtMs, now, isScanning = refreshing)) {
+            return@LaunchedEffect
+        }
+        refreshing = true
+        try {
+            val report = withContext(Dispatchers.IO) {
+                LocalLibraryTransfer.scanRootIncrementally(repository, lightweightAuto = true)
+            }
+            LocalLibraryWindows.lastAutoScanAtMs = System.currentTimeMillis()
+            if (report.addedCount > 0 || report.updatedCount > 0) {
+                refreshSeed++
+                notice = buildString {
+                    append("已自动同步书库：")
+                    if (report.addedCount > 0) append("新增 ${report.addedCount} 本")
+                    if (report.addedCount > 0 && report.updatedCount > 0) append(" · ")
+                    if (report.updatedCount > 0) append("更新 ${report.updatedCount} 本")
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            // 自动扫描静默容错，不干扰用户浏览
+        } finally {
+            refreshing = false
         }
     }
 
@@ -621,9 +658,9 @@ private fun LocalLibraryScreen(
         fileDialog?.open(
             AppFileDialogRequest(
                 mode = AppFileDialogMode.OPEN_FILE,
-                title = "重新定位《${item.shelfItem.entry.title}》CBZ / ZIP",
+                title = "重新定位《${item.shelfItem.entry.title}》压缩包 / 电子书",
                 confirmText = "选择此文件",
-                extensions = setOf("cbz", "zip"),
+                extensions = SUPPORTED_ARCHIVE_EXTS,
                 scopeKey = "local-relocate-archive",
                 onPickFiles = { files ->
                     files.firstOrNull()?.let { relocateItemPath(item, it.toPath()) }
@@ -1586,6 +1623,8 @@ private fun LocalLibraryScreen(
         // 远端自建书库卡片右键菜单
         remoteCtxTarget?.let { (manga, pos) ->
             val src = activeSource
+            val remoteMangaId = "${src.name.lowercase()}:${manga.sourceId}"
+            val hasCustomCover = CustomCoverStore.has(remoteMangaId)
             val matchedShelf = shelfItems.firstOrNull {
                 it.entry.source == src && it.entry.sourceMangaId == manga.sourceId
             }
@@ -1619,6 +1658,21 @@ private fun LocalLibraryScreen(
                                 notice = "加入书架失败：${err.message ?: "未知错误"}"
                             }
                         }
+                    }
+                }
+                MenuSeparator()
+                MenuItemRow(
+                    label = if (hasCustomCover) "取消自定义封面" else "自定义封面",
+                    icon = DockIcons.Picture,
+                    danger = false,
+                ) {
+                    remoteCtxTarget = null
+                    if (hasCustomCover) {
+                        CustomCoverStore.clear(remoteMangaId)
+                        notice = "已恢复默认封面"
+                    } else {
+                        coverError = null
+                        coverPickerFor = remoteMangaId
                     }
                 }
                 val webUrl = browserUrl(src, manga.sourceId)
@@ -2688,12 +2742,19 @@ private fun RemoteLibraryCard(
                 .aspectRatio(3f / 4f)
                 .background(Tokens.Color.BgSunken),
         ) {
+            val coverVersion by CustomCoverStore.version.collectAsState()
+            val remoteMangaId = "${source.name.lowercase()}:${manga.sourceId}"
+            val customCover = remember(remoteMangaId, coverVersion) {
+                CustomCoverStore.localUri(remoteMangaId)
+            }
             val remoteCover = manga.coverUrl
             var coverUri by remember(remoteCover) { mutableStateOf(CoverCache.localUri(remoteCover)) }
-            LaunchedEffect(remoteCover, source) {
-                if (remoteCover != null) coverUri = CoverCache.resolve(remoteCover, source)
+            LaunchedEffect(remoteCover, source, customCover) {
+                if (customCover == null && remoteCover != null) {
+                    coverUri = CoverCache.resolve(remoteCover, source)
+                }
             }
-            val cover = coverUri ?: remoteCover
+            val cover = customCover ?: coverUri ?: remoteCover
             if (cover != null) {
                 RemoteImage(
                     url = cover,

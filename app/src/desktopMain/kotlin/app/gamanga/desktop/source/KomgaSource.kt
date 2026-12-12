@@ -226,3 +226,47 @@ internal fun parseKomgaPages(
         )
     }
 }
+
+private val KOMGA_SERIES_THUMB_REGEX = Regex("""^(https?://.+)/api/v1/series/([^/?#]+)/thumbnail(?:\?.*)?$""", RegexOption.IGNORE_CASE)
+
+/**
+ * Komga 封面兜底：部分 PDF / 尚未生成缩略图的系列请求 `/api/v1/series/{id}/thumbnail` 会返回 404/空数据。
+ * 自动查询该系列第一册，依次尝试册缩略图与第 1 页内容作为预览封面。
+ */
+internal suspend fun fetchKomgaFallbackCoverBytes(
+    seriesThumbnailUrl: String,
+    extraHeaders: Map<String, String> = emptyMap(),
+): ByteArray? {
+    val m = KOMGA_SERIES_THUMB_REGEX.matchEntire(seriesThumbnailUrl.trim()) ?: return null
+    val cleanBase = m.groupValues[1].trimEnd('/')
+    val seriesId = m.groupValues[2]
+    val jsonHeaders = buildMap {
+        put("Accept", "application/json")
+        putAll(extraHeaders)
+    }
+    val booksBody = runCatching {
+        Http.getText(
+            url = "$cleanBase/api/v1/series/$seriesId/books?size=1&sort=metadata.numberSort,asc",
+            headers = jsonHeaders,
+            sourceType = SourceType.KOMGA,
+        )
+    }.getOrNull() ?: return null
+    val firstBookId = parseKomgaBooks(booksBody).firstOrNull()?.id ?: return null
+    val candidates = listOf(
+        "$cleanBase/api/v1/books/$firstBookId/thumbnail",
+        "$cleanBase/api/v1/books/$firstBookId/pages/1?convert=jpeg",
+        "$cleanBase/api/v1/books/$firstBookId/pages/1?convert=png",
+        "$cleanBase/api/v1/books/$firstBookId/pages/1",
+    )
+    for (candidate in candidates) {
+        val bytes = runCatching {
+            Http.getBytes(candidate, extraHeaders, sourceType = SourceType.KOMGA)
+        }.getOrNull() ?: continue
+        if (bytes.isEmpty()) continue
+        val decodable = runCatching {
+            org.jetbrains.skia.Image.makeFromEncoded(bytes).use { it.width > 0 && it.height > 0 }
+        }.getOrDefault(false)
+        if (decodable) return bytes
+    }
+    return null
+}

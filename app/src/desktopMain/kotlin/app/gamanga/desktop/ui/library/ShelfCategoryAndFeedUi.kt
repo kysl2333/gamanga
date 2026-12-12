@@ -1,11 +1,21 @@
 package app.gamanga.desktop.ui.library
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.VerticalScrollbar
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
@@ -23,10 +33,11 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.rememberScrollbarAdapter
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -35,8 +46,11 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -46,12 +60,23 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.zIndex
 import app.gamanga.desktop.data.CoverCache
 import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.data.ShelfCategoryFilter
@@ -71,6 +96,62 @@ import app.gamanga.desktop.ui.theme.AppFont
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
 
+internal data class ShelfCategoryPill(
+    val filter: ShelfCategoryFilter,
+    val label: String,
+    val count: Int,
+) {
+    val key: String
+        get() = when (filter) {
+            ShelfCategoryFilter.All -> "cat-all"
+            ShelfCategoryFilter.Uncategorized -> "cat-uncategorized"
+            is ShelfCategoryFilter.Category -> "cat-${filter.id}"
+        }
+}
+
+internal data class ShelfPillTapOutcome(
+    val nextFilter: ShelfCategoryFilter,
+    val nextExpanded: Boolean,
+)
+
+internal fun orderedShelfCategoryPills(
+    allCount: Int,
+    categories: List<MangaCategory>,
+    categoryCounts: Map<String, Int>,
+    uncategorizedCount: Int,
+    selected: ShelfCategoryFilter,
+): List<ShelfCategoryPill> {
+    val allPill = ShelfCategoryPill(ShelfCategoryFilter.All, "全部", allCount)
+    val others = buildList {
+        categories.forEach { cat ->
+            add(ShelfCategoryPill(ShelfCategoryFilter.Category(cat.id), cat.name, categoryCounts[cat.id] ?: 0))
+        }
+        if (categories.isNotEmpty() && uncategorizedCount > 0) {
+            add(ShelfCategoryPill(ShelfCategoryFilter.Uncategorized, "未分类", uncategorizedCount))
+        }
+    }
+    if (selected == ShelfCategoryFilter.All) return listOf(allPill) + others
+    val active = others.firstOrNull { it.filter == selected } ?: return listOf(allPill) + others
+    return listOf(active, allPill) + others.filterNot { it.filter == selected }
+}
+
+internal fun reduceShelfPillTap(
+    tapped: ShelfCategoryFilter,
+    currentSelected: ShelfCategoryFilter,
+    expanded: Boolean,
+    hasMultiplePills: Boolean,
+): ShelfPillTapOutcome {
+    if (!hasMultiplePills) return ShelfPillTapOutcome(ShelfCategoryFilter.All, false)
+    if (!expanded) {
+        return ShelfPillTapOutcome(currentSelected, true)
+    }
+    return if (tapped == currentSelected) {
+        ShelfPillTapOutcome(currentSelected, false)
+    } else {
+        ShelfPillTapOutcome(tapped, true)
+    }
+}
+
 @Composable
 internal fun ShelfCategoryBar(
     allItems: List<LibraryRepository.ShelfItem>,
@@ -82,47 +163,191 @@ internal fun ShelfCategoryBar(
     onManageCategories: () -> Unit,
     onOpenUpdateFeed: () -> Unit,
 ) {
+    val categoryCounts = remember(allItems, categories, categoryMap) {
+        categories.associate { cat ->
+            cat.id to allItems.count { cat.id in categoryMap[it.entry.id].orEmpty() }
+        }
+    }
     val uncategorizedCount = remember(allItems, categoryMap) {
         allItems.count { categoryMap[it.entry.id].isNullOrEmpty() }
     }
+    val orderedPills = remember(allItems.size, categories, categoryCounts, uncategorizedCount, selected) {
+        orderedShelfCategoryPills(
+            allCount = allItems.size,
+            categories = categories,
+            categoryCounts = categoryCounts,
+            uncategorizedCount = uncategorizedCount,
+            selected = selected,
+        )
+    }
+    val hasStack = orderedPills.size > 1
+    var expanded by remember { mutableStateOf(false) }
+    if (!hasStack && expanded) expanded = false
+
+    val canonicalPills = remember(allItems.size, categories, categoryCounts, uncategorizedCount) {
+        orderedShelfCategoryPills(
+            allCount = allItems.size,
+            categories = categories,
+            categoryCounts = categoryCounts,
+            uncategorizedCount = uncategorizedCount,
+            selected = ShelfCategoryFilter.All,
+        )
+    }
+    val rankByKey = remember(orderedPills) {
+        orderedPills.mapIndexed { idx, pill -> pill.key to idx }.toMap()
+    }
+
+    fun handlePillTap(tapped: ShelfCategoryFilter) {
+        val outcome = reduceShelfPillTap(
+            tapped = tapped,
+            currentSelected = selected,
+            expanded = expanded,
+            hasMultiplePills = hasStack,
+        )
+        expanded = outcome.nextExpanded
+        if (outcome.nextFilter != selected) onSelect(outcome.nextFilter)
+    }
+
+    val density = LocalDensity.current
+    val pillGapPx = with(density) { 8.dp.toPx() }
+    val measuredWidths = remember { mutableStateMapOf<String, Int>() }
+    val expandProgress by animateFloatAsState(
+        targetValue = if (expanded && hasStack) 1f else 0f,
+        animationSpec = spring(dampingRatio = 0.88f, stiffness = Spring.StiffnessMediumLow),
+        label = "shelfStackExpand",
+    )
+    val stackInteraction = remember { MutableInteractionSource() }
+    val stackHovered by stackInteraction.collectIsHoveredAsState()
+    val peekCount = (orderedPills.size - 1).coerceIn(0, 2)
+    val peekStepDp by animateDpAsState(
+        targetValue = if (!expanded && hasStack && stackHovered) 9.dp else 6.dp,
+        animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMedium),
+        label = "shelfStackHoverPeek",
+    )
+    val peekStepPx = with(density) { peekStepDp.toPx() }
+    val primaryKey = orderedPills.first().key
+    val primaryWidthPx = (measuredWidths[primaryKey] ?: 0).toFloat()
+
+    // 计算每个胶囊在展开态下的目标 X 坐标（按 orderedPills 顺序累计宽度）
+    val expandedXByKey = remember(orderedPills, measuredWidths.toMap(), pillGapPx) {
+        buildMap {
+            var cursor = 0f
+            orderedPills.forEach { pill ->
+                put(pill.key, cursor)
+                cursor += (measuredWidths[pill.key] ?: 0) + pillGapPx
+            }
+        }
+    }
+    val totalExpandedWidthPx = remember(orderedPills, measuredWidths.toMap(), pillGapPx) {
+        if (orderedPills.isEmpty()) 0f
+        else orderedPills.sumOf { measuredWidths[it.key] ?: 0 } + pillGapPx * (orderedPills.size - 1)
+    }
+    val restPeekPx = with(density) { (peekCount * 6).dp.toPx() }
+    val hoverBreathPx = with(density) { if (hasStack) 6.dp.toPx() else 0f }
+    val collapsedWidthPx = primaryWidthPx + restPeekPx + hoverBreathPx
+    val animatedDeckWidthPx = if (primaryWidthPx <= 0f) {
+        0f
+    } else {
+        collapsedWidthPx + (totalExpandedWidthPx - collapsedWidthPx) * expandProgress
+    }
+    val deckWidthDp = with(density) { animatedDeckWidthPx.coerceAtLeast(0f).toDp() }
+    val scrollState = rememberScrollState()
+
     Row(
         Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        LazyRow(
-            Modifier.weight(1f),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        Row(
+            Modifier
+                .weight(1f)
+                .horizontalScroll(scrollState, enabled = expanded && hasStack),
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            item(key = "cat-all") {
-                CategoryFilterChip(
-                    label = "全部",
-                    count = allItems.size,
-                    active = selected == ShelfCategoryFilter.All,
-                    onClick = { onSelect(ShelfCategoryFilter.All) },
-                )
-            }
-            items(categories, key = { it.id }) { cat ->
-                val count = allItems.count { cat.id in categoryMap[it.entry.id].orEmpty() }
-                CategoryFilterChip(
-                    label = cat.name,
-                    count = count,
-                    active = selected is ShelfCategoryFilter.Category && selected.id == cat.id,
-                    onClick = { onSelect(ShelfCategoryFilter.Category(cat.id)) },
-                )
-            }
-            if (categories.isNotEmpty() && uncategorizedCount > 0) {
-                item(key = "cat-uncategorized") {
-                    CategoryFilterChip(
-                        label = "未分类",
-                        count = uncategorizedCount,
-                        active = selected == ShelfCategoryFilter.Uncategorized,
-                        onClick = { onSelect(ShelfCategoryFilter.Uncategorized) },
-                    )
+            Box(
+                Modifier
+                    .then(if (animatedDeckWidthPx > 0f) Modifier.width(deckWidthDp) else Modifier)
+                    .height(30.dp)
+                    .hoverable(stackInteraction),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                // 收起态叠层背板：始终与当前首位胶囊同宽并向右微偏移露边，确保无论哪个分类在首位都有清晰叠层感，
+                // 悬停时随 peekStepDp 微微向外探出，展开时平滑淡出由真实胶囊接管。
+                val stackBackAlpha = (1f - expandProgress * 1.9f).coerceIn(0f, 1f)
+                if (hasStack && stackBackAlpha > 0.01f && primaryWidthPx > 0f) {
+                    val primaryWidthDp = with(density) { primaryWidthPx.toDp() }
+                    for (layer in peekCount downTo 1) {
+                        val layerAlpha = (if (layer == 1) 0.86f else 0.56f) * stackBackAlpha
+                        val layerShiftPx = layer * peekStepPx * (1f - expandProgress)
+                        Box(
+                            Modifier
+                                .width(primaryWidthDp)
+                                .height(30.dp)
+                                .zIndex((peekCount - layer).toFloat())
+                                .graphicsLayer {
+                                    translationX = layerShiftPx
+                                    alpha = layerAlpha
+                                }
+                                .clip(RoundedCornerShape(Tokens.Radius.Capsule))
+                                .background(Tokens.Color.BgElevatedSolid)
+                                .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(Tokens.Radius.Capsule))
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                ) { handlePillTap(orderedPills.first().filter) },
+                        )
+                    }
+                }
+
+                // 真实胶囊按固定 canonicalPills 顺序保活，切换选中项或展开/折叠时每个胶囊平滑位移动画。
+                canonicalPills.forEach { pill ->
+                    key(pill.key) {
+                        val rank = rankByKey[pill.key] ?: 0
+                        val isPrimary = rank == 0
+                        val targetX = if (isPrimary) {
+                            0f
+                        } else {
+                            (expandedXByKey[pill.key] ?: 0f) * expandProgress
+                        }
+                        val animX by animateFloatAsState(
+                            targetValue = targetX,
+                            animationSpec = spring(dampingRatio = 0.88f, stiffness = Spring.StiffnessMediumLow),
+                            label = "pillX-${pill.key}",
+                        )
+                        val pillAlpha = if (isPrimary) {
+                            1f
+                        } else {
+                            ((expandProgress - 0.08f) / 0.72f).coerceIn(0f, 1f)
+                        }
+                        val clickable = isPrimary || (expanded && pillAlpha > 0.5f)
+                        CategoryFilterChip(
+                            label = pill.label,
+                            count = pill.count,
+                            active = pill.filter == selected,
+                            enabled = clickable,
+                            onClick = { handlePillTap(pill.filter) },
+                            modifier = Modifier
+                                .wrapContentWidth(align = Alignment.Start, unbounded = true)
+                                .zIndex(if (isPrimary) 50f else (40 - rank).toFloat())
+                                .onSizeChanged { sz ->
+                                    if (sz.width > 0 && measuredWidths[pill.key] != sz.width) {
+                                        measuredWidths[pill.key] = sz.width
+                                    }
+                                }
+                                .graphicsLayer {
+                                    translationX = animX
+                                    alpha = pillAlpha
+                                },
+                        )
+                    }
                 }
             }
-            item(key = "cat-manage") {
+            AnimatedVisibility(
+                visible = expanded || !hasStack,
+                enter = fadeIn(tween(150)) + scaleIn(initialScale = 0.86f, animationSpec = tween(150)),
+                exit = fadeOut(tween(110)) + scaleOut(targetScale = 0.86f, animationSpec = tween(110)),
+            ) {
                 CategoryManageIconChip(
                     icon = DockIcons.Sliders,
                     contentDescription = "管理分类",
@@ -145,20 +370,22 @@ private fun CategoryFilterChip(
     count: Int,
     active: Boolean,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val bg by animateColorAsState(
         when {
             active -> Tokens.Color.Accent
-            hovered -> Tokens.Color.HoverNeutral
+            hovered && enabled -> Tokens.Color.HoverNeutral
             else -> Tokens.Color.BgElevatedSolid
         },
         tween(Tokens.Motion.HoverMs),
         label = "catChipBg",
     )
     Row(
-        Modifier
+        modifier
             .height(30.dp)
             .clip(RoundedCornerShape(Tokens.Radius.Capsule))
             .background(bg)
@@ -167,8 +394,15 @@ private fun CategoryFilterChip(
                 if (active) Color.Transparent else Tokens.Color.BorderHairline,
                 RoundedCornerShape(Tokens.Radius.Capsule),
             )
-            .hoverable(interaction)
-            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .then(
+                if (enabled) {
+                    Modifier
+                        .hoverable(interaction)
+                        .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+                } else {
+                    Modifier
+                }
+            )
             .padding(horizontal = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -256,6 +490,7 @@ private fun CategoryActionChip(
 @Composable
 internal fun CategoryManagerDialog(
     categories: List<MangaCategory>,
+    categoryCounts: Map<String, Int> = emptyMap(),
     onCreate: (String) -> Result<MangaCategory>,
     onRename: (String, String) -> Result<Unit>,
     onDelete: (String) -> Unit,
@@ -266,16 +501,72 @@ internal fun CategoryManagerDialog(
     var editingName by remember { mutableStateOf("") }
     var errorMsg by remember { mutableStateOf<String?>(null) }
 
-    AlertDialog(
+    fun submitCreate() {
+        if (draftName.isBlank()) return
+        onCreate(draftName).fold(
+            onSuccess = {
+                draftName = ""
+                errorMsg = null
+            },
+            onFailure = { err -> errorMsg = err.message ?: "创建失败" },
+        )
+    }
+
+    Dialog(
         onDismissRequest = onDismiss,
-        containerColor = Color.White,
-        titleContentColor = Tokens.Color.TextPrimary,
-        textContentColor = Tokens.Color.TextSecondary,
-        title = {
-            MixText("管理书架分类", style = Tokens.Type.Subtitle.toTextStyle(), color = Tokens.Color.TextPrimary)
-        },
-        text = {
-            Column(Modifier.width(400.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            modifier = Modifier
+                .width(448.dp)
+                .shadow(
+                    elevation = 24.dp,
+                    shape = RoundedCornerShape(Tokens.Radius.Drawer),
+                    ambientColor = Color(0x1A000000),
+                    spotColor = Color(0x28000000),
+                )
+                .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(Tokens.Radius.Drawer)),
+            shape = RoundedCornerShape(Tokens.Radius.Drawer),
+            color = Tokens.Color.BgElevatedSolid,
+        ) {
+            Column(
+                Modifier.padding(horizontal = 22.dp, vertical = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Box(
+                        Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .background(Tokens.Color.AccentSoft),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = DockIcons.Sliders,
+                            contentDescription = null,
+                            tint = Tokens.Color.Accent,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        MixText(
+                            "管理书架分类",
+                            style = Tokens.Type.Subtitle.toTextStyle().copy(fontWeight = FontWeight.SemiBold),
+                            color = Tokens.Color.TextPrimary,
+                        )
+                        MixText(
+                            "共 ${categories.size} 个自定义分类 · 支持新建、重命名与删除",
+                            style = Tokens.Type.Caption.toTextStyle(),
+                            color = Tokens.Color.TextTertiary,
+                        )
+                    }
+                    DialogCloseIconButton(onClick = onDismiss)
+                }
+
                 Row(
                     Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -284,23 +575,22 @@ internal fun CategoryManagerDialog(
                     CompactTextInput(
                         value = draftName,
                         onValueChange = { draftName = it; errorMsg = null },
-                        placeholder = "输入新分类名称…",
-                        modifier = Modifier.weight(1f),
+                        placeholder = "输入新分类名称，回车快速创建…",
+                        modifier = Modifier
+                            .weight(1f)
+                            .onPreviewKeyEvent { e ->
+                                if (e.type == KeyEventType.KeyDown && (e.key == Key.Enter || e.key == Key.NumPadEnter)) {
+                                    submitCreate()
+                                    true
+                                } else {
+                                    false
+                                }
+                            },
                     )
-                    TextAction(
+                    CategoryPrimaryPillButton(
                         text = "新建",
-                        idleColor = Tokens.Color.Accent,
                         enabled = draftName.isNotBlank(),
-                        onClick = {
-                            val res = onCreate(draftName)
-                            res.fold(
-                                onSuccess = {
-                                    draftName = ""
-                                    errorMsg = null
-                                },
-                                onFailure = { err -> errorMsg = err.message ?: "创建失败" },
-                            )
-                        },
+                        onClick = ::submitCreate,
                     )
                 }
 
@@ -308,43 +598,62 @@ internal fun CategoryManagerDialog(
                     Box(
                         Modifier
                             .fillMaxWidth()
-                            .height(100.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(Color(0xFFF7F8FA)),
+                            .height(112.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Tokens.Color.BgBase)
+                            .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(12.dp)),
                         contentAlignment = Alignment.Center,
                     ) {
-                        MixText("暂无自定义分类", style = Tokens.Type.Caption.toTextStyle(), color = Tokens.Color.TextTertiary)
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            MixText(
+                                "还没有自定义分类",
+                                style = Tokens.Type.Body.toTextStyle().copy(fontWeight = FontWeight.Medium),
+                                color = Tokens.Color.TextSecondary,
+                            )
+                            MixText(
+                                "在上方输入名称即可创建，方便按题材或进度归类书架",
+                                style = Tokens.Type.Caption.toTextStyle(),
+                                color = Tokens.Color.TextTertiary,
+                            )
+                        }
                     }
                 } else {
                     LazyColumn(
                         Modifier
                             .fillMaxWidth()
-                            .height(minOf(240.dp, (categories.size * 46 + 12).dp))
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(Color(0xFFF7F8FA))
-                            .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(10.dp))
+                            .height(minOf(276.dp, (categories.size * 50 + 14).dp))
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Tokens.Color.BgBase)
+                            .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(12.dp))
                             .padding(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
                         items(categories, key = { it.id }) { cat ->
                             val isEditing = editingId == cat.id
+                            val rowInteraction = remember { MutableInteractionSource() }
+                            val rowHovered by rowInteraction.collectIsHoveredAsState()
+                            val rowBg by animateColorAsState(
+                                targetValue = if (rowHovered && !isEditing) Color(0xFFFAFAFC) else Tokens.Color.BgElevatedSolid,
+                                animationSpec = tween(Tokens.Motion.HoverMs),
+                                label = "catRowBg",
+                            )
+                            val count = categoryCounts[cat.id] ?: 0
                             Row(
                                 Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(Color.White)
-                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(rowBg)
+                                    .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(10.dp))
+                                    .hoverable(rowInteraction)
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
                                 if (isEditing) {
-                                    CompactTextInput(
-                                        value = editingName,
-                                        onValueChange = { editingName = it; errorMsg = null },
-                                        placeholder = "分类名",
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    TextAction("保存", idleColor = Tokens.Color.Accent, onClick = {
+                                    fun commitRename() {
                                         onRename(cat.id, editingName).fold(
                                             onSuccess = {
                                                 editingId = null
@@ -352,9 +661,31 @@ internal fun CategoryManagerDialog(
                                             },
                                             onFailure = { err -> errorMsg = err.message ?: "重命名失败" },
                                         )
-                                    })
+                                    }
+                                    CompactTextInput(
+                                        value = editingName,
+                                        onValueChange = { editingName = it; errorMsg = null },
+                                        placeholder = "分类名",
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .onPreviewKeyEvent { e ->
+                                                if (e.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                                                when (e.key) {
+                                                    Key.Enter, Key.NumPadEnter -> { commitRename(); true }
+                                                    Key.Escape -> { editingId = null; true }
+                                                    else -> false
+                                                }
+                                            },
+                                    )
+                                    TextAction("保存", idleColor = Tokens.Color.Accent, onClick = ::commitRename)
                                     TextAction("取消", onClick = { editingId = null })
                                 } else {
+                                    Box(
+                                        Modifier
+                                            .size(7.dp)
+                                            .clip(CircleShape)
+                                            .background(Tokens.Color.Accent.copy(alpha = 0.72f)),
+                                    )
                                     MixText(
                                         text = cat.name,
                                         style = Tokens.Type.Body.toTextStyle().copy(fontWeight = FontWeight.Medium),
@@ -363,6 +694,18 @@ internal fun CategoryManagerDialog(
                                         overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.weight(1f),
                                     )
+                                    Box(
+                                        Modifier
+                                            .clip(RoundedCornerShape(Tokens.Radius.Capsule))
+                                            .background(Tokens.Color.BgSunken)
+                                            .padding(horizontal = 8.dp, vertical = 2.dp),
+                                    ) {
+                                        MixText(
+                                            text = "$count 本",
+                                            style = Tokens.Type.Micro.toTextStyle().copy(fontFeatureSettings = "tnum"),
+                                            color = Tokens.Color.TextSecondary,
+                                        )
+                                    }
                                     TextAction("重命名", onClick = {
                                         editingId = cat.id
                                         editingName = cat.name
@@ -381,12 +724,90 @@ internal fun CategoryManagerDialog(
                 errorMsg?.let { msg ->
                     MixText(msg, style = Tokens.Type.Caption.toTextStyle(), color = Tokens.Color.Danger)
                 }
+
+                Row(
+                    Modifier.fillMaxWidth().padding(top = 2.dp),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    CategoryPrimaryPillButton(
+                        text = "完成",
+                        enabled = true,
+                        onClick = onDismiss,
+                    )
+                }
             }
-        },
-        confirmButton = {
-            TextAction("完成", idleColor = Tokens.Color.Accent, onClick = onDismiss)
-        },
+        }
+    }
+}
+
+@Composable
+private fun DialogCloseIconButton(onClick: () -> Unit) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val bg by animateColorAsState(
+        targetValue = if (hovered) Tokens.Color.HoverNeutral else Tokens.Color.HoverNeutral.copy(alpha = 0f),
+        animationSpec = tween(Tokens.Motion.HoverMs),
+        label = "catDialogCloseBg",
     )
+    Box(
+        Modifier
+            .size(30.dp)
+            .clip(CircleShape)
+            .background(bg)
+            .hoverable(interaction)
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = DockIcons.Close,
+            contentDescription = "关闭",
+            tint = if (hovered) Tokens.Color.TextPrimary else Tokens.Color.TextTertiary,
+            modifier = Modifier.size(14.dp),
+        )
+    }
+}
+
+@Composable
+private fun CategoryPrimaryPillButton(
+    text: String,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val bg by animateColorAsState(
+        targetValue = when {
+            !enabled -> Tokens.Color.BgSunken
+            hovered -> Tokens.Color.AccentHover
+            else -> Tokens.Color.Accent
+        },
+        animationSpec = tween(Tokens.Motion.HoverMs),
+        label = "catPrimaryBtnBg",
+    )
+    Box(
+        Modifier
+            .height(34.dp)
+            .clip(RoundedCornerShape(Tokens.Radius.Control))
+            .background(bg)
+            .then(
+                if (enabled) {
+                    Modifier
+                        .hoverable(interaction)
+                        .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+                } else {
+                    Modifier
+                }
+            )
+            .padding(horizontal = 16.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        MixText(
+            text = text,
+            style = Tokens.Type.Caption.toTextStyle().copy(fontWeight = FontWeight.SemiBold),
+            color = if (enabled) Tokens.Color.OnAccent else Tokens.Color.TextTertiary,
+        )
+    }
 }
 
 @Composable

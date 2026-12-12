@@ -78,6 +78,9 @@ enum class ShortcutAction(
     TOGGLE_FULLSCREEN("shortcut.fullscreen", "切换全屏", "阅读器全屏与窗口模式互切", KeyStrokeSpec("F11")),
     TOGGLE_BOOKMARK("shortcut.bookmark", "添加 / 取消书签", "为当前阅读页添加或移除书签", KeyStrokeSpec("B")),
     SCREENSHOT("shortcut.screenshot", "一键截图", "保存当前阅读页原图到本地（可在设置 → 通用更改目录）", KeyStrokeSpec("S")),
+    ROTATE_CW("shortcut.rotateCw", "顺时针旋转 90°", "旋转当前漫画画面（单本独立记忆）", KeyStrokeSpec("R")),
+    ROTATE_CCW("shortcut.rotateCcw", "逆时针旋转 90°", "逆时针旋转当前漫画画面（单本独立记忆）", KeyStrokeSpec("R", shift = true)),
+    AI_TRANSLATE("shortcut.aiTranslate", "AI 漫画翻译", "打开阅读器 AI 翻译浮层（需在设置 → 插件配置 API）", KeyStrokeSpec("T")),
     BOSS_KEY("shortcut.bossKey", "隐藏到托盘", "一键隐藏主窗口与所有阅读器至系统托盘", KeyStrokeSpec("H", ctrl = true, shift = true)),
 }
 

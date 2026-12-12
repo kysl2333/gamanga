@@ -52,6 +52,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
@@ -65,7 +67,11 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -73,21 +79,37 @@ import androidx.compose.ui.unit.sp
 import app.gamanga.desktop.core.AppLog
 import app.gamanga.desktop.core.AppKeyDispatcher
 import app.gamanga.desktop.core.BossKeyTray
+import app.gamanga.desktop.core.translate.AiReasoningEffort
+import app.gamanga.desktop.core.translate.AiTranslateCache
+import app.gamanga.desktop.core.translate.AiTranslateClient
+import app.gamanga.desktop.core.translate.AiTranslateMode
+import app.gamanga.desktop.core.translate.AiTranslateResult
+import app.gamanga.desktop.core.translate.AiTranslateStore
+import app.gamanga.desktop.core.translate.LocalOcrClient
+import app.gamanga.desktop.core.translate.LocalOcrStore
+import app.gamanga.desktop.core.upscale.MangaUpscalePluginManager
+import app.gamanga.desktop.core.upscale.MangaUpscaleService
+import app.gamanga.desktop.core.upscale.MangaUpscaleStore
 import app.gamanga.desktop.data.AppGraph
 import app.gamanga.desktop.data.CoverCache
 import app.gamanga.desktop.data.DownloadManager
 import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.model.ChapterEdge
+import app.gamanga.desktop.model.CropMode
+import app.gamanga.desktop.model.CropRect
 import app.gamanga.desktop.model.KeyStrokeSpec
 import app.gamanga.desktop.model.ReaderBgPreset
+import app.gamanga.desktop.model.ReaderCropSettings
 import app.gamanga.desktop.model.ReaderDirection
 import app.gamanga.desktop.model.ReaderFilterPreset
 import app.gamanga.desktop.model.ReaderMode
+import app.gamanga.desktop.model.ReaderRotation
 import app.gamanga.desktop.model.ReaderSettings
 import app.gamanga.desktop.model.ReaderVisualSettings
 import app.gamanga.desktop.model.ReadingProgress
 import app.gamanga.desktop.model.ShortcutAction
 import app.gamanga.desktop.model.ShortcutStore
+import app.gamanga.desktop.model.detectWebtoonChapter
 import app.gamanga.desktop.model.keyStrokeFromAwtEvent
 import app.gamanga.desktop.model.keyStrokeFromComposeEvent
 import app.gamanga.desktop.model.SourceType
@@ -114,6 +136,10 @@ import app.gamanga.desktop.source.formatLocalChapterDisplayName
 import app.gamanga.desktop.source.requestHeaders
 import app.gamanga.desktop.ui.detail.DetailHost
 import app.gamanga.desktop.ui.detail.rememberDetailHostState
+import app.gamanga.desktop.ui.reader.PageBubbleOverlay
+import app.gamanga.desktop.ui.reader.PageTranslateSlot
+import app.gamanga.desktop.ui.reader.ReaderRegionSelectOverlay
+import app.gamanga.desktop.ui.reader.ReaderTranslateHost
 import app.gamanga.desktop.ui.reader.PageSpread
 import app.gamanga.desktop.ui.reader.ReaderAutoScrollBar
 import app.gamanga.desktop.ui.reader.ReaderBar
@@ -242,9 +268,22 @@ fun ReaderScreen(
     var zoomPrefJob by remember { mutableStateOf<Job?>(null) }
     val latestSettings by rememberUpdatedState(settings)
     val latestPerManga by rememberUpdatedState(perManga)
+    var autoWebtoonEnabled by remember {
+        mutableStateOf(repository.getPref(ReaderCropSettings.KEY_AUTO_WEBTOON) != "0")
+    }
+    var autoWebtoonDismissed by remember(mangaPrefKey) {
+        mutableStateOf(repository.getPref(ReaderCropSettings.KEY_AUTO_WEBTOON_DISMISSED_PREFIX + mangaPrefKey) == "1")
+    }
+    var autoWebtoonApplied by remember(mangaPrefKey) { mutableStateOf(false) }
+    var autoWebtoonBannerPrevMode by remember(mangaPrefKey) { mutableStateOf<ReaderMode?>(null) }
     fun updateSettings(next: ReaderSettings) {
         val prev = settings
         settings = next
+        if (autoWebtoonApplied && next.mode != ReaderMode.VERTICAL) {
+            autoWebtoonDismissed = true
+            autoWebtoonBannerPrevMode = null
+            repository.setPrefAsync(ReaderCropSettings.KEY_AUTO_WEBTOON_DISMISSED_PREFIX + mangaPrefKey, "1")
+        }
         if (next.coverOffset != prev.coverOffset && next.mode == ReaderMode.DOUBLE && pages.isNotEmpty()) {
             val ratioList = pages.indices.map { i ->
                 val p = pages[i]
@@ -280,15 +319,521 @@ fun ReaderScreen(
             }
         }
     }
+    fun readGlobalCropSettings(): ReaderCropSettings {
+        val legacyH = repository.getPref(ReaderCropSettings.KEY_CROP_MANUAL_H)?.toIntOrNull() ?: 0
+        val legacyV = repository.getPref(ReaderCropSettings.KEY_CROP_MANUAL_V)?.toIntOrNull() ?: legacyH
+        val top = repository.getPref(ReaderCropSettings.KEY_CROP_MANUAL_TOP)?.toIntOrNull() ?: legacyV
+        val bottom = repository.getPref(ReaderCropSettings.KEY_CROP_MANUAL_BOTTOM)?.toIntOrNull() ?: top
+        val left = repository.getPref(ReaderCropSettings.KEY_CROP_MANUAL_LEFT)?.toIntOrNull() ?: legacyH
+        val right = repository.getPref(ReaderCropSettings.KEY_CROP_MANUAL_RIGHT)?.toIntOrNull() ?: left
+        val lockV = repository.getPref(ReaderCropSettings.KEY_CROP_LOCK_V)?.let { it != "0" } ?: true
+        val lockH = repository.getPref(ReaderCropSettings.KEY_CROP_LOCK_H)?.let { it != "0" } ?: true
+        return ReaderCropSettings(
+            mode = CropMode.of(repository.getPref(ReaderCropSettings.KEY_CROP_MODE)),
+            manualTopPercent = top,
+            manualBottomPercent = bottom,
+            manualLeftPercent = left,
+            manualRightPercent = right,
+            lockVertical = lockV,
+            lockHorizontal = lockH,
+        ).normalized()
+    }
+    fun parseMangaCropPref(raw: String?): ReaderCropSettings? {
+        if (raw.isNullOrBlank()) return null
+        val parts = raw.split('|')
+        return when {
+            parts.size >= 7 -> ReaderCropSettings(
+                mode = CropMode.of(parts[0]),
+                manualTopPercent = parts[1].toIntOrNull() ?: 0,
+                manualBottomPercent = parts[2].toIntOrNull() ?: 0,
+                manualLeftPercent = parts[3].toIntOrNull() ?: 0,
+                manualRightPercent = parts[4].toIntOrNull() ?: 0,
+                lockVertical = parts[5] != "0",
+                lockHorizontal = parts[6] != "0",
+            ).normalized()
+            parts.size >= 4 -> {
+                val h = parts[1].toIntOrNull() ?: 0
+                val v = parts[2].toIntOrNull() ?: h
+                ReaderCropSettings(
+                    mode = CropMode.of(parts[0]),
+                    manualTopPercent = v,
+                    manualBottomPercent = v,
+                    manualLeftPercent = h,
+                    manualRightPercent = h,
+                    lockVertical = true,
+                    lockHorizontal = true,
+                ).normalized()
+            }
+            else -> null
+        }
+    }
+    fun encodeMangaCropPref(c: ReaderCropSettings): String {
+        val n = c.normalized()
+        return "${n.mode.name}|${n.manualTopPercent}|${n.manualBottomPercent}|${n.manualLeftPercent}|${n.manualRightPercent}|${if (n.lockVertical) "1" else "0"}|${if (n.lockHorizontal) "1" else "0"}"
+    }
+    var crop by remember(mangaPrefKey) {
+        val perMangaCrop = if (perManga) {
+            parseMangaCropPref(repository.getPref(ReaderCropSettings.KEY_MANGA_CROP_PREFIX + mangaPrefKey))
+        } else {
+            null
+        }
+        mutableStateOf(perMangaCrop ?: readGlobalCropSettings())
+    }
+    var rotation by remember(mangaPrefKey) {
+        mutableStateOf(ReaderRotation.of(repository.getPref(ReaderRotation.KEY_MANGA_ROTATION_PREFIX + mangaPrefKey)))
+    }
+    fun updateRotation(next: ReaderRotation, showToast: Boolean = false) {
+        rotation = next
+        repository.setPrefAsync(ReaderRotation.KEY_MANGA_ROTATION_PREFIX + mangaPrefKey, next.degrees.toString())
+        if (showToast) {
+            chapterToast = if (next == ReaderRotation.DEG_0) "画面旋转已复位（0°）" else "画面已旋转至 ${next.label}"
+        }
+    }
+    val aiSettings by AiTranslateStore.settings.collectAsState()
+    val localOcrSettings by LocalOcrStore.settings.collectAsState()
+    val upscaleSettings by MangaUpscaleStore.settings.collectAsState()
+    val activeUpscaleModel = if (upscaleSettings.enabled && MangaUpscalePluginManager.isModelReady(upscaleSettings.model)) {
+        upscaleSettings.model
+    } else {
+        null
+    }
+    DisposableEffect(Unit) {
+        onDispose { MangaUpscaleService.clearCache() }
+    }
+    var translateOpen by remember { mutableStateOf(false) }
+    var translateMinimized by remember { mutableStateOf(false) }
+    var translateRegionSelecting by remember { mutableStateOf(false) }
+    var translateOverlayOnPage by remember { mutableStateOf(true) }
+    var continuousSessionActive by remember { mutableStateOf(false) }
+    // 本话级翻译持久化与按页独立并发状态（支持双页与提前预译独立并发，同话翻页保留，换话/关阅读器清空）
+    val chapterTranslations = remember(index) { mutableStateMapOf<Int, AiTranslateResult>() }
+    val translateJobs = remember(index) { mutableStateMapOf<Int, Job>() }
+    val translatingPages = remember(index) { mutableStateMapOf<Int, Boolean>() }
+    val pageStreamingThinking = remember(index) { mutableStateMapOf<Int, String>() }
+    val pageStreamingRaw = remember(index) { mutableStateMapOf<Int, String>() }
+    val pageTranslateErrors = remember(index) { mutableStateMapOf<Int, String?>() }
+    var readerRootOrigin by remember { mutableStateOf(Offset.Zero) }
+    var readerViewportSize by remember { mutableStateOf(IntSize.Zero) }
+    val pageBoundsInRoot = remember { mutableStateMapOf<Int, Rect>() }
+    var verticalVisiblePages by remember(index) { mutableStateOf<List<Int>>(emptyList()) }
+
+    fun visibleTranslatePagesNow(): List<Int> {
+        if (pages.isEmpty()) return emptyList()
+        return when (settings.mode) {
+            ReaderMode.DOUBLE -> {
+                val sp = spreadRangeForPage(spreads, pageIndex) ?: 0..0
+                (sp.first..sp.last).filter { it in pages.indices }
+            }
+            ReaderMode.VERTICAL -> {
+                val vis = verticalVisiblePages.filter { it in pages.indices }
+                vis.ifEmpty { listOf(currentPage.coerceIn(0, pages.lastIndex)) }
+            }
+            ReaderMode.SINGLE -> listOf(currentPage.coerceIn(0, pages.lastIndex))
+        }
+    }
+
+    fun nextPrefetchPagesNow(visible: List<Int>): List<Int> {
+        val minBuffer = if (aiSettings.effectivePrefetchNext) 3 else 2
+        return app.gamanga.desktop.core.translate.computeContinuousPrefetchPages(
+            visiblePages = visible,
+            totalPages = pages.size,
+            translatedPages = chapterTranslations.keys,
+            translatingPages = translatingPages.keys,
+            failedPages = pageTranslateErrors.filterValues { it != null }.keys,
+            minAheadBuffer = minBuffer,
+            replenishBatch = 2,
+        )
+    }
+
+    LaunchedEffect(index) {
+        pageBoundsInRoot.clear()
+        MangaUpscaleService.clearCache()
+        translateJobs.values.forEach { it.cancel() }
+        translateJobs.clear()
+        translatingPages.clear()
+        pageStreamingThinking.clear()
+        pageStreamingRaw.clear()
+        pageTranslateErrors.clear()
+        translateRegionSelecting = false
+    }
+
+    LaunchedEffect(currentPage, pageIndex) {
+        translateRegionSelecting = false
+    }
+
+    LaunchedEffect(
+        aiSettings.provider,
+        aiSettings.baseUrl,
+        aiSettings.model,
+        aiSettings.targetLang,
+        localOcrSettings.inpaintEnabled,
+        localOcrSettings.detectorTier,
+        localOcrSettings.recognizerTier,
+    ) {
+        pageTranslateErrors.clear()
+    }
+
+    LaunchedEffect(translateOpen, aiSettings.isReady) {
+        if (translateOpen) {
+            LocalOcrClient.onReaderTranslateOpened(aiSettings = aiSettings)
+        } else if (LocalOcrClient.isRunning()) {
+            if (activeUpscaleModel == null) {
+                LocalOcrClient.shutdown()
+            } else {
+                LocalOcrClient.unload("ocr")
+            }
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            MangaUpscaleService.clearCache()
+            LocalOcrClient.shutdown()
+            ImageCache.requestNativeReclaim()
+        }
+    }
+
+    fun cancelAiTranslate() {
+        continuousSessionActive = false
+        translateJobs.values.forEach { it.cancel() }
+        translateJobs.clear()
+        translatingPages.clear()
+    }
+
+    fun launchSinglePageTranslate(
+        pageIdx: Int,
+        mode: AiTranslateMode,
+        cropRect: CropRect?,
+        bypassCache: Boolean,
+    ) {
+        val targetPage = pages.getOrNull(pageIdx) ?: return
+        val cfg = aiSettings
+        val ocrCfg = localOcrSettings
+        val useLocalOcr = mode == AiTranslateMode.FULL_PAGE && LocalOcrClient.canActivate(aiSettings = cfg, ocrSettings = ocrCfg)
+        val cacheModelKey = if (useLocalOcr) {
+            "${cfg.model}|ocr:${ocrCfg.detectorTier.id}:${ocrCfg.recognizerTier.id}:${ocrCfg.inpaintEnabled}"
+        } else {
+            cfg.model
+        }
+        val cacheKey = AiTranslateCache.key(
+            pageUrl = targetPage.url,
+            mode = mode,
+            crop = cropRect,
+            targetLang = cfg.targetLang,
+            model = cacheModelKey,
+            effort = cfg.effectiveReasoningEffort,
+        )
+        if (!bypassCache) {
+            AiTranslateCache.get(cacheKey)?.let { cached ->
+                pageTranslateErrors[pageIdx] = null
+                chapterTranslations[pageIdx] = cached
+                translateOverlayOnPage = true
+                return
+            }
+        }
+        translateJobs.remove(pageIdx)?.cancel()
+        translatingPages[pageIdx] = true
+        pageTranslateErrors[pageIdx] = null
+        pageStreamingThinking[pageIdx] = ""
+        pageStreamingRaw[pageIdx] = ""
+        translateJobs[pageIdx] = scope.launch {
+            try {
+                val payload = withContext(Dispatchers.IO) {
+                    ImageCache.loadTiles(
+                        url = targetPage.url,
+                        headers = targetPage.requestHeaders(),
+                        foreground = true,
+                        maxSide = READER_DISPLAY_MAX_SIDE,
+                        maxPixels = READER_DISPLAY_MAX_PIXELS,
+                        allowVerticalTiling = false,
+                    )
+                }
+                val bmp = payload?.primary
+                if (bmp == null) {
+                    pageTranslateErrors[pageIdx] = "当前页图片尚未加载完成，请稍后重试"
+                    return@launch
+                }
+                val readingOrderRtl = settings.direction == ReaderDirection.RTL && settings.mode != ReaderMode.VERTICAL
+                var ocrHandled = false
+                if (useLocalOcr) {
+                    val tempPng = runCatching {
+                        withContext(Dispatchers.IO) { AiTranslateClient.writeBitmapToTempPng(bmp) }
+                    }.getOrNull()
+                    if (tempPng != null) {
+                        val ocrReport = try {
+                            LocalOcrClient.analyzePage(tempPng, ocrSettings = ocrCfg).getOrNull()
+                        } finally {
+                            runCatching { tempPng.delete() }
+                        }
+                        if (ocrReport != null && ocrReport.regions.isEmpty()) {
+                            ocrHandled = true
+                            val emptyResult = app.gamanga.desktop.core.translate.AiTranslateResult(
+                                items = emptyList(),
+                                rawText = "本页未检测到需要翻译的对白气泡",
+                                elapsedMs = ocrReport.elapsedMs.coerceAtLeast(1L),
+                                model = "${cfg.model.trim()} + OCR(${ocrReport.providerUsed})",
+                            )
+                            AiTranslateCache.put(cacheKey, emptyResult)
+                            chapterTranslations[pageIdx] = emptyResult
+                            pageTranslateErrors[pageIdx] = null
+                        } else if (ocrReport != null && ocrReport.regions.isNotEmpty()) {
+                            ocrHandled = true
+                            val res = AiTranslateClient.translateOcrRegionsStream(
+                                settings = cfg,
+                                regions = ocrReport.regions,
+                                readingOrderRtl = readingOrderRtl,
+                                ocrElapsedMs = ocrReport.elapsedMs,
+                                providerLabel = ocrReport.providerUsed,
+                                onProgress = { liveThink, liveRaw ->
+                                    if (!translateMinimized) {
+                                        scope.launch {
+                                            pageStreamingThinking[pageIdx] = liveThink
+                                            pageStreamingRaw[pageIdx] = liveRaw
+                                        }
+                                    }
+                                },
+                            )
+                            res.fold(
+                                onSuccess = { ok ->
+                                    val refinedItems = withContext(Dispatchers.Default) {
+                                        val (inpaintItems, plainItems) = ok.items.partition { it.inpaintPatchPath != null }
+                                        val refinedPlain = if (plainItems.isNotEmpty()) {
+                                            AiTranslateClient.resolveOverlappingBoxes(
+                                                AiTranslateClient.refineItemsWithBitmap(plainItems, bmp),
+                                            )
+                                        } else {
+                                            emptyList()
+                                        }
+                                        val refinedInpaint = inpaintItems.map { item ->
+                                            val ink = AiTranslateClient.estimatePatchInkColor(item.inpaintPatchPath!!)
+                                            item.copy(inkColorArgb = ink)
+                                        }
+                                        (refinedPlain + refinedInpaint).sortedBy { it.index }
+                                    }
+                                    val finalResult = ok.copy(items = refinedItems)
+                                    AiTranslateCache.put(cacheKey, finalResult)
+                                    chapterTranslations[pageIdx] = finalResult
+                                    translateOverlayOnPage = true
+                                    pageTranslateErrors[pageIdx] = null
+                                },
+                                onFailure = { err ->
+                                    pageTranslateErrors[pageIdx] = err.message ?: "翻译失败"
+                                },
+                            )
+                        } else if (ocrReport == null) {
+                            AppLog.w("LocalOcr", "本地 OCR 分析未返回结果，自动回退云端视觉翻译")
+                        }
+                    }
+                }
+                if (!ocrHandled) {
+                    val jpegBytes = withContext(Dispatchers.Default) {
+                        AiTranslateClient.encodeBitmapForTranslation(
+                            bitmap = bmp,
+                            cropNormalized = cropRect,
+                        )
+                    }
+                    val res = AiTranslateClient.translateImageStream(
+                        settings = cfg,
+                        jpegBytes = jpegBytes,
+                        mode = mode,
+                        readingOrderRtl = readingOrderRtl,
+                        cropRect = cropRect,
+                        onProgress = { liveThink, liveRaw ->
+                            if (!translateMinimized) {
+                                scope.launch {
+                                    pageStreamingThinking[pageIdx] = liveThink
+                                    pageStreamingRaw[pageIdx] = liveRaw
+                                }
+                            }
+                        },
+                    )
+                    res.fold(
+                        onSuccess = { ok ->
+                            val refinedItems = withContext(Dispatchers.Default) {
+                                AiTranslateClient.refineItemsWithBitmap(ok.items, bmp, cropBounds = cropRect)
+                            }
+                            val finalResult = ok.copy(items = refinedItems)
+                            AiTranslateCache.put(cacheKey, finalResult)
+                            chapterTranslations[pageIdx] = finalResult
+                            translateOverlayOnPage = true
+                            pageTranslateErrors[pageIdx] = null
+                        },
+                        onFailure = { err ->
+                            pageTranslateErrors[pageIdx] = err.message ?: "翻译失败"
+                        },
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                pageTranslateErrors[pageIdx] = e.message ?: "翻译失败"
+            } finally {
+                translatingPages.remove(pageIdx)
+                translateJobs.remove(pageIdx)
+            }
+        }
+    }
+
+    fun runAiTranslate(
+        mode: AiTranslateMode,
+        targetPageIdx: Int? = null,
+        cropRect: CropRect? = null,
+        bypassCache: Boolean = false,
+    ) {
+        val visible = visibleTranslatePagesNow()
+        if (visible.isEmpty()) return
+        val cfg = aiSettings
+        if (!cfg.isReady) {
+            translateOpen = true
+            translateMinimized = false
+            return
+        }
+        translateOpen = true
+        translateRegionSelecting = false
+
+        if (mode == AiTranslateMode.REGION || targetPageIdx != null) {
+            val pIdx = (targetPageIdx ?: visible.first()).coerceIn(0, pages.lastIndex)
+            launchSinglePageTranslate(pIdx, mode, cropRect, bypassCache)
+            return
+        }
+
+        if (cfg.continuousTranslate) {
+            continuousSessionActive = true
+        }
+        visible.forEach { pIdx ->
+            launchSinglePageTranslate(pIdx, AiTranslateMode.FULL_PAGE, null, bypassCache)
+        }
+        if (cfg.continuousTranslate) {
+            nextPrefetchPagesNow(visible).forEach { nextIdx ->
+                if (chapterTranslations[nextIdx] == null && translatingPages[nextIdx] != true) {
+                    launchSinglePageTranslate(nextIdx, AiTranslateMode.FULL_PAGE, null, bypassCache = false)
+                }
+            }
+        }
+    }
+
+    val visibleTranslatePages = remember(pages.size, spreads, pageIndex, currentPage, verticalVisiblePages, settings.mode) {
+        visibleTranslatePagesNow()
+    }
+    LaunchedEffect(
+        index,
+        visibleTranslatePages,
+        translateOpen,
+        aiSettings.isReady,
+        aiSettings.continuousTranslate,
+        aiSettings.translateTwoPages,
+        continuousSessionActive,
+        settings.mode,
+    ) {
+        if (!translateOpen || !aiSettings.isReady || !aiSettings.continuousTranslate || !continuousSessionActive) {
+            return@LaunchedEffect
+        }
+        val needCurrent = visibleTranslatePages.filter { pIdx ->
+            chapterTranslations[pIdx] == null && translatingPages[pIdx] != true && pageTranslateErrors[pIdx] == null
+        }
+        val needPrefetch = nextPrefetchPagesNow(visibleTranslatePages)
+        if (needCurrent.isEmpty() && needPrefetch.isEmpty()) return@LaunchedEffect
+        val delayMs = when {
+            needCurrent.isEmpty() -> 120L
+            settings.mode == ReaderMode.VERTICAL -> 320L
+            else -> CONTINUOUS_TRANSLATE_DELAY_MS
+        }
+        delay(delayMs)
+        needCurrent.forEach { pIdx ->
+            if (chapterTranslations[pIdx] == null && translatingPages[pIdx] != true && pageTranslateErrors[pIdx] == null) {
+                launchSinglePageTranslate(pIdx, AiTranslateMode.FULL_PAGE, null, bypassCache = false)
+            }
+        }
+        needPrefetch.forEach { nextIdx ->
+            if (chapterTranslations[nextIdx] == null && translatingPages[nextIdx] != true && pageTranslateErrors[nextIdx] == null) {
+                launchSinglePageTranslate(nextIdx, AiTranslateMode.FULL_PAGE, null, bypassCache = false)
+            }
+        }
+    }
+    LaunchedEffect(
+        index,
+        visibleTranslatePages,
+        activeUpscaleModel,
+        upscaleSettings.gpuAcceleration,
+        settings.mode,
+        pages.size,
+    ) {
+        val model = activeUpscaleModel ?: return@LaunchedEffect
+        if (visibleTranslatePages.isEmpty() || pages.isEmpty()) return@LaunchedEffect
+        val allowTiling = settings.mode == ReaderMode.VERTICAL
+        val lookahead = if (settings.mode == ReaderMode.DOUBLE) 2 else 1
+        delay(if (allowTiling) 180L else 100L)
+        // CONSTRAINT: 先确保当前可见页完成超分（与 RemoteImage 共享 inFlight 不重复计算），再立即补齐下一页超分缓存。
+        visibleTranslatePages.forEach { curIdx ->
+            val curPage = pages.getOrNull(curIdx) ?: return@forEach
+            if (MangaUpscaleService.peek(curPage.url, model, allowTiling) == null) {
+                MangaUpscaleService.upscaleForReader(
+                    url = curPage.url,
+                    headers = curPage.requestHeaders(),
+                    model = model,
+                    gpuAcceleration = upscaleSettings.gpuAcceleration,
+                    allowVerticalTiling = allowTiling,
+                    maxSide = READER_DISPLAY_MAX_SIDE,
+                    maxPixels = READER_DISPLAY_MAX_PIXELS,
+                    isPrefetch = false,
+                )
+            }
+        }
+        val cachedAhead = buildSet {
+            val anchor = visibleTranslatePages.max()
+            for (p in (anchor + 1) until (anchor + 1 + lookahead).coerceAtMost(pages.size)) {
+                val u = pages.getOrNull(p)?.url
+                if (MangaUpscaleService.peek(u, model, allowTiling) != null) add(p)
+            }
+        }
+        val toPrefetch = MangaUpscaleService.computePrefetchPages(
+            visiblePages = visibleTranslatePages,
+            totalPages = pages.size,
+            cachedPages = cachedAhead,
+            lookaheadCount = lookahead,
+        )
+        toPrefetch.forEach { nextIdx ->
+            val nextPage = pages.getOrNull(nextIdx) ?: return@forEach
+            MangaUpscaleService.upscaleForReader(
+                url = nextPage.url,
+                headers = nextPage.requestHeaders(),
+                model = model,
+                gpuAcceleration = upscaleSettings.gpuAcceleration,
+                allowVerticalTiling = allowTiling,
+                maxSide = READER_DISPLAY_MAX_SIDE,
+                maxPixels = READER_DISPLAY_MAX_PIXELS,
+                isPrefetch = true,
+            )
+        }
+    }
+    fun updateCrop(next: ReaderCropSettings) {
+        val n = next.normalized()
+        crop = n
+        if (perManga) {
+            repository.setPrefAsync(ReaderCropSettings.KEY_MANGA_CROP_PREFIX + mangaPrefKey, encodeMangaCropPref(n))
+        } else {
+            repository.setPrefAsync(ReaderCropSettings.KEY_CROP_MODE, n.mode.name)
+            repository.setPrefAsync(ReaderCropSettings.KEY_CROP_MANUAL_TOP, n.manualTopPercent.toString())
+            repository.setPrefAsync(ReaderCropSettings.KEY_CROP_MANUAL_BOTTOM, n.manualBottomPercent.toString())
+            repository.setPrefAsync(ReaderCropSettings.KEY_CROP_MANUAL_LEFT, n.manualLeftPercent.toString())
+            repository.setPrefAsync(ReaderCropSettings.KEY_CROP_MANUAL_RIGHT, n.manualRightPercent.toString())
+            repository.setPrefAsync(ReaderCropSettings.KEY_CROP_LOCK_V, if (n.lockVertical) "1" else "0")
+            repository.setPrefAsync(ReaderCropSettings.KEY_CROP_LOCK_H, if (n.lockHorizontal) "1" else "0")
+        }
+    }
+
     fun togglePerManga(enable: Boolean) {
         if (perManga == enable) return
         zoomPrefJob?.cancel()
         perManga = enable
         if (enable) {
             repository.saveMangaReaderPrefAsync(mangaPrefKey, settings)
+            repository.setPrefAsync(ReaderCropSettings.KEY_MANGA_CROP_PREFIX + mangaPrefKey, encodeMangaCropPref(crop))
         } else {
             repository.deleteMangaReaderPrefAsync(mangaPrefKey)
+            repository.setPrefAsync(ReaderCropSettings.KEY_MANGA_CROP_PREFIX + mangaPrefKey, "")
             settings = readGlobalSettings()
+            crop = readGlobalCropSettings()
         }
     }
     fun readVisualSettings(): ReaderVisualSettings = ReaderVisualSettings(
@@ -378,6 +923,26 @@ fun ReaderScreen(
     fun toggleFullscreen() {
         val w = composeWindow ?: return
         fullscreen = ReaderFullscreen.toggle(w, !fullscreen)
+    }
+
+    var lastCenterTapAt by remember { mutableStateOf(0L) }
+    var chromeBeforeFirstTap by remember { mutableStateOf(true) }
+    /**
+     * 阅读器中心点击优先级与速度判断：
+     * - 单击零延迟立刻显示/隐藏菜单（响应优先）；
+     * - 若在 240ms 内紧接着第二下快速双击，回滚刚才的菜单翻转并立刻切换全屏/还原窗口。
+     */
+    fun handleCenterTap() {
+        val now = System.currentTimeMillis()
+        if (lastCenterTapAt > 0L && now - lastCenterTapAt <= CENTER_DOUBLE_TAP_MS) {
+            lastCenterTapAt = 0L
+            chromeVisible = chromeBeforeFirstTap
+            toggleFullscreen()
+        } else {
+            chromeBeforeFirstTap = chromeVisible
+            lastCenterTapAt = now
+            chromeVisible = !chromeVisible
+        }
     }
 
     val barCoverUrl = remember(target.coverUrl, target.localMangaId) {
@@ -479,6 +1044,25 @@ fun ReaderScreen(
             screenshotToastPath = null
         }
     }
+    LaunchedEffect(autoWebtoonBannerPrevMode) {
+        if (autoWebtoonBannerPrevMode != null) {
+            delay(5_000L)
+            autoWebtoonBannerPrevMode = null
+        }
+    }
+    LaunchedEffect(pages, pageRatios.toMap(), autoWebtoonEnabled, perManga, autoWebtoonDismissed, autoWebtoonApplied) {
+        if (!autoWebtoonEnabled || perManga || autoWebtoonDismissed || autoWebtoonApplied) return@LaunchedEffect
+        if (settings.mode == ReaderMode.VERTICAL || pages.isEmpty()) return@LaunchedEffect
+        val known = pages.indices.mapNotNull { i ->
+            val p = pages[i]
+            if (p.width > 0 && p.height > 0) p.width.toFloat() / p.height else pageRatios[i]
+        }
+        if (detectWebtoonChapter(known, pages.size)) {
+            autoWebtoonBannerPrevMode = settings.mode
+            autoWebtoonApplied = true
+            settings = settings.copy(mode = ReaderMode.VERTICAL)
+        }
+    }
     LaunchedEffect(scrollController.edgeAccum) {
         if (scrollController.edgeAccum != 0f) {
             delay(EDGE_HINT_MS)
@@ -537,6 +1121,7 @@ fun ReaderScreen(
                     }
                     if (bmp != null && bmp.height > 0) {
                         val real = bmp.width.toFloat() / bmp.height
+                        pageRatios[probe] = real
                         val stale = learnedRatio <= 0f || abs(real - learnedRatio) > real * 0.03f
                         if (real in 0.2f..3.0f && stale) {
                             AppLog.i(
@@ -628,6 +1213,47 @@ fun ReaderScreen(
     val currentStripRows by rememberUpdatedState(stripRows)
     val currentStripChunks by rememberUpdatedState(stripChunks)
     val currentAutoNextChapter by rememberUpdatedState(autoNextChapter)
+
+    // 条漫模式下基于真实视口可见区域（而非仅 firstVisibleItemIndex）实时追踪当前入屏页，
+    // 下一页只要进入视口超过 12% 即纳入待译列表，避免必须等上一页完全滚出顶边才启动下一页翻译。
+    LaunchedEffect(settings.mode, index, pages.size, streamActive, listState) {
+        if (settings.mode != ReaderMode.VERTICAL || pages.isEmpty()) {
+            verticalVisiblePages = emptyList()
+            return@LaunchedEffect
+        }
+        snapshotFlow {
+            val layout = listState.layoutInfo
+            val vpStart = layout.viewportStartOffset
+            val vpEnd = layout.viewportEndOffset
+            val vpHeight = (vpEnd - vpStart).coerceAtLeast(1)
+            val rows = currentStripRows
+            val scored = mutableListOf<Pair<Int, Int>>()
+            layout.visibleItemsInfo.forEach { info ->
+                val visTop = maxOf(info.offset, vpStart)
+                val visBottom = minOf(info.offset + info.size, vpEnd)
+                val overlap = (visBottom - visTop).coerceAtLeast(0)
+                if (overlap <= 0) return@forEach
+                val pageIdx = if (rows.isNotEmpty()) {
+                    val loc = locateStripRow(rows, info.index)
+                    if (loc != null && loc.first == index) loc.second else null
+                } else {
+                    info.index.takeIf { it in pages.indices }
+                }
+                if (pageIdx != null && pageIdx in pages.indices) {
+                    scored += pageIdx to overlap
+                }
+            }
+            if (scored.isEmpty()) {
+                emptyList()
+            } else {
+                val threshold = (vpHeight * 0.12f).toInt().coerceAtLeast(1)
+                val qualified = scored.filter { it.second >= threshold }.map { it.first }.distinct().sorted()
+                qualified.ifEmpty { listOf(scored.maxBy { it.second }.first) }
+            }
+        }.distinctUntilChanged().collect { vis ->
+            verticalVisiblePages = vis
+        }
+    }
 
     LaunchedEffect(autoNextChapter, settings.mode) {
         if ((!autoNextChapter || settings.mode != ReaderMode.VERTICAL) && stripChunks.size > 1) {
@@ -741,6 +1367,7 @@ fun ReaderScreen(
         listState = listState,
         visibleOnly = visibleOnly,
         isLocal = target.type == SourceType.LOCAL,
+        isSelfHosted = target.type == SourceType.KOMGA,
         maxDecodeSide = READER_DISPLAY_MAX_SIDE,
         maxDecodePixels = READER_DISPLAY_MAX_PIXELS,
         pageKeys = if (streamActive && streamPageKeys.isNotEmpty()) streamPageKeys else null,
@@ -950,12 +1577,23 @@ fun ReaderScreen(
     ): Boolean {
         if (pageEditing || detail.selected != null) return false
         if (isEscape) {
-            if (settingsOpen || chaptersOpen) {
-                settingsOpen = false
-                chaptersOpen = false
-                focus.requestFocus()
-            } else {
-                onClose()
+            when {
+                translateRegionSelecting -> {
+                    translateRegionSelecting = false
+                    focus.requestFocus()
+                }
+                translateOpen -> {
+                    cancelAiTranslate()
+                    translateOpen = false
+                    translateMinimized = false
+                    focus.requestFocus()
+                }
+                settingsOpen || chaptersOpen -> {
+                    settingsOpen = false
+                    chaptersOpen = false
+                    focus.requestFocus()
+                }
+                else -> onClose()
             }
             return true
         }
@@ -1009,6 +1647,29 @@ fun ReaderScreen(
                 }
                 ShortcutAction.SCREENSHOT -> {
                     captureCurrentScreenshot()
+                    return true
+                }
+                ShortcutAction.ROTATE_CW -> {
+                    updateRotation(rotation.rotateClockwise(), showToast = true)
+                    return true
+                }
+                ShortcutAction.ROTATE_CCW -> {
+                    updateRotation(rotation.rotateCounterClockwise(), showToast = true)
+                    return true
+                }
+                ShortcutAction.AI_TRANSLATE -> {
+                    settingsOpen = false
+                    chaptersOpen = false
+                    if (translateOpen && translateMinimized) {
+                        translateMinimized = false
+                    } else {
+                        translateOpen = !translateOpen
+                        if (!translateOpen) {
+                            translateMinimized = false
+                            translateRegionSelecting = false
+                            cancelAiTranslate()
+                        }
+                    }
                     return true
                 }
             }
@@ -1078,6 +1739,10 @@ fun ReaderScreen(
     Box(
         Modifier
             .fillMaxSize()
+            .onGloballyPositioned { coords ->
+                readerRootOrigin = coords.positionInRoot()
+                readerViewportSize = coords.size
+            }
             .focusRequester(focus)
             .focusable()
             .onPreviewKeyEvent { e ->
@@ -1232,7 +1897,7 @@ fun ReaderScreen(
                                     needsHScroll = needsHScroll,
                                     onTapPrev = { scrollController.enqueueWheel(-tapScrollStepPx) },
                                     onTapNext = { scrollController.enqueueWheel(tapScrollStepPx) },
-                                    onTapCenter = { chromeVisible = !chromeVisible },
+                                    onTapCenter = ::handleCenterTap,
                                     onDragStartLog = { downY ->
                                         sLog(
                                             "drag START y=%.0f pos=%d/%d off=%d canBack=%b canFwd=%b ratio=%.3f".format(
@@ -1284,32 +1949,51 @@ fun ReaderScreen(
                                                 }
                                                 // CONSTRAINT: Windows Skiko Direct3D 下 mipmap (Medium) 在连续平移时易闪烁彩色块，而 2×2 双线性 (Low)
                                                 // 在非整数缩放漫画网点与细线滚动时易出现空间混叠闪烁；采用 FilterQuality.High (Mitchell 双三次) 兼顾无闪烁与平滑清晰。
-                                                RemoteImage(
-                                                    url = row.page.url,
-                                                    contentDescription = "第 ${row.pageIndex + 1} 页",
-                                                    modifier = Modifier.fillMaxWidth(),
-                                                    contentScale = ContentScale.FillWidth,
-                                                    filterQuality = FilterQuality.High,
-                                                    headers = row.page.requestHeaders(),
-                                                    dynamicRatio = true,
-                                                    fallbackRatio = itemRatio,
-                                                    allowVerticalTiling = true,
-                                                    maxDecodeSide = READER_DISPLAY_MAX_SIDE,
-                                                    maxDecodePixels = READER_DISPLAY_MAX_PIXELS,
-                                                    loadEnabled = !visibleOnly || readerPageVisible(listState, row.key),
-                                                    loadDelayMillis = imageLoadDelay,
-                                                    colorFilter = activeColorFilter,
-                                                    onRatioKnown = { real ->
-                                                        if (row.chapterIndex == index &&
-                                                            learnedRatio <= 0f &&
-                                                            row.pageIndex <= 2 &&
-                                                            real in 0.2f..3.0f
-                                                        ) {
-                                                            learnedRatio = real
-                                                            ratioPrefKey?.let { repository.setPrefAsync(it, real.toString()) }
-                                                        }
-                                                    },
-                                                )
+                                                Box(Modifier.fillMaxWidth()) {
+                                                    RemoteImage(
+                                                        url = row.page.url,
+                                                        contentDescription = "第 ${row.pageIndex + 1} 页",
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .onGloballyPositioned { coords ->
+                                                                if (row.chapterIndex == index) {
+                                                                    pageBoundsInRoot[row.pageIndex] = coords.boundsInRoot()
+                                                                }
+                                                            },
+                                                        contentScale = ContentScale.FillWidth,
+                                                        filterQuality = FilterQuality.High,
+                                                        headers = row.page.requestHeaders(),
+                                                        dynamicRatio = true,
+                                                        fallbackRatio = itemRatio,
+                                                        allowVerticalTiling = true,
+                                                        maxDecodeSide = READER_DISPLAY_MAX_SIDE,
+                                                        maxDecodePixels = READER_DISPLAY_MAX_PIXELS,
+                                                        loadEnabled = !visibleOnly || readerPageVisible(listState, row.key),
+                                                        loadDelayMillis = imageLoadDelay,
+                                                        colorFilter = activeColorFilter,
+                                                        cropSettings = crop,
+                                                        rotationDegrees = rotation.degrees,
+                                                        upscaleModel = activeUpscaleModel,
+                                                        upscaleGpu = upscaleSettings.gpuAcceleration,
+                                                        onRatioKnown = { real ->
+                                                            if (row.chapterIndex == index &&
+                                                                learnedRatio <= 0f &&
+                                                                row.pageIndex <= 2 &&
+                                                                real in 0.2f..3.0f
+                                                            ) {
+                                                                learnedRatio = real
+                                                                ratioPrefKey?.let { repository.setPrefAsync(it, real.toString()) }
+                                                            }
+                                                        },
+                                                    )
+                                                    val stripItems = if (row.chapterIndex == index) chapterTranslations[row.pageIndex]?.items else null
+                                                    if (translateOverlayOnPage && !stripItems.isNullOrEmpty()) {
+                                                        PageBubbleOverlay(
+                                                            items = stripItems,
+                                                            modifier = Modifier.matchParentSize(),
+                                                        )
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -1321,32 +2005,49 @@ fun ReaderScreen(
                                             else -> 0.7f
                                         }
                                         // CONSTRAINT: 同上，使用 FilterQuality.High (Mitchell 双三次) 消除 Direct3D mipmap 伪影与双线性网点闪烁。
-                                        RemoteImage(
-                                            url = page.url,
-                                            contentDescription = "第 ${i + 1} 页",
-                                            modifier = Modifier.fillMaxWidth(),
-                                            contentScale = ContentScale.FillWidth,
-                                            filterQuality = FilterQuality.High,
-                                            headers = page.requestHeaders(),
-                                            dynamicRatio = true,
-                                            fallbackRatio = itemRatio,
-                                            allowVerticalTiling = true,
-                                            maxDecodeSide = READER_DISPLAY_MAX_SIDE,
-                                            maxDecodePixels = READER_DISPLAY_MAX_PIXELS,
-                                            loadEnabled = !visibleOnly || readerPageVisible(listState, i, page.url),
-                                            loadDelayMillis = imageLoadDelay,
-                                            colorFilter = activeColorFilter,
-                                            onRatioKnown = { real ->
-                                                // CONSTRAINT: 仅在顶部区域学习占位比例，滑到中后段再改会导致整列高度变化引发跳页。
-                                                if (learnedRatio <= 0f &&
-                                                    listState.firstVisibleItemIndex <= 2 &&
-                                                    real in 0.2f..3.0f
-                                                ) {
-                                                    learnedRatio = real
-                                                    ratioPrefKey?.let { repository.setPrefAsync(it, real.toString()) }
-                                                }
-                                            },
-                                        )
+                                        Box(Modifier.fillMaxWidth()) {
+                                            RemoteImage(
+                                                url = page.url,
+                                                contentDescription = "第 ${i + 1} 页",
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .onGloballyPositioned { coords ->
+                                                        pageBoundsInRoot[i] = coords.boundsInRoot()
+                                                    },
+                                                contentScale = ContentScale.FillWidth,
+                                                filterQuality = FilterQuality.High,
+                                                headers = page.requestHeaders(),
+                                                dynamicRatio = true,
+                                                fallbackRatio = itemRatio,
+                                                allowVerticalTiling = true,
+                                                maxDecodeSide = READER_DISPLAY_MAX_SIDE,
+                                                maxDecodePixels = READER_DISPLAY_MAX_PIXELS,
+                                                loadEnabled = !visibleOnly || readerPageVisible(listState, i, page.url),
+                                                loadDelayMillis = imageLoadDelay,
+                                                colorFilter = activeColorFilter,
+                                                cropSettings = crop,
+                                                rotationDegrees = rotation.degrees,
+                                                upscaleModel = activeUpscaleModel,
+                                                upscaleGpu = upscaleSettings.gpuAcceleration,
+                                                onRatioKnown = { real ->
+                                                    // CONSTRAINT: 仅在顶部区域学习占位比例，滑到中后段再改会导致整列高度变化引发跳页。
+                                                    if (learnedRatio <= 0f &&
+                                                        listState.firstVisibleItemIndex <= 2 &&
+                                                        real in 0.2f..3.0f
+                                                    ) {
+                                                        learnedRatio = real
+                                                        ratioPrefKey?.let { repository.setPrefAsync(it, real.toString()) }
+                                                    }
+                                                },
+                                            )
+                                            val vertItems = chapterTranslations[i]?.items
+                                            if (translateOverlayOnPage && !vertItems.isNullOrEmpty()) {
+                                                PageBubbleOverlay(
+                                                    items = vertItems,
+                                                    modifier = Modifier.matchParentSize(),
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                                 val tailChapterIdx = stripChunks.lastOrNull()?.chapterIndex ?: index
@@ -1427,20 +2128,31 @@ fun ReaderScreen(
                             loadDelayMillis = imageLoadDelay,
                             knownRatios = pageRatios,
                             colorFilter = activeColorFilter,
+                            cropSettings = crop,
+                            rotationDegrees = rotation.degrees,
+                            upscaleModel = activeUpscaleModel,
+                            upscaleGpu = upscaleSettings.gpuAcceleration,
+                            onPageBoundsChanged = { pIdx, rect ->
+                                pageBoundsInRoot[pIdx] = rect
+                            },
+                            pageTranslations = chapterTranslations.mapValues { it.value.items },
+                            showTranslationOverlay = translateOverlayOnPage,
                             onPageRatioKnown = { pIdx, realRatio ->
-                                val p = pages.getOrNull(pIdx)
-                                if (p != null && (p.width <= 0 || p.height <= 0)) {
+                                if (pages.getOrNull(pIdx) != null && realRatio in 0.1f..6.0f) {
                                     val prev = pageRatios[pIdx]
-                                    if (prev == null || abs(prev - realRatio) > 0.01f) {
+                                    if (prev == null || abs(prev - realRatio) > 0.005f) {
                                         pageRatios[pIdx] = realRatio
                                     }
                                 }
                             },
                             onTapNext = { wheelPageTurn(forward = true) },
                             onTapPrev = { wheelPageTurn(forward = false) },
-                            onTapCenter = { chromeVisible = !chromeVisible },
+                            onTapCenter = ::handleCenterTap,
                         )
                     }
+                        }
+                        if (visual.filterPreset == ReaderFilterPreset.WARM) {
+                            PaperTextureOverlay(Modifier.fillMaxSize())
                         }
                     }
                 }
@@ -1475,6 +2187,37 @@ fun ReaderScreen(
                                     runCatching { ProcessBuilder("explorer.exe", "/select,", abs).start() }
                                 }
                                 screenshotToastPath = null
+                            },
+                        )
+                    }
+                } ?: autoWebtoonBannerPrevMode?.let { prevMode ->
+                    Row(
+                        Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 12.dp)
+                            .background(Tokens.Color.ReaderScrim, RoundedCornerShape(8.dp))
+                            .padding(horizontal = 14.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text(
+                            text = "已自动识别为条漫",
+                            color = Tokens.Color.ReaderText,
+                            fontSize = 13.sp,
+                        )
+                        Text(
+                            text = "切回${prevMode.label}",
+                            color = Tokens.Color.Accent,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.clickable {
+                                autoWebtoonDismissed = true
+                                autoWebtoonBannerPrevMode = null
+                                repository.setPrefAsync(
+                                    ReaderCropSettings.KEY_AUTO_WEBTOON_DISMISSED_PREFIX + mangaPrefKey,
+                                    "1",
+                                )
+                                settings = settings.copy(mode = prevMode)
                             },
                         )
                     }
@@ -1625,6 +2368,47 @@ fun ReaderScreen(
                                             scrollController.stopAutoScroll()
                                         }
                                     },
+                                    crop = crop,
+                                    onCrop = ::updateCrop,
+                                    autoWebtoonEnabled = autoWebtoonEnabled,
+                                    onToggleAutoWebtoon = { enabled ->
+                                        autoWebtoonEnabled = enabled
+                                        repository.setPrefAsync(
+                                            ReaderCropSettings.KEY_AUTO_WEBTOON,
+                                            if (enabled) "1" else "0",
+                                        )
+                                    },
+                                    rotation = rotation,
+                                    onRotation = { next -> updateRotation(next, showToast = false) },
+                                    upscaleEnabled = upscaleSettings.enabled && activeUpscaleModel != null,
+                                    upscaleModel = upscaleSettings.model,
+                                    onSelectUpscale = { chosen ->
+                                        if (chosen == null) {
+                                            MangaUpscaleStore.save(upscaleSettings.copy(enabled = false), repository)
+                                            MangaUpscaleService.clearCache()
+                                            scope.launch {
+                                                if (!translateOpen) {
+                                                    LocalOcrClient.shutdown()
+                                                } else {
+                                                    LocalOcrClient.unload("upscale")
+                                                }
+                                            }
+                                            chapterToast = "已关闭画质超分"
+                                        } else if (!MangaUpscalePluginManager.isRuntimeReady()) {
+                                            chapterToast = "请先在「设置 → 插件」就绪 ONNX 推理底座"
+                                        } else if (!MangaUpscalePluginManager.isModelInstalled(chosen)) {
+                                            chapterToast = "请先在「设置 → 插件」下载 ${chosen.shortLabel} 模型"
+                                        } else {
+                                            if (upscaleSettings.model != chosen) {
+                                                MangaUpscaleService.clearCache()
+                                            }
+                                            MangaUpscaleStore.save(
+                                                upscaleSettings.copy(enabled = true, model = chosen),
+                                                repository,
+                                            )
+                                            chapterToast = "画质超分已切换：${chosen.shortLabel}"
+                                        }
+                                    },
                                 )
                             },
                         )
@@ -1661,6 +2445,22 @@ fun ReaderScreen(
                             bookmarked = isBookmarked,
                             onToggleBookmark = ::toggleCurrentBookmark,
                             onScreenshot = ::captureCurrentScreenshot,
+                            showTranslate = aiSettings.enabled || translateOpen,
+                            translateOpen = translateOpen,
+                            onToggleTranslate = {
+                                settingsOpen = false
+                                chaptersOpen = false
+                                if (translateOpen && translateMinimized) {
+                                    translateMinimized = false
+                                } else {
+                                    translateOpen = !translateOpen
+                                    if (!translateOpen) {
+                                        translateMinimized = false
+                                        translateRegionSelecting = false
+                                        cancelAiTranslate()
+                                    }
+                                }
+                            },
                         )
                     }
                 }
@@ -1703,6 +2503,141 @@ fun ReaderScreen(
             )
         }
 
+        val visibleBoundsLocal = remember(
+            visibleTranslatePages,
+            pageBoundsInRoot.toMap(),
+            readerRootOrigin,
+        ) {
+            buildMap {
+                visibleTranslatePages.forEach { pIdx ->
+                    pageBoundsInRoot[pIdx]?.let { rect ->
+                        put(pIdx, rect.translate(-readerRootOrigin.x, -readerRootOrigin.y))
+                    }
+                }
+            }
+        }
+
+        if (translateRegionSelecting) {
+            ReaderRegionSelectOverlay(
+                pageBoundsMap = visibleBoundsLocal,
+                fallbackPageIndex = visibleTranslatePages.firstOrNull() ?: currentPage.coerceIn(0, maxOf(0, pages.lastIndex)),
+                onSelected = { targetIdx, rect ->
+                    runAiTranslate(
+                        mode = AiTranslateMode.REGION,
+                        targetPageIdx = targetIdx,
+                        cropRect = rect,
+                        bypassCache = false,
+                    )
+                },
+                onCancel = {
+                    translateRegionSelecting = false
+                    focus.requestFocus()
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+
+        if (translateOpen && !translateRegionSelecting) {
+            val isDoubleMode = settings.mode == ReaderMode.DOUBLE && visibleTranslatePages.size >= 2
+            val readingRtl = settings.direction == ReaderDirection.RTL && settings.mode != ReaderMode.VERTICAL
+            val pageSlots = visibleTranslatePages.mapIndexed { slotIdx, pIdx ->
+                val side = if (isDoubleMode) {
+                    if (readingRtl) {
+                        if (slotIdx == 0) "右" else "左"
+                    } else {
+                        if (slotIdx == 0) "左" else "右"
+                    }
+                } else {
+                    null
+                }
+                PageTranslateSlot(
+                    pageIndex = pIdx,
+                    pageNumber = (pIdx + 1).coerceIn(1, pages.size.coerceAtLeast(1)),
+                    sideLabel = side,
+                    loading = translatingPages[pIdx] == true,
+                    streamingThinking = pageStreamingThinking[pIdx].orEmpty(),
+                    streamingRaw = pageStreamingRaw[pIdx].orEmpty(),
+                    error = pageTranslateErrors[pIdx],
+                    result = chapterTranslations[pIdx],
+                )
+            }
+            ReaderTranslateHost(
+                settings = aiSettings,
+                pageSlots = pageSlots,
+                backgroundTranslating = translatingPages.values.any { it },
+                pageCount = pages.size,
+                isDoublePage = isDoubleMode,
+                readingOrderRtl = readingRtl,
+                minimized = translateMinimized,
+                continuousActive = continuousSessionActive && aiSettings.continuousTranslate,
+                regionSelecting = translateRegionSelecting,
+                overlayOnPage = translateOverlayOnPage,
+                onToggleMinimized = { translateMinimized = !translateMinimized },
+                onToggleOverlayOnPage = { translateOverlayOnPage = !translateOverlayOnPage },
+                onSwitchTranslateMode = { useFree ->
+                    val next = aiSettings.switchMode(useFree)
+                    AiTranslateStore.save(next, repository)
+                    AiTranslateCache.clear()
+                    pageTranslateErrors.clear()
+                },
+                onToggleThinking = {
+                    val nextEnabled = !aiSettings.thinkingEnabled
+                    val nextEffort = if (nextEnabled && aiSettings.reasoningEffort == AiReasoningEffort.OFF) {
+                        AiReasoningEffort.LOW
+                    } else {
+                        aiSettings.reasoningEffort
+                    }
+                    AiTranslateStore.save(
+                        aiSettings.copy(thinkingEnabled = nextEnabled, reasoningEffort = nextEffort),
+                        repository,
+                    )
+                },
+                onChangeTargetLang = { lang ->
+                    AiTranslateStore.save(aiSettings.copy(targetLang = lang), repository)
+                },
+                onToggleContinuous = {
+                    val next = !aiSettings.continuousTranslate
+                    AiTranslateStore.save(aiSettings.copy(continuousTranslate = next), repository)
+                    if (!next) {
+                        continuousSessionActive = false
+                    } else if (visibleTranslatePages.any { chapterTranslations[it] != null || translatingPages[it] == true }) {
+                        continuousSessionActive = true
+                    }
+                },
+                onTogglePrefetchNext = {
+                    if (aiSettings.continuousTranslate) {
+                        val next = !aiSettings.translateTwoPages
+                        AiTranslateStore.save(aiSettings.copy(translateTwoPages = next), repository)
+                    }
+                },
+                viewportSize = readerViewportSize,
+                onTranslateFullPage = { bypass ->
+                    runAiTranslate(mode = AiTranslateMode.FULL_PAGE, cropRect = null, bypassCache = bypass)
+                },
+                onPauseContinuous = ::cancelAiTranslate,
+                onTranslateSingleSlot = { pIdx, bypass ->
+                    runAiTranslate(mode = AiTranslateMode.FULL_PAGE, targetPageIdx = pIdx, cropRect = null, bypassCache = bypass)
+                },
+                onStartRegionSelect = {
+                    settingsOpen = false
+                    chaptersOpen = false
+                    translateMinimized = false
+                    translateRegionSelecting = true
+                },
+                onCancel = ::cancelAiTranslate,
+                onClose = {
+                    translateRegionSelecting = false
+                    translateMinimized = false
+                    translateOpen = false
+                    continuousSessionActive = false
+                    focus.requestFocus()
+                },
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 60.dp, end = 16.dp),
+            )
+        }
+
         DetailHost(
             state = detail,
             repository = repository,
@@ -1726,3 +2661,5 @@ private const val CHAPTER_TOAST_MS = 2_000L
 private const val EDGE_HINT_MS = 2_500L
 private const val CHAPTER_JUMP_COOLDOWN_MS = 800L
 private const val ZOOM_PREF_DEBOUNCE_MS = 400L
+private const val CENTER_DOUBLE_TAP_MS = 250L
+private const val CONTINUOUS_TRANSLATE_DELAY_MS = 450L

@@ -117,6 +117,13 @@ fun main() {
         runCatching { repository.purgeDemoData() }
             .onSuccess { n -> if (n > 0) AppLog.i("Library", "已清理 $n 本历史示例数据") }
         SourceConfig.loadOnce()
+        app.gamanga.desktop.core.PluginPaths.loadFrom(repository)
+        app.gamanga.desktop.core.translate.AiTranslateStore.loadFrom(repository)
+        app.gamanga.desktop.core.translate.LocalOcrStore.loadFrom(repository)
+        app.gamanga.desktop.core.upscale.MangaUpscaleStore.loadFrom(repository)
+        Runtime.getRuntime().addShutdownHook(thread(start = false) {
+            app.gamanga.desktop.core.translate.LocalOcrClient.shutdown()
+        })
         ShortcutStore.loadFrom(repository)
         Sources.installCookieProvider { domain ->
             repository.getPref(LibraryRepository.cookiePrefKey(domain))

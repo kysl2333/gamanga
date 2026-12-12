@@ -69,6 +69,18 @@ internal fun sanitizeText(
         Regex("""([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]+:[^/\s@]+@)"""),
         "$1***@",
     )
+    out = out.replace(
+        Regex("""(?i)\b(Bearer)\s+[A-Za-z0-9._~+/=-]{8,}"""),
+        "$1 ***",
+    )
+    out = out.replace(
+        Regex("""\b(?:sk-[A-Za-z0-9_-]{12,}|ttp-[A-Za-z0-9_-]{12,}|tp-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,})\b"""),
+        "***",
+    )
+    out = out.replace(
+        Regex("""dpapi:v1:[A-Za-z0-9+/=]+"""),
+        "dpapi:v1:***",
+    )
     return out
 }
 

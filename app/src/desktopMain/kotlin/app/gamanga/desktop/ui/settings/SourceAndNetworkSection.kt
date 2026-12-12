@@ -3,7 +3,6 @@ package app.gamanga.desktop.ui.settings
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -35,11 +34,20 @@ import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.data.SourceConfig
 import app.gamanga.desktop.data.SourceEndpoint
 import app.gamanga.desktop.data.SourceHealth
+import app.gamanga.desktop.data.SourceStatus
 import app.gamanga.desktop.model.SourceType
 import app.gamanga.desktop.source.Http
+import app.gamanga.desktop.source.KOMIIC_DEFAULT_ANON_LIMIT
+import app.gamanga.desktop.source.KOMIIC_DEFAULT_LOGIN_LIMIT
+import app.gamanga.desktop.source.KomiicQuotaLevel
+import app.gamanga.desktop.source.KomiicQuotaTracker
+import app.gamanga.desktop.source.KomiicSource
+import app.gamanga.desktop.source.RateLimiterRegistry
 import app.gamanga.desktop.source.SourceProxyConfig
 import app.gamanga.desktop.source.SourceProxyMode
 import app.gamanga.desktop.source.Sources
+import app.gamanga.desktop.source.defaultKomiicDailyLimit
+import app.gamanga.desktop.source.formatKomiicQuotaBanner
 import app.gamanga.desktop.source.sourceNameOf
 import app.gamanga.desktop.ui.shell.DockIcons
 import app.gamanga.desktop.ui.theme.MixText
@@ -48,118 +56,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-
-@Composable
-internal fun ChapterRefreshSection(repository: LibraryRepository, say: (String, Boolean) -> Unit) {
-    var mode by remember { mutableStateOf(ChapterRefresh.mode(repository)) }
-    var refreshing by remember { mutableStateOf(false) }
-    var lastRun by remember { mutableStateOf(ChapterRefresh.lastRun(repository)) }
-    var result by remember { mutableStateOf<String?>(null) }
-    var allowCopymangaDownload by remember { mutableStateOf(repository.isCopymangaDownloadAllowed()) }
-    val scope = rememberCoroutineScope()
-    val pending by ChapterRefresh.pending.collectAsState()
-
-    SettingsPageHeader("书架刷新", "检查书架里每本漫画的章节数，有新章节就在封面右上角标一个绿点；默认自动跳过拷贝漫画防风控。")
-
-    SettingsGroup("刷新时机") {
-        SettingsCard {
-            ChapterRefresh.MODE_LABELS.forEachIndexed { index, (value, label) ->
-                if (index > 0) SettingsDivider()
-                Box(
-                    Modifier.fillMaxWidth().primaryPress {
-                        mode = value
-                        ChapterRefresh.setMode(repository, value)
-                        say("刷新时机：$label", false)
-                    }
-                ) {
-                    SettingsRow(
-                        label,
-                        when (value) {
-                            ChapterRefresh.MODE_MANUAL -> "只在点书架「全部漫画」旁的刷新图标时检查。"
-                            ChapterRefresh.MODE_LAUNCH -> "每次启动后台检查一遍，最及时但最费流量。"
-                            ChapterRefresh.MODE_DAILY -> "距上次成功刷新满 24 小时才检查一次。"
-                            else -> "距上次成功刷新满 7 天才检查一次。"
-                        },
-                    ) {
-                        if (mode == value) {
-                            Icon(
-                                imageVector = DockIcons.Check,
-                                contentDescription = "当前选择",
-                                tint = Tokens.Color.Accent,
-                                modifier = Modifier.size(16.dp),
-                            )
-                        } else {
-                            Box(Modifier.size(16.dp))
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    SettingsGroup("立即刷新") {
-        SettingsCard {
-            SettingsRow(
-                "刷新整个书架",
-                result ?: if (lastRun > 0) "上次刷新：${formatTimestamp(lastRun)}" else "还没刷新过。",
-            ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    SettingsButton(
-                        enabled = !refreshing,
-                        onClick = {
-                            refreshing = true
-                            result = null
-                            scope.launch {
-                                try {
-                                    val found = ChapterRefresh.run(repository, "设置页手动刷新")
-                                    lastRun = ChapterRefresh.lastRun(repository)
-                                    result = found.message
-                                } finally {
-                                    refreshing = false
-                                }
-                            }
-                        },
-                    ) { MixText("立即刷新", fontSize = 12.5.sp) }
-                    if (refreshing) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Accent)
-                }
-            }
-            if (pending.isNotEmpty()) {
-                SettingsDivider()
-                SettingsRow("待看的新章节", "进入对应漫画的详情页后绿点会消失。") {
-                    MixText("${pending.values.sum()} 话", color = Tokens.Color.TextSecondary, fontSize = 12.5.sp)
-                }
-            }
-        }
-    }
-
-    SettingsGroup("风控保护") {
-        SettingsCard {
-            SettingsRow(
-                "允许拷贝漫画离线下载",
-                "默认关闭；拷贝源对批量抓图风控极严。开启后同一时间只下载一个拷贝章节，触发限制会自动停下。",
-            ) {
-                SettingsSwitch(
-                    checked = allowCopymangaDownload,
-                    onCheckedChange = { checked ->
-                        allowCopymangaDownload = checked
-                        repository.setCopymangaDownloadAllowed(checked)
-                        say(
-                            if (checked) "已允许拷贝漫画离线下载（注意风控）"
-                            else "已关闭拷贝漫画离线下载",
-                            false,
-                        )
-                    },
-                )
-            }
-        }
-    }
-}
-
-private fun formatTimestamp(ms: Long): String = runCatching {
-    java.time.Instant.ofEpochMilli(ms)
-        .atZone(java.time.ZoneId.systemDefault())
-        .format(java.time.format.DateTimeFormatter.ofPattern("MM-dd HH:mm"))
-}.getOrDefault("-")
 
 /** 代理设置草稿快照（使用普通 Map 规避 SnapshotStateMap 未重写 equals 的引用比较陷阱）。 */
 internal data class ProxySnapshot(
@@ -189,7 +85,601 @@ internal fun isProxyDirty(current: ProxySnapshot, saved: ProxySnapshot): Boolean
 }
 
 @Composable
-internal fun ProxySettingsSection(repository: LibraryRepository, say: (String, Boolean) -> Unit) {
+internal fun SourceAndNetworkSection(
+    repository: LibraryRepository,
+    say: (String, Boolean) -> Unit,
+) {
+    SettingsPageHeader(
+        title = "源站与网络",
+        help = "统一管理书架刷新时机、安全限速与 Komiic 配额、内置与自建源站线路，以及全局与分源代理。",
+    )
+
+    Spacer(Modifier.height(16.dp))
+    ChapterRefreshCard(repository = repository, say = say)
+
+    Spacer(Modifier.height(12.dp))
+    AccessAndQuotaCard(repository = repository, say = say)
+
+    Spacer(Modifier.height(12.dp))
+    SourceEndpointsCard(onNotice = say)
+
+    Spacer(Modifier.height(12.dp))
+    ProxySettingsCard(repository = repository, say = say)
+}
+
+@Composable
+private fun ChapterRefreshCard(
+    repository: LibraryRepository,
+    say: (String, Boolean) -> Unit,
+) {
+    var mode by remember { mutableStateOf(ChapterRefresh.mode(repository)) }
+    var refreshing by remember { mutableStateOf(false) }
+    var lastRun by remember { mutableStateOf(ChapterRefresh.lastRun(repository)) }
+    var result by remember { mutableStateOf<String?>(null) }
+    var allowCopymangaDownload by remember { mutableStateOf(repository.isCopymangaDownloadAllowed()) }
+    val scope = rememberCoroutineScope()
+    val pending by ChapterRefresh.pending.collectAsState()
+    val modeLabel = ChapterRefresh.MODE_LABELS.firstOrNull { it.first == mode }?.second ?: "手动"
+
+    SettingsCollapsibleCard(
+        title = "书架刷新与拷贝保护",
+        cardKey = "source.refresh",
+        summary = "$modeLabel · ${if (allowCopymangaDownload) "已允许拷贝下载" else "拷贝下载已关闭"}",
+        help = "检查书架里每本漫画的章节数，有新章节就在封面右上角标一个绿点；默认自动跳过拷贝漫画防风控。",
+        defaultExpanded = mode != ChapterRefresh.MODE_MANUAL || allowCopymangaDownload || pending.isNotEmpty(),
+    ) {
+        ChapterRefresh.MODE_LABELS.forEachIndexed { index, (value, label) ->
+            if (index > 0) SettingsDivider()
+            Box(
+                Modifier.fillMaxWidth().primaryPress {
+                    mode = value
+                    ChapterRefresh.setMode(repository, value)
+                    say("刷新时机：$label", false)
+                }
+            ) {
+                SettingsRow(
+                    title = label,
+                    help = when (value) {
+                        ChapterRefresh.MODE_MANUAL -> "只在点书架「全部漫画」旁的刷新图标时检查。"
+                        ChapterRefresh.MODE_LAUNCH -> "每次启动后台检查一遍，最及时但最费流量。"
+                        ChapterRefresh.MODE_DAILY -> "距上次成功刷新满 24 小时才检查一次。"
+                        else -> "距上次成功刷新满 7 天才检查一次。"
+                    },
+                ) {
+                    if (mode == value) {
+                        Icon(
+                            imageVector = DockIcons.Check,
+                            contentDescription = "当前选择",
+                            tint = Tokens.Color.Accent,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    } else {
+                        Box(Modifier.size(16.dp))
+                    }
+                }
+            }
+        }
+        SettingsDivider()
+        SettingsRow(
+            title = "立即刷新整个书架",
+            desc = result ?: if (lastRun > 0) "上次刷新：${formatTimestamp(lastRun)}" else "还没刷新过",
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                SettingsButton(
+                    enabled = !refreshing,
+                    onClick = {
+                        refreshing = true
+                        result = null
+                        scope.launch {
+                            try {
+                                val found = ChapterRefresh.run(repository, "设置页手动刷新")
+                                lastRun = ChapterRefresh.lastRun(repository)
+                                result = found.message
+                            } finally {
+                                refreshing = false
+                            }
+                        }
+                    },
+                ) { MixText("立即刷新", fontSize = 12.5.sp) }
+                if (refreshing) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Accent)
+            }
+        }
+        if (pending.isNotEmpty()) {
+            SettingsDivider()
+            SettingsRow("待看的新章节", help = "进入对应漫画的详情页后绿点会消失。") {
+                MixText("${pending.values.sum()} 话", color = Tokens.Color.TextSecondary, fontSize = 12.5.sp)
+            }
+        }
+        SettingsDivider()
+        SettingsRow(
+            title = "允许拷贝漫画离线下载",
+            help = "默认关闭；拷贝源对批量抓图风控极严。开启后同一时间只下载一个拷贝章节，触发限制会自动停下。",
+        ) {
+            SettingsSwitch(
+                checked = allowCopymangaDownload,
+                onCheckedChange = { checked ->
+                    allowCopymangaDownload = checked
+                    repository.setCopymangaDownloadAllowed(checked)
+                    say(
+                        if (checked) "已允许拷贝漫画离线下载（注意风控）"
+                        else "已关闭拷贝漫画离线下载",
+                        false,
+                    )
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun AccessAndQuotaCard(
+    repository: LibraryRepository,
+    say: (String, Boolean) -> Unit,
+) {
+    var rateLimitOn by remember { mutableStateOf(repository.isRateLimitEnabled()) }
+    val quota by KomiicQuotaTracker.state.collectAsState()
+    var limitDraft by remember(quota.customLimit) {
+        mutableStateOf(quota.customLimit?.takeIf { it > 0 }?.toString().orEmpty())
+    }
+    LaunchedEffect(Unit) {
+        val loggedIn = !repository.getPref(
+            LibraryRepository.cookiePrefKey(SourceConfig.domain(SourceType.KOMIIC))
+        ).isNullOrBlank()
+        KomiicQuotaTracker.refreshDayAndLogin(loggedIn)
+        withContext(Dispatchers.IO) {
+            val adapter = Sources.of(SourceType.KOMIIC)
+            val komiic = (adapter as? KomiicSource)
+                ?: (adapter as? app.gamanga.desktop.source.CachedPages)?.let { null }
+            if (komiic != null) {
+                komiic.fetchDailyQuota()
+            } else {
+                KomiicSource(
+                    siteBases = SourceConfig.bases(SourceType.KOMIIC),
+                    cookies = { repository.getPref(LibraryRepository.cookiePrefKey(SourceConfig.domain(SourceType.KOMIIC))) },
+                ).fetchDailyQuota()
+            }
+        }
+    }
+
+    val quotaBanner = formatKomiicQuotaBanner(quota)
+    val statusColor = when (quota.level) {
+        KomiicQuotaLevel.NORMAL -> Tokens.Color.Accent
+        KomiicQuotaLevel.WARNING -> Tokens.Color.Warning
+        KomiicQuotaLevel.EXHAUSTED -> Tokens.Color.Danger
+    }
+    val statusLabel = when (quota.level) {
+        KomiicQuotaLevel.NORMAL -> "充裕"
+        KomiicQuotaLevel.WARNING -> "接近上限"
+        KomiicQuotaLevel.EXHAUSTED -> "已触顶"
+    }
+
+    SettingsCollapsibleCard(
+        title = "安全请求限制与 Komiic 配额",
+        cardKey = "source.guard",
+        summary = "${if (rateLimitOn) "限速已开启" else "限速已关闭"} · Komiic ${quota.usedPages}/${quota.effectiveLimit} 页",
+        help = "对拷贝漫画、MangaBZ、Komiic 等启用分源令牌桶限速与随机 Jitter，防止并发突刺触发风控；同时追踪 Komiic 每日看图额度。",
+        statusColor = if (quota.level == KomiicQuotaLevel.NORMAL) {
+            if (rateLimitOn) Tokens.Color.Success else Tokens.Color.TextTertiary
+        } else {
+            statusColor
+        },
+        defaultExpanded = rateLimitOn || quota.level != KomiicQuotaLevel.NORMAL,
+        headerTrailing = {
+            SettingsSwitch(
+                checked = rateLimitOn,
+                onCheckedChange = { checked ->
+                    rateLimitOn = checked
+                    repository.setRateLimitEnabled(checked)
+                    RateLimiterRegistry.enabled = checked
+                    say(
+                        if (checked) "已开启安全请求限制"
+                        else "已关闭安全请求限制",
+                        false,
+                    )
+                },
+            )
+        },
+    ) {
+        SettingsStackRow(
+            title = "Komiic 今日票据消耗",
+            desc = "已取 ${quota.usedPages} / ${quota.effectiveLimit} 页（${quota.usedChapters} 章）· " +
+                (if (quota.loggedIn) "已登录账号" else "匿名模式") +
+                if (quota.serverSynced) " · 已同步站方" else " · 本地估算",
+        ) {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Box(
+                    Modifier
+                        .weight(1f)
+                        .height(7.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(Tokens.Color.BgSunken),
+                ) {
+                    val barFraction = quota.ratio.coerceIn(0f, 1f)
+                    if (barFraction > 0f) {
+                        Box(
+                            Modifier
+                                .fillMaxWidth(barFraction)
+                                .height(7.dp)
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(statusColor),
+                        )
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Box(Modifier.size(7.dp).background(statusColor, CircleShape))
+                    MixText(statusLabel, color = statusColor, fontSize = 12.sp)
+                }
+            }
+            if (quotaBanner != null) {
+                Spacer(Modifier.height(8.dp))
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Tokens.Color.BgSunken)
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                ) {
+                    MixText(quotaBanner, color = statusColor, fontSize = 11.5.sp)
+                }
+            }
+        }
+        SettingsDivider()
+        SettingsRow(
+            title = "Komiic 每日预警上限（页）",
+            help = "留空按默认（匿名 $KOMIIC_DEFAULT_ANON_LIMIT / 登录 $KOMIIC_DEFAULT_LOGIN_LIMIT 页），达 80% 触发预警。",
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                SettingsField(
+                    value = limitDraft,
+                    onValueChange = { limitDraft = it.filter { c -> c.isDigit() }.take(5) },
+                    placeholder = defaultKomiicDailyLimit(quota.loggedIn).toString(),
+                    modifier = Modifier.width(86.dp),
+                )
+                SettingsButton(
+                    onClick = {
+                        val parsed = limitDraft.trim().toIntOrNull()?.takeIf { it > 0 }
+                        KomiicQuotaTracker.setCustomDailyLimit(parsed)
+                        say(
+                            if (parsed != null) "已设 Komiic 日预警上限为 $parsed 页"
+                            else "已恢复默认日预警上限",
+                            false,
+                        )
+                    },
+                ) { MixText("应用", fontSize = 12.5.sp) }
+                SettingsTextButton(
+                    onClick = {
+                        KomiicQuotaTracker.resetToday()
+                        say("已清零 Komiic 今日配额计数", false)
+                    },
+                ) { MixText("清零今日", color = Tokens.Color.TextSecondary, fontSize = 12.5.sp) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SourceEndpointsCard(onNotice: (String, Boolean) -> Unit) {
+    val scope = rememberCoroutineScope()
+    val healthReports by SourceHealth.reports.collectAsState()
+    var editing by remember { mutableStateOf(SourceConfig.rawSnapshot()) }
+    var saved by remember { mutableStateOf(SourceConfig.rawSnapshot()) }
+    var expanded by remember { mutableStateOf<Set<SourceType>>(emptySet()) }
+    var saving by remember { mutableStateOf(false) }
+    var checkingAll by remember { mutableStateOf(false) }
+    var testing by remember { mutableStateOf<SourceType?>(null) }
+    var testResult by remember { mutableStateOf<Pair<SourceType, String>?>(null) }
+    var saveResult by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
+
+    fun endpointOf(type: SourceType): SourceEndpoint = editing[type] ?: SourceEndpoint()
+    fun update(type: SourceType, f: (SourceEndpoint) -> SourceEndpoint) {
+        editing = editing + (type to f(endpointOf(type)))
+        saveResult = null
+    }
+
+    val dirty = editing.filterValues { !it.isEmpty } != saved.filterValues { !it.isEmpty }
+    val builtInTypes = listOf(
+        SourceType.KOMIIC,
+        SourceType.GODA,
+        SourceType.MANGABZ,
+        SourceType.COPYMANGA,
+    )
+    val selfHostedActive = SourceConfig.SELF_HOSTED_TYPES.count { SourceConfig.baseUrl(it).isNotBlank() }
+
+    SettingsCollapsibleCard(
+        title = "源站线路与自建书库",
+        cardKey = "source.endpoints",
+        summary = "4 个内置源 · $selfHostedActive 个自建源已启用",
+        help = "修改内置源域名，或接入 Komga / Kavita / OPDS 自建漫画书库；保存后立即生效。各内置源名称旁实时展示健康探针状态灯。",
+        defaultExpanded = true,
+        headerTrailing = {
+            SettingsTextButton(
+                enabled = !checkingAll,
+                onClick = {
+                    checkingAll = true
+                    scope.launch {
+                        try {
+                            SourceHealth.checkAll(skip = setOf(SourceType.COPYMANGA))
+                            onNotice("已完成内置源健康自检（拷贝漫画请点单源测试）", false)
+                        } finally {
+                            checkingAll = false
+                        }
+                    }
+                },
+            ) {
+                MixText(if (checkingAll) "检测中…" else "健康自检", color = Tokens.Color.Accent, fontSize = 12.sp)
+            }
+        },
+    ) {
+        builtInTypes.forEachIndexed { index, type ->
+            val def = SourceConfig.DEFAULTS[type] ?: SourceEndpoint()
+            val e = endpointOf(type)
+            val more = type in expanded
+            val report = healthReports[type]
+            val dotColor = when (report?.status) {
+                SourceStatus.OK -> Tokens.Color.Success
+                SourceStatus.SUSPECT -> Tokens.Color.Warning
+                SourceStatus.FAIL -> Tokens.Color.Danger
+                null -> Tokens.Color.TextTertiary.copy(alpha = 0.45f)
+            }
+            val healthSummary = when {
+                report == null -> "未检测"
+                report.status == SourceStatus.OK -> "${report.latencyMs}ms · 正常"
+                report.status == SourceStatus.SUSPECT -> "${report.latencyMs}ms · 异常（${report.detail}）"
+                else -> "不可达 · ${report.detail}"
+            }
+            if (index > 0) SettingsDivider()
+            SettingsStackRow(
+                title = sourceNameOf(type),
+                desc = "${SourceConfig.baseUrl(type)}  ·  $healthSummary",
+                help = "留空则使用默认内置域名；点击「更多」可配置备用地址、接口域名与自定义 UA。",
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Box(Modifier.size(8.dp).clip(CircleShape).background(dotColor))
+                    SettingsField(
+                        value = e.baseUrl,
+                        onValueChange = { v -> update(type) { it.copy(baseUrl = v) } },
+                        placeholder = def.baseUrl,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    SettingsButton(
+                        enabled = testing != type,
+                        onClick = {
+                            testing = type
+                            testResult = null
+                            scope.launch {
+                                try {
+                                    val base = SourceConfig.previewBase(type, endpointOf(type).baseUrl)
+                                    val ua = SourceConfig.previewUserAgent(type, endpointOf(type).userAgent)
+                                    val headers = if (ua != null) mapOf("User-Agent" to ua) else emptyMap()
+                                    val msg = try {
+                                        val code = withContext(Dispatchers.IO) { Http.statusOf(base, headers, type) }
+                                        when (code) {
+                                            in 200..399 -> "连通 · HTTP $code · $base"
+                                            in 400..499 -> "地址可达，HTTP $code 拒绝了请求 · $base"
+                                            else -> "站点异常 · HTTP $code · $base"
+                                        }
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (e: Exception) {
+                                        "连不上 · ${e.message ?: e::class.simpleName ?: "未知错误"} · $base"
+                                    }
+                                    testResult = type to "$msg · 仅测试，未保存"
+                                } finally {
+                                    if (testing == type) testing = null
+                                }
+                            }
+                        },
+                    ) { MixText("测试连接", fontSize = 12.5.sp) }
+                    SettingsTextButton(
+                        enabled = !e.isEmpty,
+                        onClick = { update(type) { SourceEndpoint() }; testResult = null },
+                    ) { MixText("清空", color = Tokens.Color.TextSecondary, fontSize = 12.5.sp) }
+                    SettingsTextButton(
+                        onClick = { expanded = if (more) expanded - type else expanded + type },
+                    ) { MixText(if (more) "收起" else "更多", color = Tokens.Color.TextSecondary, fontSize = 12.5.sp) }
+                    if (testing == type) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Accent)
+                }
+                if (more) {
+                    Spacer(Modifier.height(10.dp))
+                    SettingsField(
+                        e.backupBaseUrls.joinToString(", "),
+                        { v -> update(type) { it.copy(backupBaseUrls = v.split(',').map(String::trim).filter(String::isNotBlank)) } },
+                        "备用地址，多个用英文逗号分隔（留空 = 无）",
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    SettingsField(
+                        e.apiBaseUrls.joinToString(", "),
+                        { v -> update(type) { it.copy(apiBaseUrls = v.split(',').map(String::trim).filter(String::isNotBlank)) } },
+                        def.apiBaseUrls.joinToString(", ").ifBlank { "接口域名（留空 = 与主站同域）" },
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    SettingsField(
+                        e.userAgent,
+                        { v -> update(type) { it.copy(userAgent = v) } },
+                        "浏览器标识 UA（留空 = 内置桌面 Chrome）",
+                    )
+                }
+                testResult?.takeIf { it.first == type }?.let { (_, msg) ->
+                    Spacer(Modifier.height(8.dp))
+                    MixText(
+                        msg,
+                        color = if (msg.startsWith("连通")) Tokens.Color.Success else Tokens.Color.Danger,
+                        fontSize = 11.5.sp,
+                    )
+                }
+            }
+        }
+
+        SourceConfig.SELF_HOSTED_TYPES.forEach { type ->
+            val e = endpointOf(type)
+            val more = type in expanded
+            val activeBase = SourceConfig.baseUrl(type)
+            val placeholder = when (type) {
+                SourceType.KOMGA -> "http://192.168.1.10:25600"
+                SourceType.KAVITA -> "http://192.168.1.10:5000"
+                SourceType.OPDS -> "http://192.168.1.10:8080/opds/v1.2/catalog"
+                else -> "http://localhost:8080"
+            }
+            val keyPlaceholder = when (type) {
+                SourceType.KOMGA -> "X-API-Key（可选，优先于账号密码）"
+                SourceType.KAVITA -> "Kavita Auth Key（用户设置 → Manage Auth Keys）"
+                SourceType.OPDS -> "Bearer Token（可选）"
+                else -> "API Key"
+            }
+            val probePath = when (type) {
+                SourceType.KOMGA -> "/api/v1/series?size=1"
+                SourceType.KAVITA -> "/api/Search/search?queryString=a"
+                else -> ""
+            }
+            SettingsDivider()
+            SettingsStackRow(
+                title = "${sourceNameOf(type)}（自建）",
+                desc = if (activeBase.isNotBlank()) "已启用：$activeBase" else "未配置",
+                help = "填写局域网或自建服务地址并保存后，即挂载到浏览与全局搜索。",
+            ) {
+                SettingsField(e.baseUrl, { v -> update(type) { it.copy(baseUrl = v) } }, placeholder)
+                Spacer(Modifier.height(8.dp))
+                SettingsField(
+                    e.apiKey,
+                    { v -> update(type) { it.copy(apiKey = v) } },
+                    keyPlaceholder,
+                    password = true,
+                    passwordToggle = true,
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    SettingsButton(
+                        enabled = testing != type && e.baseUrl.isNotBlank(),
+                        onClick = {
+                            testing = type
+                            testResult = null
+                            scope.launch {
+                                try {
+                                    val draft = endpointOf(type)
+                                    val base = SourceConfig.previewBase(type, draft.baseUrl)
+                                    val headers = buildMap {
+                                        putAll(SourceConfig.previewAuthHeaders(type, draft))
+                                        SourceConfig.previewUserAgent(type, draft.userAgent)?.let { put("User-Agent", it) }
+                                    }
+                                    val targetUrl = if (probePath.isNotEmpty()) "$base$probePath" else base
+                                    val msg = try {
+                                        val code = withContext(Dispatchers.IO) { Http.statusOf(targetUrl, headers, type) }
+                                        when (code) {
+                                            in 200..399 -> "连通 · HTTP $code · $base"
+                                            401, 403 -> "地址可达但鉴权失败（HTTP $code），请检查 API Key 或账号密码"
+                                            in 400..499 -> "地址可达，HTTP $code · $targetUrl"
+                                            else -> "服务异常 · HTTP $code · $targetUrl"
+                                        }
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (e: Exception) {
+                                        "连不上 · ${e.message ?: e::class.simpleName ?: "未知错误"} · $base"
+                                    }
+                                    testResult = type to "$msg · 仅测试，未保存"
+                                } finally {
+                                    if (testing == type) testing = null
+                                }
+                            }
+                        },
+                    ) { MixText("测试连接", fontSize = 12.5.sp) }
+                    SettingsTextButton(
+                        enabled = !e.isEmpty,
+                        onClick = { update(type) { SourceEndpoint() }; testResult = null },
+                    ) { MixText("清空", color = Tokens.Color.TextSecondary, fontSize = 12.5.sp) }
+                    if (type != SourceType.KAVITA) {
+                        SettingsTextButton(
+                            onClick = { expanded = if (more) expanded - type else expanded + type },
+                        ) { MixText(if (more) "收起账号密码" else "账号密码", color = Tokens.Color.TextSecondary, fontSize = 12.5.sp) }
+                    }
+                    if (testing == type) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Accent)
+                }
+                if (more && type != SourceType.KAVITA) {
+                    Spacer(Modifier.height(10.dp))
+                    SettingsField(
+                        e.username,
+                        { v -> update(type) { it.copy(username = v) } },
+                        "HTTP Basic 用户名（可选）",
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    SettingsField(
+                        e.password,
+                        { v -> update(type) { it.copy(password = v) } },
+                        "HTTP Basic 密码（可选）",
+                        password = true,
+                        passwordToggle = true,
+                    )
+                }
+                testResult?.takeIf { it.first == type }?.let { (_, msg) ->
+                    Spacer(Modifier.height(8.dp))
+                    MixText(
+                        msg,
+                        color = if (msg.startsWith("连通")) Tokens.Color.Success else Tokens.Color.Danger,
+                        fontSize = 11.5.sp,
+                    )
+                }
+            }
+        }
+
+        SettingsDivider()
+        SettingsRow(
+            title = "保存源站配置",
+            help = "保存后立即重建源并重新自检（拷贝漫画仅手动检测）。配置文件：${SourceConfig.defaultFile().absolutePath}",
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (dirty && !saving) MixText("有未保存更改", color = Tokens.Color.Warning, fontSize = 11.5.sp)
+                SettingsButton(
+                    primary = true,
+                    enabled = !saving && dirty,
+                    onClick = {
+                        saving = true
+                        scope.launch {
+                            try {
+                                saveResult = try {
+                                    val normalized = withContext(Dispatchers.IO) { SourceConfig.save(editing) }
+                                    saved = normalized
+                                    editing = normalized
+                                    SourceHealth.checkAllInBackground()
+                                    "已保存并生效 · 正在重新自检" to false
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    "保存失败 · ${e.message ?: "未知错误"}" to true
+                                }
+                            } finally {
+                                saving = false
+                            }
+                        }
+                    },
+                ) { MixText("保存", color = Color.White, fontSize = 12.5.sp) }
+                if (saving) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Accent)
+            }
+        }
+    }
+    LaunchedEffect(saveResult) { saveResult?.let { (msg, err) -> onNotice(msg, err) } }
+}
+
+@Composable
+private fun ProxySettingsCard(
+    repository: LibraryRepository,
+    say: (String, Boolean) -> Unit,
+) {
     val scope = rememberCoroutineScope()
     var proxyOn by remember { mutableStateOf(repository.getPref(LibraryRepository.PREF_PROXY_ENABLED) == "1") }
     var proxyHost by remember { mutableStateOf(repository.getPref(LibraryRepository.PREF_PROXY_HOST) ?: "") }
@@ -260,184 +750,178 @@ internal fun ProxySettingsSection(repository: LibraryRepository, say: (String, B
     } else {
         "未启用（全局直连）"
     }
-    val editingDiffers = proxyOn != effectiveProxy.enabled || (proxyOn && editingText != effectiveText)
     val proxyDirty = isProxyDirty(currentSnapshot, savedSnapshot)
+    val hasCustomSourceProxy = initialOverrides.values.any { it.mode != SourceProxyMode.FOLLOW_GLOBAL }
 
-    SettingsPageHeader("网络代理", "配置全局与分源独立代理，按源选择跟随全局、直连或自定义代理。")
-
-    SettingsGroup("全局代理") {
-        SettingsCard {
-            SettingsRow(
-                "当前生效",
-                if (editingDiffers) "编辑中：${if (proxyOn) editingText else "不启用"}，尚未保存" else effectiveText,
-            ) {
-                if (proxyDirty) {
-                    MixText("有未保存更改", color = Tokens.Color.Warning, fontSize = 12.sp)
-                } else {
-                    Box(
-                        Modifier.size(7.dp).background(
-                            if (effectiveProxy.enabled) Tokens.Color.Success else Tokens.Color.TextTertiary,
-                            CircleShape,
-                        )
+    SettingsCollapsibleCard(
+        title = "网络代理",
+        cardKey = "source.proxy",
+        summary = if (proxyDirty) "$effectiveText · 有未保存更改" else effectiveText,
+        help = "配置全局与分源独立代理，可按源选择跟随全局、直连或自定义代理。修改后点击底部保存生效。",
+        statusColor = if (effectiveProxy.enabled) Tokens.Color.Success else Tokens.Color.TextTertiary,
+        defaultExpanded = proxyOn || hasCustomSourceProxy,
+        headerTrailing = {
+            SettingsSwitch(checked = proxyOn, onCheckedChange = { proxyOn = it })
+        },
+    ) {
+        SettingsRow(
+            title = "代理地址",
+            help = "本机代理软件（如 Clash / v2rayN）一般填 127.0.0.1 及对应端口。",
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                SettingsField(proxyHost, { proxyHost = it }, "127.0.0.1", Modifier.width(150.dp))
+                SettingsField(
+                    proxyPort,
+                    { proxyPort = it.filter { c -> c.isDigit() }.take(5) },
+                    "7890",
+                    Modifier.width(84.dp),
+                )
+            }
+        }
+        SettingsDivider()
+        SettingsRow(
+            title = "协议",
+            help = "协议不匹配时会出现「能连代理但全网不通」。",
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                listOf("HTTP", "SOCKS5").forEach { proto ->
+                    SettingsSegmented(
+                        label = proto,
+                        selected = proxyProtocol == proto,
+                        onClick = { proxyProtocol = proto },
                     )
                 }
             }
-            SettingsDivider()
-            SettingsRow("启用全局代理", "仅影响设为「跟随全局」的源与推荐/更新请求。") {
-                SettingsSwitch(checked = proxyOn, onCheckedChange = { proxyOn = it })
-            }
-            SettingsDivider()
-            SettingsRow("代理地址", "本机代理软件一般填 127.0.0.1。") {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SettingsField(proxyHost, { proxyHost = it }, "127.0.0.1", Modifier.width(150.dp))
-                    SettingsField(
-                        proxyPort,
-                        { proxyPort = it.filter { c -> c.isDigit() }.take(5) },
-                        "7890",
-                        Modifier.width(84.dp),
-                    )
-                }
-            }
-            SettingsDivider()
-            SettingsRow("协议", "协议不匹配时会出现「能连代理但全网不通」。") {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    listOf("HTTP", "SOCKS5").forEach { proto ->
-                        SettingsSegmented(
-                            label = proto,
-                            selected = proxyProtocol == proto,
-                            onClick = { proxyProtocol = proto },
-                        )
-                    }
-                }
-            }
-            SettingsDivider()
-            SettingsRow("测试连接", "两个探针验证全局代理是否可用；协议选错会直接提示。") {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    SettingsButton(
-                        enabled = !proxyTesting && proxyHost.isNotBlank() && proxyPort.isNotBlank(),
-                        onClick = {
-                            proxyTesting = true
-                            scope.launch {
-                                try {
-                                    val result = withContext(Dispatchers.IO) {
-                                        Http.testProxyConnection(
-                                            proxyHost,
-                                            proxyPort.trim().toIntOrNull() ?: 0,
-                                            proxyProtocol,
-                                        )
-                                    }
-                                    say(
-                                        result?.let { "测试失败：$it" }
-                                            ?: "连通正常（谷歌 204 探针通过）—— 仅测试，尚未保存",
-                                        result != null,
+        }
+        SettingsDivider()
+        SettingsRow(
+            title = "测试全局代理",
+            help = "通过探针验证全局代理是否可用；协议选错会直接提示。",
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                SettingsButton(
+                    enabled = !proxyTesting && proxyHost.isNotBlank() && proxyPort.isNotBlank(),
+                    onClick = {
+                        proxyTesting = true
+                        scope.launch {
+                            try {
+                                val result = withContext(Dispatchers.IO) {
+                                    Http.testProxyConnection(
+                                        proxyHost,
+                                        proxyPort.trim().toIntOrNull() ?: 0,
+                                        proxyProtocol,
                                     )
-                                } finally {
-                                    proxyTesting = false
                                 }
-                            }
-                        },
-                    ) { MixText("测试", fontSize = 12.5.sp) }
-                    if (proxyTesting) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Accent)
-                }
-            }
-        }
-    }
-
-    SettingsGroup("按源独立代理") {
-        SettingsCard {
-            Sources.all().forEachIndexed { index, adapter ->
-                if (index > 0) SettingsDivider()
-                val key = adapter.type.name
-                val mode = sourceModes[key] ?: SourceProxyMode.FOLLOW_GLOBAL
-                val subtitle = when (mode) {
-                    SourceProxyMode.FOLLOW_GLOBAL -> "跟随全局代理设置"
-                    SourceProxyMode.DIRECT -> "强制直连，不走代理"
-                    SourceProxyMode.CUSTOM -> {
-                        val h = sourceHosts[key]?.trim().orEmpty()
-                        val p = sourcePorts[key]?.trim().orEmpty()
-                        val proto = sourceProtocols[key] ?: "HTTP"
-                        if (h.isNotEmpty() && p.isNotEmpty()) "独立代理：$proto://$h:$p" else "请填写独立代理地址与端口"
-                    }
-                }
-                SettingsStackRow(sourceNameOf(adapter.type), subtitle) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                        listOf(
-                            SourceProxyMode.FOLLOW_GLOBAL to "跟随全局",
-                            SourceProxyMode.DIRECT to "直连",
-                            SourceProxyMode.CUSTOM to "自定义",
-                        ).forEach { (targetMode, label) ->
-                            SettingsSegmented(
-                                label = label,
-                                selected = mode == targetMode,
-                                onClick = { sourceModes[key] = targetMode },
-                            )
-                        }
-                    }
-                    if (mode == SourceProxyMode.CUSTOM) {
-                        Spacer(Modifier.height(10.dp))
-                        val sHost = sourceHosts[key].orEmpty()
-                        val sPort = sourcePorts[key].orEmpty()
-                        val sProto = sourceProtocols[key] ?: "HTTP"
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            listOf("HTTP", "SOCKS5").forEach { proto ->
-                                SettingsSegmented(
-                                    label = proto,
-                                    selected = sProto == proto,
-                                    onClick = { sourceProtocols[key] = proto },
+                                say(
+                                    result?.let { "测试失败：$it" }
+                                        ?: "连通正常（谷歌 204 探针通过）—— 仅测试，尚未保存",
+                                    result != null,
                                 )
+                            } finally {
+                                proxyTesting = false
                             }
-                            SettingsField(
-                                value = sHost,
-                                onValueChange = { sourceHosts[key] = it },
-                                placeholder = "127.0.0.1",
-                                modifier = Modifier.width(142.dp),
+                        }
+                    },
+                ) { MixText("测试", fontSize = 12.5.sp) }
+                if (proxyTesting) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Accent)
+            }
+        }
+
+        Sources.all().forEach { adapter ->
+            SettingsDivider()
+            val key = adapter.type.name
+            val mode = sourceModes[key] ?: SourceProxyMode.FOLLOW_GLOBAL
+            val subtitle = when (mode) {
+                SourceProxyMode.FOLLOW_GLOBAL -> "跟随全局"
+                SourceProxyMode.DIRECT -> "强制直连"
+                SourceProxyMode.CUSTOM -> {
+                    val h = sourceHosts[key]?.trim().orEmpty()
+                    val p = sourcePorts[key]?.trim().orEmpty()
+                    val proto = sourceProtocols[key] ?: "HTTP"
+                    if (h.isNotEmpty() && p.isNotEmpty()) "$proto://$h:$p" else "待填写地址与端口"
+                }
+            }
+            SettingsStackRow(sourceNameOf(adapter.type), subtitle) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    listOf(
+                        SourceProxyMode.FOLLOW_GLOBAL to "跟随全局",
+                        SourceProxyMode.DIRECT to "直连",
+                        SourceProxyMode.CUSTOM to "自定义",
+                    ).forEach { (targetMode, label) ->
+                        SettingsSegmented(
+                            label = label,
+                            selected = mode == targetMode,
+                            onClick = { sourceModes[key] = targetMode },
+                        )
+                    }
+                }
+                if (mode == SourceProxyMode.CUSTOM) {
+                    Spacer(Modifier.height(10.dp))
+                    val sHost = sourceHosts[key].orEmpty()
+                    val sPort = sourcePorts[key].orEmpty()
+                    val sProto = sourceProtocols[key] ?: "HTTP"
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        listOf("HTTP", "SOCKS5").forEach { proto ->
+                            SettingsSegmented(
+                                label = proto,
+                                selected = sProto == proto,
+                                onClick = { sourceProtocols[key] = proto },
                             )
-                            SettingsField(
-                                value = sPort,
-                                onValueChange = { v -> sourcePorts[key] = v.filter { c -> c.isDigit() }.take(5) },
-                                placeholder = "7890",
-                                modifier = Modifier.width(76.dp),
-                            )
-                            SettingsButton(
-                                enabled = customTestingSource != adapter.type && sHost.isNotBlank() && sPort.isNotBlank(),
-                                onClick = {
-                                    customTestingSource = adapter.type
-                                    scope.launch {
-                                        try {
-                                            val result = withContext(Dispatchers.IO) {
-                                                Http.testProxyConnection(
-                                                    sHost,
-                                                    sPort.trim().toIntOrNull() ?: 0,
-                                                    sProto,
-                                                )
-                                            }
-                                            say(
-                                                result?.let { "${sourceNameOf(adapter.type)} 独立代理失败：$it" }
-                                                    ?: "${sourceNameOf(adapter.type)} 独立代理连通正常（尚未保存）",
-                                                result != null,
+                        }
+                        SettingsField(
+                            value = sHost,
+                            onValueChange = { sourceHosts[key] = it },
+                            placeholder = "127.0.0.1",
+                            modifier = Modifier.width(142.dp),
+                        )
+                        SettingsField(
+                            value = sPort,
+                            onValueChange = { v -> sourcePorts[key] = v.filter { c -> c.isDigit() }.take(5) },
+                            placeholder = "7890",
+                            modifier = Modifier.width(76.dp),
+                        )
+                        SettingsButton(
+                            enabled = customTestingSource != adapter.type && sHost.isNotBlank() && sPort.isNotBlank(),
+                            onClick = {
+                                customTestingSource = adapter.type
+                                scope.launch {
+                                    try {
+                                        val result = withContext(Dispatchers.IO) {
+                                            Http.testProxyConnection(
+                                                sHost,
+                                                sPort.trim().toIntOrNull() ?: 0,
+                                                sProto,
                                             )
-                                        } finally {
-                                            if (customTestingSource == adapter.type) customTestingSource = null
                                         }
+                                        say(
+                                            result?.let { "${sourceNameOf(adapter.type)} 独立代理失败：$it" }
+                                                ?: "${sourceNameOf(adapter.type)} 独立代理连通正常（尚未保存）",
+                                            result != null,
+                                        )
+                                    } finally {
+                                        if (customTestingSource == adapter.type) customTestingSource = null
                                     }
-                                },
-                            ) { MixText("测试", fontSize = 12.sp) }
-                            if (customTestingSource == adapter.type) {
-                                CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Accent)
-                            }
+                                }
+                            },
+                        ) { MixText("测试", fontSize = 12.sp) }
+                        if (customTestingSource == adapter.type) {
+                            CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Accent)
                         }
                     }
                 }
             }
         }
-    }
 
-    SettingsGroup("保存") {
-        SettingsCard {
-            SettingsRow("保存代理配置", "保存后新请求立即生效；内置浏览器与取图探针需重启应用。") {
+        SettingsDivider()
+        SettingsRow(
+            title = "保存代理配置",
+            help = "保存后新请求立即生效；内置浏览器与取图探针需重启应用。",
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (proxyDirty) MixText("有未保存更改", color = Tokens.Color.Warning, fontSize = 11.5.sp)
                 SettingsButton(
                     primary = true,
                     enabled = !proxyOn || (proxyHost.isNotBlank() && proxyPort.isNotBlank()),
@@ -479,268 +963,8 @@ internal fun ProxySettingsSection(repository: LibraryRepository, say: (String, B
     }
 }
 
-@Composable
-internal fun SourceConfigSection(onNotice: (String, Boolean) -> Unit) {
-    val scope = rememberCoroutineScope()
-    var editing by remember { mutableStateOf(SourceConfig.rawSnapshot()) }
-    var saved by remember { mutableStateOf(SourceConfig.rawSnapshot()) }
-    var expanded by remember { mutableStateOf<Set<SourceType>>(emptySet()) }
-    var saving by remember { mutableStateOf(false) }
-    var testing by remember { mutableStateOf<SourceType?>(null) }
-    var testResult by remember { mutableStateOf<Pair<SourceType, String>?>(null) }
-    var saveResult by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
-
-    fun endpointOf(type: SourceType): SourceEndpoint = editing[type] ?: SourceEndpoint()
-    fun update(type: SourceType, f: (SourceEndpoint) -> SourceEndpoint) {
-        editing = editing + (type to f(endpointOf(type)))
-        saveResult = null
-    }
-
-    val dirty = editing.filterValues { !it.isEmpty } != saved.filterValues { !it.isEmpty }
-
-    SettingsPageHeader("源站更换", "修改内置源域名，或接入 Komga / Kavita / OPDS 自建漫画书库；保存后立即生效。")
-
-    val builtInTypes = listOf(
-        SourceType.KOMIIC,
-        SourceType.GODA,
-        SourceType.MANGABZ,
-        SourceType.COPYMANGA,
-    )
-
-    SettingsGroup("内置源站地址") {
-        SettingsCard {
-            builtInTypes.forEachIndexed { index, type ->
-                val def = SourceConfig.DEFAULTS[type] ?: SourceEndpoint()
-                val e = endpointOf(type)
-                val more = type in expanded
-                if (index > 0) SettingsDivider()
-                SettingsStackRow(sourceNameOf(type), "生效地址：${SourceConfig.baseUrl(type)}") {
-                    SettingsField(e.baseUrl, { v -> update(type) { it.copy(baseUrl = v) } }, def.baseUrl)
-                    Spacer(Modifier.height(8.dp))
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        SettingsButton(
-                            enabled = testing != type,
-                            onClick = {
-                                testing = type
-                                testResult = null
-                                scope.launch {
-                                    try {
-                                        val base = SourceConfig.previewBase(type, endpointOf(type).baseUrl)
-                                        val ua = SourceConfig.previewUserAgent(type, endpointOf(type).userAgent)
-                                        val headers = if (ua != null) mapOf("User-Agent" to ua) else emptyMap()
-                                        val msg = try {
-                                            val code = withContext(Dispatchers.IO) { Http.statusOf(base, headers, type) }
-                                            when (code) {
-                                                in 200..399 -> "连通 · HTTP $code · $base"
-                                                in 400..499 -> "地址可达，HTTP $code 拒绝了请求 · $base"
-                                                else -> "站点异常 · HTTP $code · $base"
-                                            }
-                                        } catch (e: CancellationException) {
-                                            throw e
-                                        } catch (e: Exception) {
-                                            "连不上 · ${e.message ?: e::class.simpleName ?: "未知错误"} · $base"
-                                        }
-                                        testResult = type to "$msg · 仅测试，未保存"
-                                    } finally {
-                                        if (testing == type) testing = null
-                                    }
-                                }
-                            },
-                        ) { MixText("测试连接", fontSize = 12.5.sp) }
-                        SettingsTextButton(
-                            enabled = !e.isEmpty,
-                            onClick = { update(type) { SourceEndpoint() }; testResult = null },
-                        ) { MixText("清空", color = Tokens.Color.TextSecondary, fontSize = 12.5.sp) }
-                        SettingsTextButton(
-                            onClick = { expanded = if (more) expanded - type else expanded + type },
-                        ) { MixText(if (more) "收起" else "更多", color = Tokens.Color.TextSecondary, fontSize = 12.5.sp) }
-                        if (testing == type) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Accent)
-                    }
-                    if (more) {
-                        Spacer(Modifier.height(10.dp))
-                        SettingsField(
-                            e.backupBaseUrls.joinToString(", "),
-                            { v -> update(type) { it.copy(backupBaseUrls = v.split(',').map(String::trim).filter(String::isNotBlank)) } },
-                            "备用地址，多个用英文逗号分隔（留空 = 无）",
-                        )
-                        Spacer(Modifier.height(8.dp))
-                        SettingsField(
-                            e.apiBaseUrls.joinToString(", "),
-                            { v -> update(type) { it.copy(apiBaseUrls = v.split(',').map(String::trim).filter(String::isNotBlank)) } },
-                            def.apiBaseUrls.joinToString(", ").ifBlank { "接口域名（留空 = 与主站同域）" },
-                        )
-                        Spacer(Modifier.height(8.dp))
-                        SettingsField(
-                            e.userAgent,
-                            { v -> update(type) { it.copy(userAgent = v) } },
-                            "浏览器标识 UA（留空 = 内置桌面 Chrome）",
-                        )
-                    }
-                    testResult?.takeIf { it.first == type }?.let { (_, msg) ->
-                        Spacer(Modifier.height(8.dp))
-                        MixText(
-                            msg,
-                            color = if (msg.startsWith("连通")) Tokens.Color.Success else Tokens.Color.Danger,
-                            fontSize = 11.5.sp,
-                        )
-                    }
-                }
-            }
-        }
-    }
-
-    SettingsGroup("自建书库协议（Komga / Kavita / OPDS）") {
-        SettingsCard {
-            SourceConfig.SELF_HOSTED_TYPES.forEachIndexed { index, type ->
-                val e = endpointOf(type)
-                val more = type in expanded
-                val activeBase = SourceConfig.baseUrl(type)
-                val placeholder = when (type) {
-                    SourceType.KOMGA -> "http://192.168.1.10:25600"
-                    SourceType.KAVITA -> "http://192.168.1.10:5000"
-                    SourceType.OPDS -> "http://192.168.1.10:8080/opds/v1.2/catalog"
-                    else -> "http://localhost:8080"
-                }
-                val keyPlaceholder = when (type) {
-                    SourceType.KOMGA -> "X-API-Key（可选，优先于账号密码）"
-                    SourceType.KAVITA -> "Kavita Auth Key（用户设置 → Manage Auth Keys）"
-                    SourceType.OPDS -> "Bearer Token（可选）"
-                    else -> "API Key"
-                }
-                val probePath = when (type) {
-                    SourceType.KOMGA -> "/api/v1/series?size=1"
-                    SourceType.KAVITA -> "/api/Search/search?queryString=a"
-                    else -> ""
-                }
-                if (index > 0) SettingsDivider()
-                SettingsStackRow(
-                    sourceNameOf(type),
-                    if (activeBase.isNotBlank()) "已启用：$activeBase" else "未配置（填写地址并保存后即挂载到浏览与全局搜索）",
-                ) {
-                    SettingsField(e.baseUrl, { v -> update(type) { it.copy(baseUrl = v) } }, placeholder)
-                    Spacer(Modifier.height(8.dp))
-                    SettingsField(
-                        e.apiKey,
-                        { v -> update(type) { it.copy(apiKey = v) } },
-                        keyPlaceholder,
-                        password = true,
-                        passwordToggle = true,
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        SettingsButton(
-                            enabled = testing != type && e.baseUrl.isNotBlank(),
-                            onClick = {
-                                testing = type
-                                testResult = null
-                                scope.launch {
-                                    try {
-                                        val draft = endpointOf(type)
-                                        val base = SourceConfig.previewBase(type, draft.baseUrl)
-                                        val headers = buildMap {
-                                            putAll(SourceConfig.previewAuthHeaders(type, draft))
-                                            SourceConfig.previewUserAgent(type, draft.userAgent)?.let { put("User-Agent", it) }
-                                        }
-                                        val targetUrl = if (probePath.isNotEmpty()) "$base$probePath" else base
-                                        val msg = try {
-                                            val code = withContext(Dispatchers.IO) { Http.statusOf(targetUrl, headers, type) }
-                                            when (code) {
-                                                in 200..399 -> "连通 · HTTP $code · $base"
-                                                401, 403 -> "地址可达但鉴权失败（HTTP $code），请检查 API Key 或账号密码"
-                                                in 400..499 -> "地址可达，HTTP $code · $targetUrl"
-                                                else -> "服务异常 · HTTP $code · $targetUrl"
-                                            }
-                                        } catch (e: CancellationException) {
-                                            throw e
-                                        } catch (e: Exception) {
-                                            "连不上 · ${e.message ?: e::class.simpleName ?: "未知错误"} · $base"
-                                        }
-                                        testResult = type to "$msg · 仅测试，未保存"
-                                    } finally {
-                                        if (testing == type) testing = null
-                                    }
-                                }
-                            },
-                        ) { MixText("测试连接", fontSize = 12.5.sp) }
-                        SettingsTextButton(
-                            enabled = !e.isEmpty,
-                            onClick = { update(type) { SourceEndpoint() }; testResult = null },
-                        ) { MixText("清空", color = Tokens.Color.TextSecondary, fontSize = 12.5.sp) }
-                        if (type != SourceType.KAVITA) {
-                            SettingsTextButton(
-                                onClick = { expanded = if (more) expanded - type else expanded + type },
-                            ) { MixText(if (more) "收起账号密码" else "账号密码", color = Tokens.Color.TextSecondary, fontSize = 12.5.sp) }
-                        }
-                        if (testing == type) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Accent)
-                    }
-                    if (more && type != SourceType.KAVITA) {
-                        Spacer(Modifier.height(10.dp))
-                        SettingsField(
-                            e.username,
-                            { v -> update(type) { it.copy(username = v) } },
-                            "HTTP Basic 用户名（可选）",
-                        )
-                        Spacer(Modifier.height(8.dp))
-                        SettingsField(
-                            e.password,
-                            { v -> update(type) { it.copy(password = v) } },
-                            "HTTP Basic 密码（可选）",
-                            password = true,
-                            passwordToggle = true,
-                        )
-                    }
-                    testResult?.takeIf { it.first == type }?.let { (_, msg) ->
-                        Spacer(Modifier.height(8.dp))
-                        MixText(
-                            msg,
-                            color = if (msg.startsWith("连通")) Tokens.Color.Success else Tokens.Color.Danger,
-                            fontSize = 11.5.sp,
-                        )
-                    }
-                }
-            }
-        }
-    }
-
-    SettingsGroup("保存") {
-        SettingsCard {
-            SettingsRow("保存配置", "保存后立即重建源并重新自检（拷贝漫画仅手动检测）。配置文件：${SourceConfig.defaultFile().absolutePath}") {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    SettingsButton(
-                        primary = true,
-                        enabled = !saving && dirty,
-                        onClick = {
-                            saving = true
-                            scope.launch {
-                                try {
-                                    saveResult = try {
-                                        val normalized = withContext(Dispatchers.IO) { SourceConfig.save(editing) }
-                                        saved = normalized
-                                        editing = normalized
-                                        SourceHealth.checkAllInBackground()
-                                        "已保存并生效 · 正在重新自检" to false
-                                    } catch (e: CancellationException) {
-                                        throw e
-                                    } catch (e: Exception) {
-                                        "保存失败 · ${e.message ?: "未知错误"}" to true
-                                    }
-                                } finally {
-                                    saving = false
-                                }
-                            }
-                        },
-                    ) { MixText("保存", color = Color.White, fontSize = 12.5.sp) }
-                    if (saving) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Accent)
-                    if (dirty && !saving) MixText("有未保存的更改", color = Tokens.Color.Warning, fontSize = 11.5.sp)
-                }
-            }
-        }
-    }
-    LaunchedEffect(saveResult) { saveResult?.let { (msg, err) -> onNotice(msg, err) } }
-}
+private fun formatTimestamp(ms: Long): String = runCatching {
+    java.time.Instant.ofEpochMilli(ms)
+        .atZone(java.time.ZoneId.systemDefault())
+        .format(java.time.format.DateTimeFormatter.ofPattern("MM-dd HH:mm"))
+}.getOrDefault("-")

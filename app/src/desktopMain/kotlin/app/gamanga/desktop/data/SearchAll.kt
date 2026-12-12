@@ -3,11 +3,15 @@ package app.gamanga.desktop.data
 import app.gamanga.desktop.core.AppLog
 import app.gamanga.desktop.model.SourceType
 import app.gamanga.desktop.source.CopyRestrictedException
+import app.gamanga.desktop.source.RateLimiterRegistry
+import app.gamanga.desktop.source.SearchRequestTag
 import app.gamanga.desktop.source.SourceAdapter
 import app.gamanga.desktop.source.SourceManga
 import app.gamanga.desktop.source.Sources
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
@@ -46,9 +50,14 @@ object SearchAll {
     ): Flow<Pair<SourceType, SourceSearchState>> = channelFlow {
         val kw = keyword.trim()
         if (kw.isEmpty()) return@channelFlow
-        types.forEach { type ->
-            launch {
+        types.forEachIndexed { idx, type ->
+            launch(Dispatchers.IO + SearchRequestTag) {
                 send(type to SourceSearchState.Loading)
+                // 开启安全护栏时仅做极轻量 25ms 错峰，避免多站点在同一毫秒扎堆握手本地代理/DNS；
+                // 关闭护栏时 0ms 零延迟全并发直发，各源之间绝不互相串行等待。
+                if (RateLimiterRegistry.enabled && idx > 0) {
+                    delay(idx * 25L)
+                }
                 val started = System.currentTimeMillis()
                 val state = runCatching {
                     adapterOf(type)?.let { searchWithFallback(it, kw) } ?: emptyList()

@@ -1,0 +1,652 @@
+package app.gamanga.desktop.source
+
+import app.gamanga.desktop.model.READER_DISPLAY_MAX_SIDE
+import com.github.junrar.Archive
+import org.apache.commons.compress.archivers.sevenz.SevenZFile
+import org.apache.pdfbox.Loader
+import org.apache.pdfbox.io.RandomAccessReadBufferedFile
+import org.apache.pdfbox.pdmodel.PDDocument
+import org.apache.pdfbox.rendering.ImageType
+import org.apache.pdfbox.rendering.PDFRenderer
+import org.w3c.dom.Element
+import java.awt.image.BufferedImage
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.net.URLDecoder
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.Path
+import javax.imageio.IIOImage
+import javax.imageio.ImageIO
+import javax.imageio.ImageWriteParam
+import javax.xml.XMLConstants
+import javax.xml.parsers.DocumentBuilderFactory
+import kotlin.io.path.extension
+import kotlin.io.path.isRegularFile
+import kotlin.io.path.nameWithoutExtension
+
+internal enum class LocalContainerFormat {
+    ZIP,
+    RAR,
+    SEVEN_Z,
+    PDF,
+    EPUB,
+}
+
+internal data class LocalContainerInspection(
+    val format: LocalContainerFormat,
+    val orderedImageEntries: List<String>,
+    val meta: ComicInfoMeta? = null,
+    val coverEntry: String? = null,
+    val preserveOrder: Boolean = false,
+)
+
+internal fun containerFormatOf(path: Path): LocalContainerFormat? {
+    if (!path.isRegularFile()) return null
+    return when (path.extension.lowercase()) {
+        "cbz", "zip" -> LocalContainerFormat.ZIP
+        "cbr", "rar" -> LocalContainerFormat.RAR
+        "cb7", "7z" -> LocalContainerFormat.SEVEN_Z
+        "pdf" -> LocalContainerFormat.PDF
+        "epub" -> LocalContainerFormat.EPUB
+        else -> null
+    }
+}
+
+/**
+ * 统一本地归档/电子书流式读取后端（ZIP/CBZ、RAR/CBR(含RAR5)、7Z/CB7、PDF、EPUB）。
+ *
+ * CONSTRAINT: 严禁在磁盘生成临时解压目录；所有容器均按需流式读取，并及时关闭文件句柄，
+ * 避免 Windows 锁住源文件导致重命名、迁移或移入回收站失败。
+ */
+internal object LocalArchiveContainer {
+
+    private const val PDF_ENTRY_PREFIX = "page:"
+    private const val PDF_HANDLE_LRU_MAX = 2
+    private const val SOLID_CACHE_BUDGET_BYTES = 32L * 1024 * 1024
+    private const val SOLID_LOOKAHEAD_COUNT = 6
+    private const val SOLID_SINGLE_ENTRY_CAP_BYTES = 16L * 1024 * 1024
+
+    private data class CacheKey(val path: String, val mtime: Long, val entry: String)
+    private data class PdfDocKey(val path: String, val mtime: Long)
+    private class CachedPdfDoc(val doc: PDDocument, val renderer: PDFRenderer) {
+        val renderLock = Any()
+    }
+
+    private val solidCacheLock = Any()
+    private val solidCache = object : LinkedHashMap<CacheKey, ByteArray>(32, 0.75f, true) {}
+    private var solidCacheBytes = 0L
+
+    private val pdfCacheLock = Any()
+    private val pdfDocCache = object : LinkedHashMap<PdfDocKey, CachedPdfDoc>(4, 0.75f, true) {}
+
+    init {
+        Runtime.getRuntime().addShutdownHook(Thread { closeAllPdfDocs() })
+    }
+
+    private fun closeAllPdfDocs() {
+        val toClose = synchronized(pdfCacheLock) {
+            val vals = pdfDocCache.values.toList()
+            pdfDocCache.clear()
+            vals
+        }
+        toClose.forEach { entry ->
+            synchronized(entry.renderLock) {
+                runCatching { entry.doc.close() }
+            }
+        }
+    }
+
+    internal fun clearSolidCacheForPath(path: Path) {
+        val norm = path.toAbsolutePath().normalize().toString()
+        synchronized(solidCacheLock) {
+            val it = solidCache.entries.iterator()
+            while (it.hasNext()) {
+                val e = it.next()
+                if (e.key.path == norm) {
+                    solidCacheBytes -= e.value.size
+                    it.remove()
+                }
+            }
+        }
+        val toClose = synchronized(pdfCacheLock) {
+            val removed = mutableListOf<CachedPdfDoc>()
+            val it = pdfDocCache.entries.iterator()
+            while (it.hasNext()) {
+                val e = it.next()
+                if (e.key.path == norm) {
+                    removed += e.value
+                    it.remove()
+                }
+            }
+            removed
+        }
+        toClose.forEach { entry ->
+            synchronized(entry.renderLock) { runCatching { entry.doc.close() } }
+        }
+    }
+
+    internal fun clearSolidCacheForTest() {
+        synchronized(solidCacheLock) {
+            solidCache.clear()
+            solidCacheBytes = 0L
+        }
+        closeAllPdfDocs()
+    }
+
+    private fun getCachedBytes(path: Path, mtime: Long, entry: String): ByteArray? {
+        val key = CacheKey(path.toAbsolutePath().normalize().toString(), mtime, entry)
+        return synchronized(solidCacheLock) { solidCache[key] }
+    }
+
+    private fun putCachedBytes(path: Path, mtime: Long, entry: String, bytes: ByteArray) {
+        if (bytes.size > SOLID_SINGLE_ENTRY_CAP_BYTES) return
+        val key = CacheKey(path.toAbsolutePath().normalize().toString(), mtime, entry)
+        synchronized(solidCacheLock) {
+            val target = (SOLID_CACHE_BUDGET_BYTES - bytes.size).coerceAtLeast(0L)
+            val it = solidCache.entries.iterator()
+            while (solidCacheBytes > target && it.hasNext()) {
+                val removed = it.next()
+                if (removed.key == key) continue
+                solidCacheBytes -= removed.value.size
+                it.remove()
+            }
+            solidCache.put(key, bytes)?.let { old -> solidCacheBytes -= old.size }
+            solidCacheBytes += bytes.size
+        }
+    }
+
+    fun inspect(path: Path): LocalContainerInspection? {
+        val format = containerFormatOf(path) ?: return null
+        return when (format) {
+            LocalContainerFormat.ZIP -> {
+                val entries = LocalArchiveImageReader.listZipEntries(path)
+                val images = entries.filter(::isSupportedImageName).sortedWith(::naturalCompare)
+                val meta = LocalArchiveImageReader.readOptionalZipEntry(path, "ComicInfo.xml")
+                    ?.let(::parseComicInfoXml)
+                LocalContainerInspection(
+                    format = format,
+                    orderedImageEntries = images,
+                    meta = meta,
+                    coverEntry = images.firstOrNull(),
+                )
+            }
+            LocalContainerFormat.RAR -> {
+                val entries = listRarEntries(path)
+                val images = entries.filter(::isSupportedImageName).sortedWith(::naturalCompare)
+                val meta = readOptionalRarEntry(path, "ComicInfo.xml")?.let(::parseComicInfoXml)
+                LocalContainerInspection(
+                    format = format,
+                    orderedImageEntries = images,
+                    meta = meta,
+                    coverEntry = images.firstOrNull(),
+                )
+            }
+            LocalContainerFormat.SEVEN_Z -> {
+                val entries = listSevenZEntries(path)
+                val images = entries.filter(::isSupportedImageName).sortedWith(::naturalCompare)
+                val meta = readOptionalSevenZEntry(path, "ComicInfo.xml")?.let(::parseComicInfoXml)
+                LocalContainerInspection(
+                    format = format,
+                    orderedImageEntries = images,
+                    meta = meta,
+                    coverEntry = images.firstOrNull(),
+                )
+            }
+            LocalContainerFormat.PDF -> inspectPdf(path)
+            LocalContainerFormat.EPUB -> inspectEpub(path)
+        }
+    }
+
+    fun listImageEntries(path: Path): List<String> =
+        inspect(path)?.orderedImageEntries.orEmpty()
+
+    fun readOptionalEntry(path: Path, exactOrSuffix: String): ByteArray? {
+        return when (containerFormatOf(path)) {
+            LocalContainerFormat.ZIP, LocalContainerFormat.EPUB ->
+                LocalArchiveImageReader.readOptionalZipEntry(path, exactOrSuffix)
+            LocalContainerFormat.RAR -> readOptionalRarEntry(path, exactOrSuffix)
+            LocalContainerFormat.SEVEN_Z -> readOptionalSevenZEntry(path, exactOrSuffix)
+            LocalContainerFormat.PDF, null -> null
+        }
+    }
+
+    fun readEntryBytes(path: Path, entryName: String): ByteArray {
+        val format = containerFormatOf(path) ?: error("不支持的本地容器格式：${path.fileName}")
+        return when (format) {
+            LocalContainerFormat.ZIP, LocalContainerFormat.EPUB ->
+                LocalArchiveImageReader.readZipEntryBytes(path, entryName)
+            LocalContainerFormat.RAR -> readRarEntryBytes(path, entryName)
+            LocalContainerFormat.SEVEN_Z -> readSevenZEntryBytes(path, entryName)
+            LocalContainerFormat.PDF -> readPdfPageBytes(path, entryName)
+        }
+    }
+
+    private fun mtimeOf(path: Path): Long =
+        runCatching { Files.getLastModifiedTime(path).toMillis() }.getOrDefault(0L)
+
+    // ─────────────────────────── RAR / CBR (RAR4 & RAR5 via junrar 8.x) ───────────────────────────
+
+    private fun listRarEntries(path: Path): List<String> {
+        Archive(path.toFile()).use { archive ->
+            return archive.fileHeaders
+                .filterNot { it.isDirectory }
+                .map { normalizeEntryPath(it.fileName) }
+                .filter { it.isNotEmpty() }
+        }
+    }
+
+    private fun readOptionalRarEntry(path: Path, exactOrSuffix: String): ByteArray? = runCatching {
+        Archive(path.toFile()).use { archive ->
+            val header = archive.fileHeaders.firstOrNull { fh ->
+                if (fh.isDirectory) return@firstOrNull false
+                val norm = normalizeEntryPath(fh.fileName)
+                norm.equals(exactOrSuffix, ignoreCase = true) ||
+                    norm.substringAfterLast('/').equals(exactOrSuffix, ignoreCase = true)
+            } ?: return@runCatching null
+            ByteArrayOutputStream().use { out ->
+                archive.extractFile(header, out)
+                out.toByteArray()
+            }
+        }
+    }.getOrNull()
+
+    private fun readRarEntryBytes(path: Path, entryName: String): ByteArray {
+        val mtime = mtimeOf(path)
+        getCachedBytes(path, mtime, entryName)?.let { return it }
+        val targetNorm = normalizeEntryPath(entryName)
+        Archive(path.toFile()).use { archive ->
+            val imageHeaders = archive.fileHeaders
+                .filterNot { it.isDirectory }
+                .filter { isSupportedImageName(normalizeEntryPath(it.fileName)) }
+                .sortedWith { a, b -> naturalCompare(normalizeEntryPath(a.fileName), normalizeEntryPath(b.fileName)) }
+            val targetIdx = imageHeaders.indexOfFirst { normalizeEntryPath(it.fileName) == targetNorm }
+            val exactHeader = if (targetIdx >= 0) imageHeaders[targetIdx] else {
+                archive.fileHeaders.firstOrNull { !it.isDirectory && normalizeEntryPath(it.fileName) == targetNorm }
+            } ?: error("RAR 压缩包内缺少图片：$entryName")
+
+            val result = ByteArrayOutputStream().use { out ->
+                archive.extractFile(exactHeader, out)
+                out.toByteArray()
+            }
+            putCachedBytes(path, mtime, entryName, result)
+
+            // 仅对固实 RAR 做轻量顺序前瞻缓冲，减少翻页重复解码
+            if (archive.mainHeader?.isSolid == true && targetIdx >= 0) {
+                val endIdx = (targetIdx + SOLID_LOOKAHEAD_COUNT).coerceAtMost(imageHeaders.lastIndex)
+                for (i in (targetIdx + 1)..endIdx) {
+                    val nextHeader = imageHeaders[i]
+                    val nextName = normalizeEntryPath(nextHeader.fileName)
+                    if (getCachedBytes(path, mtime, nextName) != null) continue
+                    val nextBytes = runCatching {
+                        ByteArrayOutputStream().use { out ->
+                            archive.extractFile(nextHeader, out)
+                            out.toByteArray()
+                        }
+                    }.getOrNull() ?: break
+                    putCachedBytes(path, mtime, nextName, nextBytes)
+                }
+            }
+            return result
+        }
+    }
+
+    // ─────────────────────────── 7Z / CB7 (commons-compress + xz) ───────────────────────────
+
+    private fun listSevenZEntries(path: Path): List<String> {
+        SevenZFile.builder().setPath(path).get().use { sevenZ ->
+            return sevenZ.entries
+                .filterNot { it.isDirectory }
+                .map { normalizeEntryPath(it.name) }
+                .filter { it.isNotEmpty() }
+        }
+    }
+
+    private fun readOptionalSevenZEntry(path: Path, exactOrSuffix: String): ByteArray? = runCatching {
+        SevenZFile.builder().setPath(path).get().use { sevenZ ->
+            var entry = sevenZ.nextEntry
+            while (entry != null) {
+                if (!entry.isDirectory) {
+                    val norm = normalizeEntryPath(entry.name)
+                    if (norm.equals(exactOrSuffix, ignoreCase = true) ||
+                        norm.substringAfterLast('/').equals(exactOrSuffix, ignoreCase = true)
+                    ) {
+                        return@runCatching sevenZ.getInputStream(entry).use { it.readBytes() }
+                    }
+                }
+                entry = sevenZ.nextEntry
+            }
+            null
+        }
+    }.getOrNull()
+
+    private fun readSevenZEntryBytes(path: Path, entryName: String): ByteArray {
+        val mtime = mtimeOf(path)
+        getCachedBytes(path, mtime, entryName)?.let { return it }
+        val targetNorm = normalizeEntryPath(entryName)
+        SevenZFile.builder().setPath(path).get().use { sevenZ ->
+            var found: ByteArray? = null
+            var lookaheadLeft = SOLID_LOOKAHEAD_COUNT
+            var entry = sevenZ.nextEntry
+            while (entry != null) {
+                if (!entry.isDirectory) {
+                    val norm = normalizeEntryPath(entry.name)
+                    if (found == null && norm == targetNorm) {
+                        val bytes = sevenZ.getInputStream(entry).use { it.readBytes() }
+                        putCachedBytes(path, mtime, entryName, bytes)
+                        found = bytes
+                    } else if (found != null && lookaheadLeft > 0 && isSupportedImageName(norm)) {
+                        if (getCachedBytes(path, mtime, norm) == null && entry.size in 1..SOLID_SINGLE_ENTRY_CAP_BYTES) {
+                            val nextBytes = runCatching {
+                                sevenZ.getInputStream(entry).use { it.readBytes() }
+                            }.getOrNull()
+                            if (nextBytes != null) {
+                                putCachedBytes(path, mtime, norm, nextBytes)
+                                lookaheadLeft--
+                            } else {
+                                break
+                            }
+                        }
+                    } else if (found != null && lookaheadLeft <= 0) {
+                        break
+                    }
+                }
+                entry = sevenZ.nextEntry
+            }
+            return found ?: error("7z 压缩包内缺少图片：$entryName")
+        }
+    }
+
+    // ─────────────────────────── PDF (Apache PDFBox 3.x) ───────────────────────────
+
+    private fun inspectPdf(path: Path): LocalContainerInspection? = runCatching {
+        Loader.loadPDF(RandomAccessReadBufferedFile(path.toFile())).use { doc ->
+            val count = doc.numberOfPages
+            if (count <= 0) return@runCatching null
+            val entries = (0 until count).map { idx -> "$PDF_ENTRY_PREFIX$idx" }
+            val info = doc.documentInformation
+            val meta = ComicInfoMeta(
+                title = info?.title?.trim()?.takeIf { it.isNotEmpty() },
+                writer = info?.author?.trim()?.takeIf { it.isNotEmpty() },
+                summary = info?.subject?.trim()?.takeIf { it.isNotEmpty() },
+            )
+            LocalContainerInspection(
+                format = LocalContainerFormat.PDF,
+                orderedImageEntries = entries,
+                meta = meta,
+                coverEntry = entries.firstOrNull(),
+                preserveOrder = true,
+            )
+        }
+    }.getOrNull()
+
+    private fun acquirePdfDoc(path: Path, mtime: Long): CachedPdfDoc {
+        val norm = path.toAbsolutePath().normalize().toString()
+        val key = PdfDocKey(norm, mtime)
+        synchronized(pdfCacheLock) {
+            pdfDocCache[key]?.let { return it }
+        }
+        val openedDoc = Loader.loadPDF(RandomAccessReadBufferedFile(path.toFile()))
+        val created = CachedPdfDoc(openedDoc, PDFRenderer(openedDoc))
+        val evicted = mutableListOf<CachedPdfDoc>()
+        val winner = synchronized(pdfCacheLock) {
+            pdfDocCache[key]?.let { existing ->
+                evicted += created
+                return@synchronized existing
+            }
+            pdfDocCache[key] = created
+            while (pdfDocCache.size > PDF_HANDLE_LRU_MAX) {
+                val oldestKey = pdfDocCache.entries.first().key
+                pdfDocCache.remove(oldestKey)?.let { evicted += it }
+            }
+            created
+        }
+        evicted.forEach { entry ->
+            synchronized(entry.renderLock) { runCatching { entry.doc.close() } }
+        }
+        return winner
+    }
+
+    private fun readPdfPageBytes(path: Path, entryName: String): ByteArray {
+        val pageIndex = entryName.removePrefix(PDF_ENTRY_PREFIX).toIntOrNull()
+            ?: error("无效的 PDF 页码标识：$entryName")
+        val mtime = runCatching { Files.getLastModifiedTime(path).toMillis() }.getOrDefault(0L)
+        getCachedBytes(path, mtime, entryName)?.let { return it }
+
+        val cached = acquirePdfDoc(path, mtime)
+        val bytes = synchronized(cached.renderLock) {
+            val doc = cached.doc
+            if (pageIndex !in 0 until doc.numberOfPages) {
+                error("PDF 页码越界：$pageIndex / ${doc.numberOfPages}")
+            }
+            val box = doc.getPage(pageIndex).cropBox ?: doc.getPage(pageIndex).mediaBox
+            val maxPt = maxOf(box.width, box.height).coerceAtLeast(1f)
+            val targetMaxPx = minOf(READER_DISPLAY_MAX_SIDE, 2200).toFloat()
+            val dpi = (targetMaxPx * 72f / maxPt).coerceIn(72f, 200f)
+            val rendered = cached.renderer.renderImageWithDPI(pageIndex, dpi, ImageType.RGB)
+            encodeBufferedImage(rendered)
+        }
+        putCachedBytes(path, mtime, entryName, bytes)
+        return bytes
+    }
+
+    private fun encodeBufferedImage(image: BufferedImage): ByteArray {
+        val baos = ByteArrayOutputStream(128 * 1024)
+        val writers = ImageIO.getImageWritersByFormatName("jpg")
+        if (writers.hasNext()) {
+            val writer = writers.next()
+            try {
+                ImageIO.createImageOutputStream(baos).use { ios ->
+                    writer.output = ios
+                    val param = writer.defaultWriteParam
+                    if (param.canWriteCompressed()) {
+                        param.compressionMode = ImageWriteParam.MODE_EXPLICIT
+                        param.compressionQuality = 0.92f
+                    }
+                    writer.write(null, IIOImage(image, null, null), param)
+                }
+                return baos.toByteArray()
+            } finally {
+                writer.dispose()
+            }
+        }
+        ImageIO.write(image, "png", baos)
+        return baos.toByteArray()
+    }
+
+    // ─────────────────────────── EPUB (ZIP + container.xml + OPF spine) ───────────────────────────
+
+    private fun inspectEpub(path: Path): LocalContainerInspection? = runCatching {
+        val allEntries = LocalArchiveImageReader.listZipEntries(path)
+        val entryMap = HashMap<String, String>(allEntries.size * 2)
+        allEntries.forEach { raw ->
+            val norm = normalizeEntryPath(raw)
+            entryMap[norm] = raw
+            entryMap[norm.lowercase()] = raw
+        }
+
+        val containerBytes = LocalArchiveImageReader.readOptionalZipEntry(path, "META-INF/container.xml")
+        val opfPath = containerBytes?.let(::parseEpubOpfPath)
+            ?: allEntries.firstOrNull { it.endsWith(".opf", ignoreCase = true) }
+
+        var meta: ComicInfoMeta? = null
+        var coverEntry: String? = null
+        val spineImages = LinkedHashSet<String>()
+
+        if (opfPath != null) {
+            val resolvedOpf = entryMap[normalizeEntryPath(opfPath)]
+                ?: entryMap[normalizeEntryPath(opfPath).lowercase()]
+                ?: opfPath
+            val opfBytes = runCatching { LocalArchiveImageReader.readZipEntryBytes(path, resolvedOpf) }.getOrNull()
+            if (opfBytes != null) {
+                val parsed = parseEpubOpf(opfBytes, resolvedOpf)
+                meta = parsed.meta
+                parsed.coverPath?.let { cp ->
+                    coverEntry = entryMap[cp] ?: entryMap[cp.lowercase()]
+                }
+                parsed.spineDocPaths.forEach { docPath ->
+                    val actualDoc = entryMap[docPath] ?: entryMap[docPath.lowercase()] ?: return@forEach
+                    val htmlBytes = runCatching {
+                        LocalArchiveImageReader.readZipEntryBytes(path, actualDoc)
+                    }.getOrNull() ?: return@forEach
+                    val htmlText = String(htmlBytes, StandardCharsets.UTF_8)
+                    extractImageRefsFromHtml(htmlText).forEach { ref ->
+                        val resolved = resolveRelativeZipPath(actualDoc, ref)
+                        val matched = entryMap[resolved] ?: entryMap[resolved.lowercase()]
+                        if (matched != null && isSupportedImageName(matched)) {
+                            spineImages.add(matched)
+                        }
+                    }
+                }
+            }
+        }
+
+        val fallbackImages = allEntries.filter(::isSupportedImageName).sortedWith(::naturalCompare)
+        val ordered = if (spineImages.isNotEmpty()) spineImages.toList() else fallbackImages
+        if (ordered.isEmpty()) return@runCatching null
+
+        LocalContainerInspection(
+            format = LocalContainerFormat.EPUB,
+            orderedImageEntries = ordered,
+            meta = meta ?: ComicInfoMeta(title = path.nameWithoutExtension),
+            coverEntry = coverEntry?.takeIf(::isSupportedImageName) ?: ordered.firstOrNull(),
+            preserveOrder = spineImages.isNotEmpty(),
+        )
+    }.getOrNull()
+
+    private data class ParsedOpf(
+        val meta: ComicInfoMeta?,
+        val coverPath: String?,
+        val spineDocPaths: List<String>,
+    )
+
+    private fun secureXmlFactory(): DocumentBuilderFactory = DocumentBuilderFactory.newInstance().apply {
+        isNamespaceAware = false
+        setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true)
+        runCatching { setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
+        runCatching { setFeature("http://xml.org/sax/features/external-general-entities", false) }
+        runCatching { setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
+        isXIncludeAware = false
+        isExpandEntityReferences = false
+    }
+
+    internal fun parseEpubOpfPath(containerXmlBytes: ByteArray): String? = runCatching {
+        val doc = secureXmlFactory().newDocumentBuilder().parse(ByteArrayInputStream(containerXmlBytes))
+        val nodes = doc.getElementsByTagName("rootfile")
+        for (i in 0 until nodes.length) {
+            val el = nodes.item(i) as? Element ?: continue
+            val fullPath = el.getAttribute("full-path").trim()
+            if (fullPath.isNotEmpty()) return@runCatching normalizeEntryPath(fullPath)
+        }
+        null
+    }.getOrNull()
+
+    private fun parseEpubOpf(opfBytes: ByteArray, opfEntryPath: String): ParsedOpf {
+        val doc = runCatching {
+            secureXmlFactory().newDocumentBuilder().parse(ByteArrayInputStream(opfBytes))
+        }.getOrNull() ?: return ParsedOpf(null, null, emptyList())
+
+        fun firstTextByLocalName(vararg names: String): String? {
+            for (name in names) {
+                val nodes = doc.getElementsByTagName(name)
+                if (nodes.length > 0) {
+                    val v = nodes.item(0)?.textContent?.trim()
+                    if (!v.isNullOrEmpty()) return v
+                }
+            }
+            return null
+        }
+
+        val subjects = buildList {
+            for (tag in listOf("dc:subject", "subject")) {
+                val nodes = doc.getElementsByTagName(tag)
+                for (i in 0 until nodes.length) {
+                    val t = nodes.item(i)?.textContent?.trim()
+                    if (!t.isNullOrEmpty()) add(t)
+                }
+            }
+        }.distinct()
+
+        val meta = ComicInfoMeta(
+            title = firstTextByLocalName("dc:title", "title"),
+            writer = firstTextByLocalName("dc:creator", "creator"),
+            summary = firstTextByLocalName("dc:description", "description"),
+            tags = subjects,
+        )
+
+        var coverMetaId: String? = null
+        val metaNodes = doc.getElementsByTagName("meta")
+        for (i in 0 until metaNodes.length) {
+            val el = metaNodes.item(i) as? Element ?: continue
+            if (el.getAttribute("name").equals("cover", ignoreCase = true)) {
+                coverMetaId = el.getAttribute("content").trim().takeIf { it.isNotEmpty() }
+                break
+            }
+        }
+
+        val manifestById = HashMap<String, String>()
+        var coverPath: String? = null
+        val items = doc.getElementsByTagName("item")
+        for (i in 0 until items.length) {
+            val el = items.item(i) as? Element ?: continue
+            val id = el.getAttribute("id").trim()
+            val href = el.getAttribute("href").trim()
+            if (id.isEmpty() || href.isEmpty()) continue
+            val resolved = resolveRelativeZipPath(opfEntryPath, href)
+            manifestById[id] = resolved
+            val props = el.getAttribute("properties")
+            if (coverPath == null && (id == coverMetaId || props.split(' ').any { it.equals("cover-image", ignoreCase = true) })) {
+                coverPath = resolved
+            }
+        }
+
+        val spineDocs = mutableListOf<String>()
+        val itemRefs = doc.getElementsByTagName("itemref")
+        for (i in 0 until itemRefs.length) {
+            val el = itemRefs.item(i) as? Element ?: continue
+            val idRef = el.getAttribute("idref").trim()
+            manifestById[idRef]?.let(spineDocs::add)
+        }
+
+        return ParsedOpf(meta = meta, coverPath = coverPath, spineDocPaths = spineDocs)
+    }
+
+    internal fun extractImageRefsFromHtml(html: String): List<String> {
+        val refs = mutableListOf<String>()
+        HTML_IMAGE_REF_REGEX.findAll(html).forEach { match ->
+            val raw = match.groupValues[1].ifEmpty { match.groupValues[2] }.trim()
+            if (raw.isNotEmpty() && !raw.startsWith("data:", ignoreCase = true) && !raw.startsWith("http", ignoreCase = true)) {
+                refs += raw.substringBefore('#').substringBefore('?')
+            }
+        }
+        return refs
+    }
+
+    internal fun resolveRelativeZipPath(baseEntry: String, relativeRef: String): String {
+        val decoded = runCatching {
+            URLDecoder.decode(relativeRef, StandardCharsets.UTF_8.name())
+        }.getOrDefault(relativeRef)
+        val normBase = normalizeEntryPath(baseEntry)
+        val baseDir = if ('/' in normBase) normBase.substringBeforeLast('/') else ""
+        val combined = if (decoded.startsWith('/')) decoded.trimStart('/') else {
+            if (baseDir.isEmpty()) decoded else "$baseDir/$decoded"
+        }
+        val stack = ArrayDeque<String>()
+        combined.replace('\\', '/').split('/').forEach { seg ->
+            when {
+                seg.isEmpty() || seg == "." -> Unit
+                seg == ".." -> if (stack.isNotEmpty()) stack.removeLast()
+                else -> stack.addLast(seg)
+            }
+        }
+        return stack.joinToString("/")
+    }
+
+    private fun normalizeEntryPath(raw: String): String =
+        raw.replace('\\', '/').trimStart('/')
+
+    private val HTML_IMAGE_REF_REGEX = Regex(
+        """<(?:img|image)\b[^>]*?(?:src|(?:xlink:)?href)\s*=\s*(?:"([^"]+)"|'([^']+)')""",
+        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+    )
+}

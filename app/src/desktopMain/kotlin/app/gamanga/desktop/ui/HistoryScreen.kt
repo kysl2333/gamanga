@@ -61,6 +61,7 @@ import androidx.compose.ui.unit.dp
 import app.gamanga.desktop.core.suspendRunCatching
 import app.gamanga.desktop.data.AppGraph
 import app.gamanga.desktop.data.CoverCache
+import app.gamanga.desktop.data.CustomCoverStore
 import app.gamanga.desktop.data.DownloadManager
 import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.model.HistoryEntry
@@ -280,6 +281,17 @@ fun HistoryScreen(
                 repository.restoreHistory(entry)
             }
         )
+        // 回撤窗口结束后，若该封面不再被书架/阅读历史/浏览历史引用，则清理本地持久化封面文件
+        val coverUrl = entry.coverUrl
+        if (!coverUrl.isNullOrBlank()) {
+            scope.launch {
+                delay(6500L)
+                withContext(Dispatchers.IO) {
+                    val active = CoverCache.collectActiveCoverUrls(repository)
+                    CoverCache.evictIfUnreferenced(listOf(coverUrl), active)
+                }
+            }
+        }
     }
 
     Box(Modifier.fillMaxSize()) {
@@ -641,15 +653,21 @@ private fun HistoryCover(entry: HistoryEntry, busy: Boolean, onClick: () -> Unit
             .background(Tokens.Color.ImagePlaceholder)
             .primaryPress(onClick = onClick),
     ) {
-        if (entry.coverUrl != null) {
+        val coverVersion by CustomCoverStore.version.collectAsState()
+        val customCover = remember(entry.mangaId, coverVersion) {
+            CustomCoverStore.localUri(entry.mangaId)
+        }
+        if (customCover != null || entry.coverUrl != null) {
             var coverUri by remember(entry.coverUrl) {
                 mutableStateOf(CoverCache.localUri(entry.coverUrl))
             }
-            LaunchedEffect(entry.coverUrl, entry.source) {
-                coverUri = CoverCache.resolve(entry.coverUrl, entry.source)
+            LaunchedEffect(entry.coverUrl, entry.source, customCover) {
+                if (customCover == null && !entry.coverUrl.isNullOrBlank()) {
+                    coverUri = CoverCache.resolve(entry.coverUrl, entry.source)
+                }
             }
             RemoteImage(
-                url = coverUri ?: entry.coverUrl,
+                url = customCover ?: coverUri ?: entry.coverUrl.orEmpty(),
                 contentDescription = entry.title,
                 modifier = Modifier.fillMaxSize(),
                 contentScale = ContentScale.Crop,

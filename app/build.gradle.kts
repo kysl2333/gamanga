@@ -79,6 +79,10 @@ kotlin {
                 // 缺失会导致依赖 Main dispatcher 的协程（如备份导入进度回调）直接抛 IllegalStateException。
                 implementation("org.jetbrains.kotlinx:kotlinx-coroutines-swing:1.10.2")
                 implementation("net.java.dev.jna:jna-platform:5.17.0")
+                implementation(libs.junrar)
+                implementation(libs.commons.compress)
+                implementation(libs.tukaani.xz)
+                implementation(libs.pdfbox)
             }
         }
         val desktopTest by getting {
@@ -125,11 +129,11 @@ tasks.withType<Test>().configureEach {
 val appJvmArgs = listOf(
     "-Xms64m",
     "-Xmx1024m",
-    "-XX:SoftMaxHeapSize=512m",
+    "-XX:SoftMaxHeapSize=384m",
     "-XX:+UseG1GC",
     "-XX:MaxGCPauseMillis=16",
     "-XX:+G1PeriodicGCInvokesConcurrent",
-    "-XX:G1PeriodicGCInterval=15000",
+    "-XX:G1PeriodicGCInterval=10000",
     "-XX:G1PeriodicGCSystemLoadThreshold=0",
     "--add-opens=java.desktop/sun.awt=ALL-UNNAMED",
     "--add-opens=java.desktop/sun.awt.windows=ALL-UNNAMED"

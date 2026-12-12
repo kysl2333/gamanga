@@ -78,7 +78,14 @@ object BangumiMirrors {
             name = "ANIBT 镜像",
             api = "https://bgmapi.anibt.net",
             image = "https://bgmimg.anibt.net",
-            note = "社区维护，接口与图片路径与官方一致",
+            note = "社区维护，接口与图片反代路径与官方一致",
+        ),
+        BangumiMirror(
+            id = "bangumi-one",
+            name = "bangumi.one 镜像",
+            api = "https://api.bangumi.one",
+            image = "https://lain.bangumi.one",
+            note = "社区镜像，支持接口与封面图反代",
         ),
     )
 
@@ -229,14 +236,19 @@ object BangumiMirrors {
         val api = "https://${serviceHost("api") ?: "api.$base"}"
         val image = "https://${serviceHost("lain") ?: "lain.$base"}"
         if (!isHttps(api) || !isHttps(image)) return null
+        val rawNote = mirror["note"]?.jsonPrimitive?.contentOrNull?.ifBlank { null } ?: "来自镜像目录"
         return BangumiMirror(
             id = "dir:" + (mirror["id"]?.jsonPrimitive?.contentOrNull ?: base),
             name = mirror["name"]?.jsonPrimitive?.contentOrNull?.ifBlank { null } ?: base,
             api = api,
             image = image,
-            note = mirror["note"]?.jsonPrimitive?.contentOrNull?.ifBlank { null } ?: "来自镜像目录",
+            note = sanitizeMirrorNote(rawNote),
         )
     }
+
+    /** 剥离目录接口备注里的 Markdown 链接语法（如 `[作者](https://...)` -> `作者`），避免界面露出原始括号。 */
+    internal fun sanitizeMirrorNote(note: String): String =
+        note.replace(Regex("\\[([^\\]]+)]\\([^)]+\\)"), "$1").trim()
 
     /** 上次拉到的清单落盘，目录站暂时打不开时换源窗口仍然有内容。 */
     fun saveCatalog(prefs: Preferences?, list: List<BangumiMirror>) {
@@ -267,7 +279,7 @@ object BangumiMirrors {
                     id = o["id"]?.jsonPrimitive?.contentOrNull.orEmpty(),
                     name = o["name"]?.jsonPrimitive?.contentOrNull?.ifBlank { null } ?: hostOf(api).orEmpty(),
                     api = api, image = image,
-                    note = o["note"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    note = sanitizeMirrorNote(o["note"]?.jsonPrimitive?.contentOrNull.orEmpty()),
                 )
             }
         }.getOrDefault(emptyList())
@@ -305,8 +317,19 @@ object BangumiMirrors {
         val imageUrl = (subject["images"] as? JsonObject)?.let { images ->
             listOf("small", "common", "grid", "medium", "large")
                 .firstNotNullOfOrNull { key -> images[key]?.jsonPrimitive?.contentOrNull?.ifBlank { null } }
-        }
+        }?.let { rewriteImageUrlForMirror(it, mirror) }
         MirrorProbe.Ok(elapsed(started), imageOk = imageUrl == null || imageReachable(imageUrl))
+    }
+
+    /**
+     * 将上游 API 返回的官方图床 URL（`lain.bgm.tv`）改写为当前待测镜像的图片域名，
+     * 否则探测会误测被墙的官方图床而把可用镜像判成「接口通 · 图片不可达」。
+     */
+    internal fun rewriteImageUrlForMirror(rawUrl: String, mirror: BangumiMirror): String {
+        val parsed = runCatching { URI(rawUrl) }.getOrNull() ?: return rawUrl
+        val path = parsed.rawPath ?: return rawUrl
+        val query = parsed.rawQuery?.let { "?$it" }.orEmpty()
+        return mirror.image.trimEnd('/') + path + query
     }
 
     private suspend fun imageReachable(url: String): Boolean = withTimeoutOrNull(8_000) {

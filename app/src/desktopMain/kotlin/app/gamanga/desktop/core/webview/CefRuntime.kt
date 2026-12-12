@@ -1,6 +1,7 @@
 package app.gamanga.desktop.core.webview
 
 import app.gamanga.desktop.core.AppLog
+import app.gamanga.desktop.core.PluginPaths
 import me.friwi.jcefmaven.CefAppBuilder
 import org.cef.CefApp
 import java.io.File
@@ -161,9 +162,10 @@ object CefRuntime {
     }
 
     private fun defaultAsciiCandidates(): List<File> = listOfNotNull(
+        PluginPaths.browserDir(),
         System.getenv("LOCALAPPDATA")?.takeIf { it.isNotBlank() }?.let { File(it, "Gamanga/cef-root") },
         System.getenv("ProgramData")?.takeIf { it.isNotBlank() }?.let { File(it, "Gamanga/cef-root") },
-    )
+    ).distinctBy { it.absolutePath.lowercase() }
 
     fun cefRootDir(): File = resolveCefRootDir(
         explicitDir = System.getProperty("gamanga.cef.dir"),

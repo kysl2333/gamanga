@@ -192,6 +192,7 @@ internal fun ReaderPrefetch(
     listState: LazyListState,
     visibleOnly: Boolean = false,
     isLocal: Boolean = false,
+    isSelfHosted: Boolean = false,
     maxDecodeSide: Int = DECODE_MAX_SIDE,
     maxDecodePixels: Long = DECODE_MAX_PIXELS,
     pageKeys: List<Any>? = null,
@@ -204,30 +205,43 @@ internal fun ReaderPrefetch(
     }
     val prefetchStart = remember { MutableStateFlow(0) }
 
-    LaunchedEffect(pages, mode, isLocal, maxDecodeSide, maxDecodePixels) {
+    LaunchedEffect(pages, mode, isLocal, isSelfHosted, maxDecodeSide, maxDecodePixels) {
         // **必须先把 pages 快照成本地 val**：它是 Compose state，在长生命周期的
         // 循环里读会拿到"未来值"——换话瞬间被清空，`coerceIn(0, lastIndex=-1)`
         // 直接抛 "Cannot coerce value to an empty range"（23:16 线上崩溃 ）。
         val list = pages
         if (list.isEmpty()) return@LaunchedEffect
+        // 大页数条漫（如 PDF 横切条漫 100~250 切片/话）一屏同时展示 2~4 页，
+        // 自建局域网（Komga）与本地源扩大预加载窗口并提高并发，避免滚动时“滑到哪才加载到哪”。
+        val isDenseStrip = mode == ReaderMode.VERTICAL && list.size >= 40
         val aheadCount = when {
-            isLocal && mode == ReaderMode.DOUBLE -> 4
-            isLocal -> 3
+            isSelfHosted && isDenseStrip -> 20
+            isSelfHosted && mode == ReaderMode.DOUBLE -> 14
+            isSelfHosted -> 12
+            isLocal && isDenseStrip -> 14
+            isLocal && mode == ReaderMode.DOUBLE -> 6
+            isLocal -> 6
             mode == ReaderMode.DOUBLE -> PREFETCH_AHEAD + 4
             else -> PREFETCH_AHEAD
         }
-        val backCount = if (isLocal) 1 else PREFETCH_BACK
-        val parallel = if (isLocal) 2 else PREFETCH_PARALLEL
+        val backCount = when {
+            isSelfHosted && isDenseStrip -> 4
+            isLocal -> 2
+            else -> PREFETCH_BACK
+        }
+        val parallel = when {
+            isSelfHosted && isDenseStrip -> 4
+            isLocal && isDenseStrip -> 3
+            isLocal -> 2
+            else -> PREFETCH_PARALLEL
+        }
         while (isActive) {
-            if (isLocal && mode == ReaderMode.VERTICAL && listState.isScrollInProgress) {
-                delay(60)
-                continue
-            }
             val start = prefetchStart.value
             val window = prefetchWindowAfter(start, list.size, aheadCount)
             val backCandidates = ((start - 1) downTo (start - backCount))
                 .filter { it in list.indices }
-            val batch = (backCandidates + window.toList()).filterNot {
+            // 优先预加载前方即将翻到的页，再补回看页
+            val batch = (window.toList() + backCandidates).filterNot {
                 ImageCache.hasTiles(
                     list[it].url,
                     list[it].requestHeaders(),
@@ -239,11 +253,16 @@ internal fun ReaderPrefetch(
                 ImageCache.canPrefetch(list[it].url, list[it].requestHeaders())
             }.take(parallel)
             if (batch.isEmpty()) {
-                delay(120) // 窗口已烘满：等滚动/翻页把窗口挪走
+                delay(if (isSelfHosted || isLocal) 80 else 120) // 窗口已烘满：等滚动/翻页把窗口挪走
                 continue
             }
-            if (ImageCache.isForegroundBusy()) {
-                delay(40)
+            val shouldYieldToForeground = if (isSelfHosted || isLocal) {
+                ImageCache.foregroundLoadCount() >= 3
+            } else {
+                ImageCache.isForegroundBusy()
+            }
+            if (shouldYieldToForeground) {
+                delay(if (isSelfHosted || isLocal) 25 else 40)
                 continue
             }
             coroutineScope {
@@ -268,15 +287,28 @@ internal fun ReaderPrefetch(
     // 翻远了自然淘汰）。窗口跟着阅读位置滑：页模式看 pageIndex，竖向看首个可见项。
     // 代价：预加载了不看的页会白烧源站配额（Komiic 图片按账号日限额）——
     // 8 页是读流畅与配额间的折中，需要过这个功能。
-    LaunchedEffect(pages, mode) {
-        if (pages.isEmpty()) return@LaunchedEffect
+    LaunchedEffect(pages, mode, pageKeys) {
+        val list = pages
+        if (list.isEmpty()) return@LaunchedEffect
+        val keyToPage = pageKeys?.takeIf { it.size == list.size }
+            ?.mapIndexed { idx, key -> key to idx }
+            ?.toMap()
         if (mode == ReaderMode.VERTICAL) {
-            snapshotFlow { listState.firstVisibleItemIndex }.collect { prefetchStart.value = it }
+            snapshotFlow {
+                val visible = listState.layoutInfo.visibleItemsInfo
+                if (keyToPage != null) {
+                    visible.mapNotNull { keyToPage[it.key] }.maxOrNull()
+                        ?: listState.firstVisibleItemIndex.coerceIn(0, list.lastIndex)
+                } else {
+                    visible.lastOrNull()?.index?.coerceIn(0, list.lastIndex)
+                        ?: listState.firstVisibleItemIndex.coerceIn(0, list.lastIndex)
+                }
+            }.distinctUntilChanged().collect { prefetchStart.value = it }
         } else {
             // 双页一次翻 2 页：下一屏从 pageIndex+2 开始，预加载窗口也跟着挪 2，
             // 否则会先去烘「当前屏的第二页」（已经显示出来了），白白占用带宽（双页卡顿的成因之一）。
             val step = if (mode == ReaderMode.DOUBLE) 2 else 1
-            snapshotFlow { currentPage() }.collect { prefetchStart.value = it + step - 1 }
+            snapshotFlow { currentPage() }.distinctUntilChanged().collect { prefetchStart.value = it + step - 1 }
         }
     }
 }

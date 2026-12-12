@@ -26,8 +26,8 @@ import java.util.WeakHashMap
  * ## 现在只保留三件必要的事
  *
  * 1. 进入前把当前 `bounds` 存进 [savedBounds]（WeakHashMap，多开互不干扰、窗口关了自动丢）；
- * 2. 全屏期间临时 `isAlwaysOnTop = true` —— 任务栏自己是置顶窗口，不置顶就会被它压住；
- *    还原时把置顶状态**恢复成进入前的值**（用户可能本来就手动置顶过）；
+ * 2. 全屏期间不强制置顶（`isAlwaysOnTop` 保持原状），Windows DWM 在窗口获得焦点时会自动覆盖任务栏，
+ *    同时允许 Alt+Tab 或其他应用窗口正常覆盖全屏阅读器；
  * 3. 还原时精确回到存下来的矩形，所以"回到窗口"一定是原来的位置和大小。
  *
  * 宿主（[ReaderWindowHost]）通过 [isFullscreen] 观察状态，同步把 4dp 阴影边距与 12dp 圆角
@@ -42,14 +42,6 @@ object ReaderFullscreen {
     /** 进入全屏前的窗口矩形。 */
     private val savedBounds = WeakHashMap<Window, Rectangle>()
 
-    /**
-     * 进入全屏**之前**的置顶状态。
-     *
-     * 必须单独记：还原那一刻窗口已经是置顶的了（进全屏时设的），
-     * 拿"当前值"当"原值"会把置顶永久留在窗口上——用户关掉阅读器重开还是置顶。
-     */
-    private val savedOnTop = WeakHashMap<Window, Boolean>()
-
     fun isFullscreen(window: Window?): Boolean = window != null && active[window] == true
 
     /**
@@ -63,7 +55,6 @@ object ReaderFullscreen {
         val from = window.bounds
         val to = if (on) {
             savedBounds[window] = Rectangle(from)
-            savedOnTop[window] = window.isAlwaysOnTop
             Rectangle(screen)
         } else {
             savedBounds.remove(window) ?: defaultBounds(screen)
@@ -72,15 +63,10 @@ object ReaderFullscreen {
             active[window] = on
             return on
         }
+        runCatching { window.bounds = to }
         if (on) {
-            // 先置顶再改矩形：任务栏自己是置顶窗口，顺序反了会在变大那一下被它压住闪一帧。
-            runCatching { window.isAlwaysOnTop = true }
-            runCatching { window.bounds = to }
-        } else {
-            // 先缩回原矩形，再把置顶状态恢复成进入前的值（不是"当前值"）。
-            runCatching { window.bounds = to }
-            val previous = savedOnTop.remove(window) ?: false
-            runCatching { window.isAlwaysOnTop = previous }
+            // 不启用 alwaysOnTop，仅拉至前台，避免切换其他应用时被全屏阅读器挡住
+            runCatching { window.toFront() }
         }
         active[window] = on
         return on

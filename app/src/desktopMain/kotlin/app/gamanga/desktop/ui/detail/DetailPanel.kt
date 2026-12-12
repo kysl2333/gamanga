@@ -29,9 +29,17 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.style.TextOverflow
@@ -67,6 +75,49 @@ private val DockSafeInset = 96.dp
 private val NarrowPanelWidth = 720.dp
 private val ProgressRailWidth = 172.dp
 private val PanelSidePadding = 28.dp
+
+internal val LocalBangumiSearch = staticCompositionLocalOf<((String) -> Unit)?> { null }
+
+private fun Modifier.verticalFadingEdge(
+    showTop: Boolean,
+    showBottom: Boolean,
+    edgeHeight: Dp = 18.dp,
+): Modifier {
+    if (!showTop && !showBottom) return this
+    return this
+        // CONSTRAINT: BlendMode.DstIn 必须配合 Offscreen 合成层，否则会把透明混合直接穿透到窗口背景。
+        .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
+        .drawWithContent {
+            drawContent()
+            val edgePx = edgeHeight.toPx().coerceAtMost(size.height * 0.35f)
+            if (edgePx <= 0f) return@drawWithContent
+            if (showTop) {
+                drawRect(
+                    brush = Brush.verticalGradient(
+                        colors = listOf(Color.Transparent, Color.Black),
+                        startY = 0f,
+                        endY = edgePx,
+                    ),
+                    topLeft = Offset.Zero,
+                    size = Size(size.width, edgePx),
+                    blendMode = BlendMode.DstIn,
+                )
+            }
+            if (showBottom) {
+                val startY = (size.height - edgePx).coerceAtLeast(0f)
+                drawRect(
+                    brush = Brush.verticalGradient(
+                        colors = listOf(Color.Black, Color.Transparent),
+                        startY = startY,
+                        endY = size.height,
+                    ),
+                    topLeft = Offset(0f, startY),
+                    size = Size(size.width, edgePx),
+                    blendMode = BlendMode.DstIn,
+                )
+            }
+        }
+}
 
 /** 二级详情面板：封面与元信息、阅读进度、话/卷章节 5 列网格与右键多选操作。 */
 @Composable
@@ -199,6 +250,7 @@ internal fun DetailPanel(
                 .padding(horizontal = PanelSidePadding)
                 .padding(top = 10.dp, bottom = DockSafeInset)
         ) {
+            val onSearchBangumi = LocalBangumiSearch.current
             Row(Modifier.fillMaxWidth().height(48.dp), verticalAlignment = Alignment.CenterVertically) {
                 DetailBackButton(onClick = { state.close() })
                 Spacer(Modifier.width(12.dp))
@@ -217,6 +269,32 @@ internal fun DetailPanel(
                         color = Tokens.Color.Accent,
                         strokeWidth = 2.dp,
                     )
+                }
+                Spacer(Modifier.width(8.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    if (onSearchBangumi != null && manga.title.isNotBlank()) {
+                        DetailHeaderIconButton(
+                            icon = DockIcons.Bangumi,
+                            tooltip = "在 Bangumi 推荐页搜索",
+                            iconSize = 19.dp,
+                            onClick = {
+                                state.close()
+                                onSearchBangumi(manga.title)
+                            },
+                        )
+                    }
+                    if (!isLocal) {
+                        DetailHeaderIconButton(
+                            icon = DockIcons.Globe,
+                            tooltip = "在浏览器查看",
+                            onClick = {
+                                onOpenBrowser(browserUrl(sourceType, manga.sourceId), domainOf(sourceType))
+                            },
+                        )
+                    }
                 }
             }
             Spacer(Modifier.height(12.dp))
@@ -292,7 +370,6 @@ internal fun DetailPanel(
                         onRemove = { state.removeFromShelf() },
                         onDownload = { state.enterDownloadMode() },
                         onCancelDownload = { state.exitDownloadMode() },
-                        onBrowser = { onOpenBrowser(browserUrl(sourceType, manga.sourceId), domainOf(sourceType)) },
                         onMigrate = { state.requestMigrate() },
                     )
                     val gaps = remember(chapterRowList) { chapterRowList.filterIsInstance<ChapterRow.Gap>() }
@@ -400,15 +477,20 @@ internal fun DetailPanel(
             }
             Spacer(Modifier.height(10.dp))
 
-            Box(Modifier.weight(1f).fillMaxWidth().padding(vertical = Tokens.Space.Sm)) {
+            Box(Modifier.weight(1f).fillMaxWidth()) {
                 when {
                     chapterRowList.isNotEmpty() -> LazyVerticalGrid(
                         columns = GridCells.Fixed(5),
                         state = gridState,
-                        modifier = Modifier.fillMaxSize(),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalFadingEdge(
+                                showTop = gridState.canScrollBackward,
+                                showBottom = gridState.canScrollForward,
+                            ),
                         horizontalArrangement = Arrangement.spacedBy(Tokens.Space.Sm),
                         verticalArrangement = Arrangement.spacedBy(Tokens.Space.Sm),
-                        contentPadding = PaddingValues(end = 10.dp),
+                        contentPadding = PaddingValues(top = 6.dp, bottom = 12.dp, end = 10.dp),
                     ) {
                         itemsIndexed(
                             items = chapterRowList,

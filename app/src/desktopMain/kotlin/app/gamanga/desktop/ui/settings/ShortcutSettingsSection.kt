@@ -1,9 +1,11 @@
 package app.gamanga.desktop.ui.settings
 
 import androidx.compose.foundation.focusable
-import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -113,54 +115,69 @@ internal fun ShortcutSettingsSection(
         Modifier.fillMaxWidth().then(captureModifier),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        androidx.compose.foundation.layout.Box(Modifier.weight(1f)) {
-            SettingsPageHeader("快捷键", "自定义阅读器操作与隐藏到托盘；点击右侧按键按钮后直接按下目标组合键即可。")
+        Box(Modifier.weight(1f)) {
+            SettingsPageHeader(
+                title = "阅读与快捷键",
+                help = "自定义阅读器操作与隐藏到托盘快捷键；点击右侧按键按钮后直接按下目标组合键即可录制，按 Esc 取消。",
+            )
         }
     }
 
     val readerActions = remember {
         ShortcutAction.entries.filter { it != ShortcutAction.BOSS_KEY }
     }
-    SettingsGroup("阅读器快捷键") {
-        SettingsCard {
-            readerActions.forEachIndexed { idx, action ->
-                if (idx > 0) SettingsDivider()
-                ShortcutBindingRow(
-                    action = action,
-                    label = (bindings[action] ?: action.defaultStroke).displayLabel(),
-                    capturing = capturingAction == action,
-                    onClickCapture = {
-                        capturingAction = if (capturingAction == action) null else action
-                    },
-                )
-            }
+    val bossLabel = (bindings[ShortcutAction.BOSS_KEY] ?: ShortcutAction.BOSS_KEY.defaultStroke).displayLabel()
+
+    Spacer(Modifier.height(16.dp))
+
+    SettingsCollapsibleCard(
+        title = "阅读器快捷键",
+        cardKey = "reading.shortcuts",
+        summary = "${readerActions.size} 项阅读操作绑定",
+        defaultExpanded = true,
+    ) {
+        readerActions.forEachIndexed { idx, action ->
+            if (idx > 0) SettingsDivider()
+            ShortcutBindingRow(
+                action = action,
+                label = (bindings[action] ?: action.defaultStroke).displayLabel(),
+                capturing = capturingAction == action,
+                onClickCapture = {
+                    capturingAction = if (capturingAction == action) null else action
+                },
+            )
         }
     }
 
-    SettingsGroup("托盘与恢复") {
-        SettingsCard {
-            ShortcutBindingRow(
-                action = ShortcutAction.BOSS_KEY,
-                label = (bindings[ShortcutAction.BOSS_KEY] ?: ShortcutAction.BOSS_KEY.defaultStroke).displayLabel(),
-                capturing = capturingAction == ShortcutAction.BOSS_KEY,
-                onClickCapture = {
-                    capturingAction = if (capturingAction == ShortcutAction.BOSS_KEY) null else ShortcutAction.BOSS_KEY
+    Spacer(Modifier.height(12.dp))
+
+    SettingsCollapsibleCard(
+        title = "托盘与恢复",
+        cardKey = "reading.boss_key",
+        summary = "老板键：$bossLabel",
+        defaultExpanded = true,
+    ) {
+        ShortcutBindingRow(
+            action = ShortcutAction.BOSS_KEY,
+            label = bossLabel,
+            capturing = capturingAction == ShortcutAction.BOSS_KEY,
+            onClickCapture = {
+                capturingAction = if (capturingAction == ShortcutAction.BOSS_KEY) null else ShortcutAction.BOSS_KEY
+            },
+        )
+        SettingsDivider()
+        SettingsRow(
+            title = "恢复默认快捷键",
+            help = "将所有自定义按键还原为出厂默认组合。",
+        ) {
+            SettingsButton(
+                onClick = {
+                    capturingAction = null
+                    ShortcutStore.resetDefaults(repository)
+                    say("已恢复默认快捷键", false)
                 },
-            )
-            SettingsDivider()
-            SettingsRow(
-                "恢复默认快捷键",
-                "将所有自定义按键还原为出厂默认组合。",
             ) {
-                SettingsButton(
-                    onClick = {
-                        capturingAction = null
-                        ShortcutStore.resetDefaults(repository)
-                        say("已恢复默认快捷键", false)
-                    },
-                ) {
-                    MixText("恢复默认", fontSize = 12.sp, color = Tokens.Color.TextPrimary)
-                }
+                MixText("恢复默认", fontSize = 12.sp, color = Tokens.Color.TextPrimary)
             }
         }
     }
@@ -173,7 +190,7 @@ private fun ShortcutBindingRow(
     capturing: Boolean,
     onClickCapture: () -> Unit,
 ) {
-    SettingsRow(action.label, action.description) {
+    SettingsRow(title = action.label, help = action.description) {
         SettingsButton(
             onClick = onClickCapture,
             primary = capturing,

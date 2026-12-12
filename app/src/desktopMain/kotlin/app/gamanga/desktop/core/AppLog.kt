@@ -80,11 +80,12 @@ object AppLog {
                 append(sw)
             }
         }
+        val sanitized = sanitizeText(line)
         synchronized(lock) {
             runCatching {
                 Files.createDirectories(dir)
                 rotateIfBig()
-                file.appendText(line + "\n")
+                file.appendText(sanitized + "\n")
             }.onFailure {
                 // 日志写不出去（磁盘满/权限）不能把应用搞崩——静默降级到 stderr
                 System.err.println("$TAG: write failed: ${it.message}")

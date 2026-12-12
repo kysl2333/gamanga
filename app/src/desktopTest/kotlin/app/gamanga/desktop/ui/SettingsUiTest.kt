@@ -1,11 +1,13 @@
 package app.gamanga.desktop.ui
 
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -17,24 +19,23 @@ import app.gamanga.desktop.core.BossKeyTray
 import app.gamanga.desktop.core.db.GamangaDatabaseFactory
 import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.ui.settings.GeneralSettingsSection
+import app.gamanga.desktop.ui.settings.LocalSettingsFocus
+import app.gamanga.desktop.ui.settings.SettingsCategory
+import app.gamanga.desktop.ui.settings.SettingsCollapsibleCard
 import app.gamanga.desktop.ui.settings.SettingsContentFrame
+import app.gamanga.desktop.ui.settings.SettingsFocusTarget
 import app.gamanga.desktop.ui.settings.SettingsRow
+import app.gamanga.desktop.ui.settings.SettingsSearchItem
 import org.junit.Rule
 import org.junit.Test
 import java.nio.file.Files
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 /**
- * 设置页重做后的交互契约。
- *
- * 只锁定提出的三条可测事实：
- * 1. 左侧点哪一类立即回调，没有过渡动画（autoAdvance = false 时也要马上生效）；
- * 2. 搜索框能过滤左侧分类；
- * 3. 行式设置项同时渲染标题、说明与右侧控件。
- *
- * 视觉（投影、圆角、留白）不做像素断言，交给用户实机验收。
+ * 设置页交互契约测试（7 项 4 组左侧导航、行级全文搜索跳转、可折叠卡片与 `?` 帮助图标）。
  */
 class SettingsUiTest {
 
@@ -42,7 +43,7 @@ class SettingsUiTest {
 
     @Test
     fun sidebarSelectionIsImmediateWithoutAnimation() {
-        var picked by mutableStateOf("备份与恢复")
+        var picked by mutableStateOf(SettingsCategory.BACKUP_SYNC)
         rule.setContent {
             MaterialTheme {
                 Box(Modifier.size(900.dp, 720.dp)) {
@@ -51,49 +52,79 @@ class SettingsUiTest {
                         query = "",
                         onQuery = {},
                         onSelect = { picked = it },
-                        showHealth = false,
                     )
                 }
             }
         }
-        // 关掉自动推进：如果选中切换依赖动画帧，这里就拿不到新分类
         rule.mainClock.autoAdvance = false
-        rule.onNodeWithText("网络代理").performMouseInput { click() }
-        rule.runOnIdle { assertEquals("网络代理", picked) }
+        rule.onNodeWithText("源站与网络").performMouseInput { click() }
+        rule.runOnIdle { assertEquals(SettingsCategory.SOURCE_NETWORK, picked) }
         rule.mainClock.autoAdvance = true
-        rule.onNodeWithText("网络代理").assertIsSelected()
+        rule.onNodeWithText("源站与网络").assertIsSelected()
     }
 
     @Test
-    fun searchFiltersSidebarCategories() {
+    fun searchShowsRowLevelMatchesAndTriggersJumpCallback() {
         var query by mutableStateOf("")
+        var jumped: SettingsSearchItem? = null
         rule.setContent {
             MaterialTheme {
                 Box(Modifier.size(900.dp, 720.dp)) {
                     SettingsSidebar(
-                        category = "备份与恢复",
+                        category = SettingsCategory.GENERAL,
                         query = query,
                         onQuery = { query = it },
                         onSelect = {},
-                        showHealth = false,
+                        onSelectSearchItem = { jumped = it },
                     )
                 }
             }
         }
-        rule.onNode(hasSetTextAction()).performTextInput("缓存")
-        rule.onNodeWithText("缓存与清理").assertExists()
-        rule.onNodeWithText("备份与恢复").assertDoesNotExist()
-        rule.onNodeWithText("网络代理").assertDoesNotExist()
+        rule.onNode(hasSetTextAction()).performTextInput("超分")
+        rule.onNodeWithText("漫画超分辨率（2× ONNX）").assertExists()
+        rule.onNodeWithText("备份与同步").assertDoesNotExist()
+        rule.onNodeWithText("漫画超分辨率（2× ONNX）").performMouseInput { click() }
+        rule.runOnIdle {
+            val hit = assertNotNull(jumped)
+            assertEquals(SettingsCategory.AI_PLUGINS, hit.category)
+            assertEquals("plugin.upscale", hit.cardKey)
+        }
+    }
+
+    @Test
+    fun collapsibleCardDefaultsCollapsedAndAutoExpandsOnFocusJump() {
+        var focus by mutableStateOf<SettingsFocusTarget?>(null)
+        rule.setContent {
+            MaterialTheme {
+                CompositionLocalProvider(LocalSettingsFocus provides focus) {
+                    Box(Modifier.size(800.dp, 600.dp)) {
+                        SettingsCollapsibleCard(
+                            title = "测试折叠卡",
+                            cardKey = "test.card",
+                            summary = "摘要",
+                            defaultExpanded = false,
+                        ) {
+                            Text("内部详情行")
+                        }
+                    }
+                }
+            }
+        }
+        rule.onNodeWithText("测试折叠卡").assertExists()
+        rule.onNodeWithText("内部详情行").assertDoesNotExist()
+
+        focus = SettingsFocusTarget(
+            category = SettingsCategory.AI_PLUGINS,
+            cardKey = "test.card",
+            itemId = "test.item",
+            nonce = 1,
+        )
+        rule.waitForIdle()
+        rule.onNodeWithText("内部详情行").assertExists()
     }
 
     @Test
     fun contentIsCenteredWithFixedMaxWidth() {
-        // 连提两轮：先「拉长界面间距会加大」，改完又说「左边好了右边又开始拉长，
-        // 应该居中」。这条测试锁住「固定 760 宽 + 居中」：
-        //   左边缘 = 24(padding) + (可用宽 - 760) / 2
-        // 靠左会得到 24，吃满会得到 24，两种回归都会立刻红。
-        // 注意：期望值**不能写死窗口宽度**——Compose 测试根有自己的默认尺寸（实测 1024dp，
-        // 我第一版按 1200 写就挂了），所以按测出来的根宽反推。
         rule.setContent {
             MaterialTheme {
                 Box(Modifier.fillMaxSize()) {
@@ -115,8 +146,6 @@ class SettingsUiTest {
 
     @Test
     fun emptyShelfOffersRecommendShortcut() {
-        // 「书架没书时界面给一个提示可以去推荐页查漫画」。
-        // 锁两件事：文案在、点了真的回调（不是只画个不可点的样子）。
         var clicked = false
         rule.setContent {
             MaterialTheme {
@@ -132,16 +161,21 @@ class SettingsUiTest {
     }
 
     @Test
-    fun rowRendersTitleDescriptionAndTrailingControl() {
+    fun rowRendersTitleHelpIconDescriptionAndTrailingControl() {
         rule.setContent {
             MaterialTheme {
-                SettingsRow("备份子目录", "留空表示直接放在上面的地址里。") {
+                SettingsRow(
+                    title = "备份子目录",
+                    desc = "Gamanga",
+                    help = "留空表示直接放在上面的地址里。",
+                ) {
                     Text("控件")
                 }
             }
         }
         rule.onNodeWithText("备份子目录").assertExists()
-        rule.onNodeWithText("留空表示直接放在上面的地址里。").assertExists()
+        rule.onNodeWithText("?").assertExists()
+        rule.onNodeWithText("Gamanga").assertExists()
         rule.onNodeWithText("控件").assertExists()
         val title = rule.onNodeWithText("备份子目录").fetchSemanticsNode().boundsInRoot
         val control = rule.onNodeWithText("控件").fetchSemanticsNode().boundsInRoot
@@ -150,7 +184,7 @@ class SettingsUiTest {
 
     @Test
     fun sidebarIncludesGeneralAndToggleCloseToTrayUpdatesPref() {
-        var picked by mutableStateOf("通用")
+        var picked by mutableStateOf(SettingsCategory.GENERAL)
         rule.setContent {
             MaterialTheme {
                 Box(Modifier.size(900.dp, 720.dp)) {
@@ -159,14 +193,13 @@ class SettingsUiTest {
                         query = "",
                         onQuery = {},
                         onSelect = { picked = it },
-                        showHealth = false,
                     )
                 }
             }
         }
-        rule.onNodeWithText("通用").assertExists().assertIsSelected()
-        rule.onNodeWithText("快捷键").performMouseInput { click() }
-        rule.runOnIdle { assertEquals("快捷键", picked) }
+        rule.onNodeWithText("通用与界面").assertExists().assertIsSelected()
+        rule.onNodeWithText("阅读与快捷键").performMouseInput { click() }
+        rule.runOnIdle { assertEquals(SettingsCategory.READING, picked) }
 
         if (!BossKeyTray.canUseTray()) return
         val dir = Files.createTempDirectory("gamanga-general-settings")
@@ -178,16 +211,13 @@ class SettingsUiTest {
             rule.setContent {
                 MaterialTheme {
                     Box(Modifier.size(900.dp, 720.dp)) {
-                        androidx.compose.foundation.layout.Column {
+                        Column {
                             GeneralSettingsSection(repository = repo, say = { _, _ -> })
                         }
                     }
                 }
             }
             rule.onNodeWithText("常驻系统托盘").assertExists()
-            rule.onNodeWithText("截图保存位置").assertExists()
-            rule.onNodeWithText("访问与限额").assertExists()
-            rule.onNodeWithText("安全请求限制").assertExists()
             rule.onAllNodes(isToggleable())[0].performClick()
             rule.waitForIdle()
             assertTrue(BossKeyTray.closeToTray)

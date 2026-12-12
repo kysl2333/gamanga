@@ -78,6 +78,17 @@ class RecommendState(
         prefs.putBoolean("randomMode", false)
         search()
     }
+    fun searchKeyword(title: String) {
+        val value = title.trim()
+        if (value.isEmpty()) return
+        clearDetails()
+        tab = "发现"
+        category = "全部"
+        keyword = value
+        random = false
+        prefs.putBoolean("randomMode", false)
+        search()
+    }
     fun consumeSyncNotice(version: Int) { if (syncNoticeVersion == version) syncNotice = null }
     var items by mutableStateOf<List<BangumiClient.Item>>(emptyList())
     var loading by mutableStateOf(false)

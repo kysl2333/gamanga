@@ -69,12 +69,15 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.gamanga.desktop.model.CropMode
 import app.gamanga.desktop.model.ReaderBgPreset
+import app.gamanga.desktop.model.ReaderCropSettings
 import app.gamanga.desktop.model.ReaderDirection
 import app.gamanga.desktop.model.ReaderFilterPreset
 import app.gamanga.desktop.model.READER_DISPLAY_MAX_PIXELS
 import app.gamanga.desktop.model.READER_DISPLAY_MAX_SIDE
 import app.gamanga.desktop.model.ReaderMode
+import app.gamanga.desktop.model.ReaderRotation
 import app.gamanga.desktop.model.ReaderSettings
 import app.gamanga.desktop.model.ReaderVisualSettings
 import kotlin.math.roundToInt
@@ -93,6 +96,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
+import app.gamanga.desktop.core.upscale.UpscaleModelId
 import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.source.PageImage
 import app.gamanga.desktop.source.requestHeaders
@@ -385,6 +389,9 @@ internal fun ReaderBottomGroup(
     bookmarked: Boolean = false,
     onToggleBookmark: () -> Unit = {},
     onScreenshot: () -> Unit = {},
+    showTranslate: Boolean = false,
+    translateOpen: Boolean = false,
+    onToggleTranslate: () -> Unit = {},
 ) {
     val shape = RoundedCornerShape(Tokens.Radius.Capsule)
     // 静态投影避免面板切换期间重复生成阴影。
@@ -433,6 +440,14 @@ internal fun ReaderBottomGroup(
             active = false,
             onClick = onScreenshot,
         )
+        if (showTranslate) {
+            ReaderPillIcon(
+                icon = DockIcons.Translate,
+                contentDescription = "AI 漫画翻译",
+                active = translateOpen,
+                onClick = onToggleTranslate,
+            )
+        }
         if (showAutoScroll) {
             ReaderPillIcon(
                 icon = DockIcons.Play,
@@ -750,12 +765,28 @@ internal fun ReaderSeekBar(
                         .background(Tokens.Color.ReaderInkAccent)
                 )
             }
-            Text(
-                "${displayPage + 1}/${pages.size}",
-                color = Tokens.Color.ReaderInkSecondary,
-                fontSize = 11.5.sp,
-                fontWeight = FontWeight.Medium,
-            )
+            Box(contentAlignment = Alignment.CenterEnd) {
+                // 隐形占位锁定最大宽度（如 "119/119"），防止悬停到末页附近位数变宽挤压左侧轨道，
+                // 导致鼠标瞬间移出轨道触发 Exit/Enter 循环闪烁。
+                Text(
+                    "${pages.size}/${pages.size}",
+                    color = Color.Transparent,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    softWrap = false,
+                    style = androidx.compose.ui.text.TextStyle(fontFeatureSettings = "tnum"),
+                )
+                Text(
+                    "${displayPage + 1}/${pages.size}",
+                    color = Tokens.Color.ReaderInkSecondary,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    softWrap = false,
+                    style = androidx.compose.ui.text.TextStyle(fontFeatureSettings = "tnum"),
+                )
+            }
         }
     }
 }
@@ -865,6 +896,15 @@ internal fun ReaderSettingsPanel(
     onAutoNextChapter: (Boolean) -> Unit = {},
     autoScrollEnabled: Boolean = false,
     onToggleAutoScroll: (Boolean) -> Unit = {},
+    crop: ReaderCropSettings = ReaderCropSettings(),
+    onCrop: (ReaderCropSettings) -> Unit = {},
+    autoWebtoonEnabled: Boolean = false,
+    onToggleAutoWebtoon: (Boolean) -> Unit = {},
+    rotation: ReaderRotation = ReaderRotation.DEG_0,
+    onRotation: (ReaderRotation) -> Unit = {},
+    upscaleEnabled: Boolean = false,
+    upscaleModel: UpscaleModelId = UpscaleModelId.SPAN_2X,
+    onSelectUpscale: (UpscaleModelId?) -> Unit = {},
 ) {
     val shape = RoundedCornerShape(Tokens.Radius.Drawer)
     val panelScroll = rememberScrollState()
@@ -887,8 +927,8 @@ internal fun ReaderSettingsPanel(
             Modifier
                 .fillMaxWidth()
                 .verticalScroll(panelScroll)
-                .padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 18.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+                .padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(7.dp),
         ) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Icon(DockIcons.Sliders, null, Modifier.size(Tokens.ReaderChrome.IconSize), tint = Tokens.Color.ReaderInkAccent)
@@ -980,6 +1020,37 @@ internal fun ReaderSettingsPanel(
                 modifier = Modifier.weight(1f),
             ) { onSettings(zoomBy(settings, +ReaderSettings.ZOOM_STEP)) }
         }
+        ReaderSettingRow(label = "画面旋转") {
+            ReaderChoice(
+                text = "↺ -90°",
+                selected = false,
+                modifier = Modifier.weight(1f),
+            ) { onRotation(rotation.rotateCounterClockwise()) }
+            ReaderChoice(
+                text = if (rotation == ReaderRotation.DEG_0) "0°" else "${rotation.label} 复位",
+                selected = rotation != ReaderRotation.DEG_0,
+                modifier = Modifier.weight(1f),
+            ) { onRotation(ReaderRotation.DEG_0) }
+            ReaderChoice(
+                text = "↻ +90°",
+                selected = false,
+                modifier = Modifier.weight(1f),
+            ) { onRotation(rotation.rotateClockwise()) }
+        }
+        ReaderSettingRow(label = "画质超分") {
+            ReaderChoice(
+                text = "关闭",
+                selected = !upscaleEnabled,
+                modifier = Modifier.weight(1f),
+            ) { onSelectUpscale(null) }
+            UpscaleModelId.entries.forEach { model ->
+                ReaderChoice(
+                    text = model.shortLabel,
+                    selected = upscaleEnabled && upscaleModel == model,
+                    modifier = Modifier.weight(1f),
+                ) { onSelectUpscale(model) }
+            }
+        }
         if (settings.mode == ReaderMode.VERTICAL) {
             ReaderSettingRow(label = "条漫衔接") {
                 ReaderChoice(
@@ -1004,6 +1075,114 @@ internal fun ReaderSettingsPanel(
                     selected = autoScrollEnabled,
                     modifier = Modifier.weight(1f),
                 ) { onToggleAutoScroll(true) }
+            }
+        }
+        ReaderSettingRow(label = "条漫识别") {
+            ReaderChoice(
+                text = "关闭",
+                selected = !autoWebtoonEnabled,
+                modifier = Modifier.weight(1f),
+            ) { onToggleAutoWebtoon(false) }
+            ReaderChoice(
+                text = "开启",
+                selected = autoWebtoonEnabled,
+                modifier = Modifier.weight(1f),
+            ) { onToggleAutoWebtoon(true) }
+        }
+        ReaderSettingRow(label = "切白边") {
+            CropMode.entries.forEach { mode ->
+                ReaderChoice(
+                    text = mode.label,
+                    selected = crop.mode == mode,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    val allZero = crop.manualTopPercent == 0 &&
+                        crop.manualBottomPercent == 0 &&
+                        crop.manualLeftPercent == 0 &&
+                        crop.manualRightPercent == 0
+                    val next = if (mode == CropMode.MANUAL && allZero) {
+                        crop.copy(
+                            mode = mode,
+                            manualTopPercent = 5,
+                            manualBottomPercent = 5,
+                            manualLeftPercent = 5,
+                            manualRightPercent = 5,
+                        )
+                    } else {
+                        crop.copy(mode = mode)
+                    }
+                    onCrop(next.normalized())
+                }
+            }
+        }
+        if (crop.mode == CropMode.MANUAL) {
+            ReaderSettingRow(label = "联动锁定") {
+                ReaderChoice(
+                    text = if (crop.lockVertical) "锁上下" else "自由上下",
+                    selected = crop.lockVertical,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    val nextLock = !crop.lockVertical
+                    onCrop(
+                        crop.copy(
+                            lockVertical = nextLock,
+                            manualBottomPercent = if (nextLock) crop.manualTopPercent else crop.manualBottomPercent,
+                        ).normalized()
+                    )
+                }
+                ReaderChoice(
+                    text = if (crop.lockHorizontal) "锁左右" else "自由左右",
+                    selected = crop.lockHorizontal,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    val nextLock = !crop.lockHorizontal
+                    onCrop(
+                        crop.copy(
+                            lockHorizontal = nextLock,
+                            manualRightPercent = if (nextLock) crop.manualLeftPercent else crop.manualRightPercent,
+                        ).normalized()
+                    )
+                }
+            }
+            if (crop.lockVertical) {
+                ReaderCropPercentRow(
+                    label = "上下边距",
+                    value = crop.manualTopPercent,
+                    onChange = { next ->
+                        onCrop(crop.copy(manualTopPercent = next, manualBottomPercent = next))
+                    },
+                )
+            } else {
+                ReaderCropPercentRow(
+                    label = "上边距",
+                    value = crop.manualTopPercent,
+                    onChange = { next -> onCrop(crop.copy(manualTopPercent = next)) },
+                )
+                ReaderCropPercentRow(
+                    label = "下边距",
+                    value = crop.manualBottomPercent,
+                    onChange = { next -> onCrop(crop.copy(manualBottomPercent = next)) },
+                )
+            }
+            if (crop.lockHorizontal) {
+                ReaderCropPercentRow(
+                    label = "左右边距",
+                    value = crop.manualLeftPercent,
+                    onChange = { next ->
+                        onCrop(crop.copy(manualLeftPercent = next, manualRightPercent = next))
+                    },
+                )
+            } else {
+                ReaderCropPercentRow(
+                    label = "左边距",
+                    value = crop.manualLeftPercent,
+                    onChange = { next -> onCrop(crop.copy(manualLeftPercent = next)) },
+                )
+                ReaderCropPercentRow(
+                    label = "右边距",
+                    value = crop.manualRightPercent,
+                    onChange = { next -> onCrop(crop.copy(manualRightPercent = next)) },
+                )
             }
         }
         HorizontalDivider(color = Tokens.Color.ReaderSurfaceBorder)
@@ -1162,6 +1341,41 @@ internal fun ReaderAutoScrollBar(
  * 现在去掉轨道，选项直接落在白卡上，靠间距和选中色分层。
  * 选项组仍然 `weight(1f)` 等分，三行的左右边缘严格对齐。
  */
+@Composable
+private fun ReaderCropPercentRow(
+    label: String,
+    value: Int,
+    onChange: (Int) -> Unit,
+) {
+    ReaderSettingRow(label = label) {
+        ReaderChoice(
+            text = "−",
+            selected = false,
+            enabled = value > ReaderCropSettings.MANUAL_MIN,
+            modifier = Modifier.weight(1f),
+        ) {
+            onChange((value - ReaderCropSettings.MANUAL_STEP).coerceIn(ReaderCropSettings.MANUAL_MIN, ReaderCropSettings.MANUAL_MAX))
+        }
+        Box(Modifier.weight(1f).height(ReaderChipHeight), contentAlignment = Alignment.Center) {
+            Text(
+                "$value%",
+                color = Tokens.Color.ReaderInk,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                textAlign = TextAlign.Center,
+            )
+        }
+        ReaderChoice(
+            text = "+",
+            selected = false,
+            enabled = value < ReaderCropSettings.MANUAL_MAX,
+            modifier = Modifier.weight(1f),
+        ) {
+            onChange((value + ReaderCropSettings.MANUAL_STEP).coerceIn(ReaderCropSettings.MANUAL_MIN, ReaderCropSettings.MANUAL_MAX))
+        }
+    }
+}
+
 @Composable
 private fun ReaderSettingRow(label: String, content: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit) {
     Row(

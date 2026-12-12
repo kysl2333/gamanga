@@ -69,7 +69,8 @@ internal fun buildColorMatrixValues(settings: ReaderVisualSettings): FloatArray?
 
     val (rGain, gGain, bGain, invert) = when (settings.filterPreset) {
         ReaderFilterPreset.NONE -> Quad(1f, 1f, 1f, false)
-        ReaderFilterPreset.WARM -> Quad(1f, 0.95f, 0.84f, false)
+        // 柔和纸白护眼：只轻微降低约 5.5% 蓝光与 1.5% 绿光，配合阅读器微细纸张纹理叠加，避免明显发黄
+        ReaderFilterPreset.WARM -> Quad(1f, 0.985f, 0.945f, false)
         ReaderFilterPreset.INVERT -> Quad(1f, 1f, 1f, true)
     }
 

@@ -303,6 +303,57 @@ internal object DockIcons {
         "M10 13.5h4",
     )
 
+    /** 复制：两张叠放的圆角文档卡片。 */
+    val Copy: ImageVector = strokeIcon(
+        "Copy",
+        "M9 9.5A1.5 1.5 0 0 1 10.5 8h8A1.5 1.5 0 0 1 20 9.5v9a1.5 1.5 0 0 1-1.5 1.5h-8A1.5 1.5 0 0 1 9 18.5z",
+        "M6 15H5.5A1.5 1.5 0 0 1 4 13.5v-8A1.5 1.5 0 0 1 5.5 4h8A1.5 1.5 0 0 1 15 5.5V6",
+    )
+
+    /** 插件：拼图/扩展模块图标。 */
+    val Plug: ImageVector = strokeIcon(
+        "Plug",
+        "M9 3v4",
+        "M15 3v4",
+        "M6 7h12v3a6 6 0 0 1-12 0V7z",
+        "M12 16v5",
+    )
+
+    /** AI 翻译：文/A 双语符号。 */
+    val Translate: ImageVector = strokeIcon(
+        "Translate",
+        "M4 6h9",
+        "M8.5 4v2",
+        "M6 6c0 4 2.5 7 6 8.5",
+        "M11 6c-1 3.5-3.5 6.5-7 8.5",
+        "M13 20l3.5-9L20 20",
+        "M14.3 17h4.4",
+    )
+
+    /** 顺时针旋转。 */
+    val RotateCw: ImageVector = strokeIcon(
+        "RotateCw",
+        "M20 12a8 8 0 1 1-2.3-5.6",
+        "M20 4v5h-5",
+    )
+
+    /** 逆时针旋转。 */
+    val RotateCcw: ImageVector = strokeIcon(
+        "RotateCcw",
+        "M4 12a8 8 0 1 0 2.3-5.6",
+        "M4 4v5h5",
+    )
+
+    val Bangumi: ImageVector = strokeIcon(
+        "Bangumi",
+        "M8 2.8L10.8 5.6",
+        "M16 2.8L13.2 5.6",
+        "M3.2 8.2A2.6 2.6 0 0 1 5.8 5.6h12.4a2.6 2.6 0 0 1 2.6 2.6v9.6a2.6 2.6 0 0 1-2.6 2.6H5.8a2.6 2.6 0 0 1-2.6-2.6z",
+        "M9.2 9.6v6.8",
+        "M9.2 9.6h3.2a1.7 1.7 0 0 1 0 3.4H9.2",
+        "M9.2 13h3.6a1.7 1.7 0 0 1 0 3.4H9.2",
+    )
+
     /**
      * 把若干段 SVG path 合成一个描边 [ImageVector]（24×24 视口）。
      *

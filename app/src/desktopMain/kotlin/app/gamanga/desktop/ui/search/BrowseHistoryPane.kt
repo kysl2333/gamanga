@@ -33,6 +33,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -49,6 +51,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.gamanga.desktop.data.BrowseHistoryEntry
+import app.gamanga.desktop.data.CoverCache
+import app.gamanga.desktop.data.CustomCoverStore
 import app.gamanga.desktop.source.sourceNameOf
 import app.gamanga.desktop.ui.shell.DockIcons
 import app.gamanga.desktop.ui.shell.DockMetrics
@@ -120,6 +124,7 @@ fun BrowseHistoryPane(
     var ctx by remember { mutableStateOf<CtxTarget?>(null) }
     // 三条删除路径共用一份回撤状态：连续删两次时新提示覆盖旧的并重置 6 秒倒计时
     val undo = rememberUndoState()
+    val coverVersion by CustomCoverStore.version.collectAsState()
 
     /**
      * 三条删除路径的唯一入口：**先抓快照，再删，最后弹回撤条**。
@@ -147,7 +152,7 @@ fun BrowseHistoryPane(
                     contentPadding = PaddingValues(
                         start = Tokens.Grid.ContentPaddingH,
                         end = Tokens.Grid.ContentPaddingH,
-                        top = 96.dp,
+                        top = 4.dp,
                         bottom = 88.dp,
                     ),
                     horizontalArrangement = Arrangement.spacedBy(Tokens.Grid.CoverGapH),
@@ -187,9 +192,21 @@ fun BrowseHistoryPane(
                             )
                         }
                         items(items, key = { it.key }) { entry ->
+                            // 优先读自定义封面，其次读本地持久化封面缓存；未命中缓存时后台下载落盘
+                            val customCover = remember(entry.key, coverVersion) {
+                                CustomCoverStore.localUri(entry.key)
+                            }
+                            var cachedCover by remember(entry.coverUrl) {
+                                mutableStateOf(CoverCache.localUri(entry.coverUrl))
+                            }
+                            LaunchedEffect(entry.coverUrl, entry.source, customCover) {
+                                if (customCover == null && !entry.coverUrl.isNullOrBlank() && cachedCover == null) {
+                                    cachedCover = CoverCache.resolve(entry.coverUrl, entry.source)
+                                }
+                            }
                             SearchCard(
                                 title = entry.title,
-                                coverUrl = entry.coverUrl,
+                                coverUrl = customCover ?: cachedCover ?: entry.coverUrl,
                                 placeholderColor = Tokens.Color.BgSunken,
                                 subtitle = sourceNameOf(entry.source),
                                 multi = multi,

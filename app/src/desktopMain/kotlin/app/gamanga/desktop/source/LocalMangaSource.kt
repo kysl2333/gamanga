@@ -160,7 +160,7 @@ internal data class ComicInfoMeta(
 )
 
 private val SUPPORTED_IMAGE_EXTS = setOf("jpg", "jpeg", "png", "webp", "bmp", "gif")
-private val SUPPORTED_ARCHIVE_EXTS = setOf("cbz", "zip")
+internal val SUPPORTED_ARCHIVE_EXTS = setOf("cbz", "zip", "cbr", "rar", "cb7", "7z", "pdf", "epub")
 
 /** 判断文件名是否为本地源支持的图片（排除 macOS 资源叉与隐藏文件）。 */
 internal fun isSupportedImageName(name: String): Boolean {
@@ -289,7 +289,12 @@ internal object LocalArchiveImageReader {
     }
 
     fun readBytes(url: String): ByteArray {
-        val (zipPath, entryName) = parseUri(url) ?: error("无效的本地压缩包图片地址")
+        val (archivePath, entryName) = parseUri(url) ?: error("无效的本地压缩包图片地址")
+        if (!Files.isRegularFile(archivePath)) error("找不到本地文件：$archivePath")
+        return LocalArchiveContainer.readEntryBytes(archivePath, entryName)
+    }
+
+    internal fun readZipEntryBytes(zipPath: Path, entryName: String): ByteArray {
         if (!Files.isRegularFile(zipPath)) error("找不到本地压缩包：$zipPath")
         return openZipReadingEntry(zipPath) { zip ->
             val entry = zip.getEntry(entryName)
@@ -318,14 +323,14 @@ internal object LocalArchiveImageReader {
         }
     }
 
-    internal fun listEntries(zipPath: Path): List<String> = openZipReadingEntry(zipPath) { zip ->
+    internal fun listZipEntries(zipPath: Path): List<String> = openZipReadingEntry(zipPath) { zip ->
         zip.entries().asSequence()
             .filterNot { it.isDirectory }
             .map { it.name }
             .toList()
     }
 
-    internal fun readOptionalEntry(zipPath: Path, exactOrSuffix: String): ByteArray? = runCatching {
+    internal fun readOptionalZipEntry(zipPath: Path, exactOrSuffix: String): ByteArray? = runCatching {
         openZipReadingEntry(zipPath) { zip ->
             val entry: ZipEntry? = zip.getEntry(exactOrSuffix)
                 ?: zip.entries().asSequence().firstOrNull { !it.isDirectory && it.name.equals(exactOrSuffix, ignoreCase = true) }
@@ -333,6 +338,12 @@ internal object LocalArchiveImageReader {
             entry?.let { zip.getInputStream(it).use { s -> s.readBytes() } }
         }
     }.getOrNull()
+
+    internal fun listEntries(archivePath: Path): List<String> =
+        LocalArchiveContainer.listImageEntries(archivePath)
+
+    internal fun readOptionalEntry(archivePath: Path, exactOrSuffix: String): ByteArray? =
+        LocalArchiveContainer.readOptionalEntry(archivePath, exactOrSuffix)
 }
 
 /**
@@ -486,12 +497,10 @@ object LocalMangaSource : SourceAdapter {
                     }
                 }
                 isSupportedArchivePath(child) -> {
-                    val imgs = runCatching {
-                        LocalArchiveImageReader.listEntries(child).filter(::isSupportedImageName)
-                    }.getOrDefault(emptyList())
+                    val inspected = runCatching { LocalArchiveContainer.inspect(child) }.getOrNull()
+                    val imgs = inspected?.orderedImageEntries.orEmpty()
                     if (imgs.isNotEmpty()) {
-                        val childMeta = LocalArchiveImageReader.readOptionalEntry(child, "ComicInfo.xml")
-                            ?.let(::parseComicInfoXml)
+                        val childMeta = inspected?.meta
                         val displayName = childMeta?.title?.takeIf { it.isNotBlank() }
                             ?: child.nameWithoutExtension
                         chapterSources += child.nameWithoutExtension to SourceChapter(
@@ -539,36 +548,46 @@ object LocalMangaSource : SourceAdapter {
         return manga to chapters
     }
 
-    private fun inspectArchive(zip: Path): Pair<SourceManga, List<SourceChapter>>? {
-        val entries = runCatching { LocalArchiveImageReader.listEntries(zip) }.getOrNull() ?: return null
-        val imageEntries = entries.filter(::isSupportedImageName)
+    private fun inspectArchive(archive: Path): Pair<SourceManga, List<SourceChapter>>? {
+        val inspected = runCatching { LocalArchiveContainer.inspect(archive) }.getOrNull() ?: return null
+        val imageEntries = inspected.orderedImageEntries
         if (imageEntries.isEmpty()) return null
 
-        val comicInfo = LocalArchiveImageReader.readOptionalEntry(zip, "ComicInfo.xml")
-            ?.let(::parseComicInfoXml)
-
-        val grouped = imageEntries.groupBy { name ->
-            val norm = name.replace('\\', '/')
-            if ('/' in norm) norm.substringBeforeLast('/') else ""
-        }
-        val chapters = if (grouped.size > 1 && grouped.keys.count { it.isNotEmpty() } > 1) {
-            grouped.entries
-                .sortedWith { a, b -> naturalCompare(a.key, b.key) }
-                .mapIndexed { idx, (subDir, imgs) ->
-                    val label = subDir.substringAfterLast('/').ifBlank { zip.nameWithoutExtension }
+        val comicInfo = inspected.meta
+        val chapters = if (!inspected.preserveOrder) {
+            val grouped = imageEntries.groupBy { name ->
+                val norm = name.replace('\\', '/')
+                if ('/' in norm) norm.substringBeforeLast('/') else ""
+            }
+            if (grouped.size > 1 && grouped.keys.count { it.isNotEmpty() } > 1) {
+                grouped.entries
+                    .sortedWith { a, b -> naturalCompare(a.key, b.key) }
+                    .mapIndexed { idx, (subDir, imgs) ->
+                        val label = subDir.substringAfterLast('/').ifBlank { archive.nameWithoutExtension }
+                        SourceChapter(
+                            id = encodeArchiveChapterId(archive, subDir),
+                            name = label,
+                            index = idx,
+                            pageCount = imgs.size,
+                            kind = ChapterKind.CHAPTER,
+                        )
+                    }
+            } else {
+                listOf(
                     SourceChapter(
-                        id = encodeArchiveChapterId(zip, subDir),
-                        name = label,
-                        index = idx,
-                        pageCount = imgs.size,
+                        id = encodeArchiveChapterId(archive),
+                        name = comicInfo?.title ?: archive.nameWithoutExtension,
+                        index = 0,
+                        pageCount = imageEntries.size,
                         kind = ChapterKind.CHAPTER,
                     )
-                }
+                )
+            }
         } else {
             listOf(
                 SourceChapter(
-                    id = encodeArchiveChapterId(zip),
-                    name = comicInfo?.title ?: zip.nameWithoutExtension,
+                    id = encodeArchiveChapterId(archive),
+                    name = comicInfo?.title ?: archive.nameWithoutExtension,
                     index = 0,
                     pageCount = imageEntries.size,
                     kind = ChapterKind.CHAPTER,
@@ -576,12 +595,12 @@ object LocalMangaSource : SourceAdapter {
             )
         }
 
-        val coverUrl = imageEntries.sortedWith(::naturalCompare).firstOrNull()?.let {
-            LocalArchiveImageReader.buildUri(zip, it)
+        val coverUrl = (inspected.coverEntry ?: imageEntries.firstOrNull())?.let {
+            LocalArchiveImageReader.buildUri(archive, it)
         }
         val manga = SourceManga(
-            sourceId = encodePathId(zip),
-            title = comicInfo?.series ?: comicInfo?.title ?: zip.nameWithoutExtension,
+            sourceId = encodePathId(archive),
+            title = comicInfo?.series ?: comicInfo?.title ?: archive.nameWithoutExtension,
             coverUrl = coverUrl,
             author = comicInfo?.writer,
             year = comicInfo?.year,
@@ -628,29 +647,28 @@ object LocalMangaSource : SourceAdapter {
                 listDirImages(dir).map { file -> PageImage(url = file.toUri().toString()) }
             }
             chapterId.startsWith("z_") -> {
-                val zip = decodePathId(chapterId.removePrefix("z_")) ?: return emptyList()
-                if (!zip.isRegularFile()) return emptyList()
-                LocalArchiveImageReader.listEntries(zip)
-                    .filter(::isSupportedImageName)
-                    .sortedWith(::naturalCompare)
-                    .map { entryName -> PageImage(url = LocalArchiveImageReader.buildUri(zip, entryName)) }
+                val archive = decodePathId(chapterId.removePrefix("z_")) ?: return emptyList()
+                if (!archive.isRegularFile()) return emptyList()
+                LocalArchiveContainer.inspect(archive)
+                    ?.orderedImageEntries
+                    .orEmpty()
+                    .map { entryName -> PageImage(url = LocalArchiveImageReader.buildUri(archive, entryName)) }
             }
             chapterId.startsWith("s_") -> {
                 val body = chapterId.removePrefix("s_")
                 val zB64 = body.substringBefore('.')
                 val subB64 = body.substringAfter('.', "")
-                val zip = decodePathId(zB64) ?: return emptyList()
+                val archive = decodePathId(zB64) ?: return emptyList()
                 val subPrefix = runCatching { String(decoder.decode(subB64), StandardCharsets.UTF_8) }.getOrNull().orEmpty()
-                if (!zip.isRegularFile()) return emptyList()
-                LocalArchiveImageReader.listEntries(zip)
-                    .filter(::isSupportedImageName)
+                if (!archive.isRegularFile()) return emptyList()
+                LocalArchiveContainer.listImageEntries(archive)
                     .filter { name ->
                         val norm = name.replace('\\', '/')
                         val dir = if ('/' in norm) norm.substringBeforeLast('/') else ""
                         dir == subPrefix
                     }
                     .sortedWith(::naturalCompare)
-                    .map { entryName -> PageImage(url = LocalArchiveImageReader.buildUri(zip, entryName)) }
+                    .map { entryName -> PageImage(url = LocalArchiveImageReader.buildUri(archive, entryName)) }
             }
             else -> emptyList()
         }

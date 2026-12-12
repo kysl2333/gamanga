@@ -5,6 +5,7 @@ import app.gamanga.desktop.model.ReadingProgress
 import app.gamanga.desktop.source.ComicInfoMeta
 import app.gamanga.desktop.source.FolderImportMode
 import app.gamanga.desktop.source.Http
+import app.gamanga.desktop.source.LocalArchiveContainer
 import app.gamanga.desktop.source.LocalMangaSource
 import app.gamanga.desktop.source.isSupportedArchivePath
 import java.awt.Desktop
@@ -15,6 +16,8 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
 import java.nio.file.StandardCopyOption
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
 import kotlin.io.path.isDirectory
 import kotlin.io.path.isHidden
 import kotlin.io.path.name
@@ -92,9 +95,23 @@ internal object LocalLibraryTransfer {
         return imported
     }
 
+    private fun isUncPath(path: Path): Boolean =
+        path.toAbsolutePath().normalize().toString().startsWith("\\\\")
+
+    private fun isDirectoryReachableWithin(path: Path, timeoutMs: Long): Boolean {
+        if (!isUncPath(path)) return runCatching { Files.isDirectory(path) }.getOrDefault(false)
+        val future = CompletableFuture.supplyAsync {
+            runCatching { Files.isDirectory(path) }.getOrDefault(false)
+        }
+        return runCatching { future.get(timeoutMs.coerceAtLeast(200L), TimeUnit.MILLISECONDS) }
+            .getOrDefault(false)
+    }
+
     fun scanRootIncrementally(
         repository: LibraryRepository,
         rootDir: Path = localLibraryRoot(repository),
+        lightweightAuto: Boolean = false,
+        smbProbeTimeoutMs: Long = 1_500L,
     ): LocalRootScanReport {
         val existingItems = repository.localLibraryItems.value
         val knownPaths = HashSet<Path>()
@@ -110,7 +127,12 @@ internal object LocalLibraryTransfer {
         val scanRoots = managedScanRoots(repository, rootDir)
 
         scanRoots.forEach { scanDir ->
-            if (!Files.isDirectory(scanDir)) return@forEach
+            val reachable = if (lightweightAuto) {
+                isDirectoryReachableWithin(scanDir, smbProbeTimeoutMs)
+            } else {
+                Files.isDirectory(scanDir)
+            }
+            if (!reachable) return@forEach
             val children = runCatching {
                 Files.list(scanDir).use { stream -> stream.toList() }
             }.getOrDefault(emptyList())
@@ -154,7 +176,13 @@ internal object LocalLibraryTransfer {
             val path = LocalMangaSource.decodePathId(item.shelfItem.entry.sourceMangaId)
                 ?.toAbsolutePath()
                 ?.normalize()
-            if (path == null || !Files.exists(path)) {
+            if (path == null) {
+                missing++
+                return@forEach
+            }
+            // 自动轻量扫描不逐本探测 SMB 远端条目，避免休眠/离线 NAS 拖慢开窗
+            if (lightweightAuto && isUncPath(path)) return@forEach
+            if (!Files.exists(path)) {
                 missing++
                 return@forEach
             }
@@ -218,6 +246,7 @@ internal object LocalLibraryTransfer {
         check(Desktop.isDesktopSupported() && Desktop.getDesktop().isSupported(Desktop.Action.MOVE_TO_TRASH)) {
             "当前系统环境不支持移入回收站"
         }
+        LocalArchiveContainer.clearSolidCacheForPath(norm)
         val moved = Desktop.getDesktop().moveToTrash(norm.toFile())
         check(moved) { "系统拒绝将该文件移入回收站（可能正被占用）" }
         AppLog.i("LocalLibrary", "moved original to trash: ${norm.fileName}")

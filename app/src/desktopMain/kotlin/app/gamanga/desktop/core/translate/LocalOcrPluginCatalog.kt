@@ -9,7 +9,7 @@ import kotlinx.coroutines.flow.asStateFlow
  * 本地 OCR 与智能擦除插件下载线路（默认国内免费镜像优先，自动回退官方源）。
  */
 enum class PluginDownloadMirror(val id: String, val label: String) {
-    DOMESTIC_FIRST("domestic_first", "国内镜像优先（魔搭 / hf-mirror）"),
+    DOMESTIC_FIRST("domestic_first", "国内镜像优先"),
     OFFICIAL_HF("official_hf", "Hugging Face 官方优先");
 
     companion object {
@@ -116,22 +116,6 @@ object LocalOcrPluginCatalog {
             ),
         ),
         LocalOcrPackSpec(
-            id = LocalOcrPackId.DETECTOR_FAST,
-            title = "漫画气泡检测 · 轻快版",
-            badge = "必选基础",
-            description = "RT-DETR v2 INT8 轻快版（detector-v4-s_int8.onnx），天然区分对白气泡与外部手绘拟声词，开箱即用。",
-            approxSizeLabel = "11.1 MB",
-            requiredForBase = true,
-            files = listOf(
-                PluginFileArtifact(
-                    relativePath = "models/detector/detector-v4-s_int8.onnx",
-                    hfRepo = "ogkalu/comic-text-and-bubble-detector",
-                    hfPath = "detector-v4-s_int8.onnx",
-                    approxBytes = 11_640_000L,
-                ),
-            ),
-        ),
-        LocalOcrPackSpec(
             id = LocalOcrPackId.PPOCR_V6_SMALL,
             title = "PP-OCRv6 小型多语识别包",
             badge = "必选基础",
@@ -158,22 +142,6 @@ object LocalOcrPluginCatalog {
             ),
         ),
         LocalOcrPackSpec(
-            id = LocalOcrPackId.INPAINT_LAMA_INT8,
-            title = "智能背景擦除（LaMa-Manga INT8）",
-            badge = "扩展包",
-            description = "纯白气泡保持 0ms 纯色填充，仅对网点底、半透明气泡与彩漫压图文字自动调用 LaMa INT8 做像素级修复。",
-            approxSizeLabel = "57 MB",
-            requiredForBase = false,
-            files = listOf(
-                PluginFileArtifact(
-                    relativePath = "models/inpaint/lama-manga_int8.onnx",
-                    hfRepo = "Liiesl/lama-manga-onnx-quant",
-                    hfPath = "lama-manga_int8.onnx",
-                    approxBytes = 59_800_000L,
-                ),
-            ),
-        ),
-        LocalOcrPackSpec(
             id = LocalOcrPackId.OCR_HAYAI_V27_QUANT,
             title = "日漫/多语高精度 OCR（Hayai-OCR v2.7 量化）",
             badge = "扩展包",
@@ -196,6 +164,22 @@ object LocalOcrPluginCatalog {
             ),
         ),
         LocalOcrPackSpec(
+            id = LocalOcrPackId.DETECTOR_FAST,
+            title = "漫画气泡检测 · 轻快版",
+            badge = "必选基础",
+            description = "RT-DETR v2 INT8 轻快版（detector-v4-s_int8.onnx），天然区分对白气泡与外部手绘拟声词，开箱即用。",
+            approxSizeLabel = "11.1 MB",
+            requiredForBase = true,
+            files = listOf(
+                PluginFileArtifact(
+                    relativePath = "models/detector/detector-v4-s_int8.onnx",
+                    hfRepo = "ogkalu/comic-text-and-bubble-detector",
+                    hfPath = "detector-v4-s_int8.onnx",
+                    approxBytes = 11_640_000L,
+                ),
+            ),
+        ),
+        LocalOcrPackSpec(
             id = LocalOcrPackId.DETECTOR_BALANCED,
             title = "漫画气泡检测 · 均衡版",
             badge = "扩展包",
@@ -208,6 +192,22 @@ object LocalOcrPluginCatalog {
                     hfRepo = "ogkalu/comic-text-and-bubble-detector",
                     hfPath = "detector_int8.onnx",
                     approxBytes = 45_920_000L,
+                ),
+            ),
+        ),
+        LocalOcrPackSpec(
+            id = LocalOcrPackId.INPAINT_LAMA_INT8,
+            title = "智能背景擦除（LaMa-Manga INT8）",
+            badge = "扩展包",
+            description = "纯白气泡保持 0ms 纯色填充，仅对网点底、半透明气泡与彩漫压图文字自动调用 LaMa INT8 做像素级修复。",
+            approxSizeLabel = "57 MB",
+            requiredForBase = false,
+            files = listOf(
+                PluginFileArtifact(
+                    relativePath = "models/inpaint/lama-manga_int8.onnx",
+                    hfRepo = "Liiesl/lama-manga-onnx-quant",
+                    hfPath = "lama-manga_int8.onnx",
+                    approxBytes = 59_800_000L,
                 ),
             ),
         ),

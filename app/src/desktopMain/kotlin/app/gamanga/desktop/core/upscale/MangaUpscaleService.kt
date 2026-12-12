@@ -13,6 +13,7 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
@@ -100,7 +101,7 @@ object MangaUpscaleService {
         if (hadEntries) {
             ImageCache.requestNativeReclaim()
         }
-        pruneStaleTempFiles()
+        scope.launch { pruneStaleTempFiles() }
     }
 
     private fun pruneStaleTempFiles() {
@@ -221,7 +222,7 @@ object MangaUpscaleService {
                 if (detected != null) {
                     Triple(d, rawBytes, detected)
                 } else {
-                    val png = img.encodeToData(org.jetbrains.skia.EncodedImageFormat.PNG)?.bytes
+                    val png = img.encodeToData(org.jetbrains.skia.EncodedImageFormat.PNG)?.use { it.bytes }
                         ?: return@use null
                     Triple(d, png, "png")
                 }

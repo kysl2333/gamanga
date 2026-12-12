@@ -125,9 +125,6 @@ internal fun parseKomgaSeriesPage(jsonText: String, baseUrl: String): RemoteBrow
     return RemoteBrowsePage(items = items, hasMore = hasMore, totalCount = total)
 }
 
-internal fun parseKomgaSeriesList(jsonText: String, baseUrl: String): List<SourceManga> =
-    parseKomgaSeriesPage(jsonText, baseUrl).items
-
 internal fun parseKomgaSeries(jsonText: String, baseUrl: String): SourceManga? {
     val obj = runCatching { komgaJson.parseToJsonElement(jsonText).jsonObject }.getOrNull() ?: return null
     return parseKomgaSeriesObject(obj, baseUrl)

@@ -154,8 +154,13 @@ internal fun PluginSettingsSection(
         if (showToast) say("AI 翻译配置已保存（密钥已通过 Windows DPAPI 加密）", false)
     }
 
+    val apiModelLabel = (if (!isFreeTranslateMode) aiModel else savedApiModel)
+        .trim()
+        .ifBlank { savedApiProvider.defaultModel }
+        .ifBlank { "AI API 接口" }
+
     val aiSummary = if (aiEnabled) {
-        val modeName = if (isFreeTranslateMode) "免费翻译（B站）" else aiProvider.label
+        val modeName = if (isFreeTranslateMode) "免费翻译（B站）" else apiModelLabel
         "$modeName · 目标：${aiTargetLang.label}"
     } else {
         "未启用"
@@ -165,7 +170,7 @@ internal fun PluginSettingsSection(
         title = "AI 漫画翻译",
         cardKey = "plugin.ai_translate",
         summary = aiSummary,
-        help = "开启后在阅读器底栏显示翻译入口（快捷键 T），支持整页翻译与框选气泡翻译，可在免费翻译与自定义 OpenAI 兼容 API 间切换。",
+        help = "默认关闭。开启后在阅读器底栏「AI」面板中可使用整页翻译与框选气泡翻译（快捷键 T），支持在免费翻译与自定义 OpenAI 兼容 API 间切换。",
         statusColor = if (aiEnabled) Tokens.Color.Success else Tokens.Color.TextTertiary,
         defaultExpanded = aiEnabled,
         headerTrailing = {
@@ -206,7 +211,7 @@ internal fun PluginSettingsSection(
                     },
                 )
                 SettingsSegmented(
-                    label = "AI API 接口",
+                    label = apiModelLabel,
                     selected = !isFreeTranslateMode,
                     onClick = {
                         if (isFreeTranslateMode) {
@@ -215,7 +220,7 @@ internal fun PluginSettingsSection(
                             AiTranslateCache.clear()
                             fetchedModels = emptyList()
                             testResult = null
-                            say("已切换为 AI API 接口翻译，阅读器实时生效", false)
+                            say("已切换为 $apiModelLabel，阅读器实时生效", false)
                         }
                     },
                 )
@@ -454,21 +459,22 @@ internal fun PluginSettingsSection(
         SettingsDivider()
         SettingsRow(
             title = "思考强度",
-            help = "开启思考模式时使用的推理深度（已内置 15,000 tokens 安全上限与复读熔断）；阅读器翻译窗内仅保留思考开/关快捷切换。",
+            help = "默认关闭。选择「低 / 中 / 高」将启用深度思考推理（内置 15,000 tokens 安全上限与复读熔断）；阅读器内也可随时快捷开关。",
         ) {
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                listOf(AiReasoningEffort.LOW, AiReasoningEffort.MEDIUM, AiReasoningEffort.HIGH).forEach { effort ->
+                AiReasoningEffort.entries.forEach { effort ->
                     SettingsSegmented(
                         label = effort.label,
-                        selected = aiReasoningEffort == effort || (aiReasoningEffort == AiReasoningEffort.OFF && effort == AiReasoningEffort.LOW),
+                        selected = aiReasoningEffort == effort,
                         onClick = {
                             aiReasoningEffort = effort
-                            aiThinkingEnabled = true
+                            val thinking = effort != AiReasoningEffort.OFF
+                            aiThinkingEnabled = thinking
                             AiTranslateStore.save(
-                                currentDraft().copy(reasoningEffort = effort, thinkingEnabled = true),
+                                currentDraft().copy(reasoningEffort = effort, thinkingEnabled = thinking),
                                 repository,
                             )
                         },
@@ -479,7 +485,7 @@ internal fun PluginSettingsSection(
         SettingsDivider()
         SettingsRow(
             title = "持续翻译",
-            help = "开启后点击一次「整页翻译」即进入持续翻译，翻到新页时自动翻译当前画面。",
+            help = "默认关闭。开启后点击一次「整页翻译」即进入持续翻译，翻到新页时自动翻译当前画面。",
         ) {
             SettingsSwitch(
                 checked = aiContinuousTranslate,
@@ -493,7 +499,7 @@ internal fun PluginSettingsSection(
         SettingsDivider()
         SettingsRow(
             title = "提前预译下一屏",
-            help = "需先开启「持续翻译」；单页时同步预译下一页，双页时同步预译下一跨页（后两页）。",
+            help = "默认关闭。需先开启「持续翻译」；单页时同步预译下一页，双页时同步预译下一跨页（后两页）。",
         ) {
             SettingsSwitch(
                 checked = aiContinuousTranslate && aiTranslateTwoPages,

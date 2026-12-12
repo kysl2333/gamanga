@@ -22,8 +22,6 @@ import androidx.compose.ui.layout.layout
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.layout.size
-import androidx.compose.material3.Surface
-import androidx.compose.material3.FilterChip
 
 import androidx.compose.foundation.VerticalScrollbar
 import androidx.compose.foundation.layout.Arrangement
@@ -38,20 +36,16 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollbarAdapter
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -735,143 +729,6 @@ internal fun DownloadTaskCard(
         if (failed) TextAction("重试", onClick = onRetry)
         TextAction(if (task.status == DownloadStatus.COMPLETED) "删除" else "取消", onClick = onDelete, danger = true)
     }
-    }
-}
-
-/** 一本漫画的下载分组（标题 + 章节行）。 */
-@Composable
-private fun DownloadGroup(
-    mangaId: String,
-    title: String,
-    tasks: List<DownloadTask>,
-    paused: Boolean,
-    /** 点书名 → 页内二级详情（第六批口径）。 */
-    onOpenDetail: () -> Unit,
-    onRead: (DownloadTask) -> Unit,
-    onRetry: (String) -> Unit,
-    onDelete: (String) -> Unit,
-) {
-    Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
-        Row(
-            Modifier
-                .fillMaxWidth()
-                // 只认主键：桌面端 `clickable` 把右键也算点击（书架页 的教训）
-                .primaryClick(onClick = onOpenDetail)
-                .padding(vertical = 2.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                title,
-                fontSize = 16.sp,
-                fontWeight = FontWeight.Medium,
-                modifier = Modifier.weight(1f),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                "${tasks.size} 话 · ${DownloadManager.formatBytes(tasks.sumOf { it.totalBytes })}",
-                fontSize = 13.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-        Spacer(Modifier.height(4.dp))
-        tasks.forEach { task ->
-            Row(
-                Modifier.fillMaxWidth()
-                    .padding(vertical = 4.dp, horizontal = 4.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(Modifier.weight(1f)) {
-                    // 章节名 + 下载源标签（每个任务都要能看出从哪来）。
-                    // 源按 mangaId 反解（"komiic:228" → Komiic），解析不了显示「未知源」。
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            task.chapterName,
-                            fontSize = 15.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false)
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            DownloadManager.sourceTypeOf(task.mangaId)?.let { sourceNameOf(it) } ?: "未知源",
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                    when (task.status) {
-                        DownloadStatus.DOWNLOADING -> {
-                            Spacer(Modifier.height(3.dp))
-                            LinearProgressIndicator(
-                                progress = { task.progress },
-                                modifier = Modifier.fillMaxWidth().height(3.dp)
-                            )
-                            Text(
-                                "下载中 ${task.downloadedPages}/${task.pageCount} 页",
-                                fontSize = 12.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        DownloadStatus.QUEUED -> {
-                            // 暂停中保留已下载进度：下载过的页
-                            // 仍在磁盘上，进度条按 downloadedPages/pageCount 停住，
-                            // 文案区分「已暂停」（用户手动暂停）与「等待中」（排队）。
-                            val pausedNow = paused
-                            if (task.downloadedPages > 0 && task.pageCount > 0) {
-                                Spacer(Modifier.height(3.dp))
-                                LinearProgressIndicator(
-                                    progress = { task.progress },
-                                    modifier = Modifier.fillMaxWidth().height(3.dp)
-                                )
-                            }
-                            Text(
-                                if (pausedNow) "已暂停 ${task.downloadedPages}/${task.pageCount} 页"
-                                else "等待中",
-                                fontSize = 12.sp,
-                                color = if (pausedNow) MaterialTheme.colorScheme.primary
-                                else MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        DownloadStatus.COMPLETED -> Text(
-                            "${task.pageCount} 页 · ${DownloadManager.formatBytes(task.totalBytes)}",
-                            fontSize = 12.sp,
-                            color = Tokens.Color.Success
-                        )
-                        DownloadStatus.FAILED -> Text(
-                            "失败：${task.error ?: "未知原因"}",
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.error
-                        )
-                    }
-                }
-                Spacer(Modifier.width(8.dp))
-                when (task.status) {
-                    DownloadStatus.COMPLETED -> {
-                        TextButton(
-                            onClick = { onRead(task) },
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
-                        ) { Text("阅读", fontSize = 13.sp) }
-                    }
-                    DownloadStatus.FAILED -> {
-                        TextButton(
-                            onClick = { onRetry(task.id) },
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
-                        ) { Text("重试", fontSize = 13.sp) }
-                    }
-                    else -> Unit
-                }
-                TextButton(
-                    onClick = { onDelete(task.id) },
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
-                ) {
-                    Text(
-                        if (task.status == DownloadStatus.COMPLETED) "删除" else "取消",
-                        fontSize = 13.sp,
-                        color = MaterialTheme.colorScheme.error
-                    )
-                }
-            }
-        }
     }
 }
 

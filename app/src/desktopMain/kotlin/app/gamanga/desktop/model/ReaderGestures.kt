@@ -144,8 +144,6 @@ internal fun wheelPageTurnTarget(current: Int, pageCount: Int, spread: Int, forw
     if (forward) (current + spread).coerceAtMost(lastSpreadStart(pageCount, spread))
     else (current - spread).coerceAtLeast(0)
 
-internal fun spreadCount(mode: ReaderMode): Int = if (mode == ReaderMode.DOUBLE) 2 else 1
-
 internal fun lastSpreadStart(pageCount: Int, count: Int): Int {
     if (pageCount <= 0) return 0
     val last = pageCount - 1

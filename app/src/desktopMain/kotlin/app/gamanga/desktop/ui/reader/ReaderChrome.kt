@@ -96,10 +96,10 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
-import app.gamanga.desktop.core.upscale.UpscaleModelId
 import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.source.PageImage
 import app.gamanga.desktop.source.requestHeaders
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.disabled
@@ -441,9 +441,7 @@ internal fun ReaderBottomGroup(
             onClick = onScreenshot,
         )
         if (showTranslate) {
-            ReaderPillIcon(
-                icon = DockIcons.Translate,
-                contentDescription = "AI 漫画翻译",
+            ReaderPillAiButton(
                 active = translateOpen,
                 onClick = onToggleTranslate,
             )
@@ -871,6 +869,56 @@ private fun ReaderPillIcon(
     }
 }
 
+/** 悬浮组里的「AI」工具按钮：与图标按钮同高（34dp），聚合 AI 漫画翻译与超分辨率。 */
+@Composable
+private fun ReaderPillAiButton(
+    active: Boolean,
+    onClick: () -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val bg by animateColorAsState(
+        targetValue = when {
+            active -> Tokens.Color.Accent
+            hovered -> Tokens.Color.HoverNeutral
+            else -> Tokens.Color.HoverNeutral.copy(alpha = 0f)
+        },
+        animationSpec = tween(140),
+        label = "pillAiBg",
+    )
+    val ink by animateColorAsState(
+        targetValue = when {
+            active -> Tokens.Color.OnAccent
+            hovered -> Tokens.Color.ReaderInk
+            else -> Tokens.Color.ReaderInkSecondary
+        },
+        animationSpec = tween(140),
+        label = "pillAiInk",
+    )
+    Box(
+        Modifier
+            .height(34.dp)
+            .widthIn(min = 34.dp)
+            .clip(RoundedCornerShape(Tokens.Radius.Capsule))
+            .background(bg)
+            .hoverable(interaction)
+            .primaryPress(onClick)
+            .semantics { contentDescription = "AI 工具" }
+            .padding(horizontal = 10.dp)
+            .testTag("reader-ai-btn"),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = "AI",
+            color = ink,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 0.4.sp,
+            maxLines = 1,
+        )
+    }
+}
+
 /**
  * 阅读设置二级面板（实测；第二批重做为白卡 + 居中选项）。
  *
@@ -902,9 +950,6 @@ internal fun ReaderSettingsPanel(
     onToggleAutoWebtoon: (Boolean) -> Unit = {},
     rotation: ReaderRotation = ReaderRotation.DEG_0,
     onRotation: (ReaderRotation) -> Unit = {},
-    upscaleEnabled: Boolean = false,
-    upscaleModel: UpscaleModelId = UpscaleModelId.SPAN_2X,
-    onSelectUpscale: (UpscaleModelId?) -> Unit = {},
 ) {
     val shape = RoundedCornerShape(Tokens.Radius.Drawer)
     val panelScroll = rememberScrollState()
@@ -1036,20 +1081,6 @@ internal fun ReaderSettingsPanel(
                 selected = false,
                 modifier = Modifier.weight(1f),
             ) { onRotation(rotation.rotateClockwise()) }
-        }
-        ReaderSettingRow(label = "画质超分") {
-            ReaderChoice(
-                text = "关闭",
-                selected = !upscaleEnabled,
-                modifier = Modifier.weight(1f),
-            ) { onSelectUpscale(null) }
-            UpscaleModelId.entries.forEach { model ->
-                ReaderChoice(
-                    text = model.shortLabel,
-                    selected = upscaleEnabled && upscaleModel == model,
-                    modifier = Modifier.weight(1f),
-                ) { onSelectUpscale(model) }
-            }
         }
         if (settings.mode == ReaderMode.VERTICAL) {
             ReaderSettingRow(label = "条漫衔接") {

@@ -2380,35 +2380,6 @@ fun ReaderScreen(
                                     },
                                     rotation = rotation,
                                     onRotation = { next -> updateRotation(next, showToast = false) },
-                                    upscaleEnabled = upscaleSettings.enabled && activeUpscaleModel != null,
-                                    upscaleModel = upscaleSettings.model,
-                                    onSelectUpscale = { chosen ->
-                                        if (chosen == null) {
-                                            MangaUpscaleStore.save(upscaleSettings.copy(enabled = false), repository)
-                                            MangaUpscaleService.clearCache()
-                                            scope.launch {
-                                                if (!translateOpen) {
-                                                    LocalOcrClient.shutdown()
-                                                } else {
-                                                    LocalOcrClient.unload("upscale")
-                                                }
-                                            }
-                                            chapterToast = "已关闭画质超分"
-                                        } else if (!MangaUpscalePluginManager.isRuntimeReady()) {
-                                            chapterToast = "请先在「设置 → 插件」就绪 ONNX 推理底座"
-                                        } else if (!MangaUpscalePluginManager.isModelInstalled(chosen)) {
-                                            chapterToast = "请先在「设置 → 插件」下载 ${chosen.shortLabel} 模型"
-                                        } else {
-                                            if (upscaleSettings.model != chosen) {
-                                                MangaUpscaleService.clearCache()
-                                            }
-                                            MangaUpscaleStore.save(
-                                                upscaleSettings.copy(enabled = true, model = chosen),
-                                                repository,
-                                            )
-                                            chapterToast = "画质超分已切换：${chosen.shortLabel}"
-                                        }
-                                    },
                                 )
                             },
                         )
@@ -2445,7 +2416,7 @@ fun ReaderScreen(
                             bookmarked = isBookmarked,
                             onToggleBookmark = ::toggleCurrentBookmark,
                             onScreenshot = ::captureCurrentScreenshot,
-                            showTranslate = aiSettings.enabled || translateOpen,
+                            showTranslate = true,
                             translateOpen = translateOpen,
                             onToggleTranslate = {
                                 settingsOpen = false
@@ -2572,6 +2543,35 @@ fun ReaderScreen(
                 continuousActive = continuousSessionActive && aiSettings.continuousTranslate,
                 regionSelecting = translateRegionSelecting,
                 overlayOnPage = translateOverlayOnPage,
+                upscaleEnabled = upscaleSettings.enabled && activeUpscaleModel != null,
+                upscaleModel = upscaleSettings.model,
+                onSelectUpscale = { chosen ->
+                    if (chosen == null) {
+                        MangaUpscaleStore.save(upscaleSettings.copy(enabled = false), repository)
+                        MangaUpscaleService.clearCache()
+                        scope.launch {
+                            if (!translateOpen) {
+                                LocalOcrClient.shutdown()
+                            } else {
+                                LocalOcrClient.unload("upscale")
+                            }
+                        }
+                        chapterToast = "已关闭超分辨率"
+                    } else if (!MangaUpscalePluginManager.isRuntimeReady()) {
+                        chapterToast = "请先在「设置 → AI 与插件」就绪 ONNX 推理底座"
+                    } else if (!MangaUpscalePluginManager.isModelInstalled(chosen)) {
+                        chapterToast = "请先在「设置 → AI 与插件」下载 ${chosen.label} 模型"
+                    } else {
+                        if (upscaleSettings.model != chosen) {
+                            MangaUpscaleService.clearCache()
+                        }
+                        MangaUpscaleStore.save(
+                            upscaleSettings.copy(enabled = true, model = chosen),
+                            repository,
+                        )
+                        chapterToast = "超分辨率已切换：${chosen.label}"
+                    }
+                },
                 onToggleMinimized = { translateMinimized = !translateMinimized },
                 onToggleOverlayOnPage = { translateOverlayOnPage = !translateOverlayOnPage },
                 onSwitchTranslateMode = { useFree ->

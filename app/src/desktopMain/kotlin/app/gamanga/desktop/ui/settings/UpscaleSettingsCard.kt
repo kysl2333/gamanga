@@ -54,8 +54,11 @@ internal fun UpscaleSettingsCard(
     val downloadStates by MangaUpscalePluginManager.downloads.collectAsState()
     var refreshTick by remember { mutableIntStateOf(0) }
 
-    val runtimeReady = remember(refreshTick, downloadStates) { MangaUpscalePluginManager.isRuntimeReady() }
-    val installedByModel = remember(refreshTick, downloadStates) {
+    val downloadStateKey = remember(downloadStates) {
+        downloadStates.mapValues { it.value.running to it.value.error }
+    }
+    val runtimeReady = remember(refreshTick, downloadStateKey) { MangaUpscalePluginManager.isRuntimeReady() }
+    val installedByModel = remember(refreshTick, downloadStateKey) {
         UpscaleModelId.entries.associateWith { MangaUpscalePluginManager.isModelInstalled(it) }
     }
     val anyModelInstalled = installedByModel.values.any { it }
@@ -79,10 +82,10 @@ internal fun UpscaleSettingsCard(
     }
 
     SettingsCollapsibleCard(
-        title = "漫画超分辨率（2× ONNX）",
+        title = "超分辨率",
         cardKey = "plugin.upscale",
         summary = summaryText,
-        help = "先立即显示原图，停稳后后台 2× 增强并无缝替换；已高清大图自动跳过，快速滑动自动取消排队。支持在阅读器内实时切换模型。",
+        help = "默认关闭。先立即显示原图，停稳后后台 2× 增强并无缝替换；已高清大图自动跳过，快速滑动自动取消排队。支持在阅读器 AI 面板内实时切换模型。",
         statusColor = when {
             settings.enabled && cpuSafeMode -> Tokens.Color.Warning
             settings.enabled -> Tokens.Color.Success
@@ -100,7 +103,7 @@ internal fun UpscaleSettingsCard(
                     }
                     updateSettings(
                         settings.copy(enabled = checked, model = activeModel),
-                        if (checked) "已启用漫画超分辨率（${activeModel.shortLabel}）" else "已关闭漫画超分辨率",
+                        if (checked) "已启用超分辨率（${activeModel.shortLabel}）" else "已关闭超分辨率",
                     )
                 },
             )
@@ -108,7 +111,7 @@ internal fun UpscaleSettingsCard(
     ) {
         SettingsRow(
             title = "当前使用模型",
-            help = "SPAN 2× 极致轻快（约 1.6 MB），Real-CUGAN 2× 偏向动漫线条与纹理精修（约 5.2 MB）；阅读器设置里也支持一键切换。",
+            help = "轻量（SPAN 2×，约 1.6 MB）极速流畅，高精度（Real-CUGAN 2×，约 5.2 MB）偏向动漫线条与纹理精修；阅读器 AI 面板内也支持一键切换。",
         ) {
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -117,13 +120,13 @@ internal fun UpscaleSettingsCard(
                 UpscaleModelId.entries.forEach { model ->
                     val installed = installedByModel[model] == true
                     SettingsSegmented(
-                        label = if (installed) model.label else "${model.shortLabel}（未下载）",
+                        label = if (installed) model.label else "${model.label}（未下载）",
                         selected = settings.model == model,
                         onClick = {
                             if (!installed) {
-                                say("请先在下方下载「${model.shortLabel}」模型", true)
+                                say("请先在下方下载「${model.label}」模型", true)
                             } else {
-                                updateSettings(settings.copy(model = model), "已切换超分模型：${model.shortLabel}")
+                                updateSettings(settings.copy(model = model), "已切换超分模型：${model.label}")
                             }
                         },
                     )
@@ -135,9 +138,9 @@ internal fun UpscaleSettingsCard(
             title = "硬件加速（DirectML GPU）",
             desc = if (cpuSafeMode) "已触发闪退保护，当前处于 CPU 兼容模式" else null,
             help = if (cpuSafeMode) {
-                "上次 GPU 推理异常中断，当前已自动切入 CPU 兼容模式；更新显卡驱动后可重新开关此项恢复 GPU 加速。"
+                "默认开启。上次 GPU 推理异常中断，当前已自动切入 CPU 兼容模式；更新显卡驱动后可重新开关此项恢复 GPU 加速。"
             } else {
-                "可用时使用 Windows DirectML GPU 加速（支持 N/A/I 显卡）；不可用时自动回退 CPU。"
+                "默认开启。可用时使用 Windows DirectML GPU 加速（支持 N/A/I 显卡）；不可用时自动回退 CPU。"
             },
         ) {
             SettingsSwitch(
@@ -153,7 +156,7 @@ internal fun UpscaleSettingsCard(
         }
         SettingsDivider()
         SettingsRow(
-            title = "模型下载线路",
+            title = "模型下载",
             help = "默认走国内镜像（hf-mirror.com）并自动回退 Hugging Face 官方源。",
         ) {
             FlowRow(
@@ -171,7 +174,7 @@ internal fun UpscaleSettingsCard(
         }
 
         MangaUpscalePluginCatalog.specs.forEach { spec ->
-            val installed = MangaUpscalePluginManager.isModelInstalled(spec.id)
+            val installed = installedByModel[spec.id] == true
             val dl = downloadStates[spec.id]
             val busy = dl?.running == true
             SettingsDivider()

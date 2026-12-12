@@ -2,6 +2,10 @@ package app.gamanga.desktop.source
 
 import app.gamanga.desktop.model.READER_DISPLAY_MAX_SIDE
 import com.github.junrar.Archive
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import org.apache.commons.compress.archivers.sevenz.SevenZFile
 import org.apache.pdfbox.Loader
 import org.apache.pdfbox.io.RandomAccessReadBufferedFile
@@ -79,6 +83,7 @@ internal object LocalArchiveContainer {
 
     private val pdfCacheLock = Any()
     private val pdfDocCache = object : LinkedHashMap<PdfDocKey, CachedPdfDoc>(4, 0.75f, true) {}
+    private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     init {
         Runtime.getRuntime().addShutdownHook(Thread { closeAllPdfDocs() })
@@ -123,6 +128,27 @@ internal object LocalArchiveContainer {
         }
         toClose.forEach { entry ->
             synchronized(entry.renderLock) { runCatching { entry.doc.close() } }
+        }
+    }
+
+    /** 所有阅读器窗口关闭后释放 RAR/7z 固实缓存并异步关闭 PDF 句柄，回收内存与文件锁。 */
+    internal fun trimForIdleAsync() {
+        synchronized(solidCacheLock) {
+            solidCache.clear()
+            solidCacheBytes = 0L
+        }
+        val toClose = synchronized(pdfCacheLock) {
+            if (pdfDocCache.isEmpty()) return
+            val vals = pdfDocCache.values.toList()
+            pdfDocCache.clear()
+            vals
+        }
+        cleanupScope.launch {
+            toClose.forEach { entry ->
+                synchronized(entry.renderLock) {
+                    runCatching { entry.doc.close() }
+                }
+            }
         }
     }
 

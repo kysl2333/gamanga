@@ -257,7 +257,7 @@ private fun AccessAndQuotaCard(
         title = "安全请求限制与 Komiic 配额",
         cardKey = "source.guard",
         summary = "${if (rateLimitOn) "限速已开启" else "限速已关闭"} · Komiic ${quota.usedPages}/${quota.effectiveLimit} 页",
-        help = "对拷贝漫画、MangaBZ、Komiic 等启用分源令牌桶限速与随机 Jitter，防止并发突刺触发风控；同时追踪 Komiic 每日看图额度。",
+        help = "默认开启。对拷贝漫画、MangaBZ、Komiic 等启用分源令牌桶限速与随机 Jitter，防止并发突刺触发风控；同时追踪 Komiic 每日看图额度。",
         statusColor = if (quota.level == KomiicQuotaLevel.NORMAL) {
             if (rateLimitOn) Tokens.Color.Success else Tokens.Color.TextTertiary
         } else {
@@ -380,20 +380,42 @@ private fun SourceEndpointsCard(onNotice: (String, Boolean) -> Unit) {
         saveResult = null
     }
 
-    val dirty = editing.filterValues { !it.isEmpty } != saved.filterValues { !it.isEmpty }
     val builtInTypes = listOf(
         SourceType.KOMIIC,
         SourceType.GODA,
         SourceType.MANGABZ,
         SourceType.COPYMANGA,
     )
+    val builtInDirty = builtInTypes.any { t -> (editing[t] ?: SourceEndpoint()) != (saved[t] ?: SourceEndpoint()) }
+    val selfHostedDirty = SourceConfig.SELF_HOSTED_TYPES.any { t -> (editing[t] ?: SourceEndpoint()) != (saved[t] ?: SourceEndpoint()) }
     val selfHostedActive = SourceConfig.SELF_HOSTED_TYPES.count { SourceConfig.baseUrl(it).isNotBlank() }
 
+    fun saveAllEndpoints() {
+        saving = true
+        scope.launch {
+            try {
+                saveResult = try {
+                    val normalized = withContext(Dispatchers.IO) { SourceConfig.save(editing) }
+                    saved = normalized
+                    editing = normalized
+                    SourceHealth.checkAllInBackground()
+                    "已保存并生效 · 正在重新自检" to false
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    "保存失败 · ${e.message ?: "未知错误"}" to true
+                }
+            } finally {
+                saving = false
+            }
+        }
+    }
+
     SettingsCollapsibleCard(
-        title = "源站线路与自建书库",
+        title = "线上源线路",
         cardKey = "source.endpoints",
-        summary = "4 个内置源 · $selfHostedActive 个自建源已启用",
-        help = "修改内置源域名，或接入 Komga / Kavita / OPDS 自建漫画书库；保存后立即生效。各内置源名称旁实时展示健康探针状态灯。",
+        summary = "${builtInTypes.size} 个线上源",
+        help = "修改线上内置源域名与备用线路，保存后立即生效。各源名称旁实时展示健康探针状态灯。",
         defaultExpanded = true,
         headerTrailing = {
             SettingsTextButton(
@@ -403,7 +425,7 @@ private fun SourceEndpointsCard(onNotice: (String, Boolean) -> Unit) {
                     scope.launch {
                         try {
                             SourceHealth.checkAll(skip = setOf(SourceType.COPYMANGA))
-                            onNotice("已完成内置源健康自检（拷贝漫画请点单源测试）", false)
+                            onNotice("已完成线上源健康自检（拷贝漫画请点单源测试）", false)
                         } finally {
                             checkingAll = false
                         }
@@ -477,7 +499,7 @@ private fun SourceEndpointsCard(onNotice: (String, Boolean) -> Unit) {
                                     } catch (e: Exception) {
                                         "连不上 · ${e.message ?: e::class.simpleName ?: "未知错误"} · $base"
                                     }
-                                    testResult = type to "$msg · 仅测试，未保存"
+                                    testResult = type to msg
                                 } finally {
                                     if (testing == type) testing = null
                                 }
@@ -524,7 +546,34 @@ private fun SourceEndpointsCard(onNotice: (String, Boolean) -> Unit) {
             }
         }
 
-        SourceConfig.SELF_HOSTED_TYPES.forEach { type ->
+        SettingsDivider()
+        SettingsRow(
+            title = "保存线上源配置",
+            help = "保存后立即重建源并重新自检（拷贝漫画仅手动检测）。配置文件：${SourceConfig.defaultFile().absolutePath}",
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (builtInDirty && !saving) MixText("有未保存更改", color = Tokens.Color.Warning, fontSize = 11.5.sp)
+                SettingsButton(
+                    primary = true,
+                    enabled = !saving && builtInDirty,
+                    onClick = ::saveAllEndpoints,
+                ) { MixText("保存", color = Color.White, fontSize = 12.5.sp) }
+                if (saving) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Accent)
+            }
+        }
+    }
+
+    Spacer(Modifier.height(12.dp))
+
+    SettingsCollapsibleCard(
+        title = "自建书库",
+        cardKey = "source.self_hosted",
+        summary = if (selfHostedActive > 0) "$selfHostedActive 个已启用" else "未配置",
+        help = "接入 Komga / Kavita / OPDS 局域网或自建漫画书库；保存后即挂载到浏览与全局搜索。",
+        statusColor = if (selfHostedActive > 0) Tokens.Color.Success else Tokens.Color.TextTertiary,
+        defaultExpanded = selfHostedActive > 0,
+    ) {
+        SourceConfig.SELF_HOSTED_TYPES.forEachIndexed { index, type ->
             val e = endpointOf(type)
             val more = type in expanded
             val activeBase = SourceConfig.baseUrl(type)
@@ -545,9 +594,9 @@ private fun SourceEndpointsCard(onNotice: (String, Boolean) -> Unit) {
                 SourceType.KAVITA -> "/api/Search/search?queryString=a"
                 else -> ""
             }
-            SettingsDivider()
+            if (index > 0) SettingsDivider()
             SettingsStackRow(
-                title = "${sourceNameOf(type)}（自建）",
+                title = sourceNameOf(type),
                 desc = if (activeBase.isNotBlank()) "已启用：$activeBase" else "未配置",
                 help = "填写局域网或自建服务地址并保存后，即挂载到浏览与全局搜索。",
             ) {
@@ -592,7 +641,7 @@ private fun SourceEndpointsCard(onNotice: (String, Boolean) -> Unit) {
                                     } catch (e: Exception) {
                                         "连不上 · ${e.message ?: e::class.simpleName ?: "未知错误"} · $base"
                                     }
-                                    testResult = type to "$msg · 仅测试，未保存"
+                                    testResult = type to msg
                                 } finally {
                                     if (testing == type) testing = null
                                 }
@@ -639,34 +688,15 @@ private fun SourceEndpointsCard(onNotice: (String, Boolean) -> Unit) {
 
         SettingsDivider()
         SettingsRow(
-            title = "保存源站配置",
-            help = "保存后立即重建源并重新自检（拷贝漫画仅手动检测）。配置文件：${SourceConfig.defaultFile().absolutePath}",
+            title = "保存自建书库配置",
+            help = "保存后立即挂载或更新自建书库。配置文件：${SourceConfig.defaultFile().absolutePath}",
         ) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (dirty && !saving) MixText("有未保存更改", color = Tokens.Color.Warning, fontSize = 11.5.sp)
+                if (selfHostedDirty && !saving) MixText("有未保存更改", color = Tokens.Color.Warning, fontSize = 11.5.sp)
                 SettingsButton(
                     primary = true,
-                    enabled = !saving && dirty,
-                    onClick = {
-                        saving = true
-                        scope.launch {
-                            try {
-                                saveResult = try {
-                                    val normalized = withContext(Dispatchers.IO) { SourceConfig.save(editing) }
-                                    saved = normalized
-                                    editing = normalized
-                                    SourceHealth.checkAllInBackground()
-                                    "已保存并生效 · 正在重新自检" to false
-                                } catch (e: CancellationException) {
-                                    throw e
-                                } catch (e: Exception) {
-                                    "保存失败 · ${e.message ?: "未知错误"}" to true
-                                }
-                            } finally {
-                                saving = false
-                            }
-                        }
-                    },
+                    enabled = !saving && selfHostedDirty,
+                    onClick = ::saveAllEndpoints,
                 ) { MixText("保存", color = Color.White, fontSize = 12.5.sp) }
                 if (saving) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Accent)
             }
@@ -757,7 +787,7 @@ private fun ProxySettingsCard(
         title = "网络代理",
         cardKey = "source.proxy",
         summary = if (proxyDirty) "$effectiveText · 有未保存更改" else effectiveText,
-        help = "配置全局与分源独立代理，可按源选择跟随全局、直连或自定义代理。修改后点击底部保存生效。",
+        help = "默认关闭。配置全局与分源独立代理，可按源选择跟随全局、直连或自定义代理。修改后点击底部保存生效。",
         statusColor = if (effectiveProxy.enabled) Tokens.Color.Success else Tokens.Color.TextTertiary,
         defaultExpanded = proxyOn || hasCustomSourceProxy,
         headerTrailing = {
@@ -814,7 +844,7 @@ private fun ProxySettingsCard(
                                 }
                                 say(
                                     result?.let { "测试失败：$it" }
-                                        ?: "连通正常（谷歌 204 探针通过）—— 仅测试，尚未保存",
+                                        ?: "连通正常（谷歌 204 探针通过）",
                                     result != null,
                                 )
                             } finally {
@@ -898,7 +928,7 @@ private fun ProxySettingsCard(
                                         }
                                         say(
                                             result?.let { "${sourceNameOf(adapter.type)} 独立代理失败：$it" }
-                                                ?: "${sourceNameOf(adapter.type)} 独立代理连通正常（尚未保存）",
+                                                ?: "${sourceNameOf(adapter.type)} 独立代理连通正常",
                                             result != null,
                                         )
                                     } finally {

@@ -118,6 +118,7 @@ fun main() {
             .onSuccess { n -> if (n > 0) AppLog.i("Library", "已清理 $n 本历史示例数据") }
         SourceConfig.loadOnce()
         app.gamanga.desktop.core.PluginPaths.loadFrom(repository)
+        app.gamanga.desktop.core.PluginPaths.seedBundledPluginsAsync()
         app.gamanga.desktop.core.translate.AiTranslateStore.loadFrom(repository)
         app.gamanga.desktop.core.translate.LocalOcrStore.loadFrom(repository)
         app.gamanga.desktop.core.upscale.MangaUpscaleStore.loadFrom(repository)

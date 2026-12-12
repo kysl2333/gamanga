@@ -113,18 +113,18 @@ enum class AiTranslateMode(val label: String) {
 }
 
 /**
- * 思考强度（OpenAI 兼容 `reasoning_effort` 参数；默认低 `low` 兼顾速度与坐标精度）。
+ * 思考强度（OpenAI 兼容 `reasoning_effort` 参数；默认关闭）。
  */
 enum class AiReasoningEffort(val apiValue: String, val label: String) {
-    OFF("none", "关闭"),
-    LOW("low", "低（默认）"),
+    OFF("none", "关"),
+    LOW("low", "低"),
     MEDIUM("medium", "中"),
     HIGH("high", "高");
 
     companion object {
         fun of(raw: String?): AiReasoningEffort =
             entries.firstOrNull { it.apiValue.equals(raw, ignoreCase = true) || it.name.equals(raw, ignoreCase = true) }
-                ?: LOW
+                ?: OFF
     }
 }
 
@@ -136,7 +136,7 @@ data class AiTranslateSettings(
     val model: String = AiProviderPreset.OPENAI.defaultModel,
     val targetLang: TranslateTargetLang = TranslateTargetLang.ZH_CN,
     val thinkingEnabled: Boolean = false,
-    val reasoningEffort: AiReasoningEffort = AiReasoningEffort.LOW,
+    val reasoningEffort: AiReasoningEffort = AiReasoningEffort.OFF,
     val continuousTranslate: Boolean = false,
     val translateTwoPages: Boolean = false,
     val customRules: String = "",
@@ -192,12 +192,12 @@ data class AiTranslateSettings(
         }
     }
 
-    /** 实际发送给接口的思考强度：若思考开关关闭则强制 none；开启时若强度为 OFF 则回退 LOW。 */
+    /** 实际发送给接口的思考强度：未开启思考或强度为关时返回 OFF。 */
     val effectiveReasoningEffort: AiReasoningEffort
-        get() = when {
-            !thinkingEnabled -> AiReasoningEffort.OFF
-            reasoningEffort == AiReasoningEffort.OFF -> AiReasoningEffort.LOW
-            else -> reasoningEffort
+        get() = if (!thinkingEnabled || reasoningEffort == AiReasoningEffort.OFF) {
+            AiReasoningEffort.OFF
+        } else {
+            reasoningEffort
         }
 
     /** 仅在开启持续翻译时允许提前预译下一屏（单页为下一页，双页为下一跨页）。 */

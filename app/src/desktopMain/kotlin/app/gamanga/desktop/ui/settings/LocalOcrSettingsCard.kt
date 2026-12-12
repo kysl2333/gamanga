@@ -63,18 +63,21 @@ internal fun LocalOcrSettingsCard(
     var refreshTick by remember { mutableIntStateOf(0) }
     var modelsExpanded by remember { mutableStateOf(false) }
 
-    val baseReady = remember(refreshTick, downloadStates) { LocalOcrPluginManager.isBaseReady() }
-    val baseInstalledCount = remember(refreshTick, downloadStates) {
+    val downloadStateKey = remember(downloadStates) {
+        downloadStates.mapValues { it.value.running to it.value.error }
+    }
+    val baseReady = remember(refreshTick, downloadStateKey) { LocalOcrPluginManager.isBaseReady() }
+    val baseInstalledCount = remember(refreshTick, downloadStateKey) {
         LocalOcrPluginCatalog.packs.count { it.requiredForBase && LocalOcrPluginManager.isPackInstalled(it.id) }
     }
     val baseTotalCount = remember { LocalOcrPluginCatalog.packs.count { it.requiredForBase } }
-    val balancedDetectorInstalled = remember(refreshTick, downloadStates) {
+    val balancedDetectorInstalled = remember(refreshTick, downloadStateKey) {
         LocalOcrPluginManager.isPackInstalled(LocalOcrPackId.DETECTOR_BALANCED)
     }
-    val hayaiInstalled = remember(refreshTick, downloadStates) {
+    val hayaiInstalled = remember(refreshTick, downloadStateKey) {
         LocalOcrPluginManager.isPackInstalled(LocalOcrPackId.OCR_HAYAI_V27_QUANT)
     }
-    val inpaintInstalled = remember(refreshTick, downloadStates) {
+    val inpaintInstalled = remember(refreshTick, downloadStateKey) {
         LocalOcrPluginManager.isPackInstalled(LocalOcrPackId.INPAINT_LAMA_INT8)
     }
     val cpuSafeMode = remember(refreshTick, ocrSettings.gpuAcceleration) {
@@ -97,10 +100,10 @@ internal fun LocalOcrSettingsCard(
     }
 
     SettingsCollapsibleCard(
-        title = "本地 OCR 与智能擦除",
+        title = "本地 OCR",
         cardKey = "plugin.local_ocr",
         summary = summaryText,
-        help = "使用进程内 Rust ONNX 引擎本地识别气泡文字并智能擦除背景，仅将文字发送给翻译模型；阅读器打开 AI 翻译时按需热加载，关闭即释放。",
+        help = "默认关闭。使用进程内 Rust ONNX 引擎本地识别气泡文字并智能擦除背景，仅将文字发送给翻译模型；阅读器打开 AI 工具时按需热加载，关闭即释放。",
         statusColor = when {
             ocrSettings.enabled && cpuSafeMode -> Tokens.Color.Warning
             ocrSettings.enabled -> Tokens.Color.Success
@@ -123,7 +126,7 @@ internal fun LocalOcrSettingsCard(
         SettingsRow(
             title = "智能背景擦除（LaMa INT8）",
             desc = if (!inpaintInstalled) "需在下方下载 57 MB 扩展包" else null,
-            help = "纯白气泡保持 0ms 纯色填充；遇到网点底或彩漫压图字时自动调用 LaMa INT8 修复背景。",
+            help = "默认关闭。纯白气泡保持 0ms 纯色填充；遇到网点底或彩漫压图字时自动调用 LaMa INT8 修复背景。",
         ) {
             SettingsSwitch(
                 checked = ocrSettings.inpaintEnabled && inpaintInstalled,
@@ -138,9 +141,9 @@ internal fun LocalOcrSettingsCard(
             title = "硬件加速（DirectML GPU）",
             desc = if (cpuSafeMode) "已触发闪退保护，当前处于 CPU 兼容模式" else null,
             help = if (cpuSafeMode) {
-                "上次 GPU 推理异常中断，已自动切入 CPU 兼容模式；更新显卡驱动后重新开关此项即可清除保护并恢复 GPU 加速。"
+                "默认开启。上次 GPU 推理异常中断，已自动切入 CPU 兼容模式；更新显卡驱动后重新开关此项即可清除保护并恢复 GPU 加速。"
             } else {
-                "可用时使用 Windows DirectML GPU 加速（支持 N/A/I 显卡）；不可用时自动回退 CPU。"
+                "默认开启。可用时使用 Windows DirectML GPU 加速（支持 N/A/I 显卡）；不可用时自动回退 CPU。"
             },
         ) {
             SettingsSwitch(
@@ -229,7 +232,7 @@ internal fun LocalOcrSettingsCard(
                 }
                 SettingsDivider()
                 SettingsRow(
-                    title = "模型下载镜像线路",
+                    title = "模型下载",
                     help = "默认优先魔搭 ModelScope / hf-mirror 国内免费高速镜像，失败自动回退官方源。",
                 ) {
                     Row(
@@ -251,10 +254,10 @@ internal fun LocalOcrSettingsCard(
 
                 LocalOcrPluginCatalog.packs.forEach { spec ->
                     SettingsDivider()
-                    val installed = remember(refreshTick, downloadStates) {
+                    val installed = remember(refreshTick, downloadStateKey) {
                         LocalOcrPluginManager.isPackInstalled(spec.id)
                     }
-                    val installedBytes = remember(refreshTick, downloadStates) {
+                    val installedBytes = remember(refreshTick, downloadStateKey) {
                         LocalOcrPluginManager.installedBytes(spec.id)
                     }
                     val dl = downloadStates[spec.id]
@@ -275,6 +278,7 @@ internal fun LocalOcrSettingsCard(
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
                                     MixText(spec.title, color = Tokens.Color.TextPrimary, fontSize = 13.sp)
+                                    SettingsHelpTip(spec.description)
                                     Box(
                                         Modifier
                                             .clip(RoundedCornerShape(999.dp))
@@ -295,13 +299,15 @@ internal fun LocalOcrSettingsCard(
                                         )
                                     }
                                 }
-                                MixText(
-                                    dl?.error?.let { "下载失败：$it" }
-                                        ?: dl?.statusText?.takeIf { dl.running && it.isNotBlank() }
-                                        ?: spec.description,
-                                    color = if (dl?.error != null) Tokens.Color.Danger else Tokens.Color.TextSecondary,
-                                    fontSize = 11.5.sp,
-                                )
+                                val statusLine = dl?.error?.let { "下载失败：$it" }
+                                    ?: dl?.statusText?.takeIf { dl.running && it.isNotBlank() }
+                                if (statusLine != null) {
+                                    MixText(
+                                        statusLine,
+                                        color = if (dl?.error != null) Tokens.Color.Danger else Tokens.Color.TextSecondary,
+                                        fontSize = 11.5.sp,
+                                    )
+                                }
                             }
                             if (installed) {
                                 SettingsButton(

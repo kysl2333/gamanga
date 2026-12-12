@@ -1,6 +1,7 @@
 package app.gamanga.desktop.ui.reader
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -13,6 +14,9 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.hoverable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -31,6 +35,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -71,6 +76,8 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -84,6 +91,7 @@ import app.gamanga.desktop.core.translate.AiTranslateMode
 import app.gamanga.desktop.core.translate.AiTranslateResult
 import app.gamanga.desktop.core.translate.AiTranslateSettings
 import app.gamanga.desktop.core.translate.TranslateTargetLang
+import app.gamanga.desktop.core.upscale.UpscaleModelId
 import app.gamanga.desktop.model.CropRect
 import app.gamanga.desktop.ui.recommend.primaryPress
 import app.gamanga.desktop.ui.shell.DockIcons
@@ -114,8 +122,14 @@ internal data class PageTranslateSlot(
         get() = if (sideLabel != null) "第 $pageNumber 页（$sideLabel）" else "第 $pageNumber 页"
 }
 
+private fun apiModelDisplayLabel(settings: AiTranslateSettings): String =
+    (if (!settings.isFreeMode) settings.model else settings.savedApiModel)
+        .trim()
+        .ifBlank { settings.savedApiProvider.defaultModel }
+        .ifBlank { "AI API 接口" }
+
 /**
- * 阅读器 AI 翻译宿主：支持「完整翻译面板 ↔ 迷你可拖动翻译球」平滑缩放展开/收起动效。
+ * 阅读器 AI 工具宿主：聚合「超分辨率」与「AI 漫画翻译」，支持「完整面板 ↔ 迷你可拖动悬浮球」平滑缩放动效。
  */
 @Composable
 internal fun ReaderTranslateHost(
@@ -129,6 +143,9 @@ internal fun ReaderTranslateHost(
     continuousActive: Boolean,
     regionSelecting: Boolean,
     overlayOnPage: Boolean,
+    upscaleEnabled: Boolean = false,
+    upscaleModel: UpscaleModelId = UpscaleModelId.SPAN_2X,
+    onSelectUpscale: (UpscaleModelId?) -> Unit = {},
     onToggleMinimized: () -> Unit,
     onToggleOverlayOnPage: () -> Unit,
     onSwitchTranslateMode: (useFree: Boolean) -> Unit,
@@ -210,6 +227,9 @@ internal fun ReaderTranslateHost(
                     continuousActive = continuousActive,
                     regionSelecting = regionSelecting,
                     overlayOnPage = overlayOnPage,
+                    upscaleEnabled = upscaleEnabled,
+                    upscaleModel = upscaleModel,
+                    onSelectUpscale = onSelectUpscale,
                     onMinimize = onToggleMinimized,
                     onToggleOverlayOnPage = onToggleOverlayOnPage,
                     onSwitchTranslateMode = onSwitchTranslateMode,
@@ -304,11 +324,13 @@ private fun ReaderTranslateBall(
                 color = Tokens.Color.Accent,
             )
         }
-        Icon(
-            DockIcons.Translate,
-            contentDescription = "展开 AI 漫画翻译",
-            tint = Tokens.Color.ReaderInkAccent,
-            modifier = Modifier.size(26.dp),
+        Text(
+            "AI",
+            color = Tokens.Color.ReaderInkAccent,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 0.4.sp,
+            modifier = Modifier.semantics { contentDescription = "展开 AI 工具" },
         )
     }
 }
@@ -329,6 +351,9 @@ internal fun ReaderTranslatePanel(
     continuousActive: Boolean,
     regionSelecting: Boolean,
     overlayOnPage: Boolean,
+    upscaleEnabled: Boolean = false,
+    upscaleModel: UpscaleModelId = UpscaleModelId.SPAN_2X,
+    onSelectUpscale: (UpscaleModelId?) -> Unit = {},
     onMinimize: () -> Unit,
     onToggleOverlayOnPage: () -> Unit,
     onSwitchTranslateMode: (useFree: Boolean) -> Unit,
@@ -449,15 +474,24 @@ internal fun ReaderTranslatePanel(
                 },
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(
-                DockIcons.Translate,
-                contentDescription = null,
-                tint = Tokens.Color.ReaderInkAccent,
-                modifier = Modifier.size(16.dp),
-            )
+            Box(
+                Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(Tokens.Color.AccentSoft)
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    "AI",
+                    color = Tokens.Color.ReaderInkAccent,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.4.sp,
+                )
+            }
             Spacer(Modifier.width(7.dp))
             Text(
-                "AI 漫画翻译",
+                "AI 工具",
                 color = Tokens.Color.ReaderInk,
                 fontSize = 13.5.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -473,7 +507,7 @@ internal fun ReaderTranslatePanel(
                 )
                 Spacer(Modifier.width(6.dp))
             }
-            // 收起为翻译球按钮
+            // 收起为 AI 悬浮球按钮
             Box(
                 Modifier
                     .size(24.dp)
@@ -501,11 +535,126 @@ internal fun ReaderTranslatePanel(
             ) {
                 Icon(
                     DockIcons.Close,
-                    contentDescription = "关闭翻译面板",
+                    contentDescription = "关闭 AI 面板",
                     tint = Tokens.Color.ReaderInkSecondary,
                     modifier = Modifier.size(14.dp),
                 )
             }
+        }
+
+        // 分段 1：超分辨率
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(Tokens.Color.BgSunken)
+                .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(10.dp))
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(7.dp),
+        ) {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    "超分辨率",
+                    color = Tokens.Color.ReaderInk,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    if (upscaleEnabled) "已开启 · ${upscaleModel.shortLabel}" else "已关闭",
+                    color = if (upscaleEnabled) Tokens.Color.ReaderInkAccent else Tokens.Color.ReaderInkSecondary,
+                    fontSize = 11.sp,
+                    fontWeight = if (upscaleEnabled) FontWeight.Medium else FontWeight.Normal,
+                )
+            }
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                AiSegmentOption(
+                    label = "关闭",
+                    selected = !upscaleEnabled,
+                    modifier = Modifier.weight(1f),
+                    onClick = { onSelectUpscale(null) },
+                )
+                UpscaleModelId.entries.forEach { model ->
+                    AiSegmentOption(
+                        label = model.shortLabel,
+                        selected = upscaleEnabled && upscaleModel == model,
+                        modifier = Modifier.weight(1f),
+                        onClick = { onSelectUpscale(model) },
+                    )
+                }
+            }
+        }
+
+        HorizontalDivider(thickness = 0.5.dp, color = Tokens.Color.BorderHairline)
+
+        // 分段 2：AI 漫画翻译
+        val apiModelLabel = apiModelDisplayLabel(settings)
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(
+                    DockIcons.Translate,
+                    contentDescription = null,
+                    tint = Tokens.Color.ReaderInkAccent,
+                    modifier = Modifier.size(14.dp),
+                )
+                Text(
+                    "AI 漫画翻译",
+                    color = Tokens.Color.ReaderInk,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+            Text(
+                when {
+                    !settings.enabled -> "未启用"
+                    settings.isFreeMode -> "免费翻译（B站）"
+                    else -> apiModelLabel
+                },
+                color = Tokens.Color.ReaderInkSecondary,
+                fontSize = 11.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.widthIn(max = 170.dp),
+            )
+        }
+
+        if (!settings.enabled) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Tokens.Color.BgSunken)
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    "AI 漫画翻译尚未开启",
+                    color = Tokens.Color.ReaderInk,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+                Text(
+                    "可前往主界面「设置 → AI 与插件 → AI 漫画翻译」启用后使用。",
+                    color = Tokens.Color.ReaderInkSecondary,
+                    fontSize = 11.5.sp,
+                    lineHeight = 16.sp,
+                )
+            }
+            return@Column
         }
 
         if (!settings.isReady) {
@@ -524,7 +673,7 @@ internal fun ReaderTranslatePanel(
                     fontWeight = FontWeight.Medium,
                 )
                 Text(
-                    "可前往主界面「设置 → 插件 → AI 漫画翻译」填写 API Key，或直接切换为免 Key 的免费翻译（B站）。",
+                    "可前往主界面「设置 → AI 与插件 → AI 漫画翻译」填写 API Key，或直接切换为免 Key 的免费翻译（B站）。",
                     color = Tokens.Color.ReaderInkSecondary,
                     fontSize = 11.5.sp,
                     lineHeight = 16.sp,
@@ -662,11 +811,13 @@ internal fun ReaderTranslatePanel(
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         Text(
-                            if (settings.isFreeMode) "免费翻译(B站)" else "AI API 接口",
+                            if (settings.isFreeMode) "免费翻译(B站)" else apiModelLabel,
                             color = Tokens.Color.ReaderInk,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Medium,
                             maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.widthIn(max = 136.dp),
                         )
                         Text(
                             "▾",
@@ -696,10 +847,12 @@ internal fun ReaderTranslatePanel(
                         DropdownMenuItem(
                             text = {
                                 Text(
-                                    "AI API 接口翻译",
+                                    apiModelLabel,
                                     color = if (!settings.isFreeMode) Tokens.Color.ReaderInkAccent else Tokens.Color.ReaderInk,
                                     fontSize = 12.sp,
                                     fontWeight = if (!settings.isFreeMode) FontWeight.SemiBold else FontWeight.Normal,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             },
                             onClick = {
@@ -1552,5 +1705,52 @@ internal fun ReaderRegionSelectOverlay(
                 modifier = Modifier.clickable(onClick = onCancel),
             )
         }
+    }
+}
+
+@Composable
+private fun AiSegmentOption(
+    label: String,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val shape = RoundedCornerShape(7.dp)
+    val bg by animateColorAsState(
+        targetValue = when {
+            selected -> Tokens.Color.Accent
+            hovered -> Tokens.Color.HoverNeutral
+            else -> Tokens.Color.HoverNeutral.copy(alpha = 0f)
+        },
+        animationSpec = tween(140),
+        label = "aiSegBg",
+    )
+    val ink by animateColorAsState(
+        targetValue = when {
+            selected -> Tokens.Color.OnAccent
+            hovered -> Tokens.Color.ReaderInk
+            else -> Tokens.Color.ReaderInkSecondary
+        },
+        animationSpec = tween(140),
+        label = "aiSegInk",
+    )
+    Box(
+        modifier
+            .height(28.dp)
+            .clip(shape)
+            .background(bg)
+            .hoverable(interaction)
+            .primaryPress(onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            color = ink,
+            fontSize = 11.5.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            maxLines = 1,
+        )
     }
 }

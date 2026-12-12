@@ -208,13 +208,14 @@ class PluginAndTranslateTest {
     }
 
     @Test
-    fun reasoningEffortDefaultsToLowAndSseDeltaParsesThinkingAndContent() {
-        assertEquals(AiReasoningEffort.LOW, AiReasoningEffort.of(null))
+    fun reasoningEffortDefaultsToOffAndSseDeltaParsesThinkingAndContent() {
+        assertEquals(AiReasoningEffort.OFF, AiReasoningEffort.of(null))
         assertEquals(AiReasoningEffort.OFF, AiReasoningEffort.of("none"))
         assertEquals(AiReasoningEffort.HIGH, AiReasoningEffort.of("high"))
         assertEquals(AiReasoningEffort.OFF, AiTranslateSettings(thinkingEnabled = false, reasoningEffort = AiReasoningEffort.HIGH).effectiveReasoningEffort)
         assertEquals(AiReasoningEffort.MEDIUM, AiTranslateSettings(thinkingEnabled = true, reasoningEffort = AiReasoningEffort.MEDIUM).effectiveReasoningEffort)
         assertFalse(AiTranslateSettings().thinkingEnabled)
+        assertEquals(AiReasoningEffort.OFF, AiTranslateSettings().reasoningEffort)
         assertEquals(AiReasoningEffort.OFF, AiTranslateSettings().effectiveReasoningEffort)
         assertEquals(false, AiTranslateSettings().translateTwoPages)
 

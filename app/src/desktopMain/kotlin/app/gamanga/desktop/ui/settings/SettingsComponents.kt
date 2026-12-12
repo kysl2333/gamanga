@@ -348,29 +348,46 @@ internal fun SettingsCollapsibleCard(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-internal fun SettingsGroup(title: String, content: @Composable ColumnScope.() -> Unit) {
-    Column(Modifier.fillMaxWidth().padding(top = 18.dp)) {
-        MixText(
-            title,
-            color = Tokens.Color.TextSecondary,
-            fontSize = 12.sp,
-            modifier = Modifier.padding(start = 4.dp, bottom = 8.dp),
-        )
-        content()
-    }
-}
+internal fun SettingsCard(
+    cardKey: String? = null,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    var highlighted by remember(cardKey) { mutableStateOf(false) }
+    val focus = LocalSettingsFocus.current
+    val bringIntoView = remember { BringIntoViewRequester() }
 
-@Composable
-internal fun SettingsCard(content: @Composable ColumnScope.() -> Unit) {
+    LaunchedEffect(focus?.nonce) {
+        if (focus != null && cardKey != null && focus.cardKey == cardKey) {
+            highlighted = true
+            delay(60)
+            runCatching { bringIntoView.bringIntoView() }
+            delay(1500)
+            highlighted = false
+        }
+    }
+
+    val borderColor by animateColorAsState(
+        targetValue = if (highlighted) Tokens.Color.Accent else Tokens.Color.Accent.copy(alpha = 0f),
+        animationSpec = tween(220),
+        label = "cardHighlightBorder",
+    )
+
     Column(
         Modifier.fillMaxWidth()
+            .bringIntoViewRequester(bringIntoView)
             .shadow(
                 3.dp, SettingsCardShape, clip = false,
                 ambientColor = Color(0x08000000), spotColor = Color(0x0F000000),
             )
             .clip(SettingsCardShape)
             .background(Tokens.Color.BgElevatedSolid)
+            .border(
+                width = if (highlighted) 1.5.dp else 0.dp,
+                color = borderColor,
+                shape = SettingsCardShape,
+            )
             .padding(vertical = 2.dp),
         content = content,
     )

@@ -86,7 +86,7 @@ internal fun composeSpreadHorizontally(left: ImageBitmap, right: ImageBitmap): B
 
 private fun encodeSurfacePng(surface: org.jetbrains.skia.Surface): ByteArray =
     surface.makeImageSnapshot().use { snap ->
-        snap.encodeToData(org.jetbrains.skia.EncodedImageFormat.PNG)?.bytes
+        snap.encodeToData(org.jetbrains.skia.EncodedImageFormat.PNG)?.use { it.bytes }
             ?: error("PNG encode returned null")
     }
 

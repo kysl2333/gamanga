@@ -39,5 +39,8 @@ class SettingsSearchIndexTest {
 
         val webdavHits = SettingsSearchIndex.search("webdav")
         assertTrue(webdavHits.any { it.cardKey == "backup.webdav" && it.category == SettingsCategory.BACKUP_SYNC })
+
+        val selfHostedHits = SettingsSearchIndex.search("komga")
+        assertTrue(selfHostedHits.any { it.cardKey == "source.self_hosted" && it.category == SettingsCategory.SOURCE_NETWORK })
     }
 }

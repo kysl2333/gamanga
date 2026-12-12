@@ -81,9 +81,9 @@ class SettingsUiTest {
             }
         }
         rule.onNode(hasSetTextAction()).performTextInput("超分")
-        rule.onNodeWithText("漫画超分辨率（2× ONNX）").assertExists()
+        rule.onNodeWithText("超分辨率").assertExists()
         rule.onNodeWithText("备份与同步").assertDoesNotExist()
-        rule.onNodeWithText("漫画超分辨率（2× ONNX）").performMouseInput { click() }
+        rule.onNodeWithText("超分辨率").performMouseInput { click() }
         rule.runOnIdle {
             val hit = assertNotNull(jumped)
             assertEquals(SettingsCategory.AI_PLUGINS, hit.category)

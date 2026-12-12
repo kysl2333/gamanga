@@ -3,7 +3,6 @@ package app.gamanga.desktop.ui.shell
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
@@ -117,39 +116,6 @@ internal fun WaveFill(
 
         drawPath(path, SolidColor(paintColor))
     }
-}
-
-/**
- * 波浪相位。`active` 为真时按 [periodMs] 匀速循环；转假时**平滑归位**，
- * 不是瞬间归零——瞬间归零会让水面「啪」地停住。
- */
-@Composable
-internal fun rememberWavePhase(active: Boolean, periodMs: Int = 1600): Float {
-    // **流动相位必须用 infiniteTransition**（实测：「波浪播放结束后与开始的
-    // 画面不衔接，能明显看到动效过一会儿就跳了一下」）。
-    //
-    // 旧写法是 `Animatable.animateTo(2π, infiniteRepeatable(...))`：每次 repeat 都会
-    // **重置动画时钟**，相位不是连续累加而是每轮从 0 重新开始，循环边界那一帧会跳。
-    // infiniteTransition 的时间轴是连续的，2π 与 0 的波形值相同 → 天然无缝。
-    val transition = rememberInfiniteTransition(label = "wavePhase")
-    val flowing by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = (2f * PI).toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(periodMs, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "waveFlowing",
-    )
-    // 停止时整体乘系数归零，保留「移开有返回去」的手感（水面平滑落下，而不是啪地停住）
-    val settle = remember { Animatable(1f) }
-    LaunchedEffect(active) {
-        settle.animateTo(
-            targetValue = if (active) 1f else 0f,
-            animationSpec = tween(525, easing = Tokens.Motion.DrawerEasing),
-        )
-    }
-    return flowing * settle.value
 }
 
 /**

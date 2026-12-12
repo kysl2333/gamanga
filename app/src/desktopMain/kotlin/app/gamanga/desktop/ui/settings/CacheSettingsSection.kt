@@ -1,9 +1,13 @@
 package app.gamanga.desktop.ui.settings
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.CircularProgressIndicator
@@ -121,6 +125,7 @@ internal fun CacheSettingsSection(
         mutableStateOf(if (hasDownloadSnapshot) CacheStatsSnapshot.cacheUsage else emptyList())
     }
     var cacheBusy by remember { mutableStateOf(false) }
+    var downloadsExpanded by remember { mutableStateOf(false) }
 
     var localRootText by remember(repository) {
         mutableStateOf(LocalLibraryTransfer.localLibraryRoot(repository).toString())
@@ -216,13 +221,7 @@ internal fun CacheSettingsSection(
 
     Spacer(Modifier.height(16.dp))
 
-    SettingsCollapsibleCard(
-        title = "书库浏览器",
-        cardKey = "storage.library",
-        summary = localRootText,
-        help = "放入此文件夹的漫画目录或 CBZ / ZIP / CBR / RAR / CB7 / 7Z / PDF / EPUB，打开书库浏览器会自动轻量扫描，也可手动点击刷新；下载转存也默认存放在这里。",
-        defaultExpanded = true,
-    ) {
+    SettingsCard(cardKey = "storage.library") {
         fun applyRelocateLocal(target: File) {
             relocatingLocal = true
             scope.launch {
@@ -252,6 +251,7 @@ internal fun CacheSettingsSection(
         SettingsRow(
             title = "书库浏览器文件夹",
             desc = localRootText,
+            help = "放入此文件夹的漫画目录或 CBZ / ZIP / CBR / RAR / CB7 / 7Z / PDF / EPUB，打开书库浏览器会自动轻量扫描，也可手动点击刷新；下载转存也默认存放在这里。",
         ) {
             Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -313,24 +313,19 @@ internal fun CacheSettingsSection(
 
     Spacer(Modifier.height(12.dp))
 
-    SettingsCollapsibleCard(
-        title = "截图保存位置",
-        cardKey = "storage.screenshot",
-        summary = screenshotDirText,
-        help = "阅读器按一键截图（默认快捷键 S）保存原图的文件夹。",
-        defaultExpanded = false,
-    ) {
+    SettingsCard(cardKey = "storage.screenshot") {
         fun applyScreenshotDir(target: File) {
             val norm = target.toPath().toAbsolutePath().normalize()
-            runCatching { Files.createDirectories(norm) }
+            scope.launch(Dispatchers.IO) { runCatching { Files.createDirectories(norm) } }
             repository.setPrefAsync(LibraryRepository.PREF_SCREENSHOT_DIR, norm.toString())
             screenshotDirText = norm.toString()
             say("截图保存位置已设为 $screenshotDirText", false)
         }
 
         SettingsRow(
-            title = "原图目录",
+            title = "截图保存位置",
             desc = screenshotDirText,
+            help = "阅读器按一键截图（默认快捷键 S）保存原图的文件夹。",
         ) {
             Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -429,10 +424,23 @@ internal fun CacheSettingsSection(
         }
         SettingsDivider()
         SettingsRow(
-            title = "离线下载已占用",
+            title = "离线下载",
             desc = if (!downloadLoaded) "统计中…" else "${DownloadManager.formatBytes(totalBytes)} · ${cacheUsage.size} 部漫画",
         ) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (cacheBusy) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Accent)
+                if (downloadLoaded && cacheUsage.isNotEmpty()) {
+                    SettingsTextButton(
+                        enabled = !cacheBusy,
+                        onClick = { downloadsExpanded = !downloadsExpanded },
+                    ) {
+                        MixText(
+                            if (downloadsExpanded) "收起明细 ▴" else "展开明细 ▾",
+                            color = Tokens.Color.TextSecondary,
+                            fontSize = 12.5.sp,
+                        )
+                    }
+                }
                 SettingsButton(
                     onClick = {
                         confirm("删除全部已下载章节图片。书架和阅读进度保留，离线阅读需重新下载。") {
@@ -454,6 +462,7 @@ internal fun CacheSettingsSection(
                                         CacheStatsSnapshot.downloadLoaded = true
                                         cacheUsage = emptyList()
                                         downloadLoaded = true
+                                        downloadsExpanded = false
                                         say("已清空全部下载缓存（释放 ${DownloadManager.formatBytes(freed)}）", false)
                                     }
                                 } finally {
@@ -468,35 +477,36 @@ internal fun CacheSettingsSection(
                     val active = !cacheBusy && cacheUsage.isNotEmpty()
                     MixText("全部清理", color = if (active) Tokens.Color.Danger else Tokens.Color.TextTertiary, fontSize = 12.5.sp)
                 }
-                if (cacheBusy) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Accent)
             }
         }
-        if (downloadLoaded && cacheUsage.isNotEmpty()) {
-            cacheUsage.forEach { entry ->
-                SettingsDivider()
-                SettingsRow(entry.mangaTitle.ifBlank { entry.mangaId }, DownloadManager.formatBytes(entry.bytes)) {
-                    SettingsTextButton(
-                        enabled = !cacheBusy,
-                        onClick = {
-                            val title = entry.mangaTitle.ifBlank { entry.mangaId }
-                            confirm("删除《$title》的下载图片，书架与进度保留。") {
-                                cacheBusy = true
-                                scope.launch {
-                                    try {
-                                        val freed = withContext(Dispatchers.IO) {
-                                            val bytes = entry.bytes
-                                            dm.deleteMangaDownloads(entry.mangaId)
-                                            bytes
+        AnimatedVisibility(visible = downloadsExpanded && downloadLoaded && cacheUsage.isNotEmpty()) {
+            Column(Modifier.fillMaxWidth().padding(start = 12.dp)) {
+                cacheUsage.forEach { entry ->
+                    SettingsDivider()
+                    SettingsRow(entry.mangaTitle.ifBlank { entry.mangaId }, DownloadManager.formatBytes(entry.bytes)) {
+                        SettingsTextButton(
+                            enabled = !cacheBusy,
+                            onClick = {
+                                val title = entry.mangaTitle.ifBlank { entry.mangaId }
+                                confirm("删除《$title》的下载图片，书架与进度保留。") {
+                                    cacheBusy = true
+                                    scope.launch {
+                                        try {
+                                            val freed = withContext(Dispatchers.IO) {
+                                                val bytes = entry.bytes
+                                                dm.deleteMangaDownloads(entry.mangaId)
+                                                bytes
+                                            }
+                                            loadDownloadUsage()
+                                            say("已清理《$title》（释放 ${DownloadManager.formatBytes(freed)}）", false)
+                                        } finally {
+                                            cacheBusy = false
                                         }
-                                        loadDownloadUsage()
-                                        say("已清理《$title》（释放 ${DownloadManager.formatBytes(freed)}）", false)
-                                    } finally {
-                                        cacheBusy = false
                                     }
                                 }
-                            }
-                        },
-                    ) { MixText("清理", color = Tokens.Color.Danger, fontSize = 12.5.sp) }
+                            },
+                        ) { MixText("清理", color = Tokens.Color.Danger, fontSize = 12.5.sp) }
+                    }
                 }
             }
         }
@@ -508,6 +518,15 @@ internal fun CacheSettingsSection(
             help = "断网时书架靠本地封面缓存显示封面；清理后下次联网会自动重新下载。",
         ) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                SettingsTextButton(
+                    enabled = !coverBusy,
+                    onClick = {
+                        coverBusy = true
+                        scope.launch {
+                            try { loadCoverUsage() } finally { coverBusy = false }
+                        }
+                    },
+                ) { MixText("刷新", color = Tokens.Color.TextSecondary, fontSize = 12.5.sp) }
                 SettingsButton(
                     enabled = !coverBusy,
                     onClick = {
@@ -526,15 +545,6 @@ internal fun CacheSettingsSection(
                     },
                     danger = true,
                 ) { MixText("清理", color = if (!coverBusy) Tokens.Color.Danger else Tokens.Color.TextTertiary, fontSize = 12.5.sp) }
-                SettingsTextButton(
-                    enabled = !coverBusy,
-                    onClick = {
-                        coverBusy = true
-                        scope.launch {
-                            try { loadCoverUsage() } finally { coverBusy = false }
-                        }
-                    },
-                ) { MixText("刷新", color = Tokens.Color.TextSecondary, fontSize = 12.5.sp) }
             }
         }
 
@@ -549,6 +559,15 @@ internal fun CacheSettingsSection(
             help = "在线阅读过的页面会按 LRU 缓存到本地，重开章节可省流秒出图。",
         ) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                SettingsTextButton(
+                    enabled = !pageBusy,
+                    onClick = {
+                        pageBusy = true
+                        scope.launch {
+                            try { loadPageUsage() } finally { pageBusy = false }
+                        }
+                    },
+                ) { MixText("刷新", color = Tokens.Color.TextSecondary, fontSize = 12.5.sp) }
                 SettingsButton(
                     enabled = !pageBusy && pageBytes > 0L,
                     onClick = {
@@ -570,15 +589,6 @@ internal fun CacheSettingsSection(
                     val active = !pageBusy && pageBytes > 0L
                     MixText("清理", color = if (active) Tokens.Color.Danger else Tokens.Color.TextTertiary, fontSize = 12.5.sp)
                 }
-                SettingsTextButton(
-                    enabled = !pageBusy,
-                    onClick = {
-                        pageBusy = true
-                        scope.launch {
-                            try { loadPageUsage() } finally { pageBusy = false }
-                        }
-                    },
-                ) { MixText("刷新", color = Tokens.Color.TextSecondary, fontSize = 12.5.sp) }
             }
         }
 
@@ -642,6 +652,16 @@ internal fun CacheSettingsSection(
             help = "内核路径：${cefPath.ifBlank { "首次使用浏览器功能时自动下载" }}。删除后需登录或执行脚本的源将暂停，直到重新下载内核。",
         ) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (cefBusy) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Accent)
+                SettingsTextButton(
+                    enabled = !cefBusy,
+                    onClick = {
+                        cefBusy = true
+                        scope.launch {
+                            try { loadCefStats() } finally { cefBusy = false }
+                        }
+                    },
+                ) { MixText("刷新", color = Tokens.Color.TextSecondary, fontSize = 12.5.sp) }
                 SettingsButton(
                     danger = true,
                     enabled = !cefBusy && cefLoaded && (cefBytes > 0 || cefCacheBytes > 0),
@@ -675,16 +695,6 @@ internal fun CacheSettingsSection(
                     val active = !cefBusy && cefLoaded && (cefBytes > 0 || cefCacheBytes > 0)
                     MixText("移除内核", color = if (active) Tokens.Color.Danger else Tokens.Color.TextTertiary, fontSize = 12.5.sp)
                 }
-                SettingsTextButton(
-                    enabled = !cefBusy,
-                    onClick = {
-                        cefBusy = true
-                        scope.launch {
-                            try { loadCefStats() } finally { cefBusy = false }
-                        }
-                    },
-                ) { MixText("刷新", color = Tokens.Color.TextSecondary, fontSize = 12.5.sp) }
-                if (cefBusy) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Accent)
             }
         }
     }

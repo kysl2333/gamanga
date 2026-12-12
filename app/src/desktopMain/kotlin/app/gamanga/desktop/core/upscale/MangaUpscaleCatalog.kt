@@ -18,15 +18,15 @@ enum class UpscaleModelId(
 ) {
     SPAN_2X(
         id = "span_2x",
-        label = "SPAN 2×（轻量极速）",
-        shortLabel = "SPAN 2×",
+        label = "轻量（SPAN 2×）",
+        shortLabel = "轻量",
         range255 = false,
         directMlCompatible = true,
     ),
     REAL_CUGAN_2X(
         id = "real_cugan_2x",
-        label = "Real-CUGAN 2×（动漫精修）",
-        shortLabel = "Real-CUGAN",
+        label = "高精度（Real-CUGAN 2×）",
+        shortLabel = "高精度",
         range255 = true,
         // CONSTRAINT: sidecar onnx_dml_fix 在加载时将负填充 Pad 跳连改写为等价 Slice，确保 DirectML GPU 色准与秒级推理。
         directMlCompatible = true,
@@ -58,7 +58,7 @@ object MangaUpscalePluginCatalog {
     val specs: List<UpscaleModelSpec> = listOf(
         UpscaleModelSpec(
             id = UpscaleModelId.SPAN_2X,
-            title = "SPAN 2×（HFA2k 轻量二次元）",
+            title = "轻量（SPAN 2×）",
             badge = "极速推荐",
             description = "现代轻量 SPAN 架构（2xHFA2k_LUDVAE_SPAN），去压缩噪点与线条锐化均衡，推理极快适合边翻页与条漫流畅阅读。",
             approxSizeLabel = "1.6 MB",
@@ -72,7 +72,7 @@ object MangaUpscalePluginCatalog {
         ),
         UpscaleModelSpec(
             id = UpscaleModelId.REAL_CUGAN_2X,
-            title = "Real-CUGAN v3 2×（动漫精修）",
+            title = "高精度（Real-CUGAN 2×）",
             badge = "画质优先",
             description = "百万级动漫数据训练的经典 U-Net 超分（Real-CUGAN v3 2×），线条锐利且保留原画风与黑白网点，速度与画质均衡。",
             approxSizeLabel = "5.2 MB",

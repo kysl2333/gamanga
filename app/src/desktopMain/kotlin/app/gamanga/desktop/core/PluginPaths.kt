@@ -99,6 +99,53 @@ object PluginPaths {
     /** 漫画超分辨率引擎目录（plugins/upscale，预留 Waifu2x / Real-ESRGAN / Anime4K）。 */
     fun upscaleDir(): File = File(rootDir(), "upscale")
 
+    /**
+     * 若随完整版发行包附带了 `<appDir>/plugins`，在后台将缺失的底座与轻量模型按原子方式补齐到纯 ASCII 插件目录。
+     * 不覆盖用户已更新或自行下载的现有文件；即使完整版解压在中文路径下也能正常开箱使用本地 AI 能力。
+     */
+    fun seedBundledPluginsAsync() {
+        val bundled = resolveBundledPluginsDir() ?: return
+        val targetRoot = rootDir()
+        kotlin.concurrent.thread(start = true, isDaemon = true, name = "gamanga-plugin-seed") {
+            runCatching { seedBundledPlugins(bundled, targetRoot) }
+                .onFailure { AppLog.w("PluginPaths", "同步随包插件失败：${it.message}") }
+        }
+    }
+
+    internal fun resolveBundledPluginsDir(appPathProp: String? = System.getProperty("jpackage.app-path")): File? {
+        val raw = appPathProp?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val appDir = File(raw).absoluteFile.parentFile ?: return null
+        val candidate = File(appDir, "plugins")
+        return candidate.takeIf { it.isDirectory }
+    }
+
+    internal fun seedBundledPlugins(bundledRoot: File, targetRoot: File): Int {
+        if (!bundledRoot.isDirectory) return 0
+        val bundledCanon = runCatching { bundledRoot.canonicalFile }.getOrDefault(bundledRoot.absoluteFile)
+        val targetCanon = runCatching { targetRoot.canonicalFile }.getOrDefault(targetRoot.absoluteFile)
+        if (bundledCanon == targetCanon) return 0
+        var copied = 0
+        bundledCanon.walkTopDown().forEach { src ->
+            if (!src.isFile || src.length() <= 0L) return@forEach
+            val rel = src.relativeTo(bundledCanon).path
+            val dst = File(targetCanon, rel)
+            if (dst.isFile && dst.length() > 0L) return@forEach
+            dst.parentFile?.mkdirs()
+            val part = File(dst.parentFile, "${dst.name}.seed.part")
+            runCatching {
+                src.copyTo(part, overwrite = true)
+                if (!part.renameTo(dst)) {
+                    part.copyTo(dst, overwrite = true)
+                    part.delete()
+                }
+                copied++
+            }.onFailure {
+                runCatching { part.delete() }
+            }
+        }
+        return copied
+    }
+
     /** 确保标准英文子目录结构存在，便于用户打开目录时一目了然。 */
     fun ensureSubdirs(): File {
         val root = rootDir()

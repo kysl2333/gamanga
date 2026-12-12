@@ -26,6 +26,7 @@ import app.gamanga.desktop.core.BossKeyTray
 import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.model.ShortcutAction
 import app.gamanga.desktop.model.ShortcutStore
+import app.gamanga.desktop.source.LocalArchiveContainer
 import app.gamanga.desktop.source.LoginUrls
 import app.gamanga.desktop.source.browserUrl
 import app.gamanga.desktop.source.domainOf
@@ -96,12 +97,16 @@ object ReaderWindows {
     fun close(id: Long) {
         val idx = open.indexOfFirst { it.id == id }
         if (idx >= 0) open.removeAt(idx)
-        if (open.isEmpty()) ImageCache.trimPagesForIdle()
+        if (open.isEmpty()) {
+            ImageCache.trimPagesForIdle()
+            LocalArchiveContainer.trimForIdleAsync()
+        }
     }
 
     fun closeAll() {
         open.clear()
         ImageCache.trimPagesForIdle()
+        LocalArchiveContainer.trimForIdleAsync()
     }
 
     /**

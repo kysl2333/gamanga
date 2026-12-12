@@ -107,6 +107,6 @@ private object PaperTextureCache {
             }
         }
         val info = ImageInfo(TILE_SIZE, TILE_SIZE, ColorType.RGBA_8888, ColorAlphaType.OPAQUE)
-        return Image.makeRaster(info, pixels, TILE_SIZE * 4).toComposeImageBitmap()
+        return Image.makeRaster(info, pixels, TILE_SIZE * 4).use { it.toComposeImageBitmap() }
     }
 }

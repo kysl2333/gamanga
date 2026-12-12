@@ -386,6 +386,8 @@ class ReaderDragScrollTest {
         rule.runOnIdle { assertEquals(1, nextCount); assertEquals(1, prevCount) }
 
         // 切到 RTL: 左侧点=下一页，右侧点=上一页，右滑=下一页
+        // 注意：无效占位图会居中渲染可点击的「加载失败 · 点击重试」按钮并消费按下事件，
+        // 正常翻页滑动从非按钮区域起滑；同时单独验证点中重试按钮不会误触中心菜单。
         rule.runOnIdle { rtl = true; nextCount = 0; prevCount = 0 }
         rule.waitForIdle()
         rule.onNodeWithTag("spreadDir").performMouseInput {
@@ -397,12 +399,19 @@ class ReaderDragScrollTest {
         }
         rule.runOnIdle { assertEquals(1, nextCount); assertEquals(1, prevCount) }
         rule.onNodeWithTag("spreadDir").performMouseInput {
-            moveTo(center)
+            moveTo(Offset(width * 0.5f, height * 0.2f))
             press()
             moveBy(Offset(100f, 0f))
             release()
         }
         rule.runOnIdle { assertEquals(2, nextCount); assertEquals(1, prevCount) }
+        rule.onNodeWithTag("spreadDir").performMouseInput {
+            moveTo(Offset(width * 0.5f, height * 0.2f))
+            press()
+            moveBy(Offset(-100f, 0f))
+            release()
+        }
+        rule.runOnIdle { assertEquals(2, nextCount); assertEquals(2, prevCount) }
     }
 
     @Test

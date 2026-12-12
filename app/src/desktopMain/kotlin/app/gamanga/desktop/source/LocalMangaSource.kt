@@ -252,7 +252,6 @@ internal fun parseComicInfoXml(bytes: ByteArray): ComicInfoMeta? = runCatching {
  */
 internal object LocalArchiveImageReader {
 
-    private const val SCHEME = "cbz"
     private const val PREFIX = "cbz://read?"
     private val encoder = Base64.getUrlEncoder().withoutPadding()
     private val decoder = Base64.getUrlDecoder()
@@ -338,9 +337,6 @@ internal object LocalArchiveImageReader {
             entry?.let { zip.getInputStream(it).use { s -> s.readBytes() } }
         }
     }.getOrNull()
-
-    internal fun listEntries(archivePath: Path): List<String> =
-        LocalArchiveContainer.listImageEntries(archivePath)
 
     internal fun readOptionalEntry(archivePath: Path, exactOrSuffix: String): ByteArray? =
         LocalArchiveContainer.readOptionalEntry(archivePath, exactOrSuffix)

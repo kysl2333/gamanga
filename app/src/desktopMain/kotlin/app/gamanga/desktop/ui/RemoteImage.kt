@@ -577,9 +577,14 @@ object ImageCache {
         }
     }
 
-    /** 所有阅读器窗口关闭后释放阅读器原图池，保留书架/详情封面缓存避免返回主界面重新加载。 */
+    /** 所有阅读器窗口关闭后释放阅读器原图池并触发堆外 Skia 像素回收，保留书架/详情封面缓存避免返回主界面重新加载。 */
     fun trimPagesForIdle() {
-        synchronized(pagePool) { pagePool.clearLocked() }
+        val hadEntries = synchronized(pagePool) {
+            val nonEmpty = pagePool.entries.isNotEmpty()
+            pagePool.clearLocked()
+            nonEmpty
+        }
+        if (hadEntries) maybeScheduleNativeReclaim()
     }
 
     internal fun pageCachedBytesForTest(): Long = synchronized(pagePool) { pagePool.cachedBytes }

@@ -29,22 +29,11 @@ internal fun GeneralSettingsSection(
 
     Spacer(Modifier.height(16.dp))
 
-    SettingsCollapsibleCard(
-        title = "窗口与托盘",
-        cardKey = "general.window",
-        summary = if (!traySupported) {
-            "当前桌面环境不支持托盘"
-        } else if (closeToTray) {
-            "关闭窗口时隐藏到系统托盘"
-        } else {
-            "关闭窗口直接退出程序"
-        },
-        defaultExpanded = true,
-    ) {
+    SettingsCard(cardKey = "general.window") {
         SettingsRow(
             title = "常驻系统托盘",
             help = if (traySupported) {
-                "开启后全程显示系统托盘图标，点击关闭按钮隐藏到托盘；关闭则不显示托盘，点击关闭按钮直接退出程序。"
+                "默认关闭。开启后全程显示系统托盘图标，点击关闭按钮隐藏到托盘；关闭则不显示托盘，点击关闭按钮直接退出程序。"
             } else {
                 "当前桌面环境不支持系统托盘，点击关闭按钮仍会直接退出。"
             },

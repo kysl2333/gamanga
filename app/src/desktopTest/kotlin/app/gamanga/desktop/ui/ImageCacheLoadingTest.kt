@@ -1,9 +1,14 @@
 package app.gamanga.desktop.ui
 
+import app.gamanga.desktop.data.PageDiskCache
 import app.gamanga.desktop.source.Http
 import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.*
+import org.junit.After
+import org.junit.Before
 import java.net.InetSocketAddress
+import java.nio.file.Files
+import java.nio.file.Path
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -12,6 +17,24 @@ import kotlin.test.*
 
 class ImageCacheLoadingTest {
     private val png = java.util.Base64.getDecoder().decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=")
+    private var prevDiskCacheDir: Path? = null
+    private var tempDiskCacheDir: Path? = null
+
+    @Before
+    fun isolateCaches() {
+        prevDiskCacheDir = PageDiskCache.dirOverride
+        tempDiskCacheDir = Files.createTempDirectory("gamanga-image-cache-loading-")
+        PageDiskCache.dirOverride = tempDiskCacheDir
+        ImageCache.clearAllForTest()
+    }
+
+    @After
+    fun restoreCaches() {
+        ImageCache.clearAllForTest()
+        PageDiskCache.dirOverride = prevDiskCacheDir
+        tempDiskCacheDir?.toFile()?.deleteRecursively()
+        tempDiskCacheDir = null
+    }
 
     @Test
     fun `image body must respect timeout after headers arrive`() = runBlocking {

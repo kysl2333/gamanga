@@ -1,7 +1,6 @@
 package app.gamanga.desktop.ui.library
 
 import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
@@ -13,7 +12,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -29,16 +27,13 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.Icon
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -53,9 +48,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
@@ -99,18 +92,14 @@ import app.gamanga.desktop.ui.shell.MenuSeparator
 import app.gamanga.desktop.ui.shell.TextAction
 import app.gamanga.desktop.ui.shell.WindowMenu
 import app.gamanga.desktop.ui.shell.DockMetrics
-import app.gamanga.desktop.ui.shell.DockReservedHeight
 import app.gamanga.desktop.ui.shell.UndoBar
 import app.gamanga.desktop.ui.shell.UndoRequest
-import app.gamanga.desktop.ui.shell.WaveIconButton
 import app.gamanga.desktop.ui.shell.rememberUndoState
 import app.gamanga.desktop.ui.migrate.SourceMigrateDialog
-import app.gamanga.desktop.ui.theme.AppFont
 import app.gamanga.desktop.ui.theme.BaselineAtBottom
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
 import app.gamanga.desktop.core.suspendRunCatching
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -788,59 +777,7 @@ fun BookshelfScreen(
 private data class CtxTarget(val item: LibraryRepository.ShelfItem, val position: Offset)
 
 /**
- * 顶栏：居中「胶囊搜索框 + 圆形搜索键」（UI-SPEC 1.1 硬约束）。
- *
- * 搜索键用 [WaveIconButton]：三态波浪 + 点击注满出彩色， * 已验收「搜索键好看就这样」，这里只是换位置复用，**不要重写一套**。
- */
-@Suppress("unused") // 已被 SearchTopBar 取代，注释保留供后续重构参考
-@Composable
-private fun TopBar(query: String, onQueryChange: (String) -> Unit, onSearch: () -> Unit) {
-    Row(
-        Modifier
-            .fillMaxWidth()
-            // 拖拽条 提到 45dp（用户「改为 45dp 或规范」），
-            // 顶栏只留「42dp 搜索框 + 上下各 13dp」= 68dp。
-            // 上一版 84dp 时搜索框下面空太多（用户：「搜索栏和下面的间距有点宽了」）。
-            .height(60.dp)
-            .padding(horizontal = 24.dp),
-        horizontalArrangement = Arrangement.Center,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Row(
-            // 「搜索框不填满，缩短只要中间部分长度，搜索键在搜索框右侧」
-            // → 固定 420dp 居中，不再按可用宽度拉伸（1920 下拉伸到 560 仍然显得空）
-            Modifier.width(420.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            SearchField(
-                query = query,
-                onQueryChange = onQueryChange,
-                onSubmit = onSearch,
-                modifier = Modifier.weight(1f),
-            )
-            WaveIconButton(
-                icon = DockIcons.Search,
-                contentDescription = "搜索",
-                onClick = onSearch,
-                size = 42.dp,
-            )
-        }
-    }
-}
-
-/**
  * 顶栏浮层：**完全透明**，只有搜索框和搜索键浮在封面上。
- *
- * ## 为什么最终是透明
- *
- * 前两版都被否：
- * - 渐变遮罩 → 「不要什么遮罩」；
- * - 实色底 → 截图里那条白带（`padding(top=36)` + 实色背景，视觉上就是窗口顶上一条白条）。
- *
- * 用户的诉求是「下面就只有漫画封面一层，按钮浮空在封面上」——所以顶栏不能再有自己的底色。
- * 现在整条顶栏透明：封面可以一直滚到窗口最顶、从搜索框周围穿过去；
- * 搜索框自己有白底 + 阴影，浮在封面之上，可读性不受影响。
  */
 @Composable
 private fun TopBarOverlay(
@@ -857,16 +794,9 @@ private fun TopBarOverlay(
     Box(
         modifier
             .fillMaxWidth()
-            // 内容落在拖拽带（壳层最上层 36dp）下面，否则搜索框点不到。
-            // **不加任何背景**：加了就是那条白带。封面从这里穿过去。
-            // 实测没对齐」：顶距改读三页共用的
-            // [SearchBarTopInset]（= 拖拽带 + 20dp），与浏览页 / 推荐页落在同一条线上。
+            // CONSTRAINT: 内容落在拖拽带下方 [SearchBarTopInset]，与浏览页/推荐页对齐且保持透明。
             .padding(top = SearchBarTopInset)
     ) {
-        // **与浏览页共用同一个顶栏组件**（「书架搜索栏和浏览页搜索栏没对齐，
-        // 他们本身是同一个组件」）。之前两边各写一份，宽度/圆角/阴影慢慢就飘了。
-        // 下面那个 `TopBar` 暂时留着（`@Suppress("unused")`）——它记录的「透明顶栏 + 拖拽带让位」
-        // 注释还有价值，等下次重构一起清。
         SearchTopBar(
             query = query,
             onQueryChange = onQueryChange,
@@ -876,60 +806,6 @@ private fun TopBarOverlay(
             trailing = trailing,
             deferWhileComposing = deferWhileComposing,
         )
-    }
-}
-
-/** 胶囊搜索框：白底 + 1px 细边 + 内嵌装饰放大镜。 */
-@Suppress("unused") // 已被 SearchTopBar 内的输入框取代
-@Composable
-private fun SearchField(
-    query: String,
-    onQueryChange: (String) -> Unit,
-    onSubmit: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val interaction = remember { MutableInteractionSource() }
-    val focused by interaction.collectIsFocusedAsState()
-    Row(
-        modifier
-            .height(42.dp)
-            .shadow(2.dp, RoundedCornerShape(Tokens.Radius.Capsule))
-            .clip(RoundedCornerShape(Tokens.Radius.Capsule))
-            .background(Tokens.Color.BgElevatedSolid)
-            .border(
-                width = 1.dp,
-                color = if (focused) Tokens.Color.Accent.copy(alpha = 0.45f) else Tokens.Color.BorderHairline,
-                shape = RoundedCornerShape(Tokens.Radius.Capsule),
-            )
-            .padding(horizontal = 16.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(9.dp),
-    ) {
-        Icon(
-            imageVector = DockIcons.Search,
-            contentDescription = null,
-            tint = Tokens.Color.TextTertiary,
-            modifier = Modifier.size(16.dp),
-        )
-        Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-            if (query.isEmpty()) {
-                MixText(
-                    text = "搜索书架",
-                    color = Tokens.Color.TextTertiary,
-                    fontSize = Tokens.Type.Body.size,
-                    style = Tokens.Type.Body.toTextStyle(),
-                )
-            }
-            BasicTextField(
-                value = query,
-                onValueChange = onQueryChange,
-                singleLine = true,
-                textStyle = Tokens.Type.Body.toTextStyle(AppFont.Ui).copy(color = Tokens.Color.TextPrimary),
-                cursorBrush = SolidColor(Tokens.Color.Accent),
-                interactionSource = interaction,
-                modifier = Modifier.fillMaxWidth(),
-            )
-        }
     }
 }
 

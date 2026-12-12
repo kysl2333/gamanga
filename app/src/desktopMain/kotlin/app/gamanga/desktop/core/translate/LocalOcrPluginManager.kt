@@ -183,6 +183,7 @@ object LocalOcrPluginManager {
                         break
                     } else {
                         lastErr = attempt.exceptionOrNull()
+                        if (lastErr is kotlinx.coroutines.CancellationException) throw lastErr
                         if (urlIdx < urls.lastIndex) {
                             _downloads.update {
                                 it + (packId to PackDownloadState(

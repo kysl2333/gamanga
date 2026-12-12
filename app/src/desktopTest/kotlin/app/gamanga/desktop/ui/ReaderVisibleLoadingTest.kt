@@ -13,6 +13,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.unit.dp
+import app.gamanga.desktop.data.PageDiskCache
 import app.gamanga.desktop.model.READER_DISPLAY_MAX_PIXELS
 import app.gamanga.desktop.model.READER_DISPLAY_MAX_SIDE
 import app.gamanga.desktop.model.ReaderMode
@@ -25,11 +26,15 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import java.net.InetSocketAddress
+import java.nio.file.Files
+import java.nio.file.Path
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import org.junit.After
+import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import kotlin.test.*
@@ -38,6 +43,24 @@ import kotlin.test.*
 class ReaderVisibleLoadingTest {
     @get:Rule val rule = createComposeRule()
     private val png = java.util.Base64.getDecoder().decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=")
+    private var prevDiskCacheDir: Path? = null
+    private var tempDiskCacheDir: Path? = null
+
+    @Before
+    fun isolateCaches() {
+        prevDiskCacheDir = PageDiskCache.dirOverride
+        tempDiskCacheDir = Files.createTempDirectory("gamanga-visible-loading-cache-")
+        PageDiskCache.dirOverride = tempDiskCacheDir
+        ImageCache.clearAllForTest()
+    }
+
+    @After
+    fun restoreCaches() {
+        ImageCache.clearAllForTest()
+        PageDiskCache.dirOverride = prevDiskCacheDir
+        tempDiskCacheDir?.toFile()?.deleteRecursively()
+        tempDiskCacheDir = null
+    }
 
     private class Fixture(val server: HttpServer, val executor: java.util.concurrent.ExecutorService) : AutoCloseable {
         val base get() = "http://127.0.0.1:${server.address.port}"

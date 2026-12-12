@@ -731,11 +731,16 @@ private fun LocalLibraryScreen(
 
     fun openFileLocation(item: LibraryRepository.LocalLibraryItem) {
         val path = LocalMangaSource.decodePathId(item.shelfItem.entry.sourceMangaId)
-        if (path == null || !Files.exists(path)) {
+        if (path == null) {
             notice = "本地文件或目录已不在原位置"
             return
         }
         scope.launch(Dispatchers.IO) {
+            val exists = runCatching { Files.exists(path) }.getOrDefault(false)
+            if (!exists) {
+                withContext(Dispatchers.Main) { notice = "本地文件或目录已不在原位置" }
+                return@launch
+            }
             runCatching {
                 val abs = path.toAbsolutePath().normalize().toString()
                 if (Files.isRegularFile(path)) {
@@ -1604,8 +1609,13 @@ private fun LocalLibraryScreen(
                     }
                     MenuItemRow("重新定位源文件…", DockIcons.Folder, false) {
                         ctxTarget = null
-                        if (Files.isDirectory(srcPath)) pickRelocateFolder(target.item)
-                        else pickRelocateArchive(target.item)
+                        scope.launch {
+                            val isDir = withContext(Dispatchers.IO) {
+                                runCatching { Files.isDirectory(srcPath) }.getOrDefault(false)
+                            }
+                            if (isDir) pickRelocateFolder(target.item)
+                            else pickRelocateArchive(target.item)
+                        }
                     }
                     MenuItemRow("打开文件所在位置", DockIcons.Folder, false) {
                         ctxTarget = null

@@ -258,6 +258,11 @@ internal fun SettingsCollapsibleCard(
     )
     val headerInteraction = remember { MutableInteractionSource() }
     val headerHovered by headerInteraction.collectIsHoveredAsState()
+    val headerBg by animateColorAsState(
+        targetValue = if (headerHovered) Tokens.Color.HoverCollapsible else Tokens.Color.HoverCollapsible.copy(alpha = 0f),
+        animationSpec = tween(120),
+        label = "collapsibleHeaderHover",
+    )
 
     Column(
         Modifier
@@ -278,7 +283,7 @@ internal fun SettingsCollapsibleCard(
         Row(
             Modifier
                 .fillMaxWidth()
-                .background(if (headerHovered) Tokens.Color.HoverNeutral.copy(alpha = 0.55f) else Color.Transparent)
+                .background(headerBg)
                 .hoverable(headerInteraction)
                 .primaryPress { expanded = !expanded }
                 .padding(horizontal = 18.dp, vertical = 13.dp),

@@ -45,8 +45,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -98,6 +96,8 @@ import app.gamanga.desktop.core.translate.AiTranslateResult
 import app.gamanga.desktop.core.translate.AiTranslateSettings
 import app.gamanga.desktop.core.translate.TranslateTargetLang
 import app.gamanga.desktop.core.upscale.UpscaleModelId
+import app.gamanga.desktop.ui.AppCompactDropdown
+import app.gamanga.desktop.ui.AppDropdownOption
 import app.gamanga.desktop.model.CropRect
 import app.gamanga.desktop.ui.recommend.primaryPress
 import app.gamanga.desktop.ui.shell.DockIcons
@@ -389,8 +389,6 @@ internal fun ReaderTranslatePanel(
     val latestOnDrag by rememberUpdatedState(onDrag)
     var showThinkingBox by remember { mutableStateOf(false) }
     var showItemsList by remember { mutableStateOf(false) }
-    var langMenuOpen by remember { mutableStateOf(false) }
-    var modeMenuOpen by remember { mutableStateOf(false) }
     var copiedNotice by remember { mutableStateOf<String?>(null) }
     // 双页视图筛选：-1 表示双页同览，否则为对应 pageIndex
     var focusedPageIndex by remember { mutableIntStateOf(-1) }
@@ -725,120 +723,45 @@ internal fun ReaderTranslatePanel(
                     ) {
                         Text(
                             "译为",
-                    color = Tokens.Color.ReaderInkSecondary,
-                    fontSize = 11.sp,
-                )
-                Box {
-                    Row(
-                        Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(Tokens.Color.ReaderSurface)
-                            .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(6.dp))
-                            .clickable(enabled = !anyLoading) { langMenuOpen = true }
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Text(
-                            settings.targetLang.label,
-                            color = Tokens.Color.ReaderInk,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                        )
-                        Text(
-                            "▾",
                             color = Tokens.Color.ReaderInkSecondary,
-                            fontSize = 10.sp,
-                        )
-                    }
-                    DropdownMenu(
-                        expanded = langMenuOpen,
-                        onDismissRequest = { langMenuOpen = false },
-                        containerColor = Tokens.Color.ReaderSurface,
-                    ) {
-                        TranslateTargetLang.entries.forEach { lang ->
-                            val selected = lang == settings.targetLang
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        lang.label,
-                                        color = if (selected) Tokens.Color.ReaderInkAccent else Tokens.Color.ReaderInk,
-                                        fontSize = 12.sp,
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                    )
-                                },
-                                onClick = {
-                                    langMenuOpen = false
-                                    if (!selected) onChangeTargetLang(lang)
-                                },
-                            )
-                        }
-                    }
-                }
-                Box {
-                    Row(
-                        Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(Tokens.Color.ReaderSurface)
-                            .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(6.dp))
-                            .clickable(enabled = !anyLoading) { modeMenuOpen = true }
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Text(
-                            if (settings.isFreeMode) "免费翻译(B站)" else apiModelLabel,
-                            color = Tokens.Color.ReaderInk,
                             fontSize = 11.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.widthIn(max = 136.dp),
                         )
-                        Text(
-                            "▾",
-                            color = Tokens.Color.ReaderInkSecondary,
-                            fontSize = 10.sp,
-                        )
-                    }
-                    DropdownMenu(
-                        expanded = modeMenuOpen,
-                        onDismissRequest = { modeMenuOpen = false },
-                        containerColor = Tokens.Color.ReaderSurface,
-                    ) {
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    "免费翻译（B站）",
-                                    color = if (settings.isFreeMode) Tokens.Color.ReaderInkAccent else Tokens.Color.ReaderInk,
-                                    fontSize = 12.sp,
-                                    fontWeight = if (settings.isFreeMode) FontWeight.SemiBold else FontWeight.Normal,
+                        AppCompactDropdown(
+                            selectedLabel = settings.targetLang.label,
+                            enabled = !anyLoading,
+                            maxTriggerWidth = 92.dp,
+                            triggerFontSize = 11.sp,
+                            triggerHorizontalPadding = 8.dp,
+                            triggerVerticalPadding = 4.dp,
+                            options = TranslateTargetLang.entries.map { lang ->
+                                val selected = lang == settings.targetLang
+                                AppDropdownOption(
+                                    label = lang.label,
+                                    selected = selected,
+                                    onSelect = { if (!selected) onChangeTargetLang(lang) },
                                 )
                             },
-                            onClick = {
-                                modeMenuOpen = false
-                                if (!settings.isFreeMode) onSwitchTranslateMode(true)
-                            },
                         )
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    apiModelLabel,
-                                    color = if (!settings.isFreeMode) Tokens.Color.ReaderInkAccent else Tokens.Color.ReaderInk,
-                                    fontSize = 12.sp,
-                                    fontWeight = if (!settings.isFreeMode) FontWeight.SemiBold else FontWeight.Normal,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            },
-                            onClick = {
-                                modeMenuOpen = false
-                                if (settings.isFreeMode) onSwitchTranslateMode(false)
-                            },
+                        AppCompactDropdown(
+                            selectedLabel = if (settings.isFreeMode) "免费翻译(B站)" else apiModelLabel,
+                            enabled = !anyLoading,
+                            maxTriggerWidth = 136.dp,
+                            triggerFontSize = 11.sp,
+                            triggerHorizontalPadding = 8.dp,
+                            triggerVerticalPadding = 4.dp,
+                            options = listOf(
+                                AppDropdownOption(
+                                    label = "免费翻译（B站）",
+                                    selected = settings.isFreeMode,
+                                    onSelect = { if (!settings.isFreeMode) onSwitchTranslateMode(true) },
+                                ),
+                                AppDropdownOption(
+                                    label = apiModelLabel,
+                                    selected = !settings.isFreeMode,
+                                    onSelect = { if (settings.isFreeMode) onSwitchTranslateMode(false) },
+                                ),
+                            ),
                         )
-                    }
-                }
                 Spacer(Modifier.weight(1f))
                 MiniTogglePill(
                     label = if (settings.thinkingEnabled) "思考：开" else "思考：关",

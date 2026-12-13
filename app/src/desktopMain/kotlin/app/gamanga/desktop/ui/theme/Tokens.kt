@@ -50,6 +50,10 @@ object Tokens {
          * 禁止用 `Color.Transparent`（RGB 为纯黑），否则中途帧会闪现浓重暗灰。 */
         val HoverNeutral = BgSunken
 
+        /** 可折叠卡片/折叠条页眉通用悬停灰 #E7E7EE：明显深于窗口底色 #F6F6F8 与浅灰底 #EFEFF3，
+         * 确保在亮色背景下触碰折叠页眉时视觉边界清晰可辨。 */
+        val HoverCollapsible = Color(0xFFE7E7EE)
+
         /** `border/hairline` 黑 6% —— 1px 极细分隔。 */
         val BorderHairline = Color(0x0F000000)
 

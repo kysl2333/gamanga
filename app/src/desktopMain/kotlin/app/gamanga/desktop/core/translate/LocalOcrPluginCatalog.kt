@@ -8,9 +8,9 @@ import kotlinx.coroutines.flow.asStateFlow
 /**
  * 本地 OCR 与智能擦除插件下载线路（默认国内免费镜像优先，自动回退官方源）。
  */
-enum class PluginDownloadMirror(val id: String, val label: String) {
-    DOMESTIC_FIRST("domestic_first", "国内镜像优先"),
-    OFFICIAL_HF("official_hf", "Hugging Face 官方优先");
+enum class PluginDownloadMirror(val id: String, val label: String, val shortLabel: String) {
+    DOMESTIC_FIRST("domestic_first", "国内镜像优先", "国内镜像优先"),
+    OFFICIAL_HF("official_hf", "Hugging Face 官方优先", "HF 官方优先");
 
     companion object {
         fun of(id: String?): PluginDownloadMirror =
@@ -19,9 +19,14 @@ enum class PluginDownloadMirror(val id: String, val label: String) {
 }
 
 /** 漫画气泡/文字检测模型档位。 */
-enum class OcrDetectorTier(val id: String, val label: String, val packId: LocalOcrPackId) {
-    BALANCED_INT8("balanced_int8", "GPU 推荐版（43.8 MB · DirectML 加速）", LocalOcrPackId.DETECTOR_BALANCED),
-    FAST_INT8("fast_int8", "CPU 轻量版（11.1 MB · 仅 CPU）", LocalOcrPackId.DETECTOR_FAST);
+enum class OcrDetectorTier(
+    val id: String,
+    val label: String,
+    val shortLabel: String,
+    val packId: LocalOcrPackId,
+) {
+    BALANCED_INT8("balanced_int8", "GPU 推荐版（43.8 MB · DirectML 加速）", "GPU 推荐版", LocalOcrPackId.DETECTOR_BALANCED),
+    FAST_INT8("fast_int8", "CPU 轻量版（11.1 MB · 仅 CPU）", "CPU 轻量版", LocalOcrPackId.DETECTOR_FAST);
 
     companion object {
         fun of(id: String?): OcrDetectorTier =
@@ -30,9 +35,14 @@ enum class OcrDetectorTier(val id: String, val label: String, val packId: LocalO
 }
 
 /** 文本识别模型档位（基础多语 PP-OCRv6 小型 vs 扩展高精度 Hayai-OCR v2.7）。 */
-enum class OcrRecognizerTier(val id: String, val label: String, val packId: LocalOcrPackId) {
-    PPOCR_V6_SMALL("ppocr_v6_small", "PP-OCRv6 小型（中英日 · 开箱）", LocalOcrPackId.PPOCR_V6_SMALL),
-    HAYAI_V27_QUANT("hayai_v27_quant", "Hayai-OCR v2.7 量化（日英高精度）", LocalOcrPackId.OCR_HAYAI_V27_QUANT);
+enum class OcrRecognizerTier(
+    val id: String,
+    val label: String,
+    val shortLabel: String,
+    val packId: LocalOcrPackId,
+) {
+    PPOCR_V6_SMALL("ppocr_v6_small", "PP-OCRv6 小型（中英日 · 开箱）", "PP-OCRv6 小型", LocalOcrPackId.PPOCR_V6_SMALL),
+    HAYAI_V27_QUANT("hayai_v27_quant", "Hayai-OCR v2.7 量化（日英高精度）", "Hayai-OCR v2.7", LocalOcrPackId.OCR_HAYAI_V27_QUANT);
 
     companion object {
         fun of(id: String?): OcrRecognizerTier =
@@ -76,8 +86,17 @@ data class PluginFileArtifact(
     val sha256: String = "",
 )
 
+/** 本地 OCR 插件清单分组类别（用于设置页分段排版与统一前缀标识）。 */
+enum class LocalOcrPackCategory(val label: String) {
+    RUNTIME("推理底座"),
+    OCR("OCR 文字识别"),
+    DETECTOR("漫画气泡检测"),
+    INPAINT("智能背景擦除"),
+}
+
 data class LocalOcrPackSpec(
     val id: LocalOcrPackId,
+    val category: LocalOcrPackCategory,
     val title: String,
     val badge: String,
     val description: String,
@@ -102,7 +121,8 @@ object LocalOcrPluginCatalog {
     val packs: List<LocalOcrPackSpec> = listOf(
         LocalOcrPackSpec(
             id = LocalOcrPackId.BASE_RUNTIME,
-            title = "Rust 本地 AI 引擎（进程内 DLL · DirectML + CPU）",
+            category = LocalOcrPackCategory.RUNTIME,
+            title = "推理底座 · Rust 本地 AI 引擎（进程内 DLL · DirectML + CPU）",
             badge = "必选底座",
             description = "进程内动态库（gamanga_ai_core.dll + DirectML GPU / CPU 自动回退，零子进程拉起防杀软误报），可由仓库 sidecar/ocr-worker 编译生成至 translate/bin/。",
             approxSizeLabel = "约 35 MB",
@@ -117,7 +137,8 @@ object LocalOcrPluginCatalog {
         ),
         LocalOcrPackSpec(
             id = LocalOcrPackId.PPOCR_V6_SMALL,
-            title = "PP-OCRv6 小型多语识别包",
+            category = LocalOcrPackCategory.OCR,
+            title = "OCR · PP-OCRv6 小型多语识别包",
             badge = "必选基础",
             description = "PaddleOCR 最新一代 PP-OCRv6 small（单模型支持中 / 日 / 英等 50 语，魔搭 ModelScope 国内直连，内置字符字典）。",
             approxSizeLabel = "约 30 MB",
@@ -143,7 +164,8 @@ object LocalOcrPluginCatalog {
         ),
         LocalOcrPackSpec(
             id = LocalOcrPackId.OCR_HAYAI_V27_QUANT,
-            title = "日漫/多语高精度 OCR（Hayai-OCR v2.7 量化）",
+            category = LocalOcrPackCategory.OCR,
+            title = "OCR · Hayai-OCR v2.7 量化版（日英高精度）",
             badge = "扩展包",
             description = "基于 JustANormalTinkerer/hayai-ocr-v2.7-supernova 的整框（crop-level）视觉语言 OCR，一包通吃日漫竖排与英漫复杂字体。",
             approxSizeLabel = "约 160 MB",
@@ -165,6 +187,7 @@ object LocalOcrPluginCatalog {
         ),
         LocalOcrPackSpec(
             id = LocalOcrPackId.DETECTOR_BALANCED,
+            category = LocalOcrPackCategory.DETECTOR,
             title = "漫画气泡检测 · GPU 推荐版",
             badge = "必选基础",
             description = "RT-DETR v2 DirectML 兼容版（detector_int8.onnx），原生支持 N/A/I 显卡 GPU 加速且小字气泡检出率更高。",
@@ -181,6 +204,7 @@ object LocalOcrPluginCatalog {
         ),
         LocalOcrPackSpec(
             id = LocalOcrPackId.DETECTOR_FAST,
+            category = LocalOcrPackCategory.DETECTOR,
             title = "漫画气泡检测 · CPU 轻量版",
             badge = "扩展包",
             description = "RT-DETR v2 精简版（detector-v4-s_int8.onnx），体积仅 11.1 MB；该权重仅支持 CPU 推理，无独显/核显加速需求时可选。",
@@ -197,7 +221,8 @@ object LocalOcrPluginCatalog {
         ),
         LocalOcrPackSpec(
             id = LocalOcrPackId.INPAINT_LAMA_INT8,
-            title = "智能背景擦除（LaMa FP16 GPU）",
+            category = LocalOcrPackCategory.INPAINT,
+            title = "智能背景擦除 · LaMa FP16 GPU",
             badge = "扩展包",
             description = "纯白气泡保持 0ms 纯色填充；遇到网点底与彩漫压图文字时调用矩阵版 LaMa FP16（无 FFT 算子限制，全平台 DirectML GPU 加速）。",
             approxSizeLabel = "约 107 MB",

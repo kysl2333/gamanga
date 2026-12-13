@@ -168,10 +168,41 @@ object RateLimiterRegistry {
         ),
     )
 
+    /** 漫画正文图片独立令牌桶策略：与站方 API 令牌桶分离，提速出图同时保留随机抖动与突发封顶防风控。 */
+    val IMAGE_POLICIES: Map<SourceType, TokenBucketPolicy> = mapOf(
+        SourceType.COPYMANGA to TokenBucketPolicy(
+            capacity = 3.0,
+            refillPerSec = 2.0,
+            minJitterMs = 40L,
+            maxJitterMs = 120L,
+        ),
+        SourceType.MANGABZ to TokenBucketPolicy(
+            capacity = 5.0,
+            refillPerSec = 4.0,
+            minJitterMs = 15L,
+            maxJitterMs = 50L,
+        ),
+        SourceType.KOMIIC to TokenBucketPolicy(
+            capacity = 4.0,
+            refillPerSec = 3.5,
+            minJitterMs = 20L,
+            maxJitterMs = 60L,
+        ),
+        SourceType.GODA to TokenBucketPolicy(
+            capacity = 6.0,
+            refillPerSec = 5.0,
+            minJitterMs = 10L,
+            maxJitterMs = 40L,
+        ),
+    )
+
     private val buckets = ConcurrentHashMap<SourceType, SourceTokenBucket>()
     private val coverBuckets = ConcurrentHashMap<SourceType, SourceTokenBucket>()
+    private val imageBuckets = ConcurrentHashMap<SourceType, SourceTokenBucket>()
 
     fun policyFor(type: SourceType): TokenBucketPolicy? = DEFAULT_POLICIES[type]
+
+    fun imagePolicyFor(type: SourceType): TokenBucketPolicy? = IMAGE_POLICIES[type]
 
     fun bucketFor(type: SourceType): SourceTokenBucket? {
         val policy = DEFAULT_POLICIES[type] ?: return null
@@ -181,6 +212,11 @@ object RateLimiterRegistry {
     fun coverBucketFor(type: SourceType): SourceTokenBucket? {
         val policy = COVER_POLICIES[type] ?: return null
         return coverBuckets.computeIfAbsent(type) { SourceTokenBucket(policy) }
+    }
+
+    fun imageBucketFor(type: SourceType): SourceTokenBucket? {
+        val policy = IMAGE_POLICIES[type] ?: return null
+        return imageBuckets.computeIfAbsent(type) { SourceTokenBucket(policy) }
     }
 
     suspend fun acquire(type: SourceType?, applyJitter: Boolean = true) {
@@ -202,8 +238,15 @@ object RateLimiterRegistry {
         bucket.acquire(applyJitter = applyJitter)
     }
 
+    suspend fun acquireImage(type: SourceType?, applyJitter: Boolean = true) {
+        if (!enabled || type == null || type == SourceType.LOCAL) return
+        val bucket = imageBucketFor(type) ?: return
+        bucket.acquire(applyJitter = applyJitter)
+    }
+
     fun reset() {
         buckets.clear()
         coverBuckets.clear()
+        imageBuckets.clear()
     }
 }

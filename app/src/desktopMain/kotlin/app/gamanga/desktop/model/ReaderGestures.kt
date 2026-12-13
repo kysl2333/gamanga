@@ -41,9 +41,12 @@ internal const val FLING_MAX_VELOCITY = 3200f
 /** 惯性最长持续时间（ms），兜底防止极端帧间隔下长尾拖延。 */
 internal const val FLING_MAX_MS = 920L
 
-/** 平滑滚轮指数追赶时间常数（秒）与收尾吸附阈值（px）。 */
+/** 平滑滚轮指数追赶时间常数（秒）、快速连续滚轮加速下限与收尾吸附阈值（px）。 */
 internal const val WHEEL_SMOOTH_TAU_SECONDS = 0.045f
+internal const val WHEEL_SMOOTH_FAST_TAU_SECONDS = 0.022f
 internal const val WHEEL_SMOOTH_SNAP_PX = 1.5f
+internal const val WHEEL_PENDING_MAX_PX = 6000f
+internal const val PAGE_WHEEL_ACCUM_THRESHOLD = 0.8f
 
 internal fun flingDecayFactor(frictionPerSecond: Float, dtSeconds: Float): Float =
     frictionPerSecond.coerceIn(0f, 1f).pow(dtSeconds.coerceAtLeast(0f))
@@ -80,11 +83,18 @@ internal fun stepFlingFrame(
     return FlingStep(scrollPx = -distance, nextVelocity = nextVelocity)
 }
 
-/** 计算平滑滚轮在单帧内追赶的位移，剩余量小于吸附阈值时一次收齐。 */
+/** 计算平滑滚轮在单帧内追赶的位移：常规轻滚柔和顺滑，连续猛滚自动加快收敛避免拖尾。 */
 internal fun stepSmoothWheel(pendingPx: Float, dtSeconds: Float): Float {
-    if (abs(pendingPx) <= WHEEL_SMOOTH_SNAP_PX) return pendingPx
+    val mag = abs(pendingPx)
+    if (mag <= WHEEL_SMOOTH_SNAP_PX) return pendingPx
     val dt = dtSeconds.coerceIn(0.001f, 0.064f)
-    val step = pendingPx * (1f - exp(-dt / WHEEL_SMOOTH_TAU_SECONDS))
+    val tau = if (mag <= 600f) {
+        WHEEL_SMOOTH_TAU_SECONDS
+    } else {
+        val ratio = ((mag - 600f) / 1800f).coerceIn(0f, 1f)
+        WHEEL_SMOOTH_TAU_SECONDS + (WHEEL_SMOOTH_FAST_TAU_SECONDS - WHEEL_SMOOTH_TAU_SECONDS) * ratio
+    }
+    val step = pendingPx * (1f - exp(-dt / tau))
     return if (abs(pendingPx - step) <= WHEEL_SMOOTH_SNAP_PX) pendingPx else step
 }
 
@@ -138,6 +148,32 @@ internal fun wheelPageForward(scrollY: Float): Boolean? = when {
     scrollY > 0f -> true
     scrollY < 0f -> false
     else -> null
+}
+
+/**
+ * 页模式滚轮累积器：普通机械滚轮（单次 `|dy| >= threshold`）零延迟即时翻页；
+ * 触控板或高精度无级滚轮产生的微小分数事件累加过阈值再翻页，避免轻划连跳十余页。
+ *
+ * @return `steps`（正=向后翻，负=向前翻，0=尚未达阈值）与更新后的剩余累积量。
+ */
+internal fun accumulatePageWheel(
+    previousAccum: Float,
+    deltaY: Float,
+    threshold: Float = PAGE_WHEEL_ACCUM_THRESHOLD,
+): Pair<Int, Float> {
+    if (deltaY == 0f || threshold <= 0f) return 0 to previousAccum
+    // 反向滚动立刻清零旧方向残余，保证换向跟手
+    val base = if (previousAccum != 0f && (previousAccum > 0f) != (deltaY > 0f)) 0f else previousAccum
+    // 机械滚轮整格事件（|dy| >= 1.0）保持 1 格 = 1 屏，防止 Windows 3 行滚轮单格连跳 3 页
+    if (abs(deltaY) >= 1f) {
+        return (if (deltaY > 0f) 1 else -1) to 0f
+    }
+    val next = base + deltaY
+    return when {
+        next >= threshold -> 1 to (next - threshold).coerceAtLeast(0f)
+        next <= -threshold -> -1 to (next + threshold).coerceAtMost(0f)
+        else -> 0 to next
+    }
 }
 
 internal fun wheelPageTurnTarget(current: Int, pageCount: Int, spread: Int, forward: Boolean): Int =

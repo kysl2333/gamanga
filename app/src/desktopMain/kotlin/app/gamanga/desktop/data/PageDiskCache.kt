@@ -50,6 +50,8 @@ object PageDiskCache {
     private const val IMAGE_EXT = ".img"
 
     private val lock = Any()
+    private var trackedDir: Path? = null
+    private var estimatedBytes: Long = -1L
 
     @Volatile
     internal var dirOverride: Path? = null
@@ -92,18 +94,16 @@ object PageDiskCache {
     fun get(url: String): ByteArray? {
         if (maxBytes <= 0L || !isCacheableUrl(url)) return null
         val target = rootDir().resolve(keyFileName(url))
-        return synchronized(lock) {
-            if (!Files.isRegularFile(target)) return@synchronized null
-            val bytes = runCatching { Files.readAllBytes(target) }.getOrNull() ?: return@synchronized null
-            if (bytes.isEmpty()) {
-                runCatching { Files.deleteIfExists(target) }
-                return@synchronized null
-            }
-            runCatching {
-                Files.setLastModifiedTime(target, FileTime.fromMillis(System.currentTimeMillis()))
-            }
-            bytes
+        if (!Files.isRegularFile(target)) return null
+        val bytes = runCatching { Files.readAllBytes(target) }.getOrNull() ?: return null
+        if (bytes.isEmpty()) {
+            runCatching { Files.deleteIfExists(target) }
+            return null
         }
+        runCatching {
+            Files.setLastModifiedTime(target, FileTime.fromMillis(System.currentTimeMillis()))
+        }
+        return bytes
     }
 
     fun put(url: String, bytes: ByteArray) {
@@ -116,10 +116,23 @@ object PageDiskCache {
         synchronized(lock) {
             runCatching {
                 ensureOwnedDir(dir)
+                if (trackedDir != dir || estimatedBytes < 0L) {
+                    trackedDir = dir
+                    estimatedBytes = scanLocked(dir).sumOf { it.size }
+                }
+                val prevSize = if (Files.isRegularFile(target)) {
+                    runCatching { Files.size(target) }.getOrDefault(0L)
+                } else {
+                    0L
+                }
                 Files.write(temp, bytes)
                 // CONSTRAINT: 原子替换落地，避免并发读取或中断留下半截文件。
                 Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING)
-                trimLocked(dir, limit)
+                estimatedBytes = (estimatedBytes - prevSize + bytes.size.toLong()).coerceAtLeast(0L)
+                if (estimatedBytes > limit) {
+                    val freed = trimLocked(dir, limit)
+                    estimatedBytes = (estimatedBytes - freed).coerceAtLeast(0L)
+                }
             }.onFailure {
                 runCatching { Files.deleteIfExists(temp) }
                 AppLog.w("PageDiskCache", "write failed: ${it.message}")
@@ -129,9 +142,17 @@ object PageDiskCache {
 
     fun remove(url: String) {
         if (!isCacheableUrl(url)) return
-        val target = rootDir().resolve(keyFileName(url))
+        val dir = rootDir()
+        val target = dir.resolve(keyFileName(url))
         synchronized(lock) {
-            runCatching { Files.deleteIfExists(target) }
+            val prevSize = if (Files.isRegularFile(target)) {
+                runCatching { Files.size(target) }.getOrDefault(0L)
+            } else {
+                0L
+            }
+            if (runCatching { Files.deleteIfExists(target) }.getOrDefault(false) && trackedDir == dir && estimatedBytes >= 0L) {
+                estimatedBytes = (estimatedBytes - prevSize).coerceAtLeast(0L)
+            }
         }
     }
 
@@ -172,6 +193,7 @@ object PageDiskCache {
                     }
                 }
             }
+            if (trackedDir == dir) estimatedBytes = 0L
             count to freed
         }
     }

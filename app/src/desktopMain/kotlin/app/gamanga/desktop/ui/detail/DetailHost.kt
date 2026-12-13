@@ -226,7 +226,7 @@ class DetailHostState internal constructor(
         scope.launch { withContext(Dispatchers.IO) { CoverCache.resolve(initialCover, type) } }
 
         // Komiic 今日首次（或重启后/跨间隔）进入详情页时，不打开浏览器直接后台静默同步一次当日票据配额
-        if (type == SourceType.KOMIIC) {
+        if (type == SourceType.KOMIIC && !app.gamanga.desktop.core.AppModeStore.isPureLocalMode()) {
             scope.launch(Dispatchers.IO) {
                 val loggedIn = !repository.getPref(
                     LibraryRepository.cookiePrefKey(app.gamanga.desktop.data.SourceConfig.domain(SourceType.KOMIIC))
@@ -469,18 +469,41 @@ class DetailHostState internal constructor(
     fun startDownload() = guardCopymangaDownload {
         val id = localId ?: return@guardCopymangaDownload
         val manga = selected ?: return@guardCopymangaDownload
+        val type = sourceType ?: return@guardCopymangaDownload
         if (downloadSelected.isEmpty()) return@guardCopymangaDownload
         val chosen = chapters.filter { it.id in downloadSelected }
-        downloadManager.enqueue(id, chosen, manga.title)
+        val allChapters = chapters
         downloadMode = false
         downloadSelected = emptySet()
-        showHint("已加入下载队列（${chosen.size} 话）——左侧「下载」页查看进度")
+        scope.launch {
+            // 下载表带 manga 外键：未入架的局域网/网络漫画先确保落库，再入队下载
+            if (repository.allMangaIds.value?.contains(id) != true) {
+                runCatching {
+                    withContext(Dispatchers.IO) {
+                        repository.importFromSource(type, manga, allChapters)
+                    }
+                }
+            }
+            downloadManager.enqueue(id, chosen, manga.title)
+            showHint("已加入下载队列（${chosen.size} 话）——底部「下载」页查看进度")
+        }
     }
 
     fun enqueueChapter(chapter: SourceChapter) = guardCopymangaDownload {
         val id = localId ?: return@guardCopymangaDownload
         val manga = selected ?: return@guardCopymangaDownload
-        downloadManager.enqueue(id, listOf(chapter), manga.title)
+        val type = sourceType ?: return@guardCopymangaDownload
+        val allChapters = chapters
+        scope.launch {
+            if (repository.allMangaIds.value?.contains(id) != true) {
+                runCatching {
+                    withContext(Dispatchers.IO) {
+                        repository.importFromSource(type, manga, allChapters)
+                    }
+                }
+            }
+            downloadManager.enqueue(id, listOf(chapter), manga.title)
+        }
     }
 
     fun retryDownload(chapterLocalId: String) {

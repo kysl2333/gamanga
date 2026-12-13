@@ -217,6 +217,17 @@ internal fun CacheSettingsSection(
     SettingsPageHeader(
         title = "书库与存储",
         help = "集中管理本地书库目录、阅读器截图目录、离线下载缓存、临时缓存与数据重置。删除操作均会二次确认。",
+        action = {
+            SettingsTextButton(
+                onClick = {
+                    app.gamanga.desktop.data.backup.SettingsSectionDefaults.resetStorage(repository)
+                    pageLimitMb = PageDiskCache.DEFAULT_MAX_MB
+                    say("已恢复「书库与存储」缓存与并发默认设置", false)
+                },
+            ) {
+                MixText("恢复默认", color = Tokens.Color.TextSecondary, fontSize = 12.sp)
+            }
+        },
     )
 
     Spacer(Modifier.height(16.dp))

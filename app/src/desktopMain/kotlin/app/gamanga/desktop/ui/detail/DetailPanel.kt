@@ -286,7 +286,8 @@ internal fun DetailPanel(
                             },
                         )
                     }
-                    if (!isLocal) {
+                    val pureLocalMode = app.gamanga.desktop.core.AppModeStore.settings.collectAsState().value.pureLocalMode
+                    if (!isLocal && !pureLocalMode) {
                         DetailHeaderIconButton(
                             icon = DockIcons.Globe,
                             tooltip = "在浏览器查看",
@@ -358,6 +359,7 @@ internal fun DetailPanel(
                         )
                     }
                     Spacer(Modifier.height(14.dp))
+                    val pureLocalModeForActions = app.gamanga.desktop.core.AppModeStore.settings.collectAsState().value.pureLocalMode
                     DetailActions(
                         inShelf = inShelf,
                         hasChapters = chapters.isNotEmpty(),
@@ -365,6 +367,7 @@ internal fun DetailPanel(
                         downloadMode = downloadMode,
                         continueLabel = if (savedIndex >= 0) "继续阅读 · ${chapters[savedIndex].name}" else "开始阅读",
                         isLocal = isLocal,
+                        showMigrate = !isLocal && !pureLocalModeForActions,
                         onRead = { onRead(targetFor(startAt)) },
                         onAdd = { state.addToShelf() },
                         onRemove = { state.removeFromShelf() },

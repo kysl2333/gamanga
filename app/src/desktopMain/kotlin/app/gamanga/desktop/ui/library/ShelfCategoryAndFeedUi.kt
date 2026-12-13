@@ -162,6 +162,7 @@ internal fun ShelfCategoryBar(
     onSelect: (ShelfCategoryFilter) -> Unit,
     onManageCategories: () -> Unit,
     onOpenUpdateFeed: () -> Unit,
+    showUpdateFeedButton: Boolean = true,
 ) {
     val categoryCounts = remember(allItems, categories, categoryMap) {
         categories.associate { cat ->
@@ -355,12 +356,14 @@ internal fun ShelfCategoryBar(
                 )
             }
         }
-        CategoryActionChip(
-            label = "更新流",
-            icon = DockIcons.History,
-            showGreenDot = hasUnreadUpdates,
-            onClick = onOpenUpdateFeed,
-        )
+        if (showUpdateFeedButton) {
+            CategoryActionChip(
+                label = "更新流",
+                icon = DockIcons.History,
+                showGreenDot = hasUnreadUpdates,
+                onClick = onOpenUpdateFeed,
+            )
+        }
     }
 }
 

@@ -145,12 +145,14 @@ object ChapterRefresh {
         repository: LibraryRepository,
         reason: String,
         skipSources: Set<SourceType> = setOf(SourceType.COPYMANGA, SourceType.LOCAL),
+        onlySources: Set<SourceType>? = null,
         adapterOf: (SourceType) -> SourceAdapter? = Sources::of,
     ): ChapterRefreshResult {
         if (!_running.compareAndSet(false, true)) return ChapterRefreshResult(_pending.value.size, alreadyRunning = true)
         val started = System.currentTimeMillis()
         try {
-            val items = repository.shelfItems.value
+            val allShelf = repository.shelfItems.value
+            val items = if (onlySources == null) allShelf else allShelf.filter { it.entry.source in onlySources }
             if (items.isEmpty()) return ChapterRefreshResult(0)
             val targets = items.filter { it.entry.source !in skipSources }
             val skipped = items.size - targets.size

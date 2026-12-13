@@ -301,12 +301,15 @@ private data class LocalCtxTarget(
 )
 
 @Composable
-private fun LocalLibraryScreen(
+internal fun LocalLibraryScreen(
     repository: LibraryRepository,
     downloadManager: DownloadManager,
     onRead: (ReaderTarget) -> Unit,
     onOpenBrowser: (String, String) -> Unit,
     onCloseWindow: () -> Unit,
+    embedded: Boolean = false,
+    initialQuery: String? = null,
+    onInitialQueryConsumed: () -> Unit = {},
 ) {
     val allItems by repository.localLibraryItems.collectAsState()
     val shelfItems by repository.libraryItems.collectAsState()
@@ -332,6 +335,8 @@ private fun LocalLibraryScreen(
     var filterTab by remember { mutableStateOf(LocalFilterTab.ALL) }
     var sortOrder by remember { mutableStateOf(LocalSortOrder.ADDED_DESC) }
     var query by remember { mutableStateOf("") }
+    var lanSearchResults by remember { mutableStateOf<Map<SourceType, List<SourceManga>>>(emptyMap()) }
+    var lanSearching by remember { mutableStateOf(false) }
     var draggingFiles by remember { mutableStateOf(false) }
     var multi by remember { mutableStateOf(false) }
     var picked by remember { mutableStateOf(emptySet<String>()) }
@@ -352,6 +357,49 @@ private fun LocalLibraryScreen(
     var remoteLoadingMore by remember { mutableStateOf(false) }
     var remoteError by remember { mutableStateOf<String?>(null) }
     var remoteReloadTick by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(initialQuery) {
+        val incoming = initialQuery?.trim().orEmpty()
+        if (incoming.isNotEmpty()) {
+            query = incoming
+            remoteQuery = incoming
+            remoteSubmittedQuery = incoming
+            onInitialQueryConsumed()
+        }
+    }
+
+    // 在「本地」标签下输入关键词时，若已配置局域网自建书库（Komga / Kavita / OPDS），同步分组检索局域网源
+    LaunchedEffect(activeSource, query, configuredSelfHosted, sourceRev) {
+        val kw = query.trim()
+        if (activeSource != SourceType.LOCAL || kw.isEmpty() || configuredSelfHosted.isEmpty()) {
+            lanSearchResults = emptyMap()
+            lanSearching = false
+            return@LaunchedEffect
+        }
+        lanSearching = true
+        try {
+            val grouped = withContext(Dispatchers.IO) {
+                val out = linkedMapOf<SourceType, List<SourceManga>>()
+                for (src in configuredSelfHosted) {
+                    val items = runCatching {
+                        Sources.of(src)?.browseLibrary(
+                            libraryId = null,
+                            keyword = kw,
+                            page = 0,
+                            pageSize = 12,
+                        )?.items.orEmpty()
+                    }.getOrDefault(emptyList())
+                    if (items.isNotEmpty()) {
+                        out[src] = items
+                    }
+                }
+                out
+            }
+            lanSearchResults = grouped
+        } finally {
+            lanSearching = false
+        }
+    }
 
     LaunchedEffect(activeSource, sourceRev) {
         if (activeSource == SourceType.LOCAL) {
@@ -877,20 +925,24 @@ private fun LocalLibraryScreen(
                     style = Tokens.Type.Caption.toTextStyle().copy(fontFeatureSettings = "tnum"),
                     color = Tokens.Color.TextTertiary,
                 )
-                WindowDragHandle(
-                    modifier = Modifier.weight(1f).height(54.dp),
-                    height = 54.dp,
-                    onDoubleClick = {
-                        val frame = window as? Frame ?: return@WindowDragHandle
-                        val maximized = (frame.extendedState and Frame.MAXIMIZED_BOTH) == Frame.MAXIMIZED_BOTH
-                        frame.extendedState = if (maximized) {
-                            frame.extendedState and Frame.MAXIMIZED_BOTH.inv()
-                        } else {
-                            frame.extendedState or Frame.MAXIMIZED_BOTH
-                        }
-                    },
-                )
-                WindowCloseButton(onClick = onCloseWindow)
+                if (embedded) {
+                    Spacer(Modifier.weight(1f))
+                } else {
+                    WindowDragHandle(
+                        modifier = Modifier.weight(1f).height(54.dp),
+                        height = 54.dp,
+                        onDoubleClick = {
+                            val frame = window as? Frame ?: return@WindowDragHandle
+                            val maximized = (frame.extendedState and Frame.MAXIMIZED_BOTH) == Frame.MAXIMIZED_BOTH
+                            frame.extendedState = if (maximized) {
+                                frame.extendedState and Frame.MAXIMIZED_BOTH.inv()
+                            } else {
+                                frame.extendedState or Frame.MAXIMIZED_BOTH
+                            }
+                        },
+                    )
+                    WindowCloseButton(onClick = onCloseWindow)
+                }
             }
             HorizontalDivider(color = Tokens.Color.BorderHairline)
 
@@ -1018,16 +1070,21 @@ private fun LocalLibraryScreen(
                             onOpenSmb = { smbDialogOpen = true },
                         )
                     }
-                    shownItems.isEmpty() -> {
+                    shownItems.isEmpty() && lanSearchResults.isEmpty() && !lanSearching -> {
                         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                             MixText(
-                                text = "当前筛选下没有匹配的本地漫画",
+                                text = "当前筛选下没有匹配的本地或局域网漫画",
                                 style = Tokens.Type.Body.toTextStyle(),
                                 color = Tokens.Color.TextTertiary,
                             )
                         }
                     }
                     else -> {
+                        val bottomInset = when {
+                            multi -> 104.dp
+                            embedded -> app.gamanga.desktop.ui.shell.DockReservedHeight + 16.dp
+                            else -> 32.dp
+                        }
                         BoxWithConstraints(Modifier.fillMaxSize()) {
                             val available = maxWidth - 64.dp
                             val columns = Tokens.Grid.columnsFor(available).coerceAtLeast(4)
@@ -1039,12 +1096,22 @@ private fun LocalLibraryScreen(
                                     start = 32.dp,
                                     end = 40.dp,
                                     top = 4.dp,
-                                    bottom = if (multi) 104.dp else 32.dp,
+                                    bottom = bottomInset,
                                 ),
                                 horizontalArrangement = Arrangement.spacedBy(Tokens.Grid.CoverGapH),
                                 verticalArrangement = Arrangement.spacedBy(Tokens.Grid.CoverGapV),
                                 modifier = Modifier.fillMaxSize(),
                             ) {
+                                if (query.isNotBlank() && (lanSearchResults.isNotEmpty() || lanSearching)) {
+                                    item(span = { GridItemSpan(maxLineSpan) }, key = "hdr_local_group") {
+                                        MixText(
+                                            text = "本地源（${shownItems.size}）",
+                                            style = Tokens.Type.Caption.toTextStyle().copy(fontWeight = FontWeight.SemiBold),
+                                            color = Tokens.Color.TextSecondary,
+                                            modifier = Modifier.padding(top = 4.dp, bottom = 2.dp),
+                                        )
+                                    }
+                                }
                                 items(shownItems, key = { it.shelfItem.entry.id }) { item ->
                                     val entryId = item.shelfItem.entry.id
                                     LocalLibraryCard(
@@ -1081,6 +1148,36 @@ private fun LocalLibraryScreen(
                                             if (!multi) ctxTarget = LocalCtxTarget(item, pos, missing)
                                         },
                                     )
+                                }
+                                if (query.isNotBlank() && lanSearching && lanSearchResults.isEmpty()) {
+                                    item(span = { GridItemSpan(maxLineSpan) }, key = "hdr_lan_searching") {
+                                        MixText(
+                                            text = "局域网源检索中…",
+                                            style = Tokens.Type.Caption.toTextStyle(),
+                                            color = Tokens.Color.TextTertiary,
+                                            modifier = Modifier.padding(top = 12.dp, bottom = 4.dp),
+                                        )
+                                    }
+                                }
+                                lanSearchResults.forEach { (src, remoteMatches) ->
+                                    item(span = { GridItemSpan(maxLineSpan) }, key = "hdr_lan_${src.name}") {
+                                        MixText(
+                                            text = "局域网源 · ${sourceNameOf(src)}（${remoteMatches.size}）",
+                                            style = Tokens.Type.Caption.toTextStyle().copy(fontWeight = FontWeight.SemiBold),
+                                            color = Tokens.Color.TextSecondary,
+                                            modifier = Modifier.padding(top = 14.dp, bottom = 2.dp),
+                                        )
+                                    }
+                                    items(remoteMatches, key = { "lan:${src.name}:${it.sourceId}" }) { manga ->
+                                        val inShelf = (src to manga.sourceId) in shelfKeySet
+                                        RemoteLibraryCard(
+                                            source = src,
+                                            manga = manga,
+                                            inShelf = inShelf,
+                                            onClick = { detail.open(manga, src) },
+                                            onContextMenu = { pos -> remoteCtxTarget = manga to pos },
+                                        )
+                                    }
                                 }
                             }
                             VerticalScrollbar(
@@ -1272,7 +1369,7 @@ private fun LocalLibraryScreen(
                                         start = 32.dp,
                                         end = 40.dp,
                                         top = 4.dp,
-                                        bottom = 32.dp,
+                                        bottom = if (embedded) app.gamanga.desktop.ui.shell.DockReservedHeight + 16.dp else 32.dp,
                                     ),
                                     horizontalArrangement = Arrangement.spacedBy(Tokens.Grid.CoverGapH),
                                     verticalArrangement = Arrangement.spacedBy(Tokens.Grid.CoverGapV),

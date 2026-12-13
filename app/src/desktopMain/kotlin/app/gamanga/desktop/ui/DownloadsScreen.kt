@@ -112,6 +112,10 @@ fun DownloadsScreen(
     onRead: (ReaderTarget) -> Unit,
     /** 详情面板里「用浏览器打开」——本页**不跳页**，由壳层盖浏览器。 */
     onOpenBrowser: (url: String, domain: String) -> Unit,
+    /** 纯本地模式下仅展示局域网自建书库的下载任务（不删除线上源下载记录）。 */
+    pureLocalMode: Boolean = false,
+    /** 打开书库浏览器（纯本地模式下切入内嵌本地书库页，正常模式开独立窗口）。 */
+    onOpenLocalLibrary: () -> Unit = { LocalLibraryWindows.open() },
 ) {
     /**
      * 详情二级页宿主（第六批）。
@@ -140,6 +144,8 @@ fun DownloadsScreen(
             downloadManager = downloadManager,
             onRead = onRead,
             onOpenDetail = { id, title -> openDetail(id, title) },
+            pureLocalMode = pureLocalMode,
+            onOpenLocalLibrary = onOpenLocalLibrary,
         )
 
         // 详情面板：与书架页 / 历史页 / 浏览页共用同一个宿主（动画、换源、
@@ -167,8 +173,13 @@ private fun DownloadsContent(
     onRead: (ReaderTarget) -> Unit,
     /** 点书名 → 页内二级详情（mangaId, 兜底标题）。 */
     onOpenDetail: (String, String) -> Unit,
+    pureLocalMode: Boolean = false,
+    onOpenLocalLibrary: () -> Unit = { LocalLibraryWindows.open() },
 ) {
-    val tasks by downloadManager.tasks.collectAsState()
+    val rawTasks by downloadManager.tasks.collectAsState()
+    val tasks = remember(rawTasks, pureLocalMode) {
+        app.gamanga.desktop.core.filterDownloadTasksForMode(rawTasks, pureLocalMode)
+    }
     val metadata by repository.mangaMetadata.collectAsState()
     // 分组按漫画标题排序；组内按 createdAt（入队时间）稳定排序。
     val groups = remember(tasks, metadata) {
@@ -359,7 +370,7 @@ private fun DownloadsContent(
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             MixText("下载", color = Tokens.Color.TextPrimary, fontSize = Tokens.Type.Title.size, style = Tokens.Type.Title.toTextStyle())
             Spacer(Modifier.weight(1f))
-            if (activeCount > 0) TextAction(if (paused) "继续全部" else "暂停队列", onClick = { if (paused) downloadManager.resumeAll() else downloadManager.pauseAll() }, idleColor = Tokens.Color.Accent)
+            if (activeCount > 0) TextAction(if (paused) "继续全部" else "暂停队列", onClick = { if (paused) downloadManager.resumeAll(onlyLocalOrSelfHosted = pureLocalMode) else downloadManager.pauseAll() }, idleColor = Tokens.Color.Accent)
         }
         Spacer(Modifier.height(Tokens.Space.Md))
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Tokens.Space.Md)) {
@@ -385,7 +396,7 @@ private fun DownloadsContent(
                     fontSize = 12.5.sp,
                 )
                 if (transferredNotice) {
-                    TextAction("打开书库浏览器", onClick = { LocalLibraryWindows.open() }, idleColor = Tokens.Color.Accent)
+                    TextAction("打开书库浏览器", onClick = onOpenLocalLibrary, idleColor = Tokens.Color.Accent)
                 }
             }
         }

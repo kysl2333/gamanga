@@ -412,4 +412,54 @@ class ReaderVisibleLoadingTest {
             assertEquals(2, requests.get(), "每次点击只授权一次，重入视口不能再次重试403")
         }
     }
+
+    @Test fun `concurrent upscale raw fetch and image load share single HTTP request`() = runBlocking {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val requests = AtomicInteger(0)
+        server { x ->
+            requests.incrementAndGet()
+            entered.countDown()
+            release.await(4, TimeUnit.SECONDS)
+            reply(x)
+        }.use { f ->
+            val url = "${f.base}/shared-raw"
+            val loadJob = launch(kotlinx.coroutines.Dispatchers.IO) { ImageCache.loadTiles(url, foreground = true) }
+            assertTrue(entered.await(3, TimeUnit.SECONDS))
+            val upscaleJob = launch(kotlinx.coroutines.Dispatchers.IO) {
+                assertNotNull(ImageCache.fetchRawBytesForUpscale(url, emptyMap()))
+            }
+            kotlinx.coroutines.delay(80)
+            release.countDown()
+            loadJob.join()
+            upscaleJob.join()
+            assertEquals(1, requests.get(), "原图加载与超分取图并发时绝不应重复发起第二次 HTTP 请求")
+        }
+    }
+
+    @Test fun `timed-out probe with cancelOnNoWaiters false keeps in-flight download for RemoteImage`() = runBlocking {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val requests = AtomicInteger(0)
+        server { x ->
+            requests.incrementAndGet()
+            entered.countDown()
+            release.await(4, TimeUnit.SECONDS)
+            reply(x)
+        }.use { f ->
+            val url = "${f.base}/probe-keep"
+            val timedOut = kotlinx.coroutines.withTimeoutOrNull(120) {
+                ImageCache.load(url, foreground = true, cancelOnNoWaiters = false)
+            }
+            assertNull(timedOut)
+            assertTrue(entered.await(3, TimeUnit.SECONDS))
+            val second = launch(kotlinx.coroutines.Dispatchers.IO) {
+                assertNotNull(ImageCache.load(url, foreground = true))
+            }
+            kotlinx.coroutines.delay(60)
+            release.countDown()
+            second.join()
+            assertEquals(1, requests.get(), "首图探测超时不应掐断在飞下载，后续挂载应无缝复用同一请求")
+        }
+    }
 }

@@ -70,6 +70,12 @@ private object BrowseSearchSession {
     }
 }
 
+/** 退出搜索二级页时清理搜索词、取消在飞搜索并复位 Dock 搜索动效。 */
+internal fun clearBrowseSearchSession() {
+    BrowseSearchSession.keyword = ""
+    BrowseSearchSession.clearSearch()
+}
+
 /**
  * 浏览页（M3）：**浏览历史 → 搜索 → 详情/章节 → 加入书架 / 开读**。
  *
@@ -325,6 +331,10 @@ fun BrowseScreen(
                 // 有内容、还没提交 → 搜索栏最右端浮出回车小图标；提交后切换为 × 一键清除搜索词
                 showEnterAction = keyword.isNotBlank() && !sourceSearchStarted,
                 showClearAction = keyword.isNotBlank() && sourceSearchStarted,
+                onClear = {
+                    BrowseSearchSession.keyword = ""
+                    BrowseSearchSession.clearSearch()
+                },
                 bounds = searchBounds,
                 // 三页共用一个顶距常量：浏览页 / 书架页 / 推荐页的搜索栏从此落在同一条水平线上
                 modifier = Modifier.padding(top = app.gamanga.desktop.ui.search.SearchBarTopInset),

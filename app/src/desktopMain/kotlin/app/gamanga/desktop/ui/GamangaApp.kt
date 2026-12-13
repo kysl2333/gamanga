@@ -12,6 +12,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -23,31 +24,39 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.gamanga.desktop.core.AppModeStore
+import app.gamanga.desktop.core.sanitizeNavForMode
+import app.gamanga.desktop.core.shouldRunOnlineBackgroundTasks
 import app.gamanga.desktop.data.AppGraph
 import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.source.SourceChapter
 import app.gamanga.desktop.source.SourceManga
-import app.gamanga.desktop.source.Sources
 import app.gamanga.desktop.ui.common.AppFileDialogHost
 import app.gamanga.desktop.ui.common.LocalFileDialogState
 import app.gamanga.desktop.ui.common.rememberAppFileDialogState
 import app.gamanga.desktop.ui.detail.CoverPreviewRequest
 import app.gamanga.desktop.ui.detail.DetailCoverPreview
+import app.gamanga.desktop.ui.detail.DetailHost
 import app.gamanga.desktop.ui.detail.LocalCoverPreview
+import app.gamanga.desktop.ui.detail.rememberDetailHostState
 import app.gamanga.desktop.ui.library.BookshelfScreen
+import app.gamanga.desktop.ui.local.LocalLibraryScreen
 import app.gamanga.desktop.ui.local.LocalLibraryWindows
 import app.gamanga.desktop.ui.reader.ReaderWindows
 import app.gamanga.desktop.ui.recommend.RecommendScreen
 import app.gamanga.desktop.ui.shell.AppShell
 import app.gamanga.desktop.ui.shell.NavItem
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import app.gamanga.desktop.ui.shell.TopHistoryDropdown
 
 @Composable
 fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
+    val appMode by AppModeStore.settings.collectAsState()
     var selected by remember { mutableStateOf(NavItem.LIBRARY) }
+    var localSearchQuery by remember { mutableStateOf<String?>(null) }
     var browserTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
+    LaunchedEffect(appMode) {
+        selected = sanitizeNavForMode(selected, appMode)
+    }
     /** 主窗口句柄：阅读器窗口要「用浏览器查看」时把主窗口提到前面。 */
     val mainWindow = app.gamanga.desktop.ui.shell.LocalComposeWindow.current
     /**
@@ -89,11 +98,32 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
     val recommendState = remember { app.gamanga.desktop.ui.recommend.RecommendState(scope) }
     var recommendPreview by remember { mutableStateOf<Pair<String, String>?>(null) }
     var detailCoverPreview by remember { mutableStateOf<CoverPreviewRequest?>(null) }
+    val topHistoryDetail = rememberDetailHostState(repository, AppGraph.downloadManager)
     LaunchedEffect(selected, recommendState.stack.size) {
         if (selected != NavItem.RECOMMEND || recommendState.stack.isEmpty()) recommendPreview = null
     }
     LaunchedEffect(selected) {
         detailCoverPreview = null
+        topHistoryDetail.closeIfOpen()
+    }
+    var everEnteredNormalMode by remember { mutableStateOf(!appMode.pureLocalMode) }
+    LaunchedEffect(appMode.pureLocalMode) {
+        if (appMode.pureLocalMode) {
+            AppGraph.downloadManager.pauseOnlineInFlight()
+            LocalLibraryWindows.close()
+        } else {
+            if (!AppGraph.downloadManager.isPaused()) {
+                AppGraph.downloadManager.resumeInterrupted(onlyLocalOrSelfHosted = false)
+            }
+            if (!everEnteredNormalMode) {
+                everEnteredNormalMode = true
+                app.gamanga.desktop.data.SourceHealth.checkAllInBackground()
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    runCatching { app.gamanga.desktop.core.webview.CefRuntime.migrateBundledRuntimeOnStartup() }
+                    runCatching { app.gamanga.desktop.core.webview.CefRuntime.warmUpIfDownloaded() }
+                }
+            }
+        }
     }
     LaunchedEffect(recommendState) { recommendState.initialize() }
     val snackbar = remember { SnackbarHostState() }
@@ -111,8 +141,10 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
     // **启动静默自检**：后台并发探一次各源，红灯写日志、设置页亮灯。
     // 放在 IO 上跑，绝不阻塞首屏；失败了也无所谓（自检本身不该影响使用）。
     LaunchedEffect(Unit) {
-        // 用**应用级作用域**跑：composition 被取消也不能掐断自检（否则会误报红灯）
-        app.gamanga.desktop.data.SourceHealth.checkAllInBackground()
+        if (shouldRunOnlineBackgroundTasks(AppModeStore.current())) {
+            // 用**应用级作用域**跑：composition 被取消也不能掐断自检（否则会误报红灯）
+            app.gamanga.desktop.data.SourceHealth.checkAllInBackground()
+        }
     }
 
     /**
@@ -125,16 +157,23 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
      */
     LaunchedEffect(Unit) {
         app.gamanga.desktop.data.ChapterRefresh.initialize(repository)
-        if (app.gamanga.desktop.data.ChapterRefresh.dueOnLaunch(repository)) {
+        if (shouldRunOnlineBackgroundTasks(AppModeStore.current()) &&
+            app.gamanga.desktop.data.ChapterRefresh.dueOnLaunch(repository)
+        ) {
             runCatching { app.gamanga.desktop.data.ChapterRefresh.run(repository, "启动自动刷新") }
         }
     }
+
     CompositionLocalProvider(
         LocalFileDialogState provides fileDialogState,
         LocalCoverPreview provides { detailCoverPreview = it },
-        app.gamanga.desktop.ui.detail.LocalBangumiSearch provides { title ->
-            recommendState.searchKeyword(title)
-            selected = NavItem.RECOMMEND
+        app.gamanga.desktop.ui.detail.LocalBangumiSearch provides if (appMode.showRecommend) {
+            { title ->
+                recommendState.searchKeyword(title)
+                selected = NavItem.RECOMMEND
+            }
+        } else {
+            null
         },
     ) {
     Box(Modifier.fillMaxSize()) {
@@ -145,10 +184,41 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
                 if (item == NavItem.BROWSE && selected == NavItem.BROWSE) browseNavClick++
                 selected = item
             },
-            // 无边框窗口没有系统关闭按钮：右上角那颗 X 走这条路
-            onClose = onClose,
+            // 无边框窗口没有系统关闭按钮：右上角那颗 X 走这条路；
+            // 开启「搜索页作为二级页」时，在搜索页点右上角 X 改为取消在飞搜索并返回主页（保留主页状态），不关程序也不缩托盘。
+            onClose = {
+                if (appMode.searchAsSecondaryPage && selected == NavItem.BROWSE) {
+                    clearBrowseSearchSession()
+                    browsePrefill = null
+                    browseKeyword = null
+                    browseAutoSearch = false
+                    selected = NavItem.LIBRARY
+                } else {
+                    onClose()
+                }
+            },
             localLibraryOpen = LocalLibraryWindows.isOpen,
             onOpenLocalLibrary = { LocalLibraryWindows.open() },
+            appMode = appMode,
+            topRightExtra = if (appMode.pureLocalMode) {
+                {
+                    TopHistoryDropdown(
+                        repository = repository,
+                        onOpenDetail = { entry ->
+                            topHistoryDetail.open(
+                                SourceManga(
+                                    sourceId = entry.sourceMangaId,
+                                    title = entry.title,
+                                    coverUrl = entry.coverUrl,
+                                ),
+                                entry.source,
+                            )
+                        },
+                    )
+                }
+            } else {
+                null
+            },
         ) {
             // 除书架外，其余页面统一在顶部让出拖拽带：
             // 它们都是 Column 结构（顶栏 + 列表），0~36dp 会被壳层拖拽带盖住，
@@ -184,12 +254,28 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
                         repository = repository,
                         onRead = openReader,
                         onOpenBrowser = { url, domain -> browserTarget = url to domain },
-                        onSeeAllHistory = { selected = NavItem.HISTORY },
-                        onOpenRecommend = { selected = NavItem.RECOMMEND },
+                        onSeeAllHistory = if (appMode.pureLocalMode) null else {
+                            { selected = NavItem.HISTORY }
+                        },
+                        onOpenRecommend = {
+                            if (appMode.showRecommend) selected = NavItem.RECOMMEND
+                        },
                         onSearch = { q ->
-                            browseKeyword = q.ifBlank { null }
-                            browsePrefill = null
-                            selected = NavItem.BROWSE
+                            if (appMode.pureLocalMode) {
+                                localSearchQuery = q.ifBlank { null }
+                                selected = NavItem.LOCAL_LIBRARY
+                            } else {
+                                browseKeyword = q.ifBlank { null }
+                                browsePrefill = null
+                                selected = NavItem.BROWSE
+                            }
+                        },
+                        showShelfCategories = appMode.showShelfCategories,
+                        showRecommend = appMode.showRecommend,
+                        pureLocalMode = appMode.pureLocalMode,
+                        onOpenLocalLibrary = {
+                            if (appMode.pureLocalMode) selected = NavItem.LOCAL_LIBRARY
+                            else LocalLibraryWindows.open()
                         },
                         onResume = { item ->
                             val localId = item.entry.id
@@ -202,11 +288,18 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
                                 )
                             }
                             if (chapters.isEmpty()) {
-                                browsePrefill = item.entry.source to SourceManga(
+                                val fallbackManga = SourceManga(
                                     sourceId = item.entry.sourceMangaId,
                                     title = item.entry.title,
+                                    coverUrl = item.entry.coverUrl,
+                                    author = item.entry.author,
                                 )
-                                selected = NavItem.BROWSE
+                                if (appMode.pureLocalMode) {
+                                    topHistoryDetail.open(fallbackManga, item.entry.source)
+                                } else {
+                                    browsePrefill = item.entry.source to fallbackManga
+                                    selected = NavItem.BROWSE
+                                }
                             } else {
                                 val progress = repository.progressOf(localId)
                                 val idx = progress?.let { pr ->
@@ -235,14 +328,29 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
                             NavItem.RECOMMEND -> RecommendScreen(
                                 state = recommendState,
                                 onPick = { title ->
-                                    browsePrefill = null
-                                    browseAutoSearch = true
-                                    browseKeyword = title
-                                    selected = NavItem.BROWSE
+                                    if (appMode.pureLocalMode) {
+                                        localSearchQuery = title
+                                        selected = NavItem.LOCAL_LIBRARY
+                                    } else {
+                                        browsePrefill = null
+                                        browseAutoSearch = true
+                                        browseKeyword = title
+                                        selected = NavItem.BROWSE
+                                    }
                                 },
                                 onPreviewImage = { url, title -> recommendPreview = url to title },
                             )
                             NavItem.LIBRARY -> Unit
+                            NavItem.LOCAL_LIBRARY -> LocalLibraryScreen(
+                                repository = repository,
+                                downloadManager = AppGraph.downloadManager,
+                                onRead = openReader,
+                                onOpenBrowser = { url, domain -> browserTarget = url to domain },
+                                onCloseWindow = { selected = NavItem.LIBRARY },
+                                embedded = true,
+                                initialQuery = localSearchQuery,
+                                onInitialQueryConsumed = { localSearchQuery = null },
+                            )
                             NavItem.BROWSE -> BrowseScreen(
                                 repository = repository,
                                 onOpenBrowser = { url, domain -> browserTarget = url to domain },
@@ -261,6 +369,11 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
                                 repository = repository,
                                 onRead = openReader,
                                 onOpenBrowser = { url, domain -> browserTarget = url to domain },
+                                pureLocalMode = appMode.pureLocalMode,
+                                onOpenLocalLibrary = {
+                                    if (appMode.pureLocalMode) selected = NavItem.LOCAL_LIBRARY
+                                    else LocalLibraryWindows.open()
+                                },
                             )
                             NavItem.SETTINGS -> SettingsScreen(
                                 repository = repository,
@@ -281,6 +394,13 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
         // 由 `main()` 里的 `ReaderWindowLayer` 渲染，主界面可以同时开多个。
         // 内嵌浏览器覆盖层仍然留在主窗口里，阅读器里的「用浏览器查看」通过
         // `openReader` 传下去的回调把地址送回这里。
+        DetailHost(
+            state = topHistoryDetail,
+            repository = repository,
+            downloadManager = AppGraph.downloadManager,
+            onRead = openReader,
+            onOpenBrowser = { url, domain -> browserTarget = url to domain },
+        )
         recommendPreview?.let { (imgUrl, imgTitle) ->
             app.gamanga.desktop.ui.recommend.RecommendImagePreview(
                 url = imgUrl,

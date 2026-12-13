@@ -78,7 +78,7 @@ object Tokens {
         /** `accent/soft` 蓝 10% —— 列表行等大面积轻高亮底。 */
         val AccentSoft = Color(0x1A0A84FF)
 
-        /** `success` #30B15A —— 已下载、源正常。 */
+        /** `success` #30B15A —— 全应用统一成功绿（搜索完成态、设置/同步成功打勾徽章、已复制打勾与源正常）。 */
         val Success = Color(0xFF30B15A)
 
         /** `warning` #E8A33D —— 源降级、置顶标记。 */

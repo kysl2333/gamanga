@@ -4,7 +4,9 @@ import app.gamanga.desktop.model.READER_DISPLAY_MAX_SIDE
 import com.github.junrar.Archive
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.apache.commons.compress.archivers.sevenz.SevenZFile
 import org.apache.pdfbox.Loader
@@ -17,9 +19,16 @@ import java.awt.image.BufferedImage
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.net.URLDecoder
+import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.atomic.AtomicLong
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
 import javax.imageio.IIOImage
 import javax.imageio.ImageIO
 import javax.imageio.ImageWriteParam
@@ -67,14 +76,29 @@ internal object LocalArchiveContainer {
 
     private const val PDF_ENTRY_PREFIX = "page:"
     private const val PDF_HANDLE_LRU_MAX = 2
-    private const val SOLID_CACHE_BUDGET_BYTES = 32L * 1024 * 1024
+    private const val ZIP_HANDLE_LRU_MAX = 3
+    private const val ZIP_IDLE_TTL_MS = 15_000L
+    private const val SOLID_CACHE_BUDGET_BYTES = 48L * 1024 * 1024
     private const val SOLID_LOOKAHEAD_COUNT = 6
     private const val SOLID_SINGLE_ENTRY_CAP_BYTES = 16L * 1024 * 1024
 
     private data class CacheKey(val path: String, val mtime: Long, val entry: String)
     private data class PdfDocKey(val path: String, val mtime: Long)
+    private data class ZipDocKey(val path: String, val mtime: Long)
     private class CachedPdfDoc(val doc: PDDocument, val renderer: PDFRenderer) {
         val renderLock = Any()
+    }
+    private class CachedZipDoc(
+        val zip: ZipFile,
+        val entriesByName: Map<String, ZipEntry>,
+    ) {
+        val ioLock = Any()
+        @Volatile var lastUsedMs: Long = System.currentTimeMillis()
+        @Volatile var closed: Boolean = false
+    }
+    private class ArchiveStreamGate {
+        val lock = Any()
+        val generation = AtomicLong(0L)
     }
 
     private val solidCacheLock = Any()
@@ -83,10 +107,151 @@ internal object LocalArchiveContainer {
 
     private val pdfCacheLock = Any()
     private val pdfDocCache = object : LinkedHashMap<PdfDocKey, CachedPdfDoc>(4, 0.75f, true) {}
+
+    private val zipCacheLock = Any()
+    private val zipDocCache = object : LinkedHashMap<ZipDocKey, CachedZipDoc>(6, 0.75f, true) {}
+    private var zipIdleReaperJob: Job? = null
+
+    private val archiveGates = ConcurrentHashMap<String, ArchiveStreamGate>()
     private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     init {
-        Runtime.getRuntime().addShutdownHook(Thread { closeAllPdfDocs() })
+        Runtime.getRuntime().addShutdownHook(Thread {
+            closeAllPdfDocs()
+            closeAllZipDocs()
+        })
+    }
+
+    private fun gateFor(path: Path): ArchiveStreamGate =
+        archiveGates.computeIfAbsent(path.toAbsolutePath().normalize().toString()) { ArchiveStreamGate() }
+
+    private fun closeZipDoc(entry: CachedZipDoc) {
+        synchronized(entry.ioLock) {
+            if (!entry.closed) {
+                entry.closed = true
+                runCatching { entry.zip.close() }
+            }
+        }
+    }
+
+    private fun closeAllZipDocs() {
+        val toClose = synchronized(zipCacheLock) {
+            zipIdleReaperJob?.cancel()
+            zipIdleReaperJob = null
+            val vals = zipDocCache.values.toList()
+            zipDocCache.clear()
+            vals
+        }
+        toClose.forEach(::closeZipDoc)
+    }
+
+    private fun scheduleZipIdleReaperLocked() {
+        if (zipIdleReaperJob?.isActive == true) return
+        zipIdleReaperJob = cleanupScope.launch {
+            while (true) {
+                delay(ZIP_IDLE_TTL_MS)
+                val now = System.currentTimeMillis()
+                val expired = synchronized(zipCacheLock) {
+                    val list = mutableListOf<CachedZipDoc>()
+                    val it = zipDocCache.entries.iterator()
+                    while (it.hasNext()) {
+                        val e = it.next()
+                        if (now - e.value.lastUsedMs >= ZIP_IDLE_TTL_MS) {
+                            list += e.value
+                            it.remove()
+                        }
+                    }
+                    if (zipDocCache.isEmpty()) {
+                        zipIdleReaperJob = null
+                    }
+                    list
+                }
+                expired.forEach(::closeZipDoc)
+                val stillHasEntries = synchronized(zipCacheLock) { zipDocCache.isNotEmpty() }
+                if (!stillHasEntries) break
+            }
+        }
+    }
+
+    private fun openZipFile(zipPath: Path): ZipFile {
+        val file = zipPath.toFile()
+        return try {
+            ZipFile(file, StandardCharsets.UTF_8)
+        } catch (utf8Err: Throwable) {
+            val isEncodingErr = utf8Err is java.util.zip.ZipException ||
+                utf8Err is IllegalArgumentException ||
+                utf8Err is java.nio.charset.CharacterCodingException ||
+                utf8Err.cause is java.nio.charset.CharacterCodingException
+            if (!isEncodingErr || !Files.isRegularFile(zipPath)) throw utf8Err
+            ZipFile(file, Charset.forName("GBK"))
+        }
+    }
+
+    private fun acquireZipDoc(path: Path, mtime: Long): CachedZipDoc {
+        val norm = path.toAbsolutePath().normalize().toString()
+        val key = ZipDocKey(norm, mtime)
+        synchronized(zipCacheLock) {
+            zipDocCache[key]?.takeIf { !it.closed }?.let { hit ->
+                hit.lastUsedMs = System.currentTimeMillis()
+                return hit
+            }
+        }
+        val opened = openZipFile(path)
+        val entryMap = try {
+            val map = HashMap<String, ZipEntry>()
+            val entries = opened.entries()
+            while (entries.hasMoreElements()) {
+                val e = entries.nextElement()
+                if (!e.isDirectory) map[e.name] = e
+            }
+            map
+        } catch (t: Throwable) {
+            runCatching { opened.close() }
+            throw t
+        }
+        val created = CachedZipDoc(opened, entryMap)
+        val evicted = mutableListOf<CachedZipDoc>()
+        val winner = synchronized(zipCacheLock) {
+            zipDocCache[key]?.takeIf { !it.closed }?.let { existing ->
+                existing.lastUsedMs = System.currentTimeMillis()
+                evicted += created
+                return@synchronized existing
+            }
+            zipDocCache[key] = created
+            while (zipDocCache.size > ZIP_HANDLE_LRU_MAX) {
+                val oldestKey = zipDocCache.entries.first().key
+                zipDocCache.remove(oldestKey)?.let { evicted += it }
+            }
+            scheduleZipIdleReaperLocked()
+            created
+        }
+        evicted.forEach(::closeZipDoc)
+        return winner
+    }
+
+    /**
+     * 复用短期 LRU [ZipFile] 句柄按需读取图片，消除 SMB/本地翻页每页重开句柄与重读中央目录的开销。
+     * 空闲 15 秒或全部阅读器关闭后自动释放句柄，避免 Windows 长期锁文件。
+     */
+    internal fun readZipEntryBytesCached(zipPath: Path, entryName: String): ByteArray {
+        if (!Files.isRegularFile(zipPath)) error("找不到本地压缩包：$zipPath")
+        val mtime = mtimeOf(zipPath)
+        repeat(2) { attempt ->
+            val cached = acquireZipDoc(zipPath, mtime)
+            try {
+                return synchronized(cached.ioLock) {
+                    if (cached.closed) throw IllegalStateException("zip handle closed")
+                    cached.lastUsedMs = System.currentTimeMillis()
+                    val entry = cached.entriesByName[entryName]
+                        ?: cached.zip.getEntry(entryName)
+                        ?: error("压缩包内缺少图片：$entryName")
+                    cached.zip.getInputStream(entry).use { it.readBytes() }
+                }
+            } catch (e: IllegalStateException) {
+                if (attempt == 1) throw e
+            }
+        }
+        error("压缩包读取失败：$entryName")
     }
 
     private fun closeAllPdfDocs() {
@@ -104,6 +269,7 @@ internal object LocalArchiveContainer {
 
     internal fun clearSolidCacheForPath(path: Path) {
         val norm = path.toAbsolutePath().normalize().toString()
+        archiveGates[norm]?.generation?.incrementAndGet()
         synchronized(solidCacheLock) {
             val it = solidCache.entries.iterator()
             while (it.hasNext()) {
@@ -114,7 +280,7 @@ internal object LocalArchiveContainer {
                 }
             }
         }
-        val toClose = synchronized(pdfCacheLock) {
+        val toClosePdf = synchronized(pdfCacheLock) {
             val removed = mutableListOf<CachedPdfDoc>()
             val it = pdfDocCache.entries.iterator()
             while (it.hasNext()) {
@@ -126,38 +292,62 @@ internal object LocalArchiveContainer {
             }
             removed
         }
-        toClose.forEach { entry ->
+        toClosePdf.forEach { entry ->
             synchronized(entry.renderLock) { runCatching { entry.doc.close() } }
         }
+        val toCloseZip = synchronized(zipCacheLock) {
+            val removed = mutableListOf<CachedZipDoc>()
+            val it = zipDocCache.entries.iterator()
+            while (it.hasNext()) {
+                val e = it.next()
+                if (e.key.path == norm) {
+                    removed += e.value
+                    it.remove()
+                }
+            }
+            removed
+        }
+        toCloseZip.forEach(::closeZipDoc)
     }
 
-    /** 所有阅读器窗口关闭后释放 RAR/7z 固实缓存并异步关闭 PDF 句柄，回收内存与文件锁。 */
+    /** 所有阅读器窗口关闭后释放 RAR/7z 固实缓存并异步关闭 PDF/ZIP 句柄，回收内存与文件锁。 */
     internal fun trimForIdleAsync() {
+        archiveGates.values.forEach { it.generation.incrementAndGet() }
         synchronized(solidCacheLock) {
             solidCache.clear()
             solidCacheBytes = 0L
         }
-        val toClose = synchronized(pdfCacheLock) {
-            if (pdfDocCache.isEmpty()) return
+        val toClosePdf = synchronized(pdfCacheLock) {
             val vals = pdfDocCache.values.toList()
             pdfDocCache.clear()
             vals
         }
+        val toCloseZip = synchronized(zipCacheLock) {
+            zipIdleReaperJob?.cancel()
+            zipIdleReaperJob = null
+            val vals = zipDocCache.values.toList()
+            zipDocCache.clear()
+            vals
+        }
+        if (toClosePdf.isEmpty() && toCloseZip.isEmpty()) return
         cleanupScope.launch {
-            toClose.forEach { entry ->
+            toClosePdf.forEach { entry ->
                 synchronized(entry.renderLock) {
                     runCatching { entry.doc.close() }
                 }
             }
+            toCloseZip.forEach(::closeZipDoc)
         }
     }
 
     internal fun clearSolidCacheForTest() {
+        archiveGates.values.forEach { it.generation.incrementAndGet() }
         synchronized(solidCacheLock) {
             solidCache.clear()
             solidCacheBytes = 0L
         }
         closeAllPdfDocs()
+        closeAllZipDocs()
     }
 
     private fun getCachedBytes(path: Path, mtime: Long, entry: String): ByteArray? {
@@ -281,39 +471,60 @@ internal object LocalArchiveContainer {
         val mtime = mtimeOf(path)
         getCachedBytes(path, mtime, entryName)?.let { return it }
         val targetNorm = normalizeEntryPath(entryName)
-        Archive(path.toFile()).use { archive ->
-            val imageHeaders = archive.fileHeaders
-                .filterNot { it.isDirectory }
-                .filter { isSupportedImageName(normalizeEntryPath(it.fileName)) }
-                .sortedWith { a, b -> naturalCompare(normalizeEntryPath(a.fileName), normalizeEntryPath(b.fileName)) }
-            val targetIdx = imageHeaders.indexOfFirst { normalizeEntryPath(it.fileName) == targetNorm }
-            val exactHeader = if (targetIdx >= 0) imageHeaders[targetIdx] else {
-                archive.fileHeaders.firstOrNull { !it.isDirectory && normalizeEntryPath(it.fileName) == targetNorm }
-            } ?: error("RAR 压缩包内缺少图片：$entryName")
+        val gate = gateFor(path)
+        val myGen = gate.generation.incrementAndGet()
+        val future = CompletableFuture<ByteArray>()
+        // 同归档单飞串行化防止 SMB 并发重开打架；目标页解出即刻返回，固实前瞻在后台顺手缓冲且可被新跳页立即打断。
+        cleanupScope.launch {
+            try {
+                synchronized(gate.lock) {
+                    getCachedBytes(path, mtime, entryName)?.let {
+                        future.complete(it)
+                        return@launch
+                    }
+                    Archive(path.toFile()).use { archive ->
+                        val imageHeaders = archive.fileHeaders
+                            .filterNot { it.isDirectory }
+                            .filter { isSupportedImageName(normalizeEntryPath(it.fileName)) }
+                            .sortedWith { a, b -> naturalCompare(normalizeEntryPath(a.fileName), normalizeEntryPath(b.fileName)) }
+                        val targetIdx = imageHeaders.indexOfFirst { normalizeEntryPath(it.fileName) == targetNorm }
+                        val exactHeader = if (targetIdx >= 0) imageHeaders[targetIdx] else {
+                            archive.fileHeaders.firstOrNull { !it.isDirectory && normalizeEntryPath(it.fileName) == targetNorm }
+                        } ?: error("RAR 压缩包内缺少图片：$entryName")
 
-            val result = ByteArrayOutputStream().use { out ->
-                archive.extractFile(exactHeader, out)
-                out.toByteArray()
-            }
-            putCachedBytes(path, mtime, entryName, result)
-
-            // 仅对固实 RAR 做轻量顺序前瞻缓冲，减少翻页重复解码
-            if (archive.mainHeader?.isSolid == true && targetIdx >= 0) {
-                val endIdx = (targetIdx + SOLID_LOOKAHEAD_COUNT).coerceAtMost(imageHeaders.lastIndex)
-                for (i in (targetIdx + 1)..endIdx) {
-                    val nextHeader = imageHeaders[i]
-                    val nextName = normalizeEntryPath(nextHeader.fileName)
-                    if (getCachedBytes(path, mtime, nextName) != null) continue
-                    val nextBytes = runCatching {
-                        ByteArrayOutputStream().use { out ->
-                            archive.extractFile(nextHeader, out)
+                        val result = ByteArrayOutputStream().use { out ->
+                            archive.extractFile(exactHeader, out)
                             out.toByteArray()
                         }
-                    }.getOrNull() ?: break
-                    putCachedBytes(path, mtime, nextName, nextBytes)
+                        putCachedBytes(path, mtime, entryName, result)
+                        future.complete(result)
+
+                        if (archive.mainHeader?.isSolid == true && targetIdx >= 0) {
+                            val endIdx = (targetIdx + SOLID_LOOKAHEAD_COUNT).coerceAtMost(imageHeaders.lastIndex)
+                            for (i in (targetIdx + 1)..endIdx) {
+                                if (gate.generation.get() != myGen) break
+                                val nextHeader = imageHeaders[i]
+                                val nextName = normalizeEntryPath(nextHeader.fileName)
+                                if (getCachedBytes(path, mtime, nextName) != null) continue
+                                val nextBytes = runCatching {
+                                    ByteArrayOutputStream().use { out ->
+                                        archive.extractFile(nextHeader, out)
+                                        out.toByteArray()
+                                    }
+                                }.getOrNull() ?: break
+                                putCachedBytes(path, mtime, nextName, nextBytes)
+                            }
+                        }
+                    }
                 }
+            } catch (t: Throwable) {
+                if (!future.isDone) future.completeExceptionally(t)
             }
-            return result
+        }
+        return try {
+            future.get()
+        } catch (e: ExecutionException) {
+            throw (e.cause ?: e)
         }
     }
 
@@ -350,36 +561,61 @@ internal object LocalArchiveContainer {
         val mtime = mtimeOf(path)
         getCachedBytes(path, mtime, entryName)?.let { return it }
         val targetNorm = normalizeEntryPath(entryName)
-        SevenZFile.builder().setPath(path).get().use { sevenZ ->
-            var found: ByteArray? = null
-            var lookaheadLeft = SOLID_LOOKAHEAD_COUNT
-            var entry = sevenZ.nextEntry
-            while (entry != null) {
-                if (!entry.isDirectory) {
-                    val norm = normalizeEntryPath(entry.name)
-                    if (found == null && norm == targetNorm) {
-                        val bytes = sevenZ.getInputStream(entry).use { it.readBytes() }
-                        putCachedBytes(path, mtime, entryName, bytes)
-                        found = bytes
-                    } else if (found != null && lookaheadLeft > 0 && isSupportedImageName(norm)) {
-                        if (getCachedBytes(path, mtime, norm) == null && entry.size in 1..SOLID_SINGLE_ENTRY_CAP_BYTES) {
-                            val nextBytes = runCatching {
-                                sevenZ.getInputStream(entry).use { it.readBytes() }
-                            }.getOrNull()
-                            if (nextBytes != null) {
-                                putCachedBytes(path, mtime, norm, nextBytes)
-                                lookaheadLeft--
-                            } else {
-                                break
+        val gate = gateFor(path)
+        val myGen = gate.generation.incrementAndGet()
+        val future = CompletableFuture<ByteArray>()
+        // 同归档单飞 + 目标页解出即刻上屏，后续固实前瞻在后台继续，遇到新跳页立即让位。
+        cleanupScope.launch {
+            try {
+                synchronized(gate.lock) {
+                    getCachedBytes(path, mtime, entryName)?.let {
+                        future.complete(it)
+                        return@launch
+                    }
+                    SevenZFile.builder().setPath(path).get().use { sevenZ ->
+                        var found: ByteArray? = null
+                        var lookaheadLeft = SOLID_LOOKAHEAD_COUNT
+                        var entry = sevenZ.nextEntry
+                        while (entry != null) {
+                            if (!entry.isDirectory) {
+                                val norm = normalizeEntryPath(entry.name)
+                                if (found == null && norm == targetNorm) {
+                                    val bytes = sevenZ.getInputStream(entry).use { it.readBytes() }
+                                    putCachedBytes(path, mtime, entryName, bytes)
+                                    found = bytes
+                                    future.complete(bytes)
+                                } else if (found != null && lookaheadLeft > 0 && isSupportedImageName(norm)) {
+                                    if (gate.generation.get() != myGen) break
+                                    if (getCachedBytes(path, mtime, norm) == null && entry.size in 1..SOLID_SINGLE_ENTRY_CAP_BYTES) {
+                                        val nextBytes = runCatching {
+                                            sevenZ.getInputStream(entry).use { it.readBytes() }
+                                        }.getOrNull()
+                                        if (nextBytes != null) {
+                                            putCachedBytes(path, mtime, norm, nextBytes)
+                                            lookaheadLeft--
+                                        } else {
+                                            break
+                                        }
+                                    }
+                                } else if (found != null && lookaheadLeft <= 0) {
+                                    break
+                                }
                             }
+                            entry = sevenZ.nextEntry
                         }
-                    } else if (found != null && lookaheadLeft <= 0) {
-                        break
+                        if (found == null) {
+                            future.completeExceptionally(IllegalStateException("7z 压缩包内缺少图片：$entryName"))
+                        }
                     }
                 }
-                entry = sevenZ.nextEntry
+            } catch (t: Throwable) {
+                if (!future.isDone) future.completeExceptionally(t)
             }
-            return found ?: error("7z 压缩包内缺少图片：$entryName")
+        }
+        return try {
+            future.get()
+        } catch (e: ExecutionException) {
+            throw (e.cause ?: e)
         }
     }
 

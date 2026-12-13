@@ -34,6 +34,7 @@ class GpuCrashSentinel(private val baseDir: File) {
     @Volatile private var initialized = false
     @Volatile private var safeModeCpuOnly = false
     @Volatile private var gpuVerifiedThisSession = false
+    private var activeArmedCalls = 0
 
     fun checkOnStartup(): Boolean {
         if (initialized) return safeModeCpuOnly
@@ -72,11 +73,17 @@ class GpuCrashSentinel(private val baseDir: File) {
             if (gpuVerifiedThisSession || safeModeCpuOnly) {
                 false
             } else {
-                runCatching {
-                    baseDir.mkdirs()
-                    inflightFile.writeText("ts=${System.currentTimeMillis()}\n", StandardCharsets.UTF_8)
+                val written = if (activeArmedCalls > 0) {
                     true
-                }.getOrDefault(false)
+                } else {
+                    runCatching {
+                        baseDir.mkdirs()
+                        inflightFile.writeText("ts=${System.currentTimeMillis()}\n", StandardCharsets.UTF_8)
+                        true
+                    }.getOrDefault(false)
+                }
+                if (written) activeArmedCalls++
+                written
             }
         }
     }
@@ -85,10 +92,13 @@ class GpuCrashSentinel(private val baseDir: File) {
         if (!armed && !usedDirectMl) return
         synchronized(lock) {
             if (armed) {
-                runCatching { inflightFile.delete() }
+                activeArmedCalls = (activeArmedCalls - 1).coerceAtLeast(0)
             }
             if (usedDirectMl) {
                 gpuVerifiedThisSession = true
+            }
+            if (usedDirectMl || (armed && activeArmedCalls == 0)) {
+                runCatching { inflightFile.delete() }
             }
         }
     }
@@ -99,6 +109,7 @@ class GpuCrashSentinel(private val baseDir: File) {
             runCatching { safeModeFile.delete() }
             safeModeCpuOnly = false
             gpuVerifiedThisSession = false
+            activeArmedCalls = 0
             initialized = true
         }
     }

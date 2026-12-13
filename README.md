@@ -7,13 +7,13 @@
 **面向 Windows 的现代化桌面漫画阅读器 · 全链路 DirectML GPU 加速**
 
 <p>
-  <a href="https://github.com/kysl2333/gamanga/releases/tag/v1.4.2"><img src="https://img.shields.io/github/v/release/kysl2333/gamanga?label=Release&color=0A84FF&style=for-the-badge" alt="Release" /></a>
-  <a href="https://github.com/kysl2333/gamanga/releases/tag/v1.4.2"><img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D6?style=for-the-badge&logo=windows" alt="Windows x64" /></a>
+  <a href="https://github.com/kysl2333/gamanga/releases/tag/v1.4.3"><img src="https://img.shields.io/github/v/release/kysl2333/gamanga?label=Release&color=0A84FF&style=for-the-badge" alt="Release" /></a>
+  <a href="https://github.com/kysl2333/gamanga/releases/tag/v1.4.3"><img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D6?style=for-the-badge&logo=windows" alt="Windows x64" /></a>
   <a href="#从源码构建"><img src="https://img.shields.io/badge/Kotlin%20%2B%20Compose%20%2B%20Rust-JDK%2021-7F52FF?style=for-the-badge&logo=kotlin" alt="Tech Stack" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-34C759?style=for-the-badge" alt="License" /></a>
 </p>
 
-[立即下载 v1.4.2](https://github.com/kysl2333/gamanga/releases/tag/v1.4.2) · [效果预览](#界面与效果预览) · [核心功能](#核心功能) · [发行包对比](#下载与运行) · [更新日志](CHANGELOG.md) · [从源码构建](#从源码构建)
+[立即下载 v1.4.3](https://github.com/kysl2333/gamanga/releases/tag/v1.4.3) · [效果预览](#界面与效果预览) · [核心功能](#核心功能) · [发行包对比](#下载与运行) · [更新日志](CHANGELOG.md) · [从源码构建](#从源码构建)
 
 </div>
 
@@ -25,9 +25,9 @@
 
 - **AI 漫画翻译（免费 + 多模型 API）**：支持免 Key 的 **B 站免费翻译** 与 **OpenAI / Gemini / DeepSeek / MiMo / 通义千问 / 硅基流动 / 自定义 API**；提供整页/双页同译、框选翻译、持续翻译、提前预译下一屏与左键按住透视原文。
 - **本地 Rust DirectML GPU 引擎**：进程内 `gamanga_ai_core.dll` 零子进程架构（兼容 NVIDIA / AMD / Intel 核显，附异常 CPU 安全熔断）；本地气泡检测 + PP-OCRv6 + 纯白气泡边界贴合擦除（不遮挡画面）+ 按需下载 **LaMa FP16 GPU** 精准文字行掩码背景修复。
-- **2× 双模型漫画超分辨率**：内置 **轻量（SPAN 2×）** 与 **高精度（Real-CUGAN v3 2×）**，原图零等待展示、后台渐进式 2× 无缝替换，跨本记忆档位并支持低清切片条漫强制超分。
+- **2× 双模型漫画超分辨率**：内置 **轻量（SPAN 2×）** 与 **高精度（Real-CUGAN v3 2×）**，支持 GPU 512 大切块流水线并行与零解码直出；原图零等待展示、后台渐进式 2× 无缝替换，跨本记忆档位并支持高分辨率原图自动预降采样直开超分。
 - **沉浸式多开阅读器**：支持条漫 / 单页 / 双页无隙拼接、四向旋转（`R`）、手动四向切白边、纸质纤维护眼滤镜、右键 2.2× 放大镜、恒速自动滚动、页内书签与一键无损截图。
-- **本地 8 格式 & 自建书库**：独立「书库浏览器」流式直读文件夹 / `.cbz` / `.zip` / `.cbr` / `.rar`（含 RAR5）/ `.cb7` / `.7z` / `.pdf` / `.epub` 与 SMB 共享，一键切换 **Komga / Kavita / OPDS** 远端书库，支持无损导出 `.cbz`。
+- **本地 8 格式、纯本地模式 & 自建书库**：支持一键切换「纯本地看书模式」（彻底隔离在线项、零预热轻量启动）；独立「书库浏览器」流式直读文件夹 / `.cbz` / `.zip` / `.cbr` / `.rar`（含 RAR5）/ `.cb7` / `.7z` / `.pdf` / `.epub` 与 SMB 共享，接入 **Komga / Kavita / OPDS** 远端书库与统一离线下载，支持无损导出 `.cbz`。
 - **书架与桌面体验**：堆叠动效多维分类、更新流时间线、多源并行搜索、Bangumi 推荐联动、WebDAV 双向合并同步、Mihon `.tachibk` 备份导入、常驻系统托盘与 Windows DPAPI 凭据加密。
 
 ---
@@ -64,12 +64,12 @@
 
 ## 下载与运行
 
-最新版本 **[v1.4.2](https://github.com/kysl2333/gamanga/releases/tag/v1.4.2)**（Windows 10 / 11 x64），绿色免安装、内置精简 Java 运行时，解压后运行 `Gamanga\Gamanga.exe` 即可。
+最新版本 **[v1.4.3](https://github.com/kysl2333/gamanga/releases/tag/v1.4.3)**（Windows 10 / 11 x64），绿色免安装、内置精简 Java 运行时，解压后运行 `Gamanga\Gamanga.exe` 即可。
 
 | 发行包 | 内置组件 | 适用场景 |
 | --- | --- | --- |
-| **全量版（推荐）**<br>`Gamanga-1.4.2-windows-x64-full.zip` | **浏览器内核（JCEF）+ AI 推理底座（DirectML GPU/CPU）+ GPU OCR 基础三件套 + 双超分模型（SPAN 2× & Real-CUGAN 2×）** | **开箱即用**；智能背景擦除（LaMa FP16 GPU）按需在设置页一键下载 |
-| **轻量版**<br>`Gamanga-1.4.2-windows-x64-slim.zip` | **不含插件**（浏览器内核、OCR、超分均按需下载） | 体积最小，纯阅读或复用本机已有插件目录 |
+| **全量版（推荐）**<br>`Gamanga-1.4.3-windows-x64-full.zip` | **浏览器内核（JCEF）+ AI 推理底座（DirectML GPU/CPU）+ GPU OCR 基础三件套 + 双超分模型（SPAN 2× & Real-CUGAN 2×）** | **开箱即用**；智能背景擦除（LaMa FP16 GPU）按需在设置页一键下载 |
+| **轻量版**<br>`Gamanga-1.4.3-windows-x64-slim.zip` | **不含插件**（浏览器内核、OCR、超分均按需下载） | 体积最小，纯阅读或复用本机已有插件目录 |
 
 - **中文路径兼容**：解压路径含非 ASCII 字符时，全量版首次启动自动将内置插件迁移至纯 ASCII 目录（默认 `%LOCALAPPDATA%\Gamanga\plugins`）。
 - **覆盖升级**：彻底退出旧版（含系统托盘）后覆盖 `app\` 与 `runtime\` 目录即可保留全部书架、进度与设置。

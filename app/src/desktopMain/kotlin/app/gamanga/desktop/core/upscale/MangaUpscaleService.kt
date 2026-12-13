@@ -11,6 +11,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -18,14 +19,22 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 sealed interface UpscalePageStatus {
     data object Processing : UpscalePageStatus
     data object Applied : UpscalePageStatus
-    data class SkippedHd(val width: Int, val height: Int) : UpscalePageStatus
+    data class AppliedDownscaled(
+        val origWidth: Int,
+        val origHeight: Int,
+        val targetWidth: Int,
+        val targetHeight: Int,
+    ) : UpscalePageStatus
     data object Failed : UpscalePageStatus
 }
 
@@ -33,12 +42,13 @@ sealed interface UpscalePageStatus {
  * 漫画页 2× AI 超分辨率调度与有界内存 LRU 缓存。
  *
  * CONSTRAINT: 仅在阅读器前台页稳定显示后异步触发，快滑离开视口即取消排队不占用 GPU；
- * 已高清的大图自动跳过，结果存入独立 96 MB LRU 缓存池，阅读器关闭或卸载模型时立即释放。
+ * 高分辨率原图自动按安全上限预降采样后再执行 2× 超分，结果存入独立 192 MB LRU 缓存池，
+ * 阅读器关闭或卸载模型时立即释放。
  */
 object MangaUpscaleService {
 
-    private const val MAX_CACHE_BYTES = 96L * 1024 * 1024
-    private const val NATIVE_RECLAIM_THRESHOLD = 48L * 1024 * 1024
+    private const val MAX_CACHE_BYTES = 192L * 1024 * 1024
+    private const val NATIVE_RECLAIM_THRESHOLD = 64L * 1024 * 1024
     private const val MAX_INPUT_SHORT_SIDE = 1400
     private const val MAX_NORMAL_PIXELS = 3_200_000L
     private const val MAX_WEBTOON_PIXELS = 6_000_000L
@@ -57,8 +67,16 @@ object MangaUpscaleService {
     private val _pageStatus = MutableStateFlow<Map<String, UpscalePageStatus>>(emptyMap())
     val pageStatus: StateFlow<Map<String, UpscalePageStatus>> = _pageStatus.asStateFlow()
 
-    private class Flight(val model: UpscaleModelId, val job: Deferred<PageBitmapPayload?>, var waiters: Int = 0)
+    private class Flight(
+        val model: UpscaleModelId,
+        val job: Deferred<PageBitmapPayload?>,
+        val promotedToForeground: AtomicBoolean,
+        var waiters: Int = 0,
+    )
     private val inFlight = HashMap<String, Flight>()
+    private val prefetchLock = Any()
+    private val prefetchJobs = HashMap<String, Job>()
+    private val prefetchPermits = Semaphore(2)
 
     /**
      * 纯函数：判断给定原始分辨率是否值得执行 2× AI 超分辨率。
@@ -139,8 +157,107 @@ object MangaUpscaleService {
         }
     }
 
+    internal fun isInFlight(
+        url: String?,
+        model: UpscaleModelId,
+        allowVerticalTiling: Boolean,
+        forceUpscale: Boolean = false,
+    ): Boolean {
+        if (url.isNullOrBlank()) return false
+        val key = cacheKey(url, model, allowVerticalTiling, forceUpscale)
+        return synchronized(inFlight) { inFlight.containsKey(key) }
+    }
+
+    internal fun isTerminalSkippedOrFailed(
+        url: String?,
+        model: UpscaleModelId,
+        forceUpscale: Boolean = false,
+    ): Boolean {
+        if (url.isNullOrBlank()) return false
+        @Suppress("UNUSED_EXPRESSION")
+        forceUpscale
+        val st = _pageStatus.value[statusKey(url, model)]
+        return st is UpscalePageStatus.Failed
+    }
+
+    internal data class PrefetchTarget(
+        val url: String,
+        val headers: Map<String, String>,
+    )
+
+    /**
+     * 维护稳定的后台预超分窗口：仅取消完全滑出 `keepUrls`（当前可见页 + 目标预超分页）的旧任务，
+     * 避免条漫轻微滚动或翻页时把算到一半的下一页预超分任务误杀重算。
+     */
+    internal fun updatePrefetchWindow(
+        keepUrls: Set<String>,
+        targets: List<PrefetchTarget>,
+        model: UpscaleModelId,
+        gpuAcceleration: Boolean,
+        allowVerticalTiling: Boolean,
+        maxSide: Int,
+        maxPixels: Long,
+        forceUpscale: Boolean,
+    ) {
+        if (!MangaUpscalePluginManager.isModelReady(model)) {
+            cancelPrefetchJobs()
+            return
+        }
+        val toCancel = ArrayList<Job>()
+        synchronized(prefetchLock) {
+            val it = prefetchJobs.entries.iterator()
+            while (it.hasNext()) {
+                val e = it.next()
+                if (e.key !in keepUrls || !e.value.isActive) {
+                    if (e.key !in keepUrls) toCancel.add(e.value)
+                    it.remove()
+                }
+            }
+            targets.forEach { target ->
+                if (prefetchJobs.containsKey(target.url)) return@forEach
+                if (peek(target.url, model, allowVerticalTiling, forceUpscale) != null) return@forEach
+                if (isTerminalSkippedOrFailed(target.url, model, forceUpscale)) return@forEach
+                val job = scope.launch {
+                    try {
+                        prefetchPermits.withPermit {
+                            upscaleForReader(
+                                url = target.url,
+                                headers = target.headers,
+                                model = model,
+                                gpuAcceleration = gpuAcceleration,
+                                allowVerticalTiling = allowVerticalTiling,
+                                maxSide = maxSide,
+                                maxPixels = maxPixels,
+                                isPrefetch = true,
+                                forceUpscale = forceUpscale,
+                            )
+                        }
+                    } finally {
+                        synchronized(prefetchLock) {
+                            if (prefetchJobs[target.url]?.isCompleted == true) {
+                                prefetchJobs.remove(target.url)
+                            }
+                        }
+                    }
+                }
+                prefetchJobs[target.url] = job
+            }
+        }
+        toCancel.forEach { it.cancel() }
+    }
+
+    fun cancelPrefetchJobs() {
+        val toCancel = synchronized(prefetchLock) {
+            val list = prefetchJobs.values.toList()
+            prefetchJobs.clear()
+            list
+        }
+        toCancel.forEach { it.cancel() }
+    }
+
     /** 切换超分模型或关闭超分时，取消其他模型的排队中任务，确保当前页立即响应新选择。 */
     fun cancelOtherModels(keepModel: UpscaleModelId?) {
+        cancelPrefetchJobs()
         val toCancel = synchronized(inFlight) {
             val matches = inFlight.entries.filter { it.value.model != keepModel }
             matches.forEach { inFlight.remove(it.key) }
@@ -156,6 +273,7 @@ object MangaUpscaleService {
     }
 
     fun clearCache() {
+        cancelPrefetchJobs()
         val hadEntries = synchronized(cacheLock) {
             val nonEmpty = cache.isNotEmpty()
             cache.clear()
@@ -233,26 +351,35 @@ object MangaUpscaleService {
         synchronized(cacheLock) { cache[key] }?.let { return it }
 
         val flight = synchronized(inFlight) {
-            val active = inFlight[key] ?: Flight(
-                model = model,
-                job = scope.async(start = CoroutineStart.LAZY) {
-                    runUpscalePipeline(
-                        url = url,
-                        headers = headers,
-                        model = model,
-                        gpuAcceleration = gpuAcceleration && model.directMlCompatible,
-                        allowVerticalTiling = allowVerticalTiling,
-                        maxSide = maxSide,
-                        maxPixels = maxPixels,
-                        key = key,
-                        isPrefetch = isPrefetch,
-                        forceUpscale = forceUpscale,
-                    )
-                },
-            ).also { created ->
-                inFlight[key] = created
-                created.job.invokeOnCompletion {
-                    synchronized(inFlight) { if (inFlight[key] === created) inFlight.remove(key) }
+            val existing = inFlight[key]
+            val active = if (existing != null) {
+                if (!isPrefetch) existing.promotedToForeground.set(true)
+                existing
+            } else {
+                val promoted = AtomicBoolean(!isPrefetch)
+                Flight(
+                    model = model,
+                    promotedToForeground = promoted,
+                    job = scope.async(start = CoroutineStart.LAZY) {
+                        runUpscalePipeline(
+                            url = url,
+                            headers = headers,
+                            model = model,
+                            gpuAcceleration = gpuAcceleration && model.directMlCompatible,
+                            allowVerticalTiling = allowVerticalTiling,
+                            maxSide = maxSide,
+                            maxPixels = maxPixels,
+                            key = key,
+                            isPrefetch = isPrefetch,
+                            promotedToForeground = promoted,
+                            forceUpscale = forceUpscale,
+                        )
+                    },
+                ).also { created ->
+                    inFlight[key] = created
+                    created.job.invokeOnCompletion {
+                        synchronized(inFlight) { if (inFlight[key] === created) inFlight.remove(key) }
+                    }
                 }
             }
             active.waiters++
@@ -274,54 +401,54 @@ object MangaUpscaleService {
     }
 
     private sealed interface PreparedUpscaleInput {
-        data class Ready(val dims: Pair<Int, Int>, val file: File) : PreparedUpscaleInput
-        data class SkippedHd(val width: Int, val height: Int) : PreparedUpscaleInput
+        data class Ready(
+            val dims: Pair<Int, Int>,
+            val file: File,
+            val downscaledFrom: Pair<Int, Int>? = null,
+        ) : PreparedUpscaleInput
         data object Unavailable : PreparedUpscaleInput
     }
 
     /**
      * 读取原图、检测尺寸并写入临时输入文件后立即释放 ByteArray 引用，
      * 避免原图字节数组在 Rust 推理挂起期间常驻 JVM 堆。
+     * 高分辨率原图直接按安全上限预降采样后送入 2× 超分，不再跳过或弹框询问。
      */
     private suspend fun prepareInputFile(
         url: String,
         headers: Map<String, String>,
         tmpDir: File,
         token: String,
-        forceUpscale: Boolean,
     ): PreparedUpscaleInput {
         val rawBytes = ImageCache.fetchRawBytesForUpscale(url, headers) ?: return PreparedUpscaleInput.Unavailable
-        val (dims, workerBytes, workerExt, skippedHd) = runCatching {
+        val (dims, workerBytes, workerExt, downscaledFrom) = runCatching {
             org.jetbrains.skia.Image.makeFromEncoded(rawBytes).use { img ->
                 val d = img.width to img.height
+                if (d.first < 64 || d.second < 64) {
+                    return@use null
+                }
                 if (!shouldUpscaleImage(d.first, d.second)) {
-                    if (!forceUpscale) {
-                        return@use Quad(d, ByteArray(0), "", true)
-                    }
-                    // 强行超分高分辨率糊图：先按安全上限做高质量降采样，再 2× AI 锐化重建，避免 8K 爆内存/TDR
+                    // 高分辨率原图直接按安全上限做高质量预降采样，再 2× AI 锐化重建，避免 8K 爆内存/TDR
                     val target = computeForceDownscaleTarget(d.first, d.second)
                     if (target != null) {
                         val resized = downscaleImageToPng(img, target.first, target.second)
                             ?: return@use null
-                        return@use Quad(target, resized, "png", false)
+                        return@use Quad(target, resized, "png", d)
                     }
                 }
                 val detected = detectWorkerImageExt(rawBytes)
                 if (detected != null) {
-                    Quad(d, rawBytes, detected, false)
+                    Quad(d, rawBytes, detected, null)
                 } else {
                     val png = img.encodeToData(org.jetbrains.skia.EncodedImageFormat.PNG)?.use { it.bytes }
                         ?: return@use null
-                    Quad(d, png, "png", false)
+                    Quad(d, png, "png", null)
                 }
             }
         }.getOrNull() ?: return PreparedUpscaleInput.Unavailable
-        if (skippedHd) {
-            return PreparedUpscaleInput.SkippedHd(dims.first, dims.second)
-        }
         val inFile = File(tmpDir, "in_$token.$workerExt")
         inFile.writeBytes(workerBytes)
-        return PreparedUpscaleInput.Ready(dims, inFile)
+        return PreparedUpscaleInput.Ready(dims, inFile, downscaledFrom)
     }
 
     private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
@@ -354,25 +481,26 @@ object MangaUpscaleService {
         maxPixels: Long,
         key: String,
         isPrefetch: Boolean,
+        promotedToForeground: AtomicBoolean,
         forceUpscale: Boolean,
     ): PageBitmapPayload? = withContext(Dispatchers.IO) {
         val tmpDir = File(System.getProperty("java.io.tmpdir"), "gamanga-upscale-tmp").apply { mkdirs() }
         val token = UUID.randomUUID().toString().replace("-", "").take(12)
         updateStatus(url, model, UpscalePageStatus.Processing)
-        val prepared = prepareInputFile(url, headers, tmpDir, token, forceUpscale)
-        val (dims, inFile) = when (prepared) {
-            is PreparedUpscaleInput.Ready -> prepared.dims to prepared.file
-            is PreparedUpscaleInput.SkippedHd -> {
-                updateStatus(url, model, UpscalePageStatus.SkippedHd(prepared.width, prepared.height))
-                AppLog.i("Upscale", "已高清自动跳过 model=${model.id} ${prepared.width}x${prepared.height}")
-                return@withContext null
-            }
+        val prepared = prepareInputFile(url, headers, tmpDir, token)
+        val ready = when (prepared) {
+            is PreparedUpscaleInput.Ready -> prepared
             PreparedUpscaleInput.Unavailable -> {
                 updateStatus(url, model, UpscalePageStatus.Failed)
                 return@withContext null
             }
         }
-        val outFile = File(tmpDir, "out_$token.png")
+        val dims = ready.dims
+        val inFile = ready.file
+        val downscaledFrom = ready.downscaledFrom
+        // CONSTRAINT: 新版 DLL 按 .grgba 扩展名直写零解码 Raw RGBA，旧版 DLL 会忽略扩展名写 PNG，
+        // decodePayloadForUpscaleFile 自动按文件头识别两种格式，保持 100% 向后兼容。
+        val outFile = File(tmpDir, "out_$token.grgba")
         try {
             val modelFile = MangaUpscalePluginManager.resolveModelFile(model)
             val result = LocalOcrClient.upscalePage(
@@ -382,6 +510,7 @@ object MangaUpscaleService {
                 range255 = model.range255,
                 gpuAcceleration = gpuAcceleration,
                 isPrefetch = isPrefetch,
+                promotedToForeground = promotedToForeground,
             )
             val report = result.getOrElse { err ->
                 AppLog.w("Upscale", "超分推理失败 model=${model.id}: ${err.message}")
@@ -392,18 +521,32 @@ object MangaUpscaleService {
                 updateStatus(url, model, UpscalePageStatus.Failed)
                 return@withContext null
             }
-            val outBytes = outFile.readBytes()
-            val decoded = ImageCache.decodePayloadForUpscale(
-                bytes = outBytes,
+            val decoded = ImageCache.decodePayloadForUpscaleFile(
+                file = outFile,
                 maxSide = maxOf(maxSide, 4096),
                 maxPixels = maxOf(maxPixels, 16_000_000L),
                 allowVerticalTiling = allowVerticalTiling,
             )
             putCache(key, decoded)
-            updateStatus(url, model, UpscalePageStatus.Applied)
+            val finalStatus = if (downscaledFrom != null) {
+                UpscalePageStatus.AppliedDownscaled(
+                    origWidth = downscaledFrom.first,
+                    origHeight = downscaledFrom.second,
+                    targetWidth = dims.first,
+                    targetHeight = dims.second,
+                )
+            } else {
+                UpscalePageStatus.Applied
+            }
+            updateStatus(url, model, finalStatus)
+            val sizeDesc = if (downscaledFrom != null) {
+                "downscale=${downscaledFrom.first}x${downscaledFrom.second}->${dims.first}x${dims.second}->${report.width}x${report.height}"
+            } else {
+                "${dims.first}x${dims.second}->${report.width}x${report.height}"
+            }
             AppLog.i(
                 "Upscale",
-                "model=${model.id} provider=${report.providerUsed} ${dims.first}x${dims.second}->${report.width}x${report.height} elapsedMs=${report.elapsedMs}",
+                "model=${model.id} provider=${report.providerUsed} $sizeDesc elapsedMs=${report.elapsedMs}",
             )
             decoded
         } catch (e: CancellationException) {

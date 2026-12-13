@@ -98,6 +98,8 @@ fun RemoteImage(
     loadEnabled: Boolean = true,
     /** 快速滑过时先等短暂稳定，再开始网络请求。 */
     loadDelayMillis: Long = 0,
+    /** 快速滚动/惯性滑行期间暂缓未命中缓存页的加载，停稳后立即放行；缓存命中不受影响。 */
+    deferWhileFastScrolling: (() -> Boolean)? = null,
     /** 解码长边上限；默认原图预算，封面缩略图传入 [ImageCache.COVER_MAX_SIDE] 走独立小图池。 */
     maxDecodeSide: Int = DECODE_MAX_SIDE,
     /** 超长条漫启用纵向分片解码与拼接，保持原图清晰度。 */
@@ -166,7 +168,17 @@ fun RemoteImage(
         val manualRetry = retryKey != consumedRetryKey || reloadKey != consumedReloadKey
         if (finished && !manualRetry) return@LaunchedEffect
         finished = false
-        if (loadDelayMillis > 0 && !manualRetry) kotlinx.coroutines.delay(loadDelayMillis)
+        if (!manualRetry) {
+            if (loadDelayMillis > 0) {
+                kotlinx.coroutines.delay(loadDelayMillis)
+            } else if (deferWhileFastScrolling != null) {
+                var waited = 0L
+                while (deferWhileFastScrolling() && waited < 96L) {
+                    kotlinx.coroutines.delay(16L)
+                    waited += 16L
+                }
+            }
+        }
         consumedRetryKey = retryKey
         consumedReloadKey = reloadKey
         val loadedPayload = try {
@@ -215,8 +227,11 @@ fun RemoteImage(
             upscaledPayload = hit
             return@LaunchedEffect
         }
-        // CONSTRAINT: 条漫快速滚动时滑过视口的页会在防抖窗口内被协程取消，不占用 GPU 推理队列。
-        kotlinx.coroutines.delay(if (allowVerticalTiling) 180L else 60L)
+        // CONSTRAINT: 若预超分已在跑当前页，0ms 立即接管并提权为前景；
+        // 仅在从头新起任务时保留短防抖，防止条漫快滑瞬间占用 GPU 队列。
+        if (!MangaUpscaleService.isInFlight(url, upscaleModel, allowVerticalTiling, upscaleForce)) {
+            kotlinx.coroutines.delay(if (allowVerticalTiling) 180L else 60L)
+        }
         val enhanced = MangaUpscaleService.upscaleForReader(
             url = url,
             headers = headers,
@@ -488,9 +503,15 @@ object ImageCache {
 
     private val decodeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    /** 阅读器原图与封面小图分开限流：大图限 2 防瞬时内存峰值，小图限 4 保证列表快速出图且不阻塞阅读器。 */
-    private val pageDecodePermits = Semaphore(2)
+    /** 解码并发分通道：前景可见页独享 4 路确保秒出图，后台预加载限 2 路且不抢占前景，封面小图独立 4 路。 */
+    private val foregroundDecodePermits = Semaphore(4)
+    private val prefetchDecodePermits = Semaphore(2)
     private val coverDecodePermits = Semaphore(4)
+
+    /** 阅读器原图新解码入池版本号，供 AI 超分预调度在原图就绪瞬间自动唤醒。 */
+    private val decodeVersionCounter = java.util.concurrent.atomic.AtomicLong(0L)
+    private val _decodeVersion = kotlinx.coroutines.flow.MutableStateFlow(0L)
+    val decodeVersion: kotlinx.coroutines.flow.StateFlow<Long> = _decodeVersion
 
     private fun isCoverRequest(maxSide: Int): Boolean = maxSide <= COVER_MAX_SIDE
 
@@ -584,6 +605,10 @@ object ImageCache {
 
     /** 所有阅读器窗口关闭后释放阅读器原图池并触发堆外 Skia 像素回收，保留书架/详情封面缓存避免返回主界面重新加载。 */
     fun trimPagesForIdle() {
+        synchronized(recentRawLock) {
+            recentRawBytes.clear()
+            recentRawTotalBytes = 0L
+        }
         val hadEntries = synchronized(pagePool) {
             val nonEmpty = pagePool.entries.isNotEmpty()
             pagePool.clearLocked()
@@ -619,7 +644,93 @@ object ImageCache {
     internal fun clearAllForTest() {
         synchronized(pagePool) { pagePool.clearLocked() }
         synchronized(coverPool) { coverPool.clearLocked() }
+        synchronized(recentRawLock) {
+            recentRawBytes.clear()
+            recentRawTotalBytes = 0L
+        }
         failedAt.clear()
+    }
+
+    private const val RECENT_RAW_MAX_ENTRIES = 4
+    private const val RECENT_RAW_MAX_BYTES = 16L * 1024 * 1024
+    private val recentRawLock = Any()
+    private val recentRawBytes = object : LinkedHashMap<String, ByteArray>(8, 0.75f, true) {}
+    private var recentRawTotalBytes = 0L
+
+    private class RawFlight(val job: Deferred<ByteArray>, var waiters: Int = 0)
+    private val rawDownloads = HashMap<String, RawFlight>()
+
+    private fun rawKeyOf(url: String, headers: Map<String, String>): String =
+        url + '|' + headers.entries.joinToString { "${it.key}=${it.value}" }
+
+    private fun peekRecentRaw(rawKey: String): ByteArray? = synchronized(recentRawLock) {
+        recentRawBytes[rawKey]
+    }
+
+    private fun putRecentRaw(rawKey: String, bytes: ByteArray) {
+        if (bytes.isEmpty() || bytes.size > RECENT_RAW_MAX_BYTES) return
+        synchronized(recentRawLock) {
+            recentRawBytes.remove(rawKey)?.let { recentRawTotalBytes -= it.size }
+            while (recentRawBytes.size >= RECENT_RAW_MAX_ENTRIES ||
+                recentRawTotalBytes + bytes.size > RECENT_RAW_MAX_BYTES
+            ) {
+                val eldest = recentRawBytes.entries.firstOrNull() ?: break
+                recentRawTotalBytes -= eldest.value.size
+                recentRawBytes.remove(eldest.key)
+            }
+            recentRawBytes[rawKey] = bytes
+            recentRawTotalBytes += bytes.size
+        }
+    }
+
+    /** 按 (url, headers) 单飞去重网络图片下载，防止原图、AI 超分与 AI 翻译并发重复请求同一漫画页。 */
+    private suspend fun fetchImageBytesShared(
+        url: String,
+        headers: Map<String, String>,
+        isCover: Boolean = false,
+        useDiskCache: Boolean = !isCover,
+    ): ByteArray {
+        val rawKey = rawKeyOf(url, headers)
+        peekRecentRaw(rawKey)?.let { return it }
+        if (useDiskCache) {
+            PageDiskCache.get(url)?.let { diskBytes ->
+                putRecentRaw(rawKey, diskBytes)
+                return diskBytes
+            }
+        }
+        val flight = synchronized(rawDownloads) {
+            val active = rawDownloads[rawKey] ?: RawFlight(
+                decodeScope.async(start = CoroutineStart.LAZY) {
+                    val bytes = fetchImageBytes(url, headers, isCover = isCover)
+                    if (!isCover) putRecentRaw(rawKey, bytes)
+                    if (useDiskCache) {
+                        decodeScope.launch { runCatching { PageDiskCache.put(url, bytes) } }
+                    }
+                    bytes
+                },
+            ).also { created ->
+                rawDownloads[rawKey] = created
+                created.job.invokeOnCompletion {
+                    synchronized(rawDownloads) {
+                        if (rawDownloads[rawKey] === created) rawDownloads.remove(rawKey)
+                    }
+                }
+            }
+            active.waiters++
+            active
+        }
+        try {
+            flight.job.start()
+            return flight.job.await()
+        } finally {
+            synchronized(rawDownloads) {
+                flight.waiters--
+                if (flight.waiters == 0 && !flight.job.isCompleted) {
+                    if (rawDownloads[rawKey] === flight) rawDownloads.remove(rawKey)
+                    flight.job.cancel()
+                }
+            }
+        }
     }
 
     private val foregroundLoads = java.util.concurrent.atomic.AtomicInteger(0)
@@ -680,22 +791,122 @@ object ImageCache {
         maxSide: Int,
         maxPixels: Long,
         allowVerticalTiling: Boolean,
-    ): PageBitmapPayload = decodePayload(bytes, maxSide, maxPixels, allowVerticalTiling)
+    ): PageBitmapPayload {
+        val rawHeader = parseGrgbHeader(bytes)
+        if (rawHeader != null && bytes.size.toLong() == 16L + rawHeader.first.toLong() * rawHeader.second.toLong() * 4L) {
+            val (w, h) = rawHeader
+            val info = org.jetbrains.skia.ImageInfo(
+                w,
+                h,
+                org.jetbrains.skia.ColorType.RGBA_8888,
+                org.jetbrains.skia.ColorAlphaType.OPAQUE,
+            )
+            return org.jetbrains.skia.Image.makeRaster(info, bytes.copyOfRange(16, bytes.size), w * 4).use { img ->
+                decodeSkiaImageToPayload(img, maxSide, maxPixels, allowVerticalTiling)
+            }
+        }
+        return decodePayload(bytes, maxSide, maxPixels, allowVerticalTiling)
+    }
+
+    /**
+     * 优先按零解码 GRGB Raw RGBA 格式直读超分输出文件（省去 PNG 压缩与二次解码），
+     * 若检测到旧版 DLL 输出的 PNG 或其他编码格式则无缝回退至 Skia 编码解码。
+     */
+    internal fun decodePayloadForUpscaleFile(
+        file: java.io.File,
+        maxSide: Int,
+        maxPixels: Long,
+        allowVerticalTiling: Boolean,
+    ): PageBitmapPayload {
+        val fileLen = file.length()
+        if (fileLen > 16L) {
+            val header = ByteArray(16)
+            val headerRead = java.io.FileInputStream(file).use { fis ->
+                var off = 0
+                while (off < 16) {
+                    val n = fis.read(header, off, 16 - off)
+                    if (n <= 0) break
+                    off += n
+                }
+                off
+            }
+            val rawHeader = if (headerRead == 16) parseGrgbHeader(header) else null
+            if (rawHeader != null) {
+                val (w, h) = rawHeader
+                val expectedBytes = w.toLong() * h.toLong() * 4L
+                if (expectedBytes in 1L..Int.MAX_VALUE.toLong() && fileLen == 16L + expectedBytes) {
+                    val pixels = ByteArray(expectedBytes.toInt())
+                    java.io.FileInputStream(file).use { fis ->
+                        var skipped = 0L
+                        while (skipped < 16L) {
+                            val s = fis.skip(16L - skipped)
+                            if (s <= 0L) break
+                            skipped += s
+                        }
+                        var off = 0
+                        while (off < pixels.size) {
+                            val n = fis.read(pixels, off, pixels.size - off)
+                            if (n <= 0) break
+                            off += n
+                        }
+                        if (off != pixels.size) {
+                            throw java.io.EOFException("Truncated GRGB upscale payload")
+                        }
+                    }
+                    val info = org.jetbrains.skia.ImageInfo(
+                        w,
+                        h,
+                        org.jetbrains.skia.ColorType.RGBA_8888,
+                        org.jetbrains.skia.ColorAlphaType.OPAQUE,
+                    )
+                    return org.jetbrains.skia.Image.makeRaster(info, pixels, w * 4).use { img ->
+                        decodeSkiaImageToPayload(img, maxSide, maxPixels, allowVerticalTiling)
+                    }
+                }
+            }
+        }
+        return decodePayload(file.readBytes(), maxSide, maxPixels, allowVerticalTiling)
+    }
+
+    private fun parseGrgbHeader(header: ByteArray): Pair<Int, Int>? {
+        if (header.size < 16) return null
+        if (header[0] != 'G'.code.toByte() ||
+            header[1] != 'R'.code.toByte() ||
+            header[2] != 'G'.code.toByte() ||
+            header[3] != 'B'.code.toByte()
+        ) return null
+        val w = (header[4].toInt() and 0xFF) or
+            ((header[5].toInt() and 0xFF) shl 8) or
+            ((header[6].toInt() and 0xFF) shl 16) or
+            ((header[7].toInt() and 0xFF) shl 24)
+        val h = (header[8].toInt() and 0xFF) or
+            ((header[9].toInt() and 0xFF) shl 8) or
+            ((header[10].toInt() and 0xFF) shl 16) or
+            ((header[11].toInt() and 0xFF) shl 24)
+        val fmt = (header[12].toInt() and 0xFF) or
+            ((header[13].toInt() and 0xFF) shl 8) or
+            ((header[14].toInt() and 0xFF) shl 16) or
+            ((header[15].toInt() and 0xFF) shl 24)
+        if (fmt != 1 || w <= 0 || h <= 0) return null
+        return w to h
+    }
 
     internal suspend fun fetchRawBytesForUpscale(
         url: String,
         headers: Map<String, String>,
     ): ByteArray? = withContext(Dispatchers.IO) {
-        runCatching {
+        try {
             val isLocalZip = app.gamanga.desktop.source.LocalArchiveImageReader.isLocalArchiveUri(url)
             when {
                 url.startsWith("file:") -> java.nio.file.Files.readAllBytes(java.nio.file.Paths.get(java.net.URI(url)))
                 isLocalZip -> app.gamanga.desktop.source.LocalArchiveImageReader.readBytes(url)
-                else -> PageDiskCache.get(url) ?: fetchImageBytes(url, headers, isCover = false).also { net ->
-                    runCatching { PageDiskCache.put(url, net) }
-                }
+                else -> fetchImageBytesShared(url, headers, isCover = false, useDiskCache = true)
             }
-        }.getOrNull()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     private fun decodePayload(
@@ -704,6 +915,15 @@ object ImageCache {
         maxPixels: Long,
         allowVerticalTiling: Boolean,
     ): PageBitmapPayload = org.jetbrains.skia.Image.makeFromEncoded(bytes).use { img ->
+        decodeSkiaImageToPayload(img, maxSide, maxPixels, allowVerticalTiling)
+    }
+
+    private fun decodeSkiaImageToPayload(
+        img: org.jetbrains.skia.Image,
+        maxSide: Int,
+        maxPixels: Long,
+        allowVerticalTiling: Boolean,
+    ): PageBitmapPayload {
         val slices = if (allowVerticalTiling && !isCoverRequest(maxSide)) {
             planVerticalTiles(img.width, img.height, TILE_HEIGHT_PX, DECODE_MAX_SIDE)
         } else {
@@ -743,7 +963,7 @@ object ImageCache {
                 surface.makeImageSnapshot().use { it.toComposeImageBitmap() }
             }
         }
-        PageBitmapPayload(tiles, cappedByBudget = false)
+        return PageBitmapPayload(tiles, cappedByBudget = false)
     }
 
     suspend fun load(
@@ -753,6 +973,8 @@ object ImageCache {
         retryFailed: Boolean = false,
         maxSide: Int = DECODE_MAX_SIDE,
         maxPixels: Long = DECODE_MAX_PIXELS,
+        allowVerticalTiling: Boolean = false,
+        cancelOnNoWaiters: Boolean = true,
     ): ImageBitmap? = loadTiles(
         url = url,
         headers = headers,
@@ -760,7 +982,8 @@ object ImageCache {
         retryFailed = retryFailed,
         maxSide = maxSide,
         maxPixels = maxPixels,
-        allowVerticalTiling = false,
+        allowVerticalTiling = allowVerticalTiling,
+        cancelOnNoWaiters = cancelOnNoWaiters,
     )?.primary
 
     internal suspend fun loadTiles(
@@ -771,6 +994,7 @@ object ImageCache {
         maxSide: Int = DECODE_MAX_SIDE,
         maxPixels: Long = DECODE_MAX_PIXELS,
         allowVerticalTiling: Boolean = true,
+        cancelOnNoWaiters: Boolean = true,
     ): PageBitmapPayload? {
         if (url == null) return null
         peekTiles(url, headers, maxSide, maxPixels, allowVerticalTiling)?.let { return it }
@@ -792,7 +1016,7 @@ object ImageCache {
         val flight = synchronized(inFlight) {
             val active = inFlight[flightKey] ?: Flight(decodeScope.async(start = CoroutineStart.LAZY) {
                 peekTiles(url, headers, maxSide, maxPixels, allowVerticalTiling)
-                    ?: downloadAndDecode(url, headers, baseKey, maxSide, maxPixels, allowVerticalTiling, pool)
+                    ?: downloadAndDecode(url, headers, baseKey, maxSide, maxPixels, allowVerticalTiling, pool, foreground)
             }).also { created ->
                 inFlight[flightKey] = created
                 created.job.invokeOnCompletion {
@@ -815,7 +1039,7 @@ object ImageCache {
             if (trackForeground) foregroundLoads.decrementAndGet()
             synchronized(inFlight) {
                 flight.waiters--
-                if (flight.waiters == 0 && !flight.job.isCompleted) {
+                if (cancelOnNoWaiters && flight.waiters == 0 && !flight.job.isCompleted) {
                     if (inFlight[flightKey] === flight) inFlight.remove(flightKey)
                     flight.job.cancel()
                 }
@@ -831,6 +1055,7 @@ object ImageCache {
         maxPixels: Long,
         allowVerticalTiling: Boolean,
         pool: Pool,
+        foreground: Boolean = false,
     ): PageBitmapPayload? {
         return try {
             val payload = withContext(Dispatchers.IO) {
@@ -838,35 +1063,34 @@ object ImageCache {
                 val useDiskCache = !isCoverRequest(maxSide) && !url.startsWith("file:") && !isLocalZip
                 if (url.startsWith("file:")) {
                     val bytes = java.nio.file.Files.readAllBytes(java.nio.file.Paths.get(java.net.URI(url)))
-                    decodeGuarded(bytes, maxSide, maxPixels, allowVerticalTiling, pool)
+                    decodeGuarded(bytes, maxSide, maxPixels, allowVerticalTiling, pool, foreground)
                 } else if (isLocalZip) {
                     val bytes = app.gamanga.desktop.source.LocalArchiveImageReader.readBytes(url)
-                    decodeGuarded(bytes, maxSide, maxPixels, allowVerticalTiling, pool)
+                    decodeGuarded(bytes, maxSide, maxPixels, allowVerticalTiling, pool, foreground)
                 } else if (useDiskCache) {
-                    val diskHit = PageDiskCache.get(url)
-                    if (diskHit != null) {
-                        val decodedFromDisk = runCatching { decodeGuarded(diskHit, maxSide, maxPixels, allowVerticalTiling, pool) }
-                        if (decodedFromDisk.isSuccess) {
-                            decodedFromDisk.getOrThrow()
-                        } else {
-                            val err = decodedFromDisk.exceptionOrNull()!!
-                            if (err is OutOfMemoryError || err is kotlinx.coroutines.CancellationException) throw err
-                            PageDiskCache.remove(url)
-                            val netBytes = fetchImageBytes(url, headers, isCover = isCoverRequest(maxSide))
-                            decodeGuarded(netBytes, maxSide, maxPixels, allowVerticalTiling, pool).also {
-                                runCatching { PageDiskCache.put(url, netBytes) }
-                            }
-                        }
+                    val bytes = fetchImageBytesShared(url, headers, isCover = false, useDiskCache = true)
+                    val decoded = runCatching {
+                        decodeGuarded(bytes, maxSide, maxPixels, allowVerticalTiling, pool, foreground)
+                    }
+                    if (decoded.isSuccess) {
+                        decoded.getOrThrow()
                     } else {
-                        val netBytes = fetchImageBytes(url, headers, isCover = isCoverRequest(maxSide))
-                        decodeGuarded(netBytes, maxSide, maxPixels, allowVerticalTiling, pool).also {
-                            runCatching { PageDiskCache.put(url, netBytes) }
+                        val err = decoded.exceptionOrNull()!!
+                        if (err is OutOfMemoryError || err is kotlinx.coroutines.CancellationException) throw err
+                        synchronized(recentRawLock) {
+                            recentRawBytes.remove(rawKeyOf(url, headers))?.let { recentRawTotalBytes -= it.size }
+                        }
+                        PageDiskCache.remove(url)
+                        val netBytes = fetchImageBytes(url, headers, isCover = false)
+                        putRecentRaw(rawKeyOf(url, headers), netBytes)
+                        decodeGuarded(netBytes, maxSide, maxPixels, allowVerticalTiling, pool, foreground).also {
+                            decodeScope.launch { runCatching { PageDiskCache.put(url, netBytes) } }
                         }
                     }
                 } else {
                     val primaryResult = runCatching {
                         val bytes = fetchImageBytes(url, headers, isCover = isCoverRequest(maxSide))
-                        decodeGuarded(bytes, maxSide, maxPixels, allowVerticalTiling, pool)
+                        decodeGuarded(bytes, maxSide, maxPixels, allowVerticalTiling, pool, foreground)
                     }
                     if (primaryResult.isSuccess) {
                         primaryResult.getOrThrow()
@@ -879,7 +1103,7 @@ object ImageCache {
                             null
                         }
                         if (fallbackBytes != null) {
-                            decodeGuarded(fallbackBytes, maxSide, maxPixels, allowVerticalTiling, pool)
+                            decodeGuarded(fallbackBytes, maxSide, maxPixels, allowVerticalTiling, pool, foreground)
                         } else {
                             throw err
                         }
@@ -889,6 +1113,7 @@ object ImageCache {
             failedAt.remove(baseKey)
             val storageKey = if (payload.tiles.size > 1) tileKeyOf(baseKey) else baseKey
             val shouldReclaim = synchronized(pool) { pool.putLocked(storageKey, payload) }
+            if (pool === pagePool) _decodeVersion.value = decodeVersionCounter.incrementAndGet()
             if (shouldReclaim) maybeScheduleNativeReclaim()
             payload
         } catch (e: kotlinx.coroutines.CancellationException) {
@@ -929,8 +1154,13 @@ object ImageCache {
         maxPixels: Long,
         allowVerticalTiling: Boolean,
         pool: Pool,
+        foreground: Boolean = false,
     ): PageBitmapPayload {
-        val permits = if (isCoverRequest(maxSide)) coverDecodePermits else pageDecodePermits
+        val permits = when {
+            isCoverRequest(maxSide) -> coverDecodePermits
+            foreground -> foregroundDecodePermits
+            else -> prefetchDecodePermits
+        }
         return try {
             permits.withPermit { decodePayload(bytes, maxSide = maxSide, maxPixels = maxPixels, allowVerticalTiling = allowVerticalTiling) }
         } catch (e: OutOfMemoryError) {

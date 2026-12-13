@@ -176,7 +176,10 @@ import app.gamanga.desktop.ui.theme.Tokens
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
@@ -398,11 +401,9 @@ fun ReaderScreen(
     val upscaleSettings by MangaUpscaleStore.settings.collectAsState()
     val upscalePageStatus by MangaUpscaleService.pageStatus.collectAsState()
     var upscaleRevision by remember { mutableIntStateOf(0) }
-    // 强行超分仅作用于本次阅读会话（换漫画或重进阅读器自动复位，防止误伤正常高清源）
-    var forceUpscale by remember(mangaPrefKey) { mutableStateOf(false) }
-    var upscaleClickPromptSeq by remember { mutableIntStateOf(0) }
-    var upscaleSkippedBubble by remember { mutableStateOf<UpscalePageStatus.SkippedHd?>(null) }
-    var forceUpscaleConfirmPending by remember { mutableStateOf<UpscalePageStatus.SkippedHd?>(null) }
+    var upscaleSwitchSeq by remember { mutableIntStateOf(0) }
+    var upscaleDownscaleNotice by remember { mutableStateOf<String?>(null) }
+    var upscaleDownscaleNotifiedKey by remember(mangaPrefKey) { mutableStateOf<String?>(null) }
     val activeUpscaleModel = if (
         upscaleSettings.pluginEnabled &&
         upscaleSettings.enabled &&
@@ -577,11 +578,19 @@ fun ReaderScreen(
                 }
             }
             try {
-                val payload = withContext(Dispatchers.IO) {
+                val pageHeaders = targetPage.requestHeaders()
+                val reuseDisplayed = ImageCache.peekTiles(
+                    url = targetPage.url,
+                    headers = pageHeaders,
+                    maxSide = READER_DISPLAY_MAX_SIDE,
+                    maxPixels = READER_DISPLAY_MAX_PIXELS,
+                    allowVerticalTiling = settings.mode == ReaderMode.VERTICAL,
+                )?.takeIf { it.tiles.size == 1 }
+                val payload = reuseDisplayed ?: withContext(Dispatchers.IO) {
                     ImageCache.loadTiles(
                         url = targetPage.url,
-                        headers = targetPage.requestHeaders(),
-                        foreground = true,
+                        headers = pageHeaders,
+                        foreground = !isPrefetch,
                         maxSide = READER_DISPLAY_MAX_SIDE,
                         maxPixels = READER_DISPLAY_MAX_PIXELS,
                         allowVerticalTiling = false,
@@ -760,23 +769,27 @@ fun ReaderScreen(
     val visibleTranslatePages = remember(pages.size, spreads, pageIndex, currentPage, verticalVisiblePages, settings.mode) {
         visibleTranslatePagesNow()
     }
-    LaunchedEffect(upscaleClickPromptSeq, upscalePageStatus, activeUpscaleModel, visibleTranslatePages, forceUpscale) {
-        val model = activeUpscaleModel
-        if (upscaleClickPromptSeq <= 0 || model == null || forceUpscale) return@LaunchedEffect
-        val skipped = visibleTranslatePages.mapNotNull { pIdx ->
+    LaunchedEffect(upscaleSwitchSeq, upscalePageStatus, activeUpscaleModel, visibleTranslatePages) {
+        val model = activeUpscaleModel ?: run {
+            upscaleDownscaleNotice = null
+            return@LaunchedEffect
+        }
+        val noticeKey = "${model.id}|$upscaleSwitchSeq"
+        if (upscaleDownscaleNotifiedKey == noticeKey) return@LaunchedEffect
+        val appliedDownscaled = visibleTranslatePages.mapNotNull { pIdx ->
             pages.getOrNull(pIdx)?.url?.let { u ->
                 upscalePageStatus[MangaUpscaleService.statusKey(u, model)]
             }
-        }.filterIsInstance<UpscalePageStatus.SkippedHd>().firstOrNull()
-        if (skipped != null) {
-            upscaleSkippedBubble = skipped
-            upscaleClickPromptSeq = 0
+        }.filterIsInstance<UpscalePageStatus.AppliedDownscaled>().firstOrNull()
+        if (appliedDownscaled != null) {
+            upscaleDownscaleNotifiedKey = noticeKey
+            upscaleDownscaleNotice = "当前为高分辨率原图，已通过预降采样执行超分"
         }
     }
-    LaunchedEffect(upscaleSkippedBubble) {
-        if (upscaleSkippedBubble != null) {
-            delay(6_500L)
-            upscaleSkippedBubble = null
+    LaunchedEffect(upscaleDownscaleNotice) {
+        if (upscaleDownscaleNotice != null) {
+            delay(1_800L)
+            upscaleDownscaleNotice = null
         }
     }
     LaunchedEffect(visibleTranslatePages, aiSettings.isFreeMode) {
@@ -827,62 +840,67 @@ fun ReaderScreen(
         }
     }
     LaunchedEffect(
-        index,
         visibleTranslatePages,
         activeUpscaleModel,
-        forceUpscale,
         upscaleSettings.gpuAcceleration,
         upscaleRevision,
         settings.mode,
         pages.size,
     ) {
-        val model = activeUpscaleModel ?: return@LaunchedEffect
+        val model = activeUpscaleModel ?: run {
+            MangaUpscaleService.cancelPrefetchJobs()
+            return@LaunchedEffect
+        }
         if (visibleTranslatePages.isEmpty() || pages.isEmpty()) return@LaunchedEffect
         val allowTiling = settings.mode == ReaderMode.VERTICAL
-        val lookahead = if (settings.mode == ReaderMode.DOUBLE) 2 else 1
-        delay(if (allowTiling) 180L else 100L)
-        // CONSTRAINT: 先确保当前可见页完成超分（与 RemoteImage 共享 inFlight 不重复计算），再立即补齐下一页超分缓存。
-        visibleTranslatePages.forEach { curIdx ->
-            val curPage = pages.getOrNull(curIdx) ?: return@forEach
-            if (MangaUpscaleService.peek(curPage.url, model, allowTiling, forceUpscale) == null) {
-                MangaUpscaleService.upscaleForReader(
-                    url = curPage.url,
-                    headers = curPage.requestHeaders(),
-                    model = model,
-                    gpuAcceleration = upscaleSettings.gpuAcceleration,
-                    allowVerticalTiling = allowTiling,
-                    maxSide = READER_DISPLAY_MAX_SIDE,
-                    maxPixels = READER_DISPLAY_MAX_PIXELS,
-                    isPrefetch = false,
-                    forceUpscale = forceUpscale,
-                )
+        val lookahead = if (settings.mode == ReaderMode.DOUBLE) 4 else 2
+        delay(if (allowTiling) 120L else 60L)
+        val visibleUrls = visibleTranslatePages.mapNotNull { pages.getOrNull(it)?.url }.toSet()
+        // CONSTRAINT: 监听 ImageCache.decodeVersion，原图一就绪即自动补齐后 2~4 页预超分，
+        // 且仅取消滑出窗口的旧任务，避免滚动时把算到一半的下一页预超分误杀重算。
+        ImageCache.decodeVersion.collect {
+            val cachedAhead = buildSet {
+                val anchor = visibleTranslatePages.max()
+                for (p in (anchor + 1) until (anchor + 1 + lookahead).coerceAtMost(pages.size)) {
+                    val u = pages.getOrNull(p)?.url
+                    if (MangaUpscaleService.peek(u, model, allowTiling) != null ||
+                        MangaUpscaleService.isTerminalSkippedOrFailed(u, model)
+                    ) {
+                        add(p)
+                    }
+                }
             }
-        }
-        val cachedAhead = buildSet {
-            val anchor = visibleTranslatePages.max()
-            for (p in (anchor + 1) until (anchor + 1 + lookahead).coerceAtMost(pages.size)) {
-                val u = pages.getOrNull(p)?.url
-                if (MangaUpscaleService.peek(u, model, allowTiling, forceUpscale) != null) add(p)
+            val toPrefetch = MangaUpscaleService.computePrefetchPages(
+                visiblePages = visibleTranslatePages,
+                totalPages = pages.size,
+                cachedPages = cachedAhead,
+                lookaheadCount = lookahead,
+            )
+            val candidateUrls = toPrefetch.mapNotNull { pages.getOrNull(it)?.url }.toSet()
+            val readyTargets = toPrefetch.mapNotNull { nextIdx ->
+                val nextPage = pages.getOrNull(nextIdx) ?: return@mapNotNull null
+                val nextHeaders = nextPage.requestHeaders()
+                if (!ImageCache.hasTiles(
+                        nextPage.url,
+                        nextHeaders,
+                        maxSide = READER_DISPLAY_MAX_SIDE,
+                        maxPixels = READER_DISPLAY_MAX_PIXELS,
+                        allowVerticalTiling = allowTiling,
+                    )
+                ) {
+                    return@mapNotNull null
+                }
+                MangaUpscaleService.PrefetchTarget(nextPage.url, nextHeaders)
             }
-        }
-        val toPrefetch = MangaUpscaleService.computePrefetchPages(
-            visiblePages = visibleTranslatePages,
-            totalPages = pages.size,
-            cachedPages = cachedAhead,
-            lookaheadCount = lookahead,
-        )
-        toPrefetch.forEach { nextIdx ->
-            val nextPage = pages.getOrNull(nextIdx) ?: return@forEach
-            MangaUpscaleService.upscaleForReader(
-                url = nextPage.url,
-                headers = nextPage.requestHeaders(),
+            MangaUpscaleService.updatePrefetchWindow(
+                keepUrls = visibleUrls + candidateUrls,
+                targets = readyTargets,
                 model = model,
                 gpuAcceleration = upscaleSettings.gpuAcceleration,
                 allowVerticalTiling = allowTiling,
                 maxSide = READER_DISPLAY_MAX_SIDE,
                 maxPixels = READER_DISPLAY_MAX_PIXELS,
-                isPrefetch = true,
-                forceUpscale = forceUpscale,
+                forceUpscale = false,
             )
         }
     }
@@ -1189,7 +1207,8 @@ fun ReaderScreen(
                 }
                 if (list.isNotEmpty()) {
                     val probe = restoreTo.coerceIn(0, list.lastIndex)
-                    // CONSTRAINT: 比例探测必须限时，避免首图网络阻塞导致顶部加载条永不消失。
+                    // CONSTRAINT: 比例探测必须限时，避免首图网络阻塞导致顶部加载条永不消失；
+                    // 超时不取消在飞下载（cancelOnNoWaiters = false），让随后挂载的 RemoteImage 直接无缝接管，避免拷贝等慢 CDN 首图被拦腰掐断重下。
                     val bmp = withTimeoutOrNull(1500) {
                         ImageCache.load(
                             list[probe].url,
@@ -1197,6 +1216,8 @@ fun ReaderScreen(
                             foreground = true,
                             maxSide = READER_DISPLAY_MAX_SIDE,
                             maxPixels = READER_DISPLAY_MAX_PIXELS,
+                            allowVerticalTiling = settings.mode == ReaderMode.VERTICAL,
+                            cancelOnNoWaiters = false,
                         )
                     }
                     if (bmp != null && bmp.height > 0) {
@@ -1441,13 +1462,16 @@ fun ReaderScreen(
 
     val visibleOnly = target.type == SourceType.COPYMANGA
     val imageLoadDelay = if (visibleOnly) VISIBLE_IMAGE_SETTLE_MILLIS else 0L
+    var lastPageTurnAtMs by remember { mutableStateOf(0L) }
+    var rapidPageTurn by remember { mutableStateOf(false) }
     ReaderPrefetch(
         pages = if (streamActive && streamPages.isNotEmpty()) streamPages else pages,
         mode = settings.mode,
         listState = listState,
         visibleOnly = visibleOnly,
         isLocal = target.type == SourceType.LOCAL,
-        isSelfHosted = target.type == SourceType.KOMGA,
+        isSelfHosted = target.type in setOf(SourceType.KOMGA, SourceType.KAVITA, SourceType.OPDS),
+        isQuotaLimited = target.type == SourceType.KOMIIC,
         maxDecodeSide = READER_DISPLAY_MAX_SIDE,
         maxDecodePixels = READER_DISPLAY_MAX_PIXELS,
         pageKeys = if (streamActive && streamPageKeys.isNotEmpty()) streamPageKeys else null,
@@ -1500,18 +1524,26 @@ fun ReaderScreen(
                     appendBlockedChId = nextCh.id
                     return@collect
                 }
-                val warmCount = 2
-                nextPages.take(warmCount).forEach { p ->
-                    runCatching {
-                        ImageCache.loadTiles(
-                            url = p.url,
-                            headers = p.requestHeaders(),
-                            foreground = false,
-                            maxSide = READER_DISPLAY_MAX_SIDE,
-                            maxPixels = READER_DISPLAY_MAX_PIXELS,
-                            allowVerticalTiling = true,
-                        )
-                    }
+                val warmCount = if (isCopymanga) 1 else 2
+                coroutineScope {
+                    nextPages.take(warmCount).map { p ->
+                        async {
+                            try {
+                                ImageCache.loadTiles(
+                                    url = p.url,
+                                    headers = p.requestHeaders(),
+                                    foreground = false,
+                                    maxSide = READER_DISPLAY_MAX_SIDE,
+                                    maxPixels = READER_DISPLAY_MAX_PIXELS,
+                                    allowVerticalTiling = true,
+                                )
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Throwable) {
+                                // 预热失败不阻断续接下一话，正文可见时会自动重试
+                            }
+                        }
+                    }.awaitAll()
                 }
                 if (sessionAtStart != streamSessionKey || !currentAutoNextChapter || settings.mode != ReaderMode.VERTICAL) {
                     return@collect
@@ -1640,6 +1672,9 @@ fun ReaderScreen(
 
     fun wheelPageTurn(forward: Boolean) {
         if (pages.isEmpty()) return
+        val now = System.currentTimeMillis()
+        rapidPageTurn = now - lastPageTurnAtMs in 1L..130L
+        lastPageTurnAtMs = now
         val edge = spreadChapterEdge(currentSpreads, pageIndex, forward)
         if (edge == ChapterEdge.NONE) {
             scrollController.edgeAccum = 0f
@@ -2048,15 +2083,15 @@ fun ReaderScreen(
                                                         allowVerticalTiling = true,
                                                         maxDecodeSide = READER_DISPLAY_MAX_SIDE,
                                                         maxDecodePixels = READER_DISPLAY_MAX_PIXELS,
-                                                        loadEnabled = !visibleOnly || readerPageVisible(listState, row.key),
+                                                        loadEnabled = readerPageVisible(listState, row.key),
                                                         loadDelayMillis = imageLoadDelay,
+                                                        deferWhileFastScrolling = if (visibleOnly) null else { { scrollController.isFastScrolling } },
                                                         colorFilter = activeColorFilter,
                                                         cropSettings = crop,
                                                         rotationDegrees = rotation.degrees,
                                                         upscaleModel = activeUpscaleModel,
                                                         upscaleGpu = upscaleSettings.gpuAcceleration,
                                                         upscaleRevision = upscaleRevision,
-                                                        upscaleForce = forceUpscale,
                                                         onRatioKnown = { real ->
                                                             if (row.chapterIndex == index &&
                                                                 learnedRatio <= 0f &&
@@ -2104,15 +2139,15 @@ fun ReaderScreen(
                                                 allowVerticalTiling = true,
                                                 maxDecodeSide = READER_DISPLAY_MAX_SIDE,
                                                 maxDecodePixels = READER_DISPLAY_MAX_PIXELS,
-                                                loadEnabled = !visibleOnly || readerPageVisible(listState, i, page.url),
+                                                loadEnabled = readerPageVisible(listState, i, page.url),
                                                 loadDelayMillis = imageLoadDelay,
+                                                deferWhileFastScrolling = if (visibleOnly) null else { { scrollController.isFastScrolling } },
                                                 colorFilter = activeColorFilter,
                                                 cropSettings = crop,
                                                 rotationDegrees = rotation.degrees,
                                                 upscaleModel = activeUpscaleModel,
                                                 upscaleGpu = upscaleSettings.gpuAcceleration,
                                                 upscaleRevision = upscaleRevision,
-                                                upscaleForce = forceUpscale,
                                                 onRatioKnown = { real ->
                                                     // CONSTRAINT: 仅在顶部区域学习占位比例，滑到中后段再改会导致整列高度变化引发跳页。
                                                     if (learnedRatio <= 0f &&
@@ -2209,7 +2244,7 @@ fun ReaderScreen(
                             count = activeSpread.last - activeSpread.first + 1,
                             rtl = settings.direction == ReaderDirection.RTL,
                             zoom = settings.zoom,
-                            loadDelayMillis = imageLoadDelay,
+                            loadDelayMillis = if (visibleOnly) imageLoadDelay else if (rapidPageTurn) 45L else 0L,
                             knownRatios = pageRatios,
                             colorFilter = activeColorFilter,
                             cropSettings = crop,
@@ -2217,7 +2252,6 @@ fun ReaderScreen(
                             upscaleModel = activeUpscaleModel,
                             upscaleGpu = upscaleSettings.gpuAcceleration,
                             upscaleRevision = upscaleRevision,
-                            upscaleForce = forceUpscale,
                             onPageBoundsChanged = { pIdx, rect ->
                                 pageBoundsInRoot[pIdx] = rect
                             },
@@ -2307,38 +2341,6 @@ fun ReaderScreen(
                             },
                         )
                     }
-                } ?: upscaleSkippedBubble?.let { skipped ->
-                    Row(
-                        Modifier
-                            .align(Alignment.TopCenter)
-                            .padding(top = 12.dp)
-                            .background(Tokens.Color.ReaderScrim, RoundedCornerShape(8.dp))
-                            .padding(horizontal = 14.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Text(
-                            text = "原图已达高清上限（${skipped.width}×${skipped.height}），已自动跳过超分",
-                            color = Tokens.Color.ReaderText,
-                            fontSize = 12.5.sp,
-                        )
-                        Text(
-                            text = "强行开启",
-                            color = Tokens.Color.Accent,
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier.clickable {
-                                upscaleSkippedBubble = null
-                                forceUpscaleConfirmPending = skipped
-                            },
-                        )
-                        Text(
-                            text = "×",
-                            color = Tokens.Color.ReaderInkSecondary,
-                            fontSize = 13.sp,
-                            modifier = Modifier.clickable { upscaleSkippedBubble = null },
-                        )
-                    }
                 } ?: chapterToast?.let { msg ->
                     Text(
                         msg,
@@ -2363,6 +2365,18 @@ fun ReaderScreen(
                             .background(Tokens.Color.ReaderScrim, RoundedCornerShape(8.dp))
                             .padding(horizontal = 16.dp, vertical = 10.dp),
                     )
+                } else {
+                    upscaleDownscaleNotice?.let { msg ->
+                        Text(
+                            msg,
+                            color = Tokens.Color.ReaderText,
+                            fontSize = 14.sp,
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .background(Tokens.Color.ReaderScrim, RoundedCornerShape(8.dp))
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                        )
+                    }
                 }
 
                 if (showEndPanel) {
@@ -2664,18 +2678,10 @@ fun ReaderScreen(
                 overlayOnPage = translateOverlayOnPage,
                 upscaleEnabled = activeUpscaleModel != null,
                 upscaleModel = upscaleSettings.model,
-                upscaleForceActive = forceUpscale,
-                onDisableForceUpscale = {
-                    forceUpscale = false
-                    MangaUpscaleService.clearCache()
-                    upscaleRevision++
-                    chapterToast = "已关闭强制超分，恢复高清自动跳过"
-                },
                 onSelectUpscale = { chosen ->
                     if (chosen == null) {
-                        forceUpscale = false
-                        upscaleSkippedBubble = null
-                        upscaleClickPromptSeq = 0
+                        upscaleDownscaleNotice = null
+                        upscaleDownscaleNotifiedKey = null
                         MangaUpscaleService.cancelOtherModels(null)
                         MangaUpscaleStore.save(upscaleSettings.copy(enabled = false), repository)
                         MangaUpscaleService.clearCache()
@@ -2702,17 +2708,8 @@ fun ReaderScreen(
                             repository,
                         )
                         upscaleRevision++
-                        upscaleClickPromptSeq++
-                        val existingSkipped = visibleTranslatePages.mapNotNull { pIdx ->
-                            pages.getOrNull(pIdx)?.url?.let { u ->
-                                upscalePageStatus[MangaUpscaleService.statusKey(u, chosen)]
-                            }
-                        }.filterIsInstance<UpscalePageStatus.SkippedHd>().firstOrNull()
-                        if (existingSkipped != null && !forceUpscale) {
-                            upscaleSkippedBubble = existingSkipped
-                        } else {
-                            chapterToast = "超分辨率已切换：${chosen.label}"
-                        }
+                        upscaleSwitchSeq++
+                        chapterToast = "超分辨率已切换：${chosen.label}"
                     }
                 },
                 onToggleMinimized = { translateMinimized = !translateMinimized },
@@ -2780,63 +2777,6 @@ fun ReaderScreen(
                     .align(Alignment.TopEnd)
                     .padding(top = 60.dp, end = 16.dp),
             )
-        }
-
-        forceUpscaleConfirmPending?.let { skipped ->
-            Box(
-                Modifier
-                    .fillMaxSize()
-                    .background(Color(0x66000000))
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                    ) { forceUpscaleConfirmPending = null },
-                contentAlignment = Alignment.Center,
-            ) {
-                Column(
-                    Modifier
-                        .width(380.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(Tokens.Color.ReaderSurface)
-                        .border(1.dp, Tokens.Color.ReaderSurfaceBorder, RoundedCornerShape(12.dp))
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                        ) {}
-                        .padding(18.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Text(
-                        "强行开启高分辨率超分？",
-                        color = Tokens.Color.ReaderInk,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        "当前页分辨率为 ${skipped.width}×${skipped.height}（常见于 PDF 切片或放大糊图）。强行开启后，程序会先安全预降采样再做 2× AI 锐化重建，避免直接放大到 8K 爆内存。\n\n注意事项：\n• 会明显增加 CPU/GPU 负载与单页耗时（低配机约 5–20 秒/页），峰值额外占用约 150–350 MB 内存；\n• 若原图本身清晰，先降采样可能损失原生网点细节；\n• 仅对本次阅读生效，切换漫画或关闭阅读器后自动恢复默认。",
-                        color = Tokens.Color.ReaderInkSecondary,
-                        fontSize = 12.5.sp,
-                        lineHeight = 18.sp,
-                    )
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-                    ) {
-                        Button(
-                            onClick = { forceUpscaleConfirmPending = null },
-                        ) { Text("取消") }
-                        Button(
-                            onClick = {
-                                forceUpscaleConfirmPending = null
-                                forceUpscale = true
-                                MangaUpscaleService.clearCache()
-                                upscaleRevision++
-                                chapterToast = "已强行开启超分（安全降采样 + 2× 重建，仅本次阅读生效）"
-                            },
-                        ) { Text("确认强行开启") }
-                    }
-                }
-            }
         }
 
         DetailHost(

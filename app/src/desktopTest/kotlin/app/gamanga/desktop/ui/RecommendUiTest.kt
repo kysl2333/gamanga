@@ -151,6 +151,7 @@ class RecommendUiTest {
         rule.onAllNodesWithText("搁置", useUnmergedTree = true).onLast().onParent().assertIsNotEnabled()
         rule.onAllNodesWithText("搁置").onLast().performMouseInput { click() }
         rule.runOnIdle { assertTrue(state.records.isEmpty()) }
+        rule.onNodeWithContentDescription("复制书名").assertExists()
         rule.onNodeWithContentDescription("在浏览页搜索").performMouseInput { click() }
         rule.runOnIdle { assertEquals("漫画987654", searched); assertSame(entry, state.stack.last()) }
         runBlocking { delay(250) }

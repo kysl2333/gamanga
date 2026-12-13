@@ -1,13 +1,17 @@
 package app.gamanga.desktop.ui.search
 
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -67,6 +71,8 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -712,26 +718,104 @@ internal fun SearchCard(
     }
 }
 
-/** 书名旁轻量复制图标按钮，悬停弹出简洁气泡提示，点击复制书名不触发卡片打开。 */
+/**
+ * 全应用统一的成功绿打勾徽章：实心 [Tokens.Color.Success] 圆底 + 白色 [DockIcons.Check]，
+ * 复用 Dock 搜索完成态的弹簧旋转缩放动效。
+ */
+@Composable
+fun SuccessCheckBadge(
+    size: Dp = 18.dp,
+    iconSize: Dp = 11.dp,
+    animationKey: Any? = Unit,
+    modifier: Modifier = Modifier,
+) {
+    val progress = remember { Animatable(0f) }
+    LaunchedEffect(animationKey) {
+        progress.snapTo(0f)
+        progress.animateTo(
+            targetValue = 1f,
+            animationSpec = spring(
+                dampingRatio = 0.62f,
+                stiffness = Spring.StiffnessMediumLow,
+            ),
+        )
+    }
+    val p = progress.value
+    Box(
+        modifier
+            .size(size)
+            .graphicsLayer {
+                val badgeScale = 0.84f + 0.16f * p
+                scaleX = badgeScale
+                scaleY = badgeScale
+            }
+            .clip(CircleShape)
+            .background(Tokens.Color.Success),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = DockIcons.Check,
+            contentDescription = null,
+            tint = Color.White,
+            modifier = Modifier
+                .size(iconSize)
+                .graphicsLayer {
+                    alpha = p.coerceIn(0f, 1f)
+                    val s = 0.55f + 0.45f * p
+                    scaleX = s
+                    scaleY = s
+                    rotationZ = 80f * (1f - p)
+                },
+        )
+    }
+}
+
+/**
+ * 书名旁轻量复制图标按钮（UI 规范通用件）：
+ * 悬停或复制成功时弹出深色气泡提示（「复制书名」/「已复制」），
+ * 复制成功后切换为 [Tokens.Color.Success] 实心绿底 + 白色打勾弹簧旋转动效，点击不穿透父卡片。
+ */
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
-private fun CopyTitleIconButton(title: String) {
+fun CopyTitleIconButton(
+    title: String,
+    modifier: Modifier = Modifier,
+    buttonSize: Dp = 20.dp,
+    iconSize: Dp = 12.dp,
+) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     var copied by remember(title) { mutableStateOf(false) }
     val density = LocalDensity.current
+    val checkSwap by animateFloatAsState(
+        targetValue = if (copied) 1f else 0f,
+        animationSpec = spring(
+            dampingRatio = 0.62f,
+            stiffness = Spring.StiffnessMediumLow,
+        ),
+        label = "copyTitleCheckSwap",
+    )
+    val bgColor by animateColorAsState(
+        targetValue = when {
+            copied -> Tokens.Color.Success
+            hovered -> Tokens.Color.HoverNeutral
+            else -> Tokens.Color.HoverNeutral.copy(alpha = 0f)
+        },
+        animationSpec = tween(Tokens.Motion.HoverMs),
+        label = "copyTitleBg",
+    )
     LaunchedEffect(copied) {
         if (copied) {
             delay(1_400)
             copied = false
         }
     }
-    Box(contentAlignment = Alignment.Center) {
+    Box(modifier, contentAlignment = Alignment.Center) {
         if (hovered || copied) {
             val bubbleShape = RoundedCornerShape(6.dp)
             Popup(
                 alignment = Alignment.TopCenter,
-                offset = IntOffset(0, with(density) { (-28).dp.roundToPx() }),
+                offset = IntOffset(0, with(density) { (-(buttonSize.value + 8f)).dp.roundToPx() }),
                 properties = PopupProperties(focusable = false),
             ) {
                 Box(
@@ -752,10 +836,11 @@ private fun CopyTitleIconButton(title: String) {
         }
         Box(
             Modifier
-                .size(20.dp)
-                .clip(RoundedCornerShape(5.dp))
-                .background(if (hovered) Tokens.Color.HoverNeutral else Color.Transparent)
+                .size(buttonSize)
+                .clip(RoundedCornerShape(if (copied) 999.dp else 5.dp))
+                .background(bgColor)
                 .hoverable(interaction)
+                .semantics { contentDescription = if (copied) "已复制书名" else "复制书名" }
                 .onPointerEvent(PointerEventType.Press) { event ->
                     if (event.buttons.isPrimaryPressed) {
                         event.changes.forEach { it.consume() }
@@ -767,16 +852,38 @@ private fun CopyTitleIconButton(title: String) {
                 },
             contentAlignment = Alignment.Center,
         ) {
-            Icon(
-                imageVector = if (copied) DockIcons.Check else DockIcons.Copy,
-                contentDescription = if (copied) "已复制书名" else "复制书名",
-                tint = when {
-                    copied -> Tokens.Color.Accent
-                    hovered -> Tokens.Color.TextPrimary
-                    else -> Tokens.Color.TextTertiary
-                },
-                modifier = Modifier.size(12.dp),
-            )
+            if (checkSwap < 0.99f) {
+                Icon(
+                    imageVector = DockIcons.Copy,
+                    contentDescription = null,
+                    tint = if (hovered) Tokens.Color.TextPrimary else Tokens.Color.TextTertiary,
+                    modifier = Modifier
+                        .size(iconSize)
+                        .graphicsLayer {
+                            alpha = (1f - checkSwap).coerceIn(0f, 1f)
+                            val s = 1f - 0.35f * checkSwap
+                            scaleX = s
+                            scaleY = s
+                            rotationZ = -70f * checkSwap
+                        },
+                )
+            }
+            if (checkSwap > 0.01f) {
+                Icon(
+                    imageVector = DockIcons.Check,
+                    contentDescription = null,
+                    tint = Color.White,
+                    modifier = Modifier
+                        .size(iconSize)
+                        .graphicsLayer {
+                            alpha = checkSwap.coerceIn(0f, 1f)
+                            val s = 0.55f + 0.45f * checkSwap
+                            scaleX = s
+                            scaleY = s
+                            rotationZ = 80f * (1f - checkSwap)
+                        },
+                )
+            }
         }
     }
 }
@@ -806,6 +913,7 @@ fun SearchTopBar(
     autoFocus: Boolean = false,
     showEnterAction: Boolean = false,
     showClearAction: Boolean = false,
+    clearContentDescription: String = "清除搜索内容",
     onClear: (() -> Unit)? = null,
     bounds: SearchBarBounds? = null,
     leading: (@Composable () -> Unit)? = null,
@@ -889,10 +997,11 @@ fun SearchTopBar(
                         modifier = Modifier.fillMaxWidth().focusRequester(focusRequester),
                     )
                 }
-                // 右端内嵌操作图标：未提交时显示回车图标，提交后切换为 × 一键清除搜索词
+                // 右端内嵌操作图标：未提交时显示回车图标，提交后切换为 × 一键清除搜索词（或返回主页）
                 TrailingSearchActionIcon(
                     showEnter = showEnterAction,
                     showClear = showClearAction,
+                    clearContentDescription = clearContentDescription,
                     onSearch = onSearch,
                     onClear = {
                         fieldValue = TextFieldValue("")
@@ -961,6 +1070,7 @@ private val LeadingSize = 44.dp
 private fun TrailingSearchActionIcon(
     showEnter: Boolean,
     showClear: Boolean,
+    clearContentDescription: String,
     onSearch: () -> Unit,
     onClear: () -> Unit,
 ) {
@@ -996,7 +1106,7 @@ private fun TrailingSearchActionIcon(
         ) {
             Icon(
                 imageVector = if (isClear) DockIcons.Close else DockIcons.Enter,
-                contentDescription = if (isClear) "清除搜索内容" else "按回车搜索",
+                contentDescription = if (isClear) clearContentDescription else "按回车搜索",
                 tint = if (hovered) Tokens.Color.TextPrimary else Tokens.Color.TextTertiary,
                 modifier = Modifier.size(if (isClear) 12.dp else 14.dp),
             )

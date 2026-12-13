@@ -293,15 +293,8 @@ internal object LocalArchiveImageReader {
         return LocalArchiveContainer.readEntryBytes(archivePath, entryName)
     }
 
-    internal fun readZipEntryBytes(zipPath: Path, entryName: String): ByteArray {
-        if (!Files.isRegularFile(zipPath)) error("找不到本地压缩包：$zipPath")
-        return openZipReadingEntry(zipPath) { zip ->
-            val entry = zip.getEntry(entryName)
-                ?: zip.entries().asSequence().firstOrNull { it.name == entryName }
-                ?: error("压缩包内缺少图片：$entryName")
-            zip.getInputStream(entry).use { it.readBytes() }
-        }
-    }
+    internal fun readZipEntryBytes(zipPath: Path, entryName: String): ByteArray =
+        LocalArchiveContainer.readZipEntryBytesCached(zipPath, entryName)
 
     internal fun <T> openZipReadingEntry(zipPath: Path, block: (ZipFile) -> T): T {
         val file = zipPath.toFile()

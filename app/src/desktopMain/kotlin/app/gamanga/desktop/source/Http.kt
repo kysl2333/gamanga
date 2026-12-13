@@ -3,7 +3,9 @@ package app.gamanga.desktop.source
 import app.gamanga.desktop.core.AppLog
 import app.gamanga.desktop.data.SourceConfig
 import app.gamanga.desktop.model.SourceType
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.net.InetSocketAddress
@@ -157,8 +159,17 @@ object Http {
                 .build()
         }
 
-    /** 按源选 client：优先分源独立配置（跟随全局 / 强制直连 / 自定义代理），其次跟随全局与旧开关。 */
-    internal fun resolveClient(type: SourceType?): HttpClient {
+    /** 按源选 client：优先分源独立配置（跟随全局 / 强制直连 / 自定义代理），局域网自建书库默认自动绕过全局代理直连。 */
+    internal fun resolveClient(type: SourceType?, url: String? = null): HttpClient {
+        val cfg = type?.let { sourceProxyOverrides[it] }
+        val isSelfHosted = type in setOf(SourceType.KOMGA, SourceType.KAVITA, SourceType.OPDS)
+        if (isSelfHosted &&
+            (cfg == null || cfg.mode == SourceProxyMode.FOLLOW_GLOBAL) &&
+            url != null &&
+            isPrivateOrLocalHost(url)
+        ) {
+            return directClient
+        }
         val endpoint = resolveSourceProxy(
             type = type,
             global = currentProxy(),
@@ -168,7 +179,7 @@ object Http {
         return endpoint?.let(::clientForEndpoint) ?: directClient
     }
 
-    private fun clientFor(type: SourceType?): HttpClient = resolveClient(type)
+    private fun clientFor(type: SourceType?, url: String? = null): HttpClient = resolveClient(type, url)
 
     /**
      * 测试代理连通性（设置页「测试连接」按钮，；重做）。
@@ -331,7 +342,7 @@ object Http {
         if (!skipRateLimit) RateLimiterRegistry.acquire(sourceType, applyJitter = false)
         return withContext(Dispatchers.IO) {
             val request = buildRequest(url, headers, null, sourceType, Duration.ofSeconds(10))
-            clientFor(sourceType).send(request, HttpResponse.BodyHandlers.discarding()).statusCode()
+            clientFor(sourceType, url).send(request, HttpResponse.BodyHandlers.discarding()).statusCode()
         }
     }
 
@@ -342,21 +353,42 @@ object Http {
         sourceType: SourceType? = null,
     ): ByteArray = request(url, headers, null, sourceType ?: inferSourceType(url, headers))
 
-    /** 漫画单图一次完整等待30秒，避免慢CDN被15秒切断后重发；封面缩略图走独立宽松限速桶。 */
+    /** 图片请求瞬断/网关抖动时的礼貌单次重试间隔。 */
+    private const val IMAGE_TRANSIENT_RETRY_DELAY_MS = 400L
+
+    /** 漫画单图一次完整等待30秒，避免慢CDN被15秒切断后重发；正文图与封面走各自独立限速桶，并仅对连接瞬断/502/504礼貌重试一次。 */
     internal suspend fun getImageBytes(
         url: String,
         headers: Map<String, String>,
         timeoutSeconds: Long = 30,
         sourceType: SourceType? = null,
         isCover: Boolean = false,
-    ): ByteArray = request(
-        url = url,
-        headers = headers,
-        body = null,
-        type = sourceType ?: inferSourceType(url, headers),
-        timeoutMillis = timeoutSeconds * 1000,
-        isCover = isCover,
-    )
+    ): ByteArray {
+        val resolvedType = sourceType ?: inferSourceType(url, headers)
+        return try {
+            request(
+                url = url,
+                headers = headers,
+                body = null,
+                type = resolvedType,
+                timeoutMillis = timeoutSeconds * 1000,
+                isCover = isCover,
+                isImage = !isCover,
+            )
+        } catch (e: Throwable) {
+            if (e is CancellationException || !isTransientImageFailure(e)) throw e
+            delay(IMAGE_TRANSIENT_RETRY_DELAY_MS)
+            request(
+                url = url,
+                headers = headers,
+                body = null,
+                type = resolvedType,
+                timeoutMillis = timeoutSeconds * 1000,
+                isCover = isCover,
+                isImage = !isCover,
+            )
+        }
+    }
 
     /** 可取消的缩略图请求：离开页面时立即取消传输、释放推荐队列许可。 */
     internal suspend fun getThumbnailBytes(url: String, timeoutSeconds: Long = 12): ByteArray =
@@ -436,20 +468,21 @@ object Http {
         type: SourceType?,
         timeoutMillis: Long = 30_000,
         isCover: Boolean = false,
+        isImage: Boolean = false,
     ): ByteArray {
         val resolvedType = type ?: inferSourceType(url, headers)
         if (resolvedType == SourceType.COPYMANGA) {
             CopyGuard.shared.checkOrThrow()
         }
-        if (isCover) {
-            RateLimiterRegistry.acquireCover(resolvedType)
-        } else {
-            RateLimiterRegistry.acquire(resolvedType)
+        when {
+            isCover -> RateLimiterRegistry.acquireCover(resolvedType)
+            isImage -> RateLimiterRegistry.acquireImage(resolvedType)
+            else -> RateLimiterRegistry.acquire(resolvedType)
         }
         return withTransferDeadline(timeoutMillis) {
             kotlinx.coroutines.suspendCancellableCoroutine { continuation ->
                 val request = buildRequest(url, headers, body, resolvedType, Duration.ofMillis(timeoutMillis))
-                val future = clientFor(resolvedType).sendAsync(request, HttpResponse.BodyHandlers.ofByteArray())
+                val future = clientFor(resolvedType, url).sendAsync(request, HttpResponse.BodyHandlers.ofByteArray())
                 continuation.invokeOnCancellation { future.cancel(true) }
                 future.whenComplete { response, error ->
                     if (error != null) continuation.resumeWith(Result.failure(error.cause ?: error))
@@ -519,6 +552,28 @@ internal fun resolveSourceProxy(
     return if (legacyFollowGlobal(type)) globalEndpoint else null
 }
 
+/** 判断 URL 目标是否为本机回环或局域网私网地址，避免自建书库误走全局代理导致吞吐暴跌。 */
+internal fun isPrivateOrLocalHost(url: String): Boolean {
+    val rawHost = runCatching { URI(url).host }.getOrNull()?.trim()?.lowercase() ?: return false
+    val host = rawHost.removePrefix("[").removeSuffix("]")
+    if (host.isEmpty()) return false
+    if (host == "localhost" || host == "::1" || host == "0:0:0:0:0:0:0:1") return true
+    if (host.endsWith(".local") || host.endsWith(".lan") || host.endsWith(".internal")) return true
+    val parts = host.split('.')
+    if (parts.size == 4) {
+        val a = parts[0].toIntOrNull()
+        val b = parts[1].toIntOrNull()
+        val c = parts[2].toIntOrNull()
+        val d = parts[3].toIntOrNull()
+        if (a != null && b != null && c != null && d != null &&
+            a in 0..255 && b in 0..255 && c in 0..255 && d in 0..255
+        ) {
+            return a == 127 || a == 10 || (a == 192 && b == 168) || (a == 172 && b in 16..31) || (a == 169 && b == 254)
+        }
+    }
+    return false
+}
+
 /** 根据请求头（Ticket/Referer）与域名线索推断图片/请求归属源。 */
 internal fun inferSourceType(url: String, headers: Map<String, String> = emptyMap()): SourceType? {
     if (headers.keys.any { it.equals("X-Image-Ticket", ignoreCase = true) }) {
@@ -545,6 +600,16 @@ internal fun inferSourceType(url: String, headers: Map<String, String> = emptyMa
         }
     }
     return null
+}
+
+/** 仅对网络瞬时断连（非超时 IOException）与 CDN 网关临时错误（502/504）放行单次重试，严格跳过超时与 403/404/429/210/503。 */
+internal fun isTransientImageFailure(error: Throwable): Boolean = when (error) {
+    is CancellationException -> false
+    is CopyRestrictedException -> false
+    is java.net.http.HttpTimeoutException -> false
+    is HttpException -> error.status in setOf(502, 504)
+    is IOException -> true
+    else -> false
 }
 
 class HttpException(url: String, val status: Int, val snippet: String) :

@@ -1,0 +1,219 @@
+package app.gamanga.desktop.core
+
+import app.gamanga.desktop.core.translate.AiTranslateSettings
+import app.gamanga.desktop.data.DownloadStatus
+import app.gamanga.desktop.data.DownloadTask
+import app.gamanga.desktop.data.LibraryRepository
+import app.gamanga.desktop.data.PageDiskCache
+import app.gamanga.desktop.data.WebDavClient
+import app.gamanga.desktop.data.backup.SettingsConfigCodec
+import app.gamanga.desktop.data.backup.SettingsSectionDefaults
+import app.gamanga.desktop.model.HistoryEntry
+import app.gamanga.desktop.model.MangaEntry
+import app.gamanga.desktop.model.SourceType
+import app.gamanga.desktop.ui.shell.NavItem
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+class AppModeAndConfigTest {
+
+    @Test
+    fun dockItemsSlimOnlyInPureLocalMode() {
+        val normal = visibleDockItemsFor(AppModeSettings(pureLocalMode = false))
+        assertEquals(
+            listOf(NavItem.LIBRARY, NavItem.BROWSE, NavItem.HISTORY, NavItem.DOWNLOADS, NavItem.SETTINGS),
+            normal,
+        )
+
+        val local = visibleDockItemsFor(AppModeSettings(pureLocalMode = true))
+        assertEquals(
+            listOf(NavItem.LIBRARY, NavItem.LOCAL_LIBRARY, NavItem.DOWNLOADS, NavItem.SETTINGS),
+            local,
+        )
+    }
+
+    @Test
+    fun sanitizeNavFallsBackWhenModeOrRecommendChanges() {
+        val pureLocal = AppModeSettings(pureLocalMode = true, showRecommend = true)
+        assertEquals(NavItem.LIBRARY, sanitizeNavForMode(NavItem.BROWSE, pureLocal))
+        assertEquals(NavItem.LIBRARY, sanitizeNavForMode(NavItem.HISTORY, pureLocal))
+        assertEquals(NavItem.DOWNLOADS, sanitizeNavForMode(NavItem.DOWNLOADS, pureLocal))
+        assertEquals(NavItem.LOCAL_LIBRARY, sanitizeNavForMode(NavItem.LOCAL_LIBRARY, pureLocal))
+        assertEquals(NavItem.RECOMMEND, sanitizeNavForMode(NavItem.RECOMMEND, pureLocal))
+
+        val normalNoRecommend = AppModeSettings(pureLocalMode = false, showRecommend = false)
+        assertEquals(NavItem.LIBRARY, sanitizeNavForMode(NavItem.RECOMMEND, normalNoRecommend))
+        assertEquals(NavItem.LIBRARY, sanitizeNavForMode(NavItem.LOCAL_LIBRARY, normalNoRecommend))
+        assertEquals(NavItem.BROWSE, sanitizeNavForMode(NavItem.BROWSE, normalNoRecommend))
+    }
+
+    @Test
+    fun filterShelfAndDownloadsKeepLocalAndSelfHostedInPureLocalMode() {
+        fun shelfItem(id: String, source: SourceType) = LibraryRepository.ShelfItem(
+            entry = MangaEntry(
+                id = id,
+                title = id,
+                source = source,
+                sourceMangaId = id,
+                coverUrl = null,
+                author = null,
+            ),
+            unreadCount = 1L,
+            coverColorArgb = 0L,
+            pinned = false,
+            chapterIndex = null,
+            chapterName = null,
+            percent = 0,
+            lastReadAt = 1000L,
+        )
+
+        val shelf = listOf(
+            shelfItem("local:1", SourceType.LOCAL),
+            shelfItem("komga:1", SourceType.KOMGA),
+            shelfItem("kavita:1", SourceType.KAVITA),
+            shelfItem("opds:1", SourceType.OPDS),
+            shelfItem("komiic:1", SourceType.KOMIIC),
+            shelfItem("copymanga:1", SourceType.COPYMANGA),
+        )
+        assertEquals(shelf, filterShelfForMode(shelf, pureLocalMode = false))
+        assertEquals(
+            listOf("local:1", "komga:1", "kavita:1", "opds:1"),
+            filterShelfForMode(shelf, pureLocalMode = true).map { it.entry.id },
+        )
+
+        fun dl(mangaId: String) = DownloadTask(
+            id = "$mangaId#ch1",
+            mangaId = mangaId,
+            chapterId = "ch1",
+            chapterName = "第1话",
+            mangaTitle = mangaId,
+            pageCount = 10,
+            downloadedPages = 10,
+            status = DownloadStatus.COMPLETED,
+        )
+        val tasks = listOf(dl("komga:1"), dl("kavita:1"), dl("opds:1"), dl("komiic:1"), dl("goda:1"))
+            .associateBy { it.id }
+        assertEquals(tasks.keys, filterDownloadTasksForMode(tasks, pureLocalMode = false).keys)
+        assertEquals(
+            setOf("komga:1#ch1", "kavita:1#ch1", "opds:1#ch1"),
+            filterDownloadTasksForMode(tasks, pureLocalMode = true).keys,
+        )
+
+        assertFalse(shouldWarmUpBrowserOnStartup(AppModeSettings(pureLocalMode = true)))
+        assertTrue(shouldWarmUpBrowserOnStartup(AppModeSettings(pureLocalMode = false)))
+    }
+
+    @Test
+    fun filterHistoryKeepsLocalAndSelfHostedInPureLocalMode() {
+        fun entry(id: String, source: SourceType) = HistoryEntry(
+            mangaId = id,
+            source = source,
+            sourceMangaId = id,
+            title = id,
+            coverUrl = null,
+            chapterId = "$id#1",
+            chapterName = "第1话",
+            page = 0,
+            totalPages = 10,
+            updatedAt = 1000L,
+        )
+
+        val entries = listOf(
+            entry("local-1", SourceType.LOCAL),
+            entry("komga-1", SourceType.KOMGA),
+            entry("kavita-1", SourceType.KAVITA),
+            entry("opds-1", SourceType.OPDS),
+            entry("copy-1", SourceType.COPYMANGA),
+            entry("komiic-1", SourceType.KOMIIC),
+        )
+
+        assertEquals(entries, filterHistoryForMode(entries, pureLocalMode = false))
+        val filtered = filterHistoryForMode(entries, pureLocalMode = true)
+        assertEquals(
+            listOf("local-1", "komga-1", "kavita-1", "opds-1"),
+            filtered.map { it.mangaId },
+        )
+        assertFalse(shouldRunOnlineBackgroundTasks(AppModeSettings(pureLocalMode = true)))
+        assertTrue(shouldRunOnlineBackgroundTasks(AppModeSettings(pureLocalMode = false)))
+    }
+
+    @Test
+    fun settingsJsonRoundTripStripsSecretsAndDevicePaths() {
+        val rawPrefs = mapOf(
+            AppModeSettings.KEY_PURE_LOCAL_MODE to "1",
+            AppModeSettings.KEY_SHOW_RECOMMEND to "0",
+            AppModeSettings.KEY_SHOW_SHELF_CATEGORIES to "1",
+            AppModeSettings.KEY_SEARCH_AS_SECONDARY_PAGE to "1",
+            PageDiskCache.PREF_MAX_MB to "1024",
+            AiTranslateSettings.KEY_MODEL to "gemini-2.5-flash",
+            // 敏感凭据与本机路径必须全部剥离
+            AiTranslateSettings.PREF_CREDENTIAL to "dpapi:v1:secretBlob",
+            WebDavClient.PREF_PASS to "my-secret-password",
+            WebDavClient.PREF_URL to "https://dav.example.com",
+            LibraryRepository.cookiePrefKey("komiic.com") to "session=abc",
+            LibraryRepository.PREF_PROXY_HOST to "127.0.0.1",
+            LibraryRepository.PREF_LOCAL_LIBRARY_ROOT to "D:\\Manga",
+            LibraryRepository.PREF_WINDOW_SIZE to "1440,960",
+            // 即使白名单键被塞入敏感值前缀也必须拦截
+            AiTranslateSettings.KEY_CUSTOM_RULES to "sk-1234567890abcdef",
+        )
+
+        val json = SettingsConfigCodec.encodeSettingsJson(rawPrefs, exportedAt = 123456789L)
+        assertFalse(json.contains("dpapi:v1:"))
+        assertFalse(json.contains("my-secret-password"))
+        assertFalse(json.contains("session=abc"))
+        assertFalse(json.contains("127.0.0.1"))
+        assertFalse(json.contains("D:\\\\Manga"))
+        assertFalse(json.contains("sk-1234567890abcdef"))
+
+        val plan = SettingsConfigCodec.decodeSettingsJson(json)
+        assertEquals("1", plan.accepted[AppModeSettings.KEY_PURE_LOCAL_MODE])
+        assertEquals("0", plan.accepted[AppModeSettings.KEY_SHOW_RECOMMEND])
+        assertEquals("1", plan.accepted[AppModeSettings.KEY_SEARCH_AS_SECONDARY_PAGE])
+        assertEquals("1024", plan.accepted[PageDiskCache.PREF_MAX_MB])
+        assertEquals("gemini-2.5-flash", plan.accepted[AiTranslateSettings.KEY_MODEL])
+        assertTrue(plan.skippedKeys.isEmpty())
+    }
+
+    @Test
+    fun settingsJsonImportRejectsForeignAndSensitiveEntries() {
+        val crafted = """
+            {
+              "schemaVersion": 1,
+              "type": "gamanga-settings",
+              "prefs": {
+                "ui.pureLocalMode": "1",
+                "plugin.aiTranslate.credential": "dpapi:v1:abc",
+                "webdav.pass": "pwd",
+                "cookies.komiic.com": "tok",
+                "unknown.key": "123",
+                "plugin.aiTranslate.customRules": "Bearer evil-token"
+              }
+            }
+        """.trimIndent()
+
+        val plan = SettingsConfigCodec.decodeSettingsJson(crafted)
+        assertEquals(mapOf("ui.pureLocalMode" to "1"), plan.accepted)
+        assertEquals(5, plan.skippedKeys.size)
+
+        assertFailsWith<IllegalArgumentException> {
+            SettingsConfigCodec.decodeSettingsJson("""{"type":"other","prefs":{}}""")
+        }
+    }
+
+    @Test
+    fun sectionDefaultsAreAllExportable() {
+        assertFalse(AppModeSettings().searchAsSecondaryPage)
+        assertEquals("0", SettingsSectionDefaults.generalDefaults[AppModeSettings.KEY_SEARCH_AS_SECONDARY_PAGE])
+        val allDefaults = SettingsSectionDefaults.generalDefaults +
+            SettingsSectionDefaults.storageDefaults +
+            SettingsSectionDefaults.sourceNetworkDefaults
+        assertTrue(allDefaults.isNotEmpty())
+        allDefaults.forEach { (k, v) ->
+            assertTrue(SettingsConfigCodec.isExportablePref(k, v), "Default key $k should be exportable")
+        }
+    }
+}

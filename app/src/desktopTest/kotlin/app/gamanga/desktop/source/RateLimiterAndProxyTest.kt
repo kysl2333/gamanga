@@ -160,4 +160,59 @@ class RateLimiterAndProxyTest {
         )
         assertEquals(SourceProxyMode.DIRECT, reloaded[SourceType.KOMIIC]?.mode)
     }
+
+    @Test
+    fun `image rate limit buckets are isolated from API buckets and faster while preserving jitter`() {
+        RateLimiterRegistry.reset()
+        val onlineSources = listOf(
+            SourceType.COPYMANGA,
+            SourceType.MANGABZ,
+            SourceType.KOMIIC,
+            SourceType.GODA,
+        )
+        for (source in onlineSources) {
+            val apiPolicy = RateLimiterRegistry.policyFor(source)!!
+            val imgPolicy = RateLimiterRegistry.imagePolicyFor(source)!!
+            assertTrue(imgPolicy.refillPerSec > apiPolicy.refillPerSec, "$source 图片桶速率应高于 API 桶")
+            assertTrue(imgPolicy.minJitterMs > 0L && imgPolicy.maxJitterMs > imgPolicy.minJitterMs, "$source 图片桶需保留随机抖动")
+            assertTrue(
+                RateLimiterRegistry.bucketFor(source) !== RateLimiterRegistry.imageBucketFor(source),
+                "$source 图片桶与 API 桶必须独立",
+            )
+        }
+    }
+
+    @Test
+    fun `resolvePrefetchCounts narrows window for quota-limited sources without shrinking self-hosted`() {
+        assertEquals(
+            Triple(5, 2, 3),
+            app.gamanga.desktop.ui.reader.resolvePrefetchCounts(
+                mode = app.gamanga.desktop.model.ReaderMode.VERTICAL,
+                pageCount = 50,
+                isLocal = false,
+                isSelfHosted = false,
+                isQuotaLimited = true,
+            ),
+        )
+        assertEquals(
+            Triple(6, 2, 3),
+            app.gamanga.desktop.ui.reader.resolvePrefetchCounts(
+                mode = app.gamanga.desktop.model.ReaderMode.DOUBLE,
+                pageCount = 50,
+                isLocal = false,
+                isSelfHosted = false,
+                isQuotaLimited = true,
+            ),
+        )
+        assertEquals(
+            Triple(20, 4, 5),
+            app.gamanga.desktop.ui.reader.resolvePrefetchCounts(
+                mode = app.gamanga.desktop.model.ReaderMode.VERTICAL,
+                pageCount = 80,
+                isLocal = false,
+                isSelfHosted = true,
+                isQuotaLimited = false,
+            ),
+        )
+    }
 }

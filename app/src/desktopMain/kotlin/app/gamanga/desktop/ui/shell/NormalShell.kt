@@ -54,6 +54,8 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.gamanga.desktop.core.AppModeSettings
+import app.gamanga.desktop.core.visibleDockItemsFor
 import app.gamanga.desktop.ui.theme.Tokens
 import kotlinx.coroutines.delay
 
@@ -77,6 +79,8 @@ internal fun NormalShell(
     onClose: () -> Unit,
     localLibraryOpen: Boolean = false,
     onOpenLocalLibrary: () -> Unit = {},
+    appMode: AppModeSettings = AppModeSettings(),
+    topRightExtra: (@Composable () -> Unit)? = null,
     content: @Composable () -> Unit,
 ) {
     // 壳层自身的尺寸：dock 的实测几何要拿它换算「距窗口底多少 dp」
@@ -108,17 +112,26 @@ internal fun NormalShell(
         // 拖拽把手：只占顶部这条带子（页面内容从它下面开始排），
         // 不和任何按钮抢位置，也不依赖事件冒泡顺序 —— 见 WindowDrag.kt 的三轮方案说明。
         WindowDragHandle(Modifier.align(Alignment.TopCenter).fillMaxWidth())
-        WindowCloseButton(
-            onClose = onClose,
+        val closeReturnsHome = appMode.searchAsSecondaryPage && selected == NavItem.BROWSE
+        Row(
             modifier = Modifier
                 .align(Alignment.TopEnd)
-                .padding(end = 12.dp, top = 22.dp)
-        )
+                .padding(end = 12.dp, top = 22.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            topRightExtra?.invoke()
+            WindowCloseButton(
+                onClose = onClose,
+                returnsHome = closeReturnsHome,
+            )
+        }
         BottomDock(
             selected = selected,
             onSelect = onSelect,
             localLibraryOpen = localLibraryOpen,
             onOpenLocalLibrary = onOpenLocalLibrary,
+            appMode = appMode,
             // 实测白色胶囊本体的矩形 → 写进 [DockMetrics]
             onBounds = { b ->
                 if (shellSize.height != 0 && b.height > 0f) {
@@ -207,9 +220,13 @@ private val DockPadding = 8.dp
 private val DockWidth = DockPadding * 2 + DockButtonSize * 5 + DockGap * 4 // = 260dp
 private val DockStep = DockButtonSize + DockGap                             // = 50dp
 
-/** 窗口关闭键：无底圆圈，触碰时直接变为亮红 X 并顺时针转一整圈，移开反向转回，按下微缩。 */
+/** 窗口关闭键：无底圆圈，触碰时旋转一整圈，移开反向转回，按下微缩；二级页返回主页模式显示中性主色并标注「返回主页」。 */
 @Composable
-private fun WindowCloseButton(onClose: () -> Unit, modifier: Modifier = Modifier) {
+private fun WindowCloseButton(
+    onClose: () -> Unit,
+    returnsHome: Boolean = false,
+    modifier: Modifier = Modifier,
+) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val pressed by interaction.collectIsPressedAsState()
@@ -229,8 +246,9 @@ private fun WindowCloseButton(onClose: () -> Unit, modifier: Modifier = Modifier
         animationSpec = tween(Tokens.Motion.HoverMs),
         label = "closeScale",
     )
+    val activeTint = if (returnsHome) Tokens.Color.TextPrimary else Tokens.Color.Danger
     val tint by animateColorAsState(
-        targetValue = if (hovered || pressed) Tokens.Color.Danger else Tokens.Color.TextTertiary,
+        targetValue = if (hovered || pressed) activeTint else Tokens.Color.TextTertiary,
         animationSpec = tween(140),
         label = "closeTint",
     )
@@ -249,7 +267,7 @@ private fun WindowCloseButton(onClose: () -> Unit, modifier: Modifier = Modifier
     ) {
         Icon(
             imageVector = DockIcons.Close,
-            contentDescription = "关闭程序",
+            contentDescription = if (returnsHome) "返回主页" else "关闭程序",
             tint = tint,
             modifier = Modifier
                 .size(16.dp)
@@ -275,19 +293,25 @@ private fun BottomDock(
     onSelect: (NavItem) -> Unit,
     localLibraryOpen: Boolean = false,
     onOpenLocalLibrary: () -> Unit = {},
+    appMode: AppModeSettings = AppModeSettings(),
     /** 胶囊本体的窗口矩形（用来量浮层让位，见 [DockMetrics]）。 */
     onBounds: (androidx.compose.ui.geometry.Rect) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
+    val visibleItems = remember(appMode) { visibleDockItemsFor(appMode) }
+    val dockWidth = DockPadding * 2 +
+        DockButtonSize * visibleItems.size +
+        DockGap * (visibleItems.size - 1).coerceAtLeast(0)
     // 下载中状态：dock 的「下载」图标要变成动的。
     // 只要有 QUEUED / DOWNLOADING 的任务就算「下载中」——排队也是在进行，
     // 用户点完下载立刻能看到反馈，不用等第一页真的开始。
     val downloadTasks by app.gamanga.desktop.data.AppGraph.downloadManager.tasks.collectAsState()
-    val downloading = remember(downloadTasks) {
-        downloadTasks.values.any {
-            it.status == app.gamanga.desktop.data.DownloadStatus.QUEUED ||
-                it.status == app.gamanga.desktop.data.DownloadStatus.DOWNLOADING
-        }
+    val downloading = remember(downloadTasks, appMode.pureLocalMode) {
+        app.gamanga.desktop.core.filterDownloadTasksForMode(downloadTasks, appMode.pureLocalMode)
+            .values.any {
+                it.status == app.gamanga.desktop.data.DownloadStatus.QUEUED ||
+                    it.status == app.gamanga.desktop.data.DownloadStatus.DOWNLOADING
+            }
     }
 
     // 「正在搜索 / 刚搜完」：dock 的**浏览**按钮要跟着动
@@ -335,7 +359,7 @@ private fun BottomDock(
 
     // 浮标左边缘 = 按钮中心 − 半个浮标宽；按钮中心 = padding + i*step + 半个按钮
     val bubbleWidth = 80.dp
-    val bubbleIndex = DockItems.indexOf(bubbleItem)
+    val bubbleIndex = visibleItems.indexOf(bubbleItem).coerceAtLeast(0)
     val bubbleX = DockPadding + DockStep * bubbleIndex + DockButtonSize / 2 - bubbleWidth / 2
     val x by animateDpAsState(bubbleX, tween(200, easing = Tokens.Motion.DrawerEasing), label = "bubbleX")
     // 出现/消失：淡入 + 从 92% 放大 + 从下方 6dp 浮上来（消失时反向）
@@ -347,11 +371,13 @@ private fun BottomDock(
     val liftPx = with(LocalDensity.current) { 6.dp.toPx() }
 
     Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        // 推荐按钮：**在 dock 框外**、最前面（要求「不在菜单栏框内」）
-        RecommendButton(
-            active = selected == NavItem.RECOMMEND,
-            onClick = { onSelect(NavItem.RECOMMEND) },
-        )
+        // 推荐按钮：在 dock 框外最前面，受「显示 Bangumi 推荐页」开关控制
+        if (appMode.showRecommend) {
+            RecommendButton(
+                active = selected == NavItem.RECOMMEND,
+                onClick = { onSelect(NavItem.RECOMMEND) },
+            )
+        }
         Box {
         // 浮标：只有文字，没有外框/底色/阴影
         Box(
@@ -377,11 +403,11 @@ private fun BottomDock(
             )
         }
 
-        // dock 本体：宽度写死，不随选中态变化
+        // dock 本体：按当前模式可见项数固定宽度，不随选中态变化
         Row(
             Modifier
                 .onGloballyPositioned { onBounds(it.boundsInRoot()) }
-                .width(DockWidth)
+                .width(dockWidth)
                 .height(DockButtonSize + DockPadding * 2)
                 .shadow(elevation = Tokens.Elevation.Overlay, shape = RoundedCornerShape(Tokens.Radius.Capsule), clip = false)
                 .clip(RoundedCornerShape(Tokens.Radius.Capsule))
@@ -392,7 +418,7 @@ private fun BottomDock(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(DockGap),
         ) {
-            DockItems.forEach { item ->
+            visibleItems.forEach { item ->
                 DockButton(
                     item = item,
                     active = item == selected,
@@ -413,11 +439,13 @@ private fun BottomDock(
             }
         }
         }
-        // 本地书库按钮：与左侧推荐按钮对称置于 dock 框外最右侧
-        LocalLibraryDockButton(
-            active = localLibraryOpen,
-            onClick = onOpenLocalLibrary,
-        )
+        // 正常模式下在 dock 框外最右侧保留独立的本地书库圆钮；纯本地模式已将本地书库内嵌进 dock
+        if (!appMode.pureLocalMode) {
+            LocalLibraryDockButton(
+                active = localLibraryOpen,
+                onClick = onOpenLocalLibrary,
+            )
+        }
     }
 }
 

@@ -1,6 +1,8 @@
 package app.gamanga.desktop.data
 
 import app.gamanga.desktop.core.AppLog
+import app.gamanga.desktop.core.AppModeStore
+import app.gamanga.desktop.core.isLocalOrSelfHostedSource
 import app.gamanga.desktop.db.DownloadChapter
 import app.gamanga.desktop.db.GamangaDatabase
 import app.gamanga.desktop.db.SelectDownloadsWithTitle
@@ -360,8 +362,11 @@ class DownloadManager(
      * 必须在 `Sources.installCookieProvider` 之后调（取图要借登录态）。
      * 只恢复未完成的任务；已完成的图片字节本来就在磁盘上，无需处理。
      */
-    fun resumeInterrupted() {
-        val unfinished = queries.selectUnfinishedDownloads().executeAsList()
+    fun resumeInterrupted(onlyLocalOrSelfHosted: Boolean = false) {
+        val unfinished = queries.selectUnfinishedDownloads().executeAsList().filter { row ->
+            !onlyLocalOrSelfHosted ||
+                sourceTypeOf(row.mangaId)?.let(::isLocalOrSelfHostedSource) == true
+        }
         unfinished.forEach { row ->
             if (row.status == DownloadStatus.DOWNLOADING.name) {
                 update(
@@ -371,7 +376,7 @@ class DownloadManager(
             }
         }
         if (unfinished.isEmpty()) return
-        synchronized(queue) { unfinished.forEach { queue.addLast(it.id) } }
+        synchronized(queue) { unfinished.forEach { if (it.id !in queue) queue.addLast(it.id) } }
         pump()
     }
 
@@ -571,14 +576,19 @@ class DownloadManager(
     private fun isCopymangaTask(id: String): Boolean =
         id.startsWith("copymanga:", ignoreCase = true)
 
+    private fun isLocalOrSelfHostedTask(id: String): Boolean =
+        sourceTypeOf(id.substringBefore('#'))?.let(::isLocalOrSelfHostedSource) == true
+
     private fun pump() {
         if (paused) return // 全部暂停：不启动新章节，排队任务原地等待
+        val pureLocal = AppModeStore.isPureLocalMode()
         synchronized(queue) {
             while (jobs.values.count { it.isActive } < maxParallelChapters) {
                 val copymangaInFlight = jobs.any { (jobId, job) -> job.isActive && isCopymangaTask(jobId) }
                 val copymangaRestricted = CopyGuard.shared.current() != null
                 val idx = queue.indexOfFirst { cand ->
-                    (!copymangaInFlight && !copymangaRestricted) || !isCopymangaTask(cand)
+                    val modeOk = !pureLocal || isLocalOrSelfHostedTask(cand)
+                    modeOk && ((!copymangaInFlight && !copymangaRestricted) || !isCopymangaTask(cand))
                 }
                 if (idx < 0) break
                 val next = queue.removeAt(idx)
@@ -622,10 +632,45 @@ class DownloadManager(
         AppLog.i("Download", "pauseAll: in-flight cancelled, unfinished reverted to QUEUED (disk pages kept)")
     }
 
+    /**
+     * 仅暂停在飞的在线源下载（保留局域网自建书库任务与全局暂停状态）。
+     * 供切入纯本地看书模式时调用：取消在飞在线协程、将其移出内存队列并写回磁盘已下页数，
+     * 不删除数据库记录，切回正常模式后可无缝续跑。
+     */
+    fun pauseOnlineInFlight() {
+        val onlineJobIds = jobs.keys.filterNot(::isLocalOrSelfHostedTask)
+        onlineJobIds.forEach { id -> jobs.remove(id)?.cancel() }
+        synchronized(queue) {
+            queue.removeAll { !isLocalOrSelfHostedTask(it) }
+        }
+        queries.selectUnfinishedDownloads().executeAsList().forEach { row ->
+            val isLocalOrLan = sourceTypeOf(row.mangaId)?.let(::isLocalOrSelfHostedSource) == true
+            if (!isLocalOrLan && row.status == DownloadStatus.DOWNLOADING.name) {
+                val onDisk = chapterDir(row.mangaId, row.chapterId).toFile()
+                    .listFiles()?.count { it.isFile && it.length() > 0 } ?: 0
+                update(
+                    row.toTask(resolveMangaTitle(row.mangaId, row.id)).copy(
+                        status = DownloadStatus.QUEUED,
+                        downloadedPages = onDisk,
+                        error = null,
+                    )
+                )
+            }
+        }
+        if (onlineJobIds.isNotEmpty()) {
+            AppLog.i("Download", "pauseOnlineInFlight: ${onlineJobIds.size} online task(s) reverted to QUEUED")
+        }
+    }
+
     /** 全部下载：解除暂停，所有未完成任务重新排队并补位启动。 */
-    fun resumeAll() {
+    fun resumeAll(onlyLocalOrSelfHosted: Boolean = false) {
         paused = false
-        val unfinished = queries.selectUnfinishedDownloads().executeAsList().map { it.id }
+        val unfinished = queries.selectUnfinishedDownloads().executeAsList()
+            .filter { row ->
+                !onlyLocalOrSelfHosted ||
+                    sourceTypeOf(row.mangaId)?.let(::isLocalOrSelfHostedSource) == true
+            }
+            .map { it.id }
         synchronized(queue) {
             unfinished.forEach { id -> if (id !in queue) queue.addLast(id) }
         }

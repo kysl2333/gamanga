@@ -7,8 +7,11 @@ import app.gamanga.desktop.core.translate.LocalOcrClient
 import app.gamanga.desktop.core.translate.LocalOcrSettings
 import app.gamanga.desktop.core.translate.PluginDownloadMirror
 import app.gamanga.desktop.core.translate.computeContinuousPrefetchPages
+import app.gamanga.desktop.ui.ImageCache
 import app.gamanga.desktop.ui.reader.paceAutoScrollFrame
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -219,5 +222,92 @@ class MangaUpscaleTest {
         assertTrue(maxOf(target.first, target.second) <= 1920)
         assertTrue(target.first.toLong() * target.second.toLong() <= 2_600_000L)
         assertNull(MangaUpscaleService.computeForceDownscaleTarget(1200, 1600))
+    }
+
+    @Test
+    fun upscaleTileSizeSelects512ForGpuAnd256ForCpu() {
+        assertEquals(512, LocalOcrClient.resolveUpscaleTileSize(effectiveGpu = true, requestedTileSize = 0))
+        assertEquals(256, LocalOcrClient.resolveUpscaleTileSize(effectiveGpu = false, requestedTileSize = 0))
+        assertEquals(384, LocalOcrClient.resolveUpscaleTileSize(effectiveGpu = true, requestedTileSize = 384))
+    }
+
+    @Test
+    fun decodePayloadForUpscaleFileSupportsZeroDecodeGrgbaAndLegacyPng() {
+        val dir = Files.createTempDirectory("gamanga-grgba-decode-test").toFile()
+        try {
+            val w = 4
+            val h = 3
+            val rawFile = File(dir, "sample.grgba")
+            val buf = ByteBuffer.allocate(16 + w * h * 4).order(ByteOrder.LITTLE_ENDIAN)
+            buf.put('G'.code.toByte()).put('R'.code.toByte()).put('G'.code.toByte()).put('B'.code.toByte())
+            buf.putInt(w).putInt(h).putInt(1)
+            repeat(w * h) {
+                buf.put(120.toByte()).put(80.toByte()).put(200.toByte()).put(255.toByte())
+            }
+            rawFile.writeBytes(buf.array())
+
+            val rawPayload = ImageCache.decodePayloadForUpscaleFile(
+                file = rawFile,
+                maxSide = 4096,
+                maxPixels = 16_000_000L,
+                allowVerticalTiling = false,
+            )
+            assertEquals(1, rawPayload.tiles.size)
+            assertEquals(w, rawPayload.primary.width)
+            assertEquals(h, rawPayload.primary.height)
+
+            // 模拟旧版 DLL 忽略 .grgba 扩展名仍写 PNG 的向后兼容场景
+            val legacyFile = File(dir, "legacy.grgba")
+            val pngBytes = org.jetbrains.skia.Surface.makeRasterN32Premul(6, 5).use { surface ->
+                surface.makeImageSnapshot().use { snap ->
+                    snap.encodeToData(org.jetbrains.skia.EncodedImageFormat.PNG)!!.use { it.bytes }
+                }
+            }
+            legacyFile.writeBytes(pngBytes)
+            val pngPayload = ImageCache.decodePayloadForUpscaleFile(
+                file = legacyFile,
+                maxSide = 4096,
+                maxPixels = 16_000_000L,
+                allowVerticalTiling = false,
+            )
+            assertEquals(6, pngPayload.primary.width)
+            assertEquals(5, pngPayload.primary.height)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun gpuCrashSentinelHandlesConcurrentArmedCallsSafely() {
+        val dir = Files.createTempDirectory("gamanga-gpu-sentinel-concurrent").toFile()
+        try {
+            val sentinel = GpuCrashSentinel(dir)
+            val a1 = sentinel.beginGpuCall(true)
+            val a2 = sentinel.beginGpuCall(true)
+            assertTrue(a1 && a2)
+            assertTrue(File(dir, "gpu_inflight.flag").isFile)
+
+            // 第 1 路以非 DirectML 结束时，第 2 路仍在飞，不能提前删掉 inflight 标记
+            sentinel.endGpuCall(armed = a1, usedDirectMl = false)
+            assertTrue(File(dir, "gpu_inflight.flag").isFile)
+
+            // 第 2 路完成后再清除 inflight 标记
+            sentinel.endGpuCall(armed = a2, usedDirectMl = true)
+            assertFalse(File(dir, "gpu_inflight.flag").isFile)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun highResComputeDownscaleTargetCapsMemorySafely() {
+        // 4096×3200 高清糊图直接安全预降采样至 ≤ 1920 长边且 ≤ 260 万像素
+        val target = MangaUpscaleService.computeForceDownscaleTarget(4096, 3200)
+        assertNotNull(target)
+        assertTrue(maxOf(target.first, target.second) <= 1920)
+        assertTrue(target.first.toLong() * target.second.toLong() <= 2_600_000L)
+
+        // 1600×1600 虽超 shortSide 阈值但像素在安全上限内，无需预降采样
+        assertNull(MangaUpscaleService.computeForceDownscaleTarget(1600, 1600))
     }
 }

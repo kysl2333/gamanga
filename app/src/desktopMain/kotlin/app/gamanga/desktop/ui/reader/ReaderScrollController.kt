@@ -25,13 +25,14 @@ import app.gamanga.desktop.model.FLING_MAX_MS
 import app.gamanga.desktop.model.FLING_STOP_VELOCITY
 import app.gamanga.desktop.model.ReaderMode
 import app.gamanga.desktop.model.ReaderSettings
+import app.gamanga.desktop.model.WHEEL_PENDING_MAX_PX
 import app.gamanga.desktop.model.WHEEL_SCROLL_PX_PER_LINE
+import app.gamanga.desktop.model.accumulatePageWheel
 import app.gamanga.desktop.model.edgeOverscroll
 import app.gamanga.desktop.model.resolveFlingVelocity
 import app.gamanga.desktop.model.stepFlingFrame
 import app.gamanga.desktop.model.stepSmoothWheel
 import app.gamanga.desktop.model.verticalScrollEdge
-import app.gamanga.desktop.model.wheelPageForward
 import app.gamanga.desktop.model.wheelZoomStep
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -126,6 +127,10 @@ internal class ReaderScrollController(
     var autoScrollPaused by mutableStateOf(false)
     var autoScrollSpeedPx by mutableFloatStateOf(AUTO_SCROLL_DEFAULT_PX)
 
+    /** 条漫处于高速滚轮/惯性滑行阶段，供未命中缓存页短暂避让，防止沿途页挤占解码带宽。 */
+    var isFastScrolling by mutableStateOf(false)
+        private set
+
     fun startAutoScroll(speedPx: Float = autoScrollSpeedPx) {
         setAutoScrollSpeed(speedPx)
         autoScrollPaused = false
@@ -166,6 +171,7 @@ internal class ReaderScrollController(
         pendingWheelPx = 0f
         flingVelocity = 0f
         flingElapsedMs = 0f
+        isFastScrolling = false
         jumpAnimJob?.cancel()
         jumpAnimJob = null
     }
@@ -209,7 +215,8 @@ internal class ReaderScrollController(
         if (pendingWheelPx != 0f && (pendingWheelPx > 0f) != (requestedPx > 0f)) {
             pendingWheelPx = 0f
         }
-        pendingWheelPx += requestedPx
+        pendingWheelPx = (pendingWheelPx + requestedPx).coerceIn(-WHEEL_PENDING_MAX_PX, WHEEL_PENDING_MAX_PX)
+        if (abs(pendingWheelPx) > 900f) isFastScrolling = true
         wakeup.trySend(Unit)
     }
 
@@ -225,6 +232,7 @@ internal class ReaderScrollController(
         if (velocity == 0f) return
         flingVelocity = velocity
         flingElapsedMs = 0f
+        if (abs(velocity) > 1500f) isFastScrolling = true
         wakeup.trySend(Unit)
     }
 
@@ -315,72 +323,84 @@ internal class ReaderScrollController(
     private suspend fun runMotionFrames() {
         var lastNanos = 0L
         var flingFrame = 0
-        while (currentCoroutineContext().isActive) {
-            if (pendingDragX != 0f || pendingDragY != 0f) return
-            if (isEmpty()) {
-                pendingWheelPx = 0f
-                flingVelocity = 0f
-                return
-            }
-            val useSmoothWheel = pendingWheelPx != 0f && smoothWheel()
-            if (!useSmoothWheel && flingVelocity == 0f) return
+        try {
+            listState.scroll {
+                while (currentCoroutineContext().isActive) {
+                    if (pendingDragX != 0f || pendingDragY != 0f) break
+                    if (isEmpty()) {
+                        pendingWheelPx = 0f
+                        flingVelocity = 0f
+                        break
+                    }
+                    val useSmoothWheel = pendingWheelPx != 0f && smoothWheel()
+                    if (!useSmoothWheel && flingVelocity == 0f) break
 
-            val now = withFrameNanos { it }
-            if (pendingDragX != 0f || pendingDragY != 0f) return
-            val dt = if (lastNanos == 0L) {
-                1f / 60f
-            } else {
-                ((now - lastNanos) / 1_000_000_000f).coerceIn(0.001f, 0.064f)
-            }
-            lastNanos = now
+                    isFastScrolling = abs(pendingWheelPx) > 900f || abs(flingVelocity) > 1500f
 
-            if (pendingWheelPx != 0f && smoothWheel()) {
-                val totalPending = pendingWheelPx
-                val step = stepSmoothWheel(totalPending, dt)
-                pendingWheelPx -= step
-                val consumed = scrollVertical(step)
-                val edge = verticalScrollEdge(
-                    requested = step,
-                    consumed = consumed,
-                    canScrollBackward = listState.canScrollBackward,
-                    canScrollForward = listState.canScrollForward,
-                )
-                if (edge != ChapterEdge.NONE) {
-                    // 撞边界时一次性结算本次残余请求，避免平滑分帧拆散蓄力门槛。
-                    pendingWheelPx = 0f
-                    recordEdge(edge, totalPending, consumed, tag = "wheel")
-                } else if (abs(consumed) >= 0.5f && edgeAccum != 0f) {
-                    edgeAccum = 0f
-                }
-                continue
-            }
+                    val now = withFrameNanos { it }
+                    if (pendingDragX != 0f || pendingDragY != 0f) break
+                    val dt = if (lastNanos == 0L) {
+                        1f / 60f
+                    } else {
+                        ((now - lastNanos) / 1_000_000_000f).coerceIn(0.001f, 0.064f)
+                    }
+                    lastNanos = now
 
-            val v = flingVelocity
-            if (v != 0f) {
-                flingElapsedMs += dt * 1000f
-                if (flingElapsedMs > FLING_MAX_MS || abs(v) <= FLING_STOP_VELOCITY) {
-                    log("fling STOP(limit) elapsed=%.0f v=%.0f".format(flingElapsedMs, v))
-                    flingVelocity = 0f
-                    return
-                }
-                val frame = stepFlingFrame(v, dt)
-                val consumed = scrollVertical(frame.scrollPx)
-                if (flingFrame++ % 3 == 0) {
-                    log(
-                        "fling f%d step=%.0f con=%.0f pos=%d off=%d".format(
-                            flingFrame, frame.scrollPx, consumed,
-                            listState.firstVisibleItemIndex, listState.firstVisibleItemScrollOffset
+                    if (pendingWheelPx != 0f && smoothWheel()) {
+                        val totalPending = pendingWheelPx
+                        val step = stepSmoothWheel(totalPending, dt)
+                        pendingWheelPx -= step
+                        val consumed = scrollBy(step)
+                        val edge = verticalScrollEdge(
+                            requested = step,
+                            consumed = consumed,
+                            canScrollBackward = listState.canScrollBackward,
+                            canScrollForward = listState.canScrollForward,
                         )
-                    )
+                        if (edge != ChapterEdge.NONE) {
+                            // 撞边界时一次性结算本次残余请求，避免平滑分帧拆散蓄力门槛。
+                            pendingWheelPx = 0f
+                            recordEdge(edge, totalPending, consumed, tag = "wheel")
+                        } else if (abs(consumed) >= 0.5f && edgeAccum != 0f) {
+                            edgeAccum = 0f
+                        }
+                        continue
+                    }
+
+                    val v = flingVelocity
+                    if (v != 0f) {
+                        flingElapsedMs += dt * 1000f
+                        if (flingElapsedMs > FLING_MAX_MS || abs(v) <= FLING_STOP_VELOCITY) {
+                            log("fling STOP(limit) elapsed=%.0f v=%.0f".format(flingElapsedMs, v))
+                            flingVelocity = 0f
+                            break
+                        }
+                        val frame = stepFlingFrame(v, dt)
+                        val consumed = scrollBy(frame.scrollPx)
+                        if (flingFrame++ % 3 == 0) {
+                            log(
+                                "fling f%d step=%.0f con=%.0f pos=%d off=%d".format(
+                                    flingFrame, frame.scrollPx, consumed,
+                                    listState.firstVisibleItemIndex, listState.firstVisibleItemScrollOffset
+                                )
+                            )
+                        }
+                        if (abs(consumed) < abs(frame.scrollPx) - 1f) {
+                            log("fling STOP(edge) step=%.0f con=%.0f".format(frame.scrollPx, consumed))
+                            flingVelocity = 0f
+                            break
+                        }
+                        flingVelocity = if (abs(frame.nextVelocity) <= FLING_STOP_VELOCITY) 0f else frame.nextVelocity
+                        continue
+                    }
                 }
-                if (abs(consumed) < abs(frame.scrollPx) - 1f) {
-                    log("fling STOP(edge) step=%.0f con=%.0f".format(frame.scrollPx, consumed))
-                    flingVelocity = 0f
-                    return
-                }
-                flingVelocity = if (abs(frame.nextVelocity) <= FLING_STOP_VELOCITY) 0f else frame.nextVelocity
-                continue
             }
+        } catch (e: CancellationException) {
+            if (!currentCoroutineContext().isActive) throw e
+        } catch (e: Throwable) {
+            AppLog.w("Reader", "motion scroll failed", e)
+        } finally {
+            isFastScrolling = false
         }
     }
 
@@ -517,6 +537,7 @@ internal fun Modifier.readerWheelInput(
     // CONSTRAINT: 挂在 Initial pass 并消费事件，杜绝与 LazyColumn 原生滚轮双重滚动；
     // key 带入 pagesCount 与现算边界形成双保险，避免闭包持有空章快照。
     pointerInput(controller, currentMode, pagesCount) {
+        var pageWheelAccum = 0f
         awaitPointerEventScope {
             while (true) {
                 val event = awaitPointerEvent(PointerEventPass.Initial)
@@ -533,15 +554,21 @@ internal fun Modifier.readerWheelInput(
                 )
                 when {
                     zoomStep != null -> {
+                        pageWheelAccum = 0f
                         controller.interruptMotion()
                         onZoomStepState(zoomStep)
                     }
                     currentMode == ReaderMode.VERTICAL -> {
+                        pageWheelAccum = 0f
                         controller.enqueueWheel(dy * WHEEL_SCROLL_PX_PER_LINE)
                     }
                     else -> {
                         controller.interruptMotion()
-                        wheelPageForward(dy)?.let { onPageWheelState(it) }
+                        val (steps, nextAccum) = accumulatePageWheel(pageWheelAccum, dy)
+                        pageWheelAccum = nextAccum
+                        if (steps != 0) {
+                            onPageWheelState(steps > 0)
+                        }
                     }
                 }
             }

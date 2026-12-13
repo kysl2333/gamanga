@@ -1438,6 +1438,9 @@ class LibraryRepository(private val db: GamangaDatabase) {
 
     fun getPref(key: String): String? = queries.selectPref(key).executeAsOneOrNull()
 
+    fun allPrefs(): Map<String, String> =
+        queries.selectAllPrefs().executeAsList().associate { it.key to it.value_ }
+
     fun setPref(key: String, value: String) {
         queries.upsertPref(key, value)
     }

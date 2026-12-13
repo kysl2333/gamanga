@@ -45,5 +45,8 @@ class SettingsSearchIndexTest {
 
         val selfHostedHits = SettingsSearchIndex.search("komga")
         assertTrue(selfHostedHits.any { it.cardKey == "source.self_hosted" && it.category == SettingsCategory.SOURCE_NETWORK })
+
+        val searchSecondaryHits = SettingsSearchIndex.search("二级页")
+        assertTrue(searchSecondaryHits.any { it.id == "general.search_secondary" && it.cardKey == "general.modules" && it.category == SettingsCategory.GENERAL })
     }
 }

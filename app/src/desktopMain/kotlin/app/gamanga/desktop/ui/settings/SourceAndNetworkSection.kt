@@ -92,6 +92,16 @@ internal fun SourceAndNetworkSection(
     SettingsPageHeader(
         title = "源站与网络",
         help = "统一管理书架刷新时机、安全限速与 Komiic 配额、内置与自建源站线路，以及全局与分源代理。",
+        action = {
+            SettingsTextButton(
+                onClick = {
+                    app.gamanga.desktop.data.backup.SettingsSectionDefaults.resetSourceNetwork(repository)
+                    say("已恢复「源站与网络」默认刷新与限速设置（不影响已保存代理与自建书库）", false)
+                },
+            ) {
+                MixText("恢复默认", color = Tokens.Color.TextSecondary, fontSize = 12.sp)
+            }
+        },
     )
 
     Spacer(Modifier.height(16.dp))

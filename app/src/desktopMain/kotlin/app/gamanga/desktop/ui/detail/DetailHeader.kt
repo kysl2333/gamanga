@@ -429,6 +429,7 @@ internal fun DetailActions(
     downloadMode: Boolean,
     continueLabel: String,
     isLocal: Boolean = false,
+    showMigrate: Boolean = !isLocal,
     onRead: () -> Unit,
     onAdd: () -> Unit,
     onRemove: () -> Unit,
@@ -469,7 +470,7 @@ internal fun DetailActions(
                 modifier = Modifier.padding(vertical = Tokens.Space.Sm),
             )
         }
-        if (!isLocal) {
+        if (showMigrate) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(Tokens.Space.Xs),

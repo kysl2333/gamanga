@@ -1,0 +1,346 @@
+package app.gamanga.desktop.ui.shell
+
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.hoverable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupProperties
+import app.gamanga.desktop.core.filterHistoryForMode
+import app.gamanga.desktop.data.LibraryRepository
+import app.gamanga.desktop.model.HistoryEntry
+import app.gamanga.desktop.model.SourceType
+import app.gamanga.desktop.source.sourceNameOf
+import app.gamanga.desktop.ui.theme.MixText
+import app.gamanga.desktop.ui.theme.Tokens
+import kotlinx.coroutines.delay
+
+/**
+ * 纯本地看书模式专用：右上角圆形「历史」图标与纯白不透明 12dp 圆角下拉菜单。
+ *
+ * 仅在 UI 层过滤本地与局域网自建书库阅读记录，不删除数据库中的线上源历史；
+ * 点击条目进入该书详情页，支持单条删除（6 秒可撤销）与清空当前列表。
+ */
+@Composable
+internal fun TopHistoryDropdown(
+    repository: LibraryRepository,
+    onOpenDetail: (HistoryEntry) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val allEntries by repository.history.collectAsState()
+    val localEntries = remember(allEntries) {
+        filterHistoryForMode(allEntries, pureLocalMode = true)
+    }
+    var expanded by remember { mutableStateOf(false) }
+    var removedForUndo by remember { mutableStateOf<HistoryEntry?>(null) }
+    var confirmClear by remember { mutableStateOf(false) }
+
+    LaunchedEffect(removedForUndo) {
+        if (removedForUndo != null) {
+            delay(6_000)
+            removedForUndo = null
+        }
+    }
+    LaunchedEffect(expanded) {
+        if (!expanded) confirmClear = false
+    }
+
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val btnBg by animateColorAsState(
+        targetValue = when {
+            expanded -> Tokens.Color.HoverNeutral
+            hovered -> Tokens.Color.HoverNeutral
+            else -> Tokens.Color.HoverNeutral.copy(alpha = 0f)
+        },
+        animationSpec = tween(Tokens.Motion.HoverMs),
+        label = "topHistoryBg",
+    )
+    val iconTint by animateColorAsState(
+        targetValue = when {
+            expanded -> Tokens.Color.Accent
+            hovered -> Tokens.Color.TextPrimary
+            else -> Tokens.Color.TextTertiary
+        },
+        animationSpec = tween(Tokens.Motion.HoverMs),
+        label = "topHistoryTint",
+    )
+
+    Box(modifier = modifier) {
+        Box(
+            Modifier
+                .size(32.dp)
+                .clip(CircleShape)
+                .background(btnBg)
+                .hoverable(interaction)
+                .clickable(interactionSource = interaction, indication = null) {
+                    expanded = !expanded
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = DockIcons.History,
+                contentDescription = "阅读历史",
+                tint = iconTint,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+
+        if (expanded) {
+            val menuShape = RoundedCornerShape(12.dp)
+            Popup(
+                alignment = Alignment.TopEnd,
+                offset = IntOffset(0, 40),
+                onDismissRequest = { expanded = false },
+                properties = PopupProperties(focusable = true),
+            ) {
+                Column(
+                    Modifier
+                        .width(348.dp)
+                        .heightIn(max = 420.dp)
+                        .shadow(14.dp, menuShape, clip = false)
+                        .clip(menuShape)
+                        .background(Color.White)
+                        .border(1.dp, Tokens.Color.BorderHairline, menuShape),
+                ) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 11.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        MixText(
+                            text = "最近阅读",
+                            style = Tokens.Type.Body.toTextStyle().copy(fontWeight = FontWeight.SemiBold),
+                            color = Tokens.Color.TextPrimary,
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        MixText(
+                            text = "${localEntries.size}",
+                            style = Tokens.Type.Caption.toTextStyle().copy(fontFeatureSettings = "tnum"),
+                            color = Tokens.Color.TextTertiary,
+                        )
+                        Spacer(Modifier.weight(1f))
+                        if (localEntries.isNotEmpty()) {
+                            if (confirmClear) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    MixText(
+                                        text = "取消",
+                                        style = Tokens.Type.Caption.toTextStyle(),
+                                        color = Tokens.Color.TextSecondary,
+                                        modifier = Modifier.clickable { confirmClear = false },
+                                    )
+                                    MixText(
+                                        text = "确认清空",
+                                        style = Tokens.Type.Caption.toTextStyle().copy(fontWeight = FontWeight.Medium),
+                                        color = Tokens.Color.Danger,
+                                        modifier = Modifier.clickable {
+                                            localEntries.forEach { repository.deleteProgress(it.mangaId) }
+                                            confirmClear = false
+                                            removedForUndo = null
+                                        },
+                                    )
+                                }
+                            } else {
+                                MixText(
+                                    text = "清空",
+                                    style = Tokens.Type.Caption.toTextStyle(),
+                                    color = Tokens.Color.Danger,
+                                    modifier = Modifier.clickable { confirmClear = true },
+                                )
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = Tokens.Color.BorderHairline)
+
+                    if (localEntries.isEmpty()) {
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 32.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            MixText(
+                                text = "暂无本地或自建书库阅读记录",
+                                style = Tokens.Type.Caption.toTextStyle(),
+                                color = Tokens.Color.TextTertiary,
+                            )
+                        }
+                    } else {
+                        LazyColumn(
+                            Modifier
+                                .fillMaxWidth()
+                                .weight(1f, fill = false),
+                        ) {
+                            items(localEntries.take(24), key = { it.mangaId }) { entry ->
+                                TopHistoryRow(
+                                    entry = entry,
+                                    onClick = {
+                                        expanded = false
+                                        onOpenDetail(entry)
+                                    },
+                                    onRemove = {
+                                        repository.deleteProgress(entry.mangaId)
+                                        removedForUndo = entry
+                                    },
+                                )
+                            }
+                        }
+                    }
+
+                    removedForUndo?.let { undoEntry ->
+                        HorizontalDivider(color = Tokens.Color.BorderHairline)
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .background(Tokens.Color.BgBase)
+                                .padding(horizontal = 14.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            MixText(
+                                text = "已移除《${undoEntry.title}》",
+                                style = Tokens.Type.Caption.toTextStyle(),
+                                color = Tokens.Color.TextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            MixText(
+                                text = "撤销",
+                                style = Tokens.Type.Caption.toTextStyle().copy(fontWeight = FontWeight.Medium),
+                                color = Tokens.Color.Accent,
+                                modifier = Modifier.clickable {
+                                    repository.restoreHistory(undoEntry)
+                                    removedForUndo = null
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TopHistoryRow(
+    entry: HistoryEntry,
+    onClick: () -> Unit,
+    onRemove: () -> Unit,
+) {
+    val rowInteraction = remember { MutableInteractionSource() }
+    val hovered by rowInteraction.collectIsHoveredAsState()
+    val bg by animateColorAsState(
+        targetValue = if (hovered) Tokens.Color.HoverNeutral else Tokens.Color.HoverNeutral.copy(alpha = 0f),
+        animationSpec = tween(Tokens.Motion.HoverMs),
+        label = "topHistoryRowBg",
+    )
+    val delInteraction = remember { MutableInteractionSource() }
+    val delHovered by delInteraction.collectIsHoveredAsState()
+
+    val sourceTag = if (entry.source == SourceType.LOCAL) "本地" else sourceNameOf(entry.source)
+    val pageText = if (entry.totalPages > 0) {
+        "第 ${entry.page + 1}/${entry.totalPages} 页"
+    } else {
+        "第 ${entry.page + 1} 页"
+    }
+
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .background(bg)
+            .hoverable(rowInteraction)
+            .clickable(interactionSource = rowInteraction, indication = null, onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                MixText(
+                    text = entry.title,
+                    style = Tokens.Type.Body.toTextStyle().copy(fontSize = 13.sp, fontWeight = FontWeight.Medium),
+                    color = Tokens.Color.TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                Box(
+                    Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(Tokens.Color.BgBase)
+                        .padding(horizontal = 5.dp, vertical = 1.dp),
+                ) {
+                    MixText(
+                        text = sourceTag,
+                        style = Tokens.Type.Micro.toTextStyle(),
+                        color = Tokens.Color.TextTertiary,
+                    )
+                }
+            }
+            Spacer(Modifier.height(2.dp))
+            MixText(
+                text = "${entry.chapterName} · $pageText",
+                style = Tokens.Type.Caption.toTextStyle(),
+                color = Tokens.Color.TextSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Spacer(Modifier.width(8.dp))
+        Box(
+            Modifier
+                .size(24.dp)
+                .clip(CircleShape)
+                .hoverable(delInteraction)
+                .clickable(interactionSource = delInteraction, indication = null, onClick = onRemove),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = DockIcons.Close,
+                contentDescription = "删除历史记录",
+                tint = if (delHovered) Tokens.Color.Danger else Tokens.Color.TextTertiary,
+                modifier = Modifier.size(12.dp),
+            )
+        }
+    }
+}

@@ -213,6 +213,28 @@ class LocalArchiveContainerTest {
             assertContentEquals(imgA, LocalArchiveImageReader.readBytes(pages[0].url))
             assertContentEquals(imgB, LocalArchiveImageReader.readBytes(pages[1].url))
         } finally {
+            LocalArchiveContainer.clearSolidCacheForTest()
+            dir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `cached zip handle reads multiple entries and releases file lock on clear`() = runBlocking {
+        val dir = Files.createTempDirectory("gamanga-zip-lru-test-")
+        try {
+            val cbz = dir.resolve("cached.cbz")
+            val p1 = fakePng(11)
+            val p2 = fakePng(22)
+            createZip(cbz, listOf("01.png" to p1, "02.png" to p2))
+
+            assertContentEquals(p1, LocalArchiveImageReader.readZipEntryBytes(cbz, "01.png"))
+            assertContentEquals(p2, LocalArchiveImageReader.readZipEntryBytes(cbz, "02.png"))
+
+            LocalArchiveContainer.clearSolidCacheForPath(cbz)
+            Files.delete(cbz)
+            assertTrue(Files.notExists(cbz), "释放 ZIP 句柄后 Windows 应可立即删除源文件")
+        } finally {
+            LocalArchiveContainer.clearSolidCacheForTest()
             dir.toFile().deleteRecursively()
         }
     }

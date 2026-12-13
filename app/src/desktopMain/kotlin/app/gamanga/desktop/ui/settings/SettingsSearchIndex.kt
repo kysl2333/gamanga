@@ -52,6 +52,34 @@ internal object SettingsSearchIndex {
     val items: List<SettingsSearchItem> = listOf(
         // 通用与界面
         SettingsSearchItem(
+            id = "general.pure_local",
+            category = SettingsCategory.GENERAL,
+            cardKey = "general.modules",
+            title = "纯本地看书模式",
+            keywords = listOf("纯本地", "本地模式", "离线", "极简", "dock", "局域网", "komga", "kavita", "opds"),
+        ),
+        SettingsSearchItem(
+            id = "general.recommend",
+            category = SettingsCategory.GENERAL,
+            cardKey = "general.modules",
+            title = "显示 Bangumi 推荐页",
+            keywords = listOf("推荐", "bangumi", "番剧", "隐藏", "模块"),
+        ),
+        SettingsSearchItem(
+            id = "general.shelf_categories",
+            category = SettingsCategory.GENERAL,
+            cardKey = "general.modules",
+            title = "显示书架顶部快捷分类胶囊",
+            keywords = listOf("分类", "胶囊", "书架", "筛选", "隐藏"),
+        ),
+        SettingsSearchItem(
+            id = "general.search_secondary",
+            category = SettingsCategory.GENERAL,
+            cardKey = "general.modules",
+            title = "搜索页作为二级页返回主页",
+            keywords = listOf("搜索", "二级页", "返回主页", "关闭", "清除", "x", "浏览"),
+        ),
+        SettingsSearchItem(
             id = "general.tray",
             category = SettingsCategory.GENERAL,
             cardKey = "general.window",
@@ -180,7 +208,14 @@ internal object SettingsSearchIndex {
             category = SettingsCategory.BACKUP_SYNC,
             cardKey = "backup.local",
             title = "本地备份与恢复",
-            keywords = listOf("备份", "恢复", "导入", "导出", "json"),
+            keywords = listOf("备份", "恢复", "导入", "导出", "zip"),
+        ),
+        SettingsSearchItem(
+            id = "backup.settings_json",
+            category = SettingsCategory.BACKUP_SYNC,
+            cardKey = "backup.settings_json",
+            title = "纯配置导出与导入（JSON）",
+            keywords = listOf("配置", "json", "导出", "导入", "脱敏", "恢复默认", "偏好"),
         ),
         SettingsSearchItem(
             id = "backup.webdav",

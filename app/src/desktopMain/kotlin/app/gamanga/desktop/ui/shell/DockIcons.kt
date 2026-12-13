@@ -387,6 +387,7 @@ internal val NavItem.icon: ImageVector
     get() = when (this) {
         NavItem.RECOMMEND -> DockIcons.Sparkle
         NavItem.LIBRARY -> DockIcons.Shelf
+        NavItem.LOCAL_LIBRARY -> DockIcons.Folder
         NavItem.BROWSE -> DockIcons.Browse
         NavItem.HISTORY -> DockIcons.History
         NavItem.DOWNLOADS -> DockIcons.Download

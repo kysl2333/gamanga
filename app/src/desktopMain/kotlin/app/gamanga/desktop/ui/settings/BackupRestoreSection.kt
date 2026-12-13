@@ -28,6 +28,7 @@ import app.gamanga.desktop.data.backup.BackupManager
 import app.gamanga.desktop.data.backup.MihonImportPreview
 import app.gamanga.desktop.data.backup.MihonImportProgress
 import app.gamanga.desktop.data.backup.MihonImportReport
+import app.gamanga.desktop.data.backup.SettingsConfigCodec
 import app.gamanga.desktop.data.joinUrl
 import app.gamanga.desktop.ui.common.AppFileDialogMode
 import app.gamanga.desktop.ui.common.AppFileDialogRequest
@@ -144,6 +145,45 @@ internal fun BackupRestoreSection(
         }
     }
 
+    fun runExportSettingsJson(target: java.io.File) {
+        localBusy = true
+        scope.launch {
+            try {
+                val json = withContext(Dispatchers.IO) {
+                    SettingsConfigCodec.exportFromRepository(repository)
+                }
+                withContext(Dispatchers.IO) { target.writeText(json, Charsets.UTF_8) }
+                say("已导出脱敏纯配置到 ${target.absolutePath}", false)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                say("导出纯配置失败：${e.message ?: "未知错误"}", true)
+            } finally {
+                localBusy = false
+            }
+        }
+    }
+
+    fun runImportSettingsJson(f: java.io.File) {
+        localBusy = true
+        scope.launch {
+            try {
+                val raw = withContext(Dispatchers.IO) { f.readText(Charsets.UTF_8) }
+                val report = withContext(Dispatchers.IO) {
+                    SettingsConfigCodec.importToRepository(repository, raw)
+                }
+                val skippedText = if (report.skippedCount > 0) "（已安全忽略 ${report.skippedCount} 项受限键）" else ""
+                say("已导入 ${report.appliedCount} 项应用配置$skippedText", false)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                say("导入纯配置失败：${e.message ?: "文件格式无效"}", true)
+            } finally {
+                localBusy = false
+            }
+        }
+    }
+
     fun runPreviewMihon(f: java.io.File) {
         mihonBusy = true
         scope.launch {
@@ -234,6 +274,75 @@ internal fun BackupRestoreSection(
                     }
                 },
             ) { MixText("选择备份文件…", fontSize = 12.5.sp) }
+        }
+    }
+
+    Spacer(Modifier.height(12.dp))
+
+    SettingsCollapsibleCard(
+        title = "纯配置导出与导入（JSON）",
+        cardKey = "backup.settings_json",
+        summary = "仅迁移界面、阅读、快捷键与插件参数（自动剔除密钥与本机路径）",
+        help = "导出轻量 JSON 文件用于多机同步或分享配置；严格屏蔽 API Key、DPAPI 密文、WebDAV/自建书库密码、Cookie、代理与本机绝对路径。",
+        defaultExpanded = false,
+    ) {
+        SettingsRow(
+            title = "导出纯配置 JSON",
+            help = "仅导出白名单内的通用、阅读、快捷键与插件非敏感参数。",
+        ) {
+            SettingsButton(
+                enabled = !localBusy,
+                onClick = {
+                    val dlg = fileDialog
+                    if (dlg != null) {
+                        dlg.open(
+                            AppFileDialogRequest(
+                                mode = AppFileDialogMode.SAVE_FILE,
+                                title = "导出纯配置 JSON",
+                                confirmText = "保存配置",
+                                extensions = setOf("json"),
+                                defaultFileName = "gamanga-settings.json",
+                                scopeKey = "settings-json",
+                                onPickFiles = { files -> files.firstOrNull()?.let(::runExportSettingsJson) },
+                            )
+                        )
+                    } else {
+                        val target = showFileDialog(java.awt.FileDialog.SAVE, "gamanga-settings.json") {
+                            it.lowercase().endsWith(".json")
+                        } ?: return@SettingsButton
+                        runExportSettingsJson(target)
+                    }
+                },
+            ) { MixText("导出 JSON…", fontSize = 12.5.sp) }
+        }
+        SettingsDivider()
+        SettingsRow(
+            title = "导入纯配置 JSON",
+            help = "仅应用白名单内的安全配置项并立即生效，不会覆盖凭据与本机目录。",
+        ) {
+            SettingsButton(
+                enabled = !localBusy,
+                onClick = {
+                    val dlg = fileDialog
+                    if (dlg != null) {
+                        dlg.open(
+                            AppFileDialogRequest(
+                                mode = AppFileDialogMode.OPEN_FILE,
+                                title = "选择纯配置 JSON 文件",
+                                confirmText = "导入配置",
+                                extensions = setOf("json"),
+                                scopeKey = "settings-json",
+                                onPickFiles = { files -> files.firstOrNull()?.let(::runImportSettingsJson) },
+                            )
+                        )
+                    } else {
+                        val f = showFileDialog(java.awt.FileDialog.LOAD, null) {
+                            it.lowercase().endsWith(".json")
+                        } ?: return@SettingsButton
+                        runImportSettingsJson(f)
+                    }
+                },
+            ) { MixText("选择 JSON…", fontSize = 12.5.sp) }
         }
     }
 

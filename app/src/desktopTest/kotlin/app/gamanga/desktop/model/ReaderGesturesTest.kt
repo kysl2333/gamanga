@@ -51,6 +51,31 @@ class ReaderGesturesTest {
     }
 
     @Test
+    fun `accumulatePageWheel turns immediately on notched wheel and accumulates touchpad fractions`() {
+        assertEquals(1 to 0f, accumulatePageWheel(0f, 1f))
+        assertEquals(-1 to 0f, accumulatePageWheel(0.4f, -3f))
+
+        val (step1, rem1) = accumulatePageWheel(0f, 0.35f)
+        assertEquals(0, step1)
+        assertEquals(0.35f, rem1, 1e-5f)
+
+        val (step2, rem2) = accumulatePageWheel(rem1, 0.5f)
+        assertEquals(1, step2)
+        assertEquals(0.05f, rem2, 1e-5f)
+
+        val (revStep, revRem) = accumulatePageWheel(0.6f, -0.3f)
+        assertEquals(0, revStep)
+        assertEquals(-0.3f, revRem, 1e-5f)
+    }
+
+    @Test
+    fun `stepSmoothWheel converges faster on large bursts than gentle ticks`() {
+        val gentleFraction = stepSmoothWheel(300f, 0.016f) / 300f
+        val burstFraction = stepSmoothWheel(2400f, 0.016f) / 2400f
+        assertTrue(burstFraction > gentleFraction, "连续猛滚单帧追赶比例应明显高于单格轻滚")
+    }
+
+    @Test
     fun `scroll past bottom jumps next chapter`() {
         assertEquals(ChapterEdge.NEXT, chapterEdge(requested = 300f, consumed = 12f))
     }
@@ -311,5 +336,13 @@ class AutoScrollDtSmoothingTest {
         assertTrue(shouldKeepEndPanelVisible(showEndPanel = true, currentPage = 9, pageCount = 10))
         assertFalse(shouldKeepEndPanelVisible(showEndPanel = true, currentPage = 8, pageCount = 10))
         assertFalse(shouldKeepEndPanelVisible(showEndPanel = true, currentPage = 0, pageCount = 10))
+    }
+
+    @Test
+    fun `shouldDebouncePrefetch fires immediately on steady reading and debounces fast jumps`() {
+        assertFalse(app.gamanga.desktop.ui.reader.shouldDebouncePrefetch(previousStart = -1, nextStart = 0, elapsedMs = 0L))
+        assertFalse(app.gamanga.desktop.ui.reader.shouldDebouncePrefetch(previousStart = 5, nextStart = 6, elapsedMs = 400L))
+        assertTrue(app.gamanga.desktop.ui.reader.shouldDebouncePrefetch(previousStart = 5, nextStart = 12, elapsedMs = 400L))
+        assertTrue(app.gamanga.desktop.ui.reader.shouldDebouncePrefetch(previousStart = 5, nextStart = 6, elapsedMs = 50L))
     }
 }

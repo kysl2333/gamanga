@@ -3,7 +3,9 @@ package app.gamanga.desktop.core.translate
 import app.gamanga.desktop.core.AppLog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -60,9 +62,15 @@ object LocalOcrClient {
 
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
     private val rpcMutex = Mutex()
+    /**
+     * 进程内 DLL 模式允许最多 2 路调用重叠（1 路在 Rust 锁内跑 GPU 推理，1 路在锁外完成读图解码/写盘），
+     * 实现 CPU 编解码与 GPU 推理流水线并行；传统子进程管道模式仍由 rpcMutex 严格串行。
+     */
+    private val nativePipelinePermits = Semaphore(2)
     private val activeOcrWaiters = java.util.concurrent.atomic.AtomicInteger(0)
     private val activeForegroundUpscaleWaiters = java.util.concurrent.atomic.AtomicInteger(0)
     private val lifecycleGeneration = java.util.concurrent.atomic.AtomicLong(0L)
+    private val lifecycleLock = Any()
     private val processLock = Any()
     private val idleScheduler = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "gamanga-ocr-idle-reaper").apply { isDaemon = true }
@@ -183,6 +191,19 @@ object LocalOcrClient {
         }
     }
 
+    internal fun resolveUpscaleTileSize(effectiveGpu: Boolean, requestedTileSize: Int): Int =
+        if (requestedTileSize > 0) requestedTileSize else if (effectiveGpu) 512 else 256
+
+    private suspend inline fun <T> withWorkerAccess(crossinline block: () -> T): T {
+        if (LocalOcrNativeBridge.ensureLoaded() != null) {
+            return nativePipelinePermits.withPermit { block() }
+        }
+        return rpcMutex.withLock {
+            ensureWorkerReadyLocked()
+            block()
+        }
+    }
+
     /** 对单页漫画图片执行本地 2× AI 超分辨率（优先进程内 DLL，缺失时回退外部 Worker）。 */
     suspend fun upscalePage(
         imageFile: File,
@@ -190,9 +211,10 @@ object LocalOcrClient {
         modelFile: File,
         range255: Boolean,
         gpuAcceleration: Boolean = true,
-        tileSize: Int = 256,
+        tileSize: Int = 0,
         tilePad: Int = 16,
         isPrefetch: Boolean = false,
+        promotedToForeground: java.util.concurrent.atomic.AtomicBoolean? = null,
     ): Result<LocalUpscaleReport> = withContext(Dispatchers.IO) {
         if (!LocalOcrPluginManager.isPackInstalled(LocalOcrPackId.BASE_RUNTIME)) {
             return@withContext Result.failure(IllegalStateException("本地 ONNX 推理底座尚未就绪"))
@@ -200,24 +222,30 @@ object LocalOcrClient {
         if (!modelFile.isFile) {
             return@withContext Result.failure(IllegalStateException("超分辨率模型文件不存在"))
         }
-        // CONSTRAINT: 后台预超分主动避让正在排队的本地 OCR 请求，防止翻译与预超分争抢同一推理锁。
-        while (isPrefetch && activeOcrWaiters.get() > 0) {
-            kotlinx.coroutines.delay(50L)
+        // CONSTRAINT: 后台预超分主动避让正在排队的本地 OCR 与前台可见页超分，
+        // 若用户翻到该页触发 promotedToForeground，则立即解除避让接管执行。
+        while (
+            isPrefetch &&
+            promotedToForeground?.get() != true &&
+            (activeOcrWaiters.get() > 0 || activeForegroundUpscaleWaiters.get() > 0)
+        ) {
+            kotlinx.coroutines.delay(40L)
         }
         if (!isPrefetch) activeForegroundUpscaleWaiters.incrementAndGet()
         try {
-            rpcMutex.withLock {
+            withWorkerAccess {
                 cancelIdleShutdownLocked()
                 try {
-                    ensureWorkerReadyLocked()
+                    lifecycleGeneration.incrementAndGet()
                     val effectiveGpu = LocalOcrNativeBridge.gpuSentinel.effectiveGpu(gpuAcceleration)
+                    val resolvedTileSize = resolveUpscaleTileSize(effectiveGpu, tileSize)
                     val req = buildJsonObject {
                         put("cmd", "upscale_page")
                         put("image_path", imageFile.absolutePath)
                         put("output_path", outputFile.absolutePath)
                         put("model_path", modelFile.absolutePath)
                         put("range_255", range255)
-                        put("tile_size", tileSize)
+                        put("tile_size", resolvedTileSize)
                         put("tile_pad", tilePad)
                         put("gpu", effectiveGpu)
                     }.toString()
@@ -347,20 +375,24 @@ object LocalOcrClient {
     }
 
     private fun cancelIdleShutdownLocked() {
-        idleFuture?.cancel(false)
-        idleFuture = null
+        synchronized(lifecycleLock) {
+            idleFuture?.cancel(false)
+            idleFuture = null
+        }
     }
 
     private fun scheduleIdleShutdownLocked(minutes: Int) {
-        cancelIdleShutdownLocked()
-        idleFuture = idleScheduler.schedule(
-            {
-                AppLog.i("LocalOcr", "本地 AI 引擎空闲超过 ${minutes} 分钟，自动释放模型与显存")
-                shutdown()
-            },
-            minutes.coerceIn(1, 60).toLong(),
-            TimeUnit.MINUTES,
-        )
+        synchronized(lifecycleLock) {
+            idleFuture?.cancel(false)
+            idleFuture = idleScheduler.schedule(
+                {
+                    AppLog.i("LocalOcr", "本地 AI 引擎空闲超过 ${minutes} 分钟，自动释放模型与显存")
+                    shutdown()
+                },
+                minutes.coerceIn(1, 60).toLong(),
+                TimeUnit.MINUTES,
+            )
+        }
     }
 
     private fun shutdownLocked() {

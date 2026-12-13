@@ -133,8 +133,8 @@ import kotlinx.coroutines.withContext
 fun BookshelfScreen(
     repository: LibraryRepository,
     onOpenBrowser: (url: String, domain: String) -> Unit,
-    /** 「查看全部」→ 历史页。 */
-    onSeeAllHistory: () -> Unit,
+    /** 「查看全部」→ 历史页；纯本地模式下传 null 隐藏该按钮。 */
+    onSeeAllHistory: (() -> Unit)?,
     /** 空书架的「去推荐页看看」→ 切到推荐页。 */
     onOpenRecommend: () -> Unit,
     /** 顶栏搜索键：把词带去浏览页做全网搜索（书架内过滤是输入框实时做的）。 */
@@ -148,13 +148,31 @@ fun BookshelfScreen(
     onRead: (ReaderTarget) -> Unit,
     /** 下载管理器：详情面板的「已缓存」标记与选章下载都读它。 */
     downloadManager: DownloadManager = AppGraph.downloadManager,
+    /** 是否显示书架顶部快捷分类胶囊栏。 */
+    showShelfCategories: Boolean = true,
+    /** 是否显示空书架的 Bangumi 推荐页入口。 */
+    showRecommend: Boolean = true,
+    /** 是否处于纯本地看书模式（隐藏在线源漫画与主页更新流按钮）。 */
+    pureLocalMode: Boolean = false,
+    /** 打开书库浏览器（纯本地模式下切入内嵌本地书库页，正常模式开独立窗口）。 */
+    onOpenLocalLibrary: () -> Unit = { LocalLibraryWindows.open() },
 ) {
-    val all by repository.shelfItems.collectAsState()
+    val rawAll by repository.shelfItems.collectAsState()
+    val all = remember(rawAll, pureLocalMode) {
+        app.gamanga.desktop.core.filterShelfForMode(rawAll, pureLocalMode)
+    }
     val categories by repository.categories.collectAsState()
     val mangaCategoryMap by repository.mangaCategoryMap.collectAsState()
     val updateFeed by repository.updateFeed.collectAsState()
     // 章节刷新：每本书「有几话是没看过的」（key = 本地漫画 id），以及是否正在刷新
-    val chapterUpdates by ChapterRefresh.pending.collectAsState()
+    val rawChapterUpdates by ChapterRefresh.pending.collectAsState()
+    val chapterUpdates = remember(rawChapterUpdates, all, pureLocalMode) {
+        if (!pureLocalMode) rawChapterUpdates
+        else {
+            val visibleIds = all.mapTo(HashSet(all.size)) { it.entry.id }
+            rawChapterUpdates.filterKeys { it in visibleIds }
+        }
+    }
     val refreshing by ChapterRefresh.running.collectAsState()
     val focus = androidx.compose.ui.platform.LocalFocusManager.current
 
@@ -171,6 +189,14 @@ fun BookshelfScreen(
         if (current is ShelfCategoryFilter.Category && categories.none { it.id == current.id }) {
             selectedCategoryFilter = ShelfCategoryFilter.All
         }
+    }
+    LaunchedEffect(showShelfCategories) {
+        if (!showShelfCategories) {
+            selectedCategoryFilter = ShelfCategoryFilter.All
+        }
+    }
+    LaunchedEffect(pureLocalMode) {
+        if (pureLocalMode) showUpdateFeed = false
     }
     /** 右键菜单：目标条目 + 按下点的窗口坐标（null = 关）。 */
     var ctx by remember { mutableStateOf<CtxTarget?>(null) }
@@ -420,8 +446,8 @@ fun BookshelfScreen(
             )
         } else if (all.isEmpty()) {
             EmptyShelf(
-                onOpenRecommend = onOpenRecommend,
-                onOpenLocalLibrary = { LocalLibraryWindows.open() },
+                onOpenRecommend = if (showRecommend) onOpenRecommend else null,
+                onOpenLocalLibrary = onOpenLocalLibrary,
             )
         } else if (filtered.isEmpty() && query.isNotBlank()) {
             EmptyShelf(text = "当前分类下没有「${query.trim()}」")
@@ -437,22 +463,35 @@ fun BookshelfScreen(
                     refreshing = refreshing,
                     onRefreshChapters = {
                         scope.launch {
-                            val found = ChapterRefresh.run(repository, "书架手动刷新")
+                            val found = if (pureLocalMode) {
+                                ChapterRefresh.run(
+                                    repository = repository,
+                                    reason = "纯本地模式局域网书架刷新",
+                                    onlySources = setOf(SourceType.KOMGA, SourceType.KAVITA, SourceType.OPDS),
+                                )
+                            } else {
+                                ChapterRefresh.run(repository, "书架手动刷新")
+                            }
                             coverHint = found.message
                         }
                     },
                     modifier = Modifier.nestedScroll(topBarNestedScroll),
-                    topBarContent = {
-                        ShelfCategoryBar(
-                            allItems = all,
-                            categories = categories,
-                            categoryMap = mangaCategoryMap,
-                            selected = selectedCategoryFilter,
-                            hasUnreadUpdates = chapterUpdates.isNotEmpty(),
-                            onSelect = { selectedCategoryFilter = it },
-                            onManageCategories = { categoryManagerOpen = true },
-                            onOpenUpdateFeed = { showUpdateFeed = true },
-                        )
+                    topBarContent = if (showShelfCategories) {
+                        {
+                            ShelfCategoryBar(
+                                allItems = all,
+                                categories = categories,
+                                categoryMap = mangaCategoryMap,
+                                selected = selectedCategoryFilter,
+                                hasUnreadUpdates = chapterUpdates.isNotEmpty(),
+                                onSelect = { selectedCategoryFilter = it },
+                                onManageCategories = { categoryManagerOpen = true },
+                                onOpenUpdateFeed = { showUpdateFeed = true },
+                                showUpdateFeedButton = !pureLocalMode,
+                            )
+                        }
+                    } else {
+                        null
                     },
                     emptyContent = if (filtered.isEmpty()) {
                         {
@@ -513,13 +552,23 @@ fun BookshelfScreen(
         TopBarOverlay(
             query = query,
             onQueryChange = { typed ->
-                query = typed
                 // 新口径：「输入文字后立刻跳转到浏览页」——
-                // 书架页的搜索框只是全局搜索的入口，不再本地过滤书架
-                // （书架命中搬到浏览页第一排显示）。
-                if (typed.isNotBlank()) onSearch(typed)
+                // 书架页的搜索框只是全局搜索的入口，跳走时立即清空本地 query 并失焦，
+                // 避免返回主页（尤其开启搜索二级页返回模式后）书架顶栏残留旧词或空筛状态。
+                if (typed.isNotBlank()) {
+                    query = ""
+                    focus.clearFocus(force = true)
+                    onSearch(typed)
+                } else {
+                    query = typed
+                }
             },
-            onSearch = { onSearch(query.trim()) },
+            onSearch = {
+                val submitted = query.trim()
+                query = ""
+                focus.clearFocus(force = true)
+                onSearch(submitted)
+            },
             bounds = searchBounds,
             leading = {
                 StatsButton(statsProvider = { repository.readingStats() })
@@ -619,6 +668,7 @@ fun BookshelfScreen(
         ctx?.let { target ->
             ShelfContextMenu(
                 target = target,
+                pureLocalMode = pureLocalMode,
                 onDismiss = { ctx = null },
                 onRead = {
                     ctx = null
@@ -830,16 +880,22 @@ internal fun EmptyShelf(
                 fontSize = Tokens.Type.Subtitle.size,
                 style = Tokens.Type.Subtitle.toTextStyle(),
             )
-            if (onOpenRecommend != null) {
+            if (onOpenRecommend != null || onOpenLocalLibrary != null) {
                 Spacer(Modifier.height(Tokens.Space.Sm))
                 MixText(
-                    text = "推荐页里挑一本，或从书库浏览器挑选放入书架",
+                    text = if (onOpenRecommend != null) {
+                        "推荐页里挑一本，或从书库浏览器挑选放入书架"
+                    } else {
+                        "从书库浏览器或局域网自建书库挑选漫画放入书架"
+                    },
                     color = Tokens.Color.TextTertiary,
                     fontSize = 13.sp,
                 )
                 Spacer(Modifier.height(Tokens.Space.Lg))
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    EmptyShelfAction(text = "去推荐页看看", onClick = onOpenRecommend)
+                    if (onOpenRecommend != null) {
+                        EmptyShelfAction(text = "去推荐页看看", onClick = onOpenRecommend)
+                    }
                     if (onOpenLocalLibrary != null) {
                         EmptyShelfAction(text = "打开书库浏览器", onClick = onOpenLocalLibrary)
                     }
@@ -901,7 +957,7 @@ private fun ShelfGrid(
     allItems: List<LibraryRepository.ShelfItem>,
     multi: Boolean,
     picked: Set<String>,
-    onSeeAllHistory: () -> Unit,
+    onSeeAllHistory: (() -> Unit)?,
     /** 本地漫画 id → 新章节数（0/缺省 = 没有更新）。 */
     chapterUpdates: Map<String, Int>,
     refreshing: Boolean,
@@ -946,7 +1002,7 @@ private fun ShelfGrid(
                         // 「继续阅读 把【4 部】给去掉」——这一区本来就只有 4 本，
                         // 计数是废话；「全部漫画」那区保留（用户要看到总数）
                         count = null,
-                        action = "查看全部",
+                        action = if (onSeeAllHistory != null) "查看全部" else null,
                         onAction = onSeeAllHistory,
                     )
                 }
@@ -1220,6 +1276,7 @@ private fun CoverHint(text: String?, modifier: Modifier = Modifier) {
 @Composable
 private fun ShelfContextMenu(
     target: CtxTarget,
+    pureLocalMode: Boolean = false,
     onDismiss: () -> Unit,
     onRead: () -> Unit,
     onToggleRead: () -> Unit,
@@ -1257,7 +1314,7 @@ private fun ShelfContextMenu(
             danger = false,
             onClick = onToggleCustomCover,
         )
-        if (target.item.entry.source != SourceType.LOCAL) {
+        if (target.item.entry.source != SourceType.LOCAL && !pureLocalMode) {
             // 换源：源站 404 / 改版 / 被风控时，把这本书整本搬到别的源（章节与进度按对齐关系迁移）
             CtxItem("换源…", DockIcons.Globe, danger = false, onClick = onMigrate)
             CtxItem("在浏览器打开", DockIcons.External, danger = false, onClick = onOpenBrowser)

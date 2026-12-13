@@ -80,6 +80,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupProperties
+import app.gamanga.desktop.ui.search.SuccessCheckBadge
 import app.gamanga.desktop.ui.theme.AppFont
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
@@ -109,9 +110,11 @@ internal fun SettingsPageHeader(
     title: String,
     subtitle: String? = null,
     help: String? = null,
+    action: (@Composable () -> Unit)? = null,
 ) {
-    Column(Modifier.padding(start = 2.dp, bottom = 2.dp)) {
+    Column(Modifier.fillMaxWidth().padding(start = 2.dp, bottom = 2.dp)) {
         Row(
+            Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -121,6 +124,10 @@ internal fun SettingsPageHeader(
             )
             if (!help.isNullOrBlank()) {
                 SettingsHelpTip(help)
+            }
+            if (action != null) {
+                Spacer(Modifier.weight(1f))
+                action()
             }
         }
         if (!subtitle.isNullOrBlank()) {
@@ -712,16 +719,20 @@ internal fun SettingsToast(text: String, error: Boolean) {
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(9.dp),
     ) {
-        Box(
-            Modifier.size(16.dp).clip(CircleShape)
-                .background(if (error) Tokens.Color.DangerSoft else Tokens.Color.Success.copy(alpha = .14f)),
-            contentAlignment = Alignment.Center,
-        ) {
-            MixText(
-                if (error) "!" else "✓",
-                color = if (error) Tokens.Color.Danger else Tokens.Color.Success,
-                fontSize = 10.sp,
-            )
+        if (error) {
+            Box(
+                Modifier.size(18.dp).clip(CircleShape)
+                    .background(Tokens.Color.DangerSoft),
+                contentAlignment = Alignment.Center,
+            ) {
+                MixText(
+                    "!",
+                    color = Tokens.Color.Danger,
+                    fontSize = 10.sp,
+                )
+            }
+        } else {
+            SuccessCheckBadge(size = 18.dp, iconSize = 11.dp, animationKey = text)
         }
         MixText(text, color = Tokens.Color.TextPrimary, fontSize = 12.5.sp, maxLines = 2)
     }

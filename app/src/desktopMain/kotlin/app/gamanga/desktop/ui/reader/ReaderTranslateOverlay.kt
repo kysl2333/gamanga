@@ -152,9 +152,7 @@ internal fun ReaderTranslateHost(
     overlayOnPage: Boolean,
     upscaleEnabled: Boolean = false,
     upscaleModel: UpscaleModelId = UpscaleModelId.SPAN_2X,
-    upscaleForceActive: Boolean = false,
     onSelectUpscale: (UpscaleModelId?) -> Unit = {},
-    onDisableForceUpscale: () -> Unit = {},
     onToggleMinimized: () -> Unit,
     onToggleOverlayOnPage: () -> Unit,
     onSwitchTranslateMode: (useFree: Boolean) -> Unit,
@@ -239,9 +237,7 @@ internal fun ReaderTranslateHost(
                     overlayOnPage = overlayOnPage,
                     upscaleEnabled = upscaleEnabled,
                     upscaleModel = upscaleModel,
-                    upscaleForceActive = upscaleForceActive,
                     onSelectUpscale = onSelectUpscale,
-                    onDisableForceUpscale = onDisableForceUpscale,
                     onMinimize = onToggleMinimized,
                     onToggleOverlayOnPage = onToggleOverlayOnPage,
                     onSwitchTranslateMode = onSwitchTranslateMode,
@@ -366,9 +362,7 @@ internal fun ReaderTranslatePanel(
     overlayOnPage: Boolean,
     upscaleEnabled: Boolean = false,
     upscaleModel: UpscaleModelId = UpscaleModelId.SPAN_2X,
-    upscaleForceActive: Boolean = false,
     onSelectUpscale: (UpscaleModelId?) -> Unit = {},
-    onDisableForceUpscale: () -> Unit = {},
     onMinimize: () -> Unit,
     onToggleOverlayOnPage: () -> Unit,
     onSwitchTranslateMode: (useFree: Boolean) -> Unit,
@@ -943,30 +937,12 @@ internal fun ReaderTranslatePanel(
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    if (upscaleEnabled && upscaleForceActive) {
-                        Text(
-                            "强制中 ×",
-                            color = Tokens.Color.Warning,
-                            fontSize = 10.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(5.dp))
-                                .background(Color(0x1AF59E0B))
-                                .clickable(onClick = onDisableForceUpscale)
-                                .padding(horizontal = 5.dp, vertical = 1.dp),
-                        )
-                    }
-                    Text(
-                        if (upscaleEnabled) "已开启 · ${upscaleModel.shortLabel}" else "已关闭",
-                        color = if (upscaleEnabled) Tokens.Color.ReaderInkAccent else Tokens.Color.ReaderInkSecondary,
-                        fontSize = 11.sp,
-                        fontWeight = if (upscaleEnabled) FontWeight.Medium else FontWeight.Normal,
-                    )
-                }
+                Text(
+                    if (upscaleEnabled) "已开启 · ${upscaleModel.shortLabel}" else "已关闭",
+                    color = if (upscaleEnabled) Tokens.Color.ReaderInkAccent else Tokens.Color.ReaderInkSecondary,
+                    fontSize = 11.sp,
+                    fontWeight = if (upscaleEnabled) FontWeight.Medium else FontWeight.Normal,
+                )
             }
             Row(
                 Modifier.fillMaxWidth(),

@@ -217,12 +217,13 @@ class SettingsUiTest {
                     }
                 }
             }
+            rule.onNodeWithText("搜索页作为二级页返回主页").assertExists()
             rule.onNodeWithText("常驻系统托盘").assertExists()
-            rule.onAllNodes(isToggleable())[0].performClick()
+            rule.onAllNodes(isToggleable()).onLast().performClick()
             rule.waitForIdle()
             assertTrue(BossKeyTray.closeToTray)
             rule.waitUntil(2_000) { repo.getPref(LibraryRepository.PREF_CLOSE_TO_TRAY) == "1" }
-            rule.onAllNodes(isToggleable())[0].performClick()
+            rule.onAllNodes(isToggleable()).onLast().performClick()
             rule.waitForIdle()
             assertFalse(BossKeyTray.closeToTray)
             rule.waitUntil(2_000) { repo.getPref(LibraryRepository.PREF_CLOSE_TO_TRAY) == "0" }

@@ -21,6 +21,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 
 /**
  * 阅读器「取图」层（阶段 3.2 从 ReaderScreen.kt 拆出）。
@@ -154,15 +156,25 @@ private fun CompactReaderPrefetch(
                     val start = currentPage().coerceIn(0, list.lastIndex)
                     (start until minOf(list.size, start + if (mode == ReaderMode.DOUBLE) 2 else 1)).toList()
                 }
-                compactReaderWindow(visible, list.size)
-            }.distinctUntilChanged().collect { window ->
+                compactReaderWindow(visible, list.size) to visible.toSet()
+            }.distinctUntilChanged().collect { (window, visibleSet) ->
                 (jobs.keys - window.toSet()).forEach { jobs.remove(it)?.cancel() }
                 window.forEach { i ->
                     if (i !in jobs) jobs[i] = launch {
                         val page = list[i]
                         val headers = page.requestHeaders()
-                        if (!ImageCache.hasTiles(page.url, headers, maxSide = maxDecodeSide, maxPixels = maxDecodePixels, allowVerticalTiling = mode == ReaderMode.VERTICAL)) delay(VISIBLE_IMAGE_SETTLE_MILLIS)
-                        ImageCache.loadTiles(page.url, headers, maxSide = maxDecodeSide, maxPixels = maxDecodePixels, allowVerticalTiling = mode == ReaderMode.VERTICAL)
+                        val isVisibleNow = i in visibleSet
+                        if (!ImageCache.hasTiles(page.url, headers, maxSide = maxDecodeSide, maxPixels = maxDecodePixels, allowVerticalTiling = mode == ReaderMode.VERTICAL)) {
+                            delay(VISIBLE_IMAGE_SETTLE_MILLIS)
+                        }
+                        ImageCache.loadTiles(
+                            page.url,
+                            headers,
+                            foreground = isVisibleNow,
+                            maxSide = maxDecodeSide,
+                            maxPixels = maxDecodePixels,
+                            allowVerticalTiling = mode == ReaderMode.VERTICAL,
+                        )
                     }
                 }
             }
@@ -185,6 +197,48 @@ private fun CompactReaderPrefetch(
  * @param currentPage 当前起始页。**必须传 lambda 而不是值**：它被 `snapshotFlow` 观察，
  *   传值会让 effect 每次翻页重启。
  */
+/** 快速滑过或跨多页跳跃时延迟启动后台预加载，避免把 Komga / SMB 塞满僵尸请求；常规逐页翻阅 0ms 即时预热。 */
+internal fun shouldDebouncePrefetch(previousStart: Int, nextStart: Int, elapsedMs: Long): Boolean =
+    previousStart >= 0 && (kotlin.math.abs(nextStart - previousStart) > 2 || elapsedMs < 160L)
+
+private const val PREFETCH_FAST_SCROLL_SETTLE_MS = 140L
+
+/** 按源类型与阅读模式计算预加载窗口（前瞻页数、回看页数、后台并发度），供 Komiic 等限额源克制窗口。 */
+internal fun resolvePrefetchCounts(
+    mode: ReaderMode,
+    pageCount: Int,
+    isLocal: Boolean,
+    isSelfHosted: Boolean,
+    isQuotaLimited: Boolean,
+): Triple<Int, Int, Int> {
+    val isDenseStrip = mode == ReaderMode.VERTICAL && pageCount >= 40
+    val aheadCount = when {
+        isSelfHosted && isDenseStrip -> 20
+        isSelfHosted && mode == ReaderMode.DOUBLE -> 14
+        isSelfHosted -> 12
+        isLocal && isDenseStrip -> 14
+        isLocal && mode == ReaderMode.DOUBLE -> 6
+        isLocal -> 6
+        isQuotaLimited && mode == ReaderMode.DOUBLE -> 6
+        isQuotaLimited -> 5
+        mode == ReaderMode.DOUBLE -> PREFETCH_AHEAD + 4
+        else -> PREFETCH_AHEAD
+    }
+    val backCount = when {
+        isSelfHosted && isDenseStrip -> 4
+        isLocal || isQuotaLimited -> 2
+        else -> PREFETCH_BACK
+    }
+    val parallel = when {
+        isSelfHosted && isDenseStrip -> 5
+        isSelfHosted -> 4
+        isLocal && isDenseStrip -> 4
+        isLocal -> 3
+        else -> PREFETCH_PARALLEL
+    }
+    return Triple(aheadCount, backCount, parallel)
+}
+
 @Composable
 internal fun ReaderPrefetch(
     pages: List<PageImage>,
@@ -193,6 +247,7 @@ internal fun ReaderPrefetch(
     visibleOnly: Boolean = false,
     isLocal: Boolean = false,
     isSelfHosted: Boolean = false,
+    isQuotaLimited: Boolean = false,
     maxDecodeSide: Int = DECODE_MAX_SIDE,
     maxDecodePixels: Long = DECODE_MAX_PIXELS,
     pageKeys: List<Any>? = null,
@@ -205,77 +260,104 @@ internal fun ReaderPrefetch(
     }
     val prefetchStart = remember { MutableStateFlow(0) }
 
-    LaunchedEffect(pages, mode, isLocal, isSelfHosted, maxDecodeSide, maxDecodePixels) {
+    LaunchedEffect(pages, mode, isLocal, isSelfHosted, isQuotaLimited, maxDecodeSide, maxDecodePixels) {
         // **必须先把 pages 快照成本地 val**：它是 Compose state，在长生命周期的
         // 循环里读会拿到"未来值"——换话瞬间被清空，`coerceIn(0, lastIndex=-1)`
         // 直接抛 "Cannot coerce value to an empty range"（23:16 线上崩溃 ）。
         val list = pages
         if (list.isEmpty()) return@LaunchedEffect
         // 大页数条漫（如 PDF 横切条漫 100~250 切片/话）一屏同时展示 2~4 页，
-        // 自建局域网（Komga）与本地源扩大预加载窗口并提高并发，避免滚动时“滑到哪才加载到哪”。
-        val isDenseStrip = mode == ReaderMode.VERTICAL && list.size >= 40
-        val aheadCount = when {
-            isSelfHosted && isDenseStrip -> 20
-            isSelfHosted && mode == ReaderMode.DOUBLE -> 14
-            isSelfHosted -> 12
-            isLocal && isDenseStrip -> 14
-            isLocal && mode == ReaderMode.DOUBLE -> 6
-            isLocal -> 6
-            mode == ReaderMode.DOUBLE -> PREFETCH_AHEAD + 4
-            else -> PREFETCH_AHEAD
-        }
-        val backCount = when {
-            isSelfHosted && isDenseStrip -> 4
-            isLocal -> 2
-            else -> PREFETCH_BACK
-        }
-        val parallel = when {
-            isSelfHosted && isDenseStrip -> 4
-            isLocal && isDenseStrip -> 3
-            isLocal -> 2
-            else -> PREFETCH_PARALLEL
-        }
-        while (isActive) {
-            val start = prefetchStart.value
-            val window = prefetchWindowAfter(start, list.size, aheadCount)
-            val backCandidates = ((start - 1) downTo (start - backCount))
-                .filter { it in list.indices }
-            // 优先预加载前方即将翻到的页，再补回看页
-            val batch = (window.toList() + backCandidates).filterNot {
-                ImageCache.hasTiles(
-                    list[it].url,
-                    list[it].requestHeaders(),
-                    maxSide = maxDecodeSide,
-                    maxPixels = maxDecodePixels,
-                    allowVerticalTiling = mode == ReaderMode.VERTICAL,
-                )
-            }.filter {
-                ImageCache.canPrefetch(list[it].url, list[it].requestHeaders())
-            }.take(parallel)
-            if (batch.isEmpty()) {
-                delay(if (isSelfHosted || isLocal) 80 else 120) // 窗口已烘满：等滚动/翻页把窗口挪走
-                continue
-            }
-            val shouldYieldToForeground = if (isSelfHosted || isLocal) {
-                ImageCache.foregroundLoadCount() >= 3
-            } else {
-                ImageCache.isForegroundBusy()
-            }
-            if (shouldYieldToForeground) {
-                delay(if (isSelfHosted || isLocal) 25 else 40)
-                continue
-            }
-            coroutineScope {
-                batch.forEach { i ->
-                    launch {
-                        ImageCache.loadTiles(
-                            list[i].url,
-                            list[i].requestHeaders(),
+        // 自建局域网（Komga）与本地源扩大预加载窗口并提高并发；配额受限源（Komiic）适度收紧避免白烧日限额。
+        val (aheadCount, backCount, parallel) = resolvePrefetchCounts(
+            mode = mode,
+            pageCount = list.size,
+            isLocal = isLocal,
+            isSelfHosted = isSelfHosted,
+            isQuotaLimited = isQuotaLimited,
+        )
+        val allowTiling = mode == ReaderMode.VERTICAL
+        val permits = Semaphore(parallel)
+        coroutineScope {
+            val jobs = mutableMapOf<Int, kotlinx.coroutines.Job>()
+            var settleJob: kotlinx.coroutines.Job? = null
+            var prevStart = -1
+            var lastEmitMs = 0L
+
+            fun scheduleWindow(start: Int) {
+                val window = prefetchWindowAfter(start, list.size, aheadCount)
+                val backCandidates = ((start - 1) downTo (start - backCount))
+                    .filter { it in list.indices }
+                val ordered = window.toList() + backCandidates
+                val wantedSet = ordered.toSet()
+                (jobs.keys - wantedSet).forEach { idx ->
+                    jobs.remove(idx)?.cancel()
+                }
+                ordered.forEach { i ->
+                    if (i in jobs) return@forEach
+                    val page = list[i]
+                    val headers = page.requestHeaders()
+                    if (ImageCache.hasTiles(
+                            page.url,
+                            headers,
                             maxSide = maxDecodeSide,
                             maxPixels = maxDecodePixels,
-                            allowVerticalTiling = mode == ReaderMode.VERTICAL,
-                        )
+                            allowVerticalTiling = allowTiling,
+                        ) || !ImageCache.canPrefetch(page.url, headers)
+                    ) {
+                        return@forEach
                     }
+                    val job = launch {
+                        permits.withPermit {
+                            // 只要有任意前台可见页正在加载，后台预加载立刻让路，确保 Komga/SMB 带宽 100% 优先给当前屏。
+                            while (isActive && ImageCache.isForegroundBusy()) {
+                                delay(if (isSelfHosted || isLocal) 20L else 40L)
+                            }
+                            if (!ImageCache.hasTiles(
+                                    page.url,
+                                    headers,
+                                    maxSide = maxDecodeSide,
+                                    maxPixels = maxDecodePixels,
+                                    allowVerticalTiling = allowTiling,
+                                )
+                            ) {
+                                ImageCache.loadTiles(
+                                    page.url,
+                                    headers,
+                                    maxSide = maxDecodeSide,
+                                    maxPixels = maxDecodePixels,
+                                    allowVerticalTiling = allowTiling,
+                                )
+                            }
+                        }
+                    }
+                    jobs[i] = job
+                    job.invokeOnCompletion {
+                        if (jobs[i] === job) jobs.remove(i)
+                    }
+                }
+            }
+
+            prefetchStart.collect { start ->
+                val now = System.currentTimeMillis()
+                val fastMoving = shouldDebouncePrefetch(prevStart, start, now - lastEmitMs)
+                prevStart = start
+                lastEmitMs = now
+                settleJob?.cancel()
+                if (fastMoving) {
+                    // 快速滑动过程中立即取消已滑离视野的旧预加载，并等待短暂停稳再发起新窗口预加载。
+                    val window = prefetchWindowAfter(start, list.size, aheadCount)
+                    val backCandidates = ((start - 1) downTo (start - backCount))
+                        .filter { it in list.indices }
+                    val wantedSet = (window.toList() + backCandidates).toSet()
+                    (jobs.keys - wantedSet).forEach { idx ->
+                        jobs.remove(idx)?.cancel()
+                    }
+                    settleJob = launch {
+                        delay(PREFETCH_FAST_SCROLL_SETTLE_MS)
+                        scheduleWindow(start)
+                    }
+                } else {
+                    scheduleWindow(start)
                 }
             }
         }

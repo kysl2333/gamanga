@@ -38,8 +38,10 @@ import app.gamanga.desktop.ui.detail.DetailFadeInMs
 import app.gamanga.desktop.ui.detail.DetailFadeOutMs
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
+import app.gamanga.desktop.ui.search.CopyTitleIconButton
 import app.gamanga.desktop.ui.search.SearchBarTopInset
 import app.gamanga.desktop.ui.search.SearchTopBar
+import app.gamanga.desktop.ui.search.SuccessCheckBadge
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import java.awt.Desktop
@@ -90,7 +92,6 @@ private val TrashIcon = symbol("删除") { moveTo(4f,6f); lineTo(20f,6f); moveTo
 internal val CloseIcon = symbol("关闭") { moveTo(6f,6f); lineTo(18f,18f); moveTo(18f,6f); lineTo(6f,18f) }
 private val UpIcon = symbol("回到顶部") { moveTo(5f,12f); lineTo(12f,5f); lineTo(19f,12f); moveTo(12f,5f); lineTo(12f,21f) }
 private val LinkIcon = symbol("外部打开") { moveTo(13f,4f); lineTo(21f,4f); lineTo(21f,12f); moveTo(21f,4f); lineTo(10f,15f); moveTo(9f,5f); lineTo(4f,5f); lineTo(4f,21f); lineTo(20f,21f); lineTo(20f,16f) }
-private val CopyIcon = symbol("复制") { moveTo(8f,8f); lineTo(21f,8f); lineTo(21f,21f); lineTo(8f,21f); close(); moveTo(16f,4f); lineTo(4f,4f); lineTo(4f,16f) }
 private val ShuffleIcon = symbol("随机") { moveTo(3f,5f); lineTo(7f,5f); lineTo(17f,19f); lineTo(22f,19f); moveTo(18f,16f); lineTo(22f,19f); lineTo(18f,22f); moveTo(3f,19f); lineTo(7f,19f); lineTo(17f,5f); lineTo(22f,5f); moveTo(18f,2f); lineTo(22f,5f); lineTo(18f,8f) }
 
 @Composable
@@ -318,7 +319,7 @@ internal fun SyncBubble(state: RecommendState) {
         Surface(shape = RoundedCornerShape(22.dp), color = Color.White, shadowElevation = 9.dp, border = BorderStroke(1.dp, Tokens.Color.BorderHairline)) {
             Row(Modifier.padding(horizontal = 20.dp, vertical = 13.dp).testTag("recommend-sync-bubble"), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (busy || confirming) CircularProgressIndicator(Modifier.size(19.dp), color = RecommendTokens.Pink, strokeWidth = 2.dp)
-                else Text("✓", color = Color(0xFF239861), fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                else SuccessCheckBadge(size = 20.dp, iconSize = 12.dp, animationKey = state.syncNoticeVersion)
                 Copy(if (busy) "正在同步 Bangumi…" else state.syncNotice.orEmpty(), strong = true)
             }
         }
@@ -390,6 +391,12 @@ internal fun DetailPanel(state: RecommendState, entry: RecommendState.Detail, on
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             MixText(item.title, color = RecommendTokens.Ink, fontSize = Tokens.Type.Title.size, style = Tokens.Type.Title.toTextStyle())
+                            CopyTitleIconButton(
+                                title = item.title,
+                                modifier = Modifier.align(Alignment.CenterVertically),
+                                buttonSize = 24.dp,
+                                iconSize = 13.dp,
+                            )
                             item.tags.take(6).forEach { tag -> Chip(tag) { state.browseTag(tag) } }
                         }
                         if (item.original != item.title) Copy(item.original, small = true, color = RecommendTokens.Muted)
@@ -401,7 +408,7 @@ internal fun DetailPanel(state: RecommendState, entry: RecommendState.Detail, on
                 if (entry.loading) LinearProgressIndicator(Modifier.fillMaxWidth(), color = RecommendTokens.Bright)
                 entry.error?.let { text -> Chip(text) { state.load(entry) } }
                 state.message?.let { Copy(it, small = true, color = RecommendTokens.Pink) }
-                Row(verticalAlignment = Alignment.CenterVertically) { Copy("我的漫画", strong = true); Spacer(Modifier.weight(1f)); RoundAction(CopyIcon, "复制书名") { java.awt.Toolkit.getDefaultToolkit().systemClipboard.setContents(java.awt.datatransfer.StringSelection(item.title), null); state.message = "已复制书名" } }
+                Copy("我的漫画", strong = true)
                 if (state.token.isBlank()) Copy("连接 Bangumi 账号后可标记收藏与评分", small = true, color = RecommendTokens.Muted)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     labels.forEachIndexed { i, label -> Chip(label, record.type == i + 1, enabled = state.token.isNotBlank() && !state.saving && !state.syncing) { state.record(item, record.copy(type = i + 1)) } }

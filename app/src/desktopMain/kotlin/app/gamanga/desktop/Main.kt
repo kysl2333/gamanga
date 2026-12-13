@@ -1,5 +1,7 @@
 package app.gamanga.desktop
 
+import app.gamanga.desktop.core.AppModeStore
+import app.gamanga.desktop.core.shouldWarmUpBrowserOnStartup
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.Easing
@@ -126,6 +128,7 @@ fun main() {
             app.gamanga.desktop.core.translate.LocalOcrClient.shutdown()
         })
         ShortcutStore.loadFrom(repository)
+        app.gamanga.desktop.core.AppModeStore.loadFrom(repository)
         Sources.installCookieProvider { domain ->
             repository.getPref(LibraryRepository.cookiePrefKey(domain))
         }
@@ -138,7 +141,9 @@ fun main() {
             load = { repository.getPref(app.gamanga.desktop.source.CopyGuard.PREF_STATE) },
             save = { raw -> repository.setPrefAsync(app.gamanga.desktop.source.CopyGuard.PREF_STATE, raw.orEmpty()) },
         )
-        AppGraph.downloadManager.resumeInterrupted()
+        AppGraph.downloadManager.resumeInterrupted(
+            onlyLocalOrSelfHosted = AppModeStore.isPureLocalMode(),
+        )
         Http.configureProxy(
             enabled = repository.getPref(LibraryRepository.PREF_PROXY_ENABLED) == "1",
             host = repository.getPref(LibraryRepository.PREF_PROXY_HOST),
@@ -167,14 +172,16 @@ fun main() {
         )
     }
 
-    // 后台预热浏览器内核：原生库已下载过就直接起 CEF，第一次开内嵌浏览器不再等那 2 秒
+    // 后台预热浏览器内核：纯本地看书模式下不启动隐藏浏览器以降低启动耗时与内存占用
     LaunchedEffect(Unit) {
-        withContext(Dispatchers.IO) {
-            // 完整版把随包内核**启动就搬到纯 ASCII 目录**。
-            // 「直接挪，下完整版就说明需要浏览器」——不等第一次点浏览器。
-            // 开发环境下 `app/jcef-bundle` 是符号链接，函数内部会跳过，不会动开发环境。
-            runCatching { CefRuntime.migrateBundledRuntimeOnStartup() }
-            runCatching { CefRuntime.warmUpIfDownloaded() }
+        if (shouldWarmUpBrowserOnStartup(AppModeStore.current())) {
+            withContext(Dispatchers.IO) {
+                // 完整版把随包内核**启动就搬到纯 ASCII 目录**。
+                // 「直接挪，下完整版就说明需要浏览器」——不等第一次点浏览器。
+                // 开发环境下 `app/jcef-bundle` 是符号链接，函数内部会跳过，不会动开发环境。
+                runCatching { CefRuntime.migrateBundledRuntimeOnStartup() }
+                runCatching { CefRuntime.warmUpIfDownloaded() }
+            }
         }
     }
 

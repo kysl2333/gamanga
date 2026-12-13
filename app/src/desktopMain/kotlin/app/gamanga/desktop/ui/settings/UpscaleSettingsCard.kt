@@ -68,14 +68,18 @@ internal fun UpscaleSettingsCard(
 
     fun updateSettings(next: UpscaleSettings, toast: String? = null) {
         MangaUpscaleStore.save(next, repository)
-        if (!next.enabled) {
+        if (!next.pluginEnabled || !next.enabled) {
+            MangaUpscaleService.cancelOtherModels(null)
             MangaUpscaleService.clearCache()
         }
         if (toast != null) say(toast, false)
     }
 
     val summaryText = when {
-        settings.enabled -> "${settings.model.shortLabel} · ${if (settings.gpuAcceleration && !cpuSafeMode) "DirectML GPU" else "CPU 模式"}"
+        settings.pluginEnabled && settings.enabled ->
+            "阅读器已开启 · ${settings.model.shortLabel} · ${if (settings.gpuAcceleration && !cpuSafeMode) "DirectML GPU" else "CPU 模式"}"
+        settings.pluginEnabled ->
+            "总开关已开启（阅读器默认关闭，按需在 AI 面板启用）"
         !runtimeReady -> "未启用（需先就绪 ONNX 推理底座）"
         !anyModelInstalled -> "未启用（请展开下载超分模型）"
         else -> "未启用"
@@ -85,25 +89,29 @@ internal fun UpscaleSettingsCard(
         title = "超分辨率",
         cardKey = "plugin.upscale",
         summary = summaryText,
-        help = "默认关闭。先立即显示原图，停稳后后台 2× 增强并无缝替换；已高清大图自动跳过，快速滑动自动取消排队。支持在阅读器 AI 面板内实时切换模型。",
+        help = "完整版首次安装默认开启总开关，阅读器内默认关闭使用；在阅读器 AI 面板开启后自动记忆继承。先显示原图，停稳后后台 2× 增强并无缝替换。",
         statusColor = when {
-            settings.enabled && cpuSafeMode -> Tokens.Color.Warning
-            settings.enabled -> Tokens.Color.Success
+            settings.pluginEnabled && cpuSafeMode -> Tokens.Color.Warning
+            settings.pluginEnabled -> Tokens.Color.Success
             else -> Tokens.Color.TextTertiary
         },
-        defaultExpanded = settings.enabled,
+        defaultExpanded = settings.pluginEnabled,
         headerTrailing = {
             SettingsSwitch(
-                checked = settings.enabled,
-                enabled = (runtimeReady && anyModelInstalled) || settings.enabled,
+                checked = settings.pluginEnabled,
+                enabled = (runtimeReady && anyModelInstalled) || settings.pluginEnabled,
                 onCheckedChange = { checked ->
                     val activeModel = when {
                         installedByModel[settings.model] == true -> settings.model
                         else -> UpscaleModelId.entries.firstOrNull { installedByModel[it] == true } ?: settings.model
                     }
                     updateSettings(
-                        settings.copy(enabled = checked, model = activeModel),
-                        if (checked) "已启用超分辨率（${activeModel.shortLabel}）" else "已关闭超分辨率",
+                        settings.copy(
+                            pluginEnabled = checked,
+                            enabled = if (checked) settings.enabled else false,
+                            model = activeModel,
+                        ),
+                        if (checked) "已开启超分辨率总开关（可在阅读器 AI 面板按需启用）" else "已关闭超分辨率总开关",
                     )
                 },
             )

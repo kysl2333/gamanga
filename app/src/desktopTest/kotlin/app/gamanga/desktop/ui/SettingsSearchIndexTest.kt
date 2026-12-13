@@ -32,7 +32,10 @@ class SettingsSearchIndexTest {
         assertEquals("plugin.upscale", upscaleHits.first().cardKey)
 
         val komiicHits = SettingsSearchIndex.search("komiic 配额")
-        assertTrue(komiicHits.any { it.cardKey == "source.guard" && it.category == SettingsCategory.SOURCE_NETWORK })
+        assertTrue(komiicHits.any { it.cardKey == "source.komiic_quota" && it.category == SettingsCategory.SOURCE_NETWORK })
+
+        val rateHits = SettingsSearchIndex.search("安全请求限制")
+        assertTrue(rateHits.any { it.cardKey == "source.rate_limit" && it.category == SettingsCategory.SOURCE_NETWORK })
 
         val proxyHits = SettingsSearchIndex.search("socks5")
         assertTrue(proxyHits.any { it.cardKey == "source.proxy" })

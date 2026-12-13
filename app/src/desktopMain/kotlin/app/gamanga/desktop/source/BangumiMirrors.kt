@@ -162,10 +162,7 @@ object BangumiMirrors {
             uri.rawQuery == null && uri.rawFragment == null
     }.getOrDefault(false)
 
-    private val client = HttpClient.newBuilder()
-        .connectTimeout(Duration.ofSeconds(6))
-        .followRedirects(HttpClient.Redirect.NORMAL)
-        .build()
+    private val client: HttpClient get() = Http.resolveClient(null)
 
     private val json = Json { ignoreUnknownKeys = true }
 

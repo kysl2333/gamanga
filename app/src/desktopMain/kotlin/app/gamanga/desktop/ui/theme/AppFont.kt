@@ -45,6 +45,9 @@ object AppFont {
     /** 拉丁/数字专用（Inter）。配合 [MixedText] 用。null = 资源缺失。 */
     val Latin: FontFamily? by lazy { load("latin", ::interFonts) }
 
+    /** 漫画译文气泡专用字体（Medium/Semibold 阶梯，高对比网点上字形更饱满清晰）。 */
+    val MangaBubble: FontFamily? by lazy { load("manga-bubble", ::mangaBubbleFonts) }
+
     private fun load(tag: String, build: () -> List<Font>?): FontFamily? = runCatching {
         val fonts = build() ?: return@runCatching null
         if (fonts.isEmpty()) return@runCatching null
@@ -68,6 +71,16 @@ object AppFont {
             "fonts/MiSans-Regular.ttf" to FontWeight.Normal,
             "fonts/MiSans-Medium.ttf" to FontWeight.Medium,
             "fonts/MiSans-Semibold.ttf" to FontWeight.SemiBold,
+        ),
+    )
+
+    private fun mangaBubbleFonts(): List<Font>? = fontList(
+        "ga-bubble",
+        listOf(
+            "fonts/MiSans-Medium.ttf" to FontWeight.Normal,
+            "fonts/MiSans-Medium.ttf" to FontWeight.Medium,
+            "fonts/MiSans-Semibold.ttf" to FontWeight.SemiBold,
+            "fonts/MiSans-Semibold.ttf" to FontWeight.Bold,
         ),
     )
 

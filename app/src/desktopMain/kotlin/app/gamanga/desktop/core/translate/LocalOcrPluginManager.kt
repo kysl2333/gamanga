@@ -73,10 +73,10 @@ object LocalOcrPluginManager {
         }
     }
 
-    /** 基础运行底座（Rust 引擎 + 轻快气泡检测 + PP-OCRv6 小型包）是否全部就绪。 */
+    /** 基础运行底座（Rust 引擎 + 气泡检测 + PP-OCRv6 小型包）是否全部就绪。 */
     fun isBaseReady(): Boolean =
         isPackInstalled(LocalOcrPackId.BASE_RUNTIME) &&
-            isPackInstalled(LocalOcrPackId.DETECTOR_FAST) &&
+            (isPackInstalled(LocalOcrPackId.DETECTOR_BALANCED) || isPackInstalled(LocalOcrPackId.DETECTOR_FAST)) &&
             isPackInstalled(LocalOcrPackId.PPOCR_V6_SMALL)
 
     fun installedBytes(packId: LocalOcrPackId): Long {

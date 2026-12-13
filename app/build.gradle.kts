@@ -164,10 +164,10 @@ compose {
                     "jdk.zipfs",         // jar 文件系统
                 )
                 targetFormats(TargetFormat.Exe, TargetFormat.Msi)
-                // CONSTRAINT: Windows 安装包与可分发包名需使用 ASCII。
+                // CONSTRAINT: Windows 安装包与可分发包名需使用 ASCII；description 写入 EXE FileDescription 供任务管理器显示为 Gamanga。
                 packageName = "Gamanga"
                 packageVersion = appVersion
-                description = "Gaaa漫画 (Gamanga) — desktop manga reader"
+                description = "Gamanga"
                 windows {
                     // CONSTRAINT: jpackage 在 Windows 上只接受 .ico 格式图标，传 PNG 会构建失败。
                     iconFile.set(project.file("src/desktopMain/resources/brand/app.ico"))

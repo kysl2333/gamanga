@@ -33,6 +33,7 @@ data class KomiicQuotaSnapshot(
     val lastUpdatedAt: Long = 0L,
     val serverLimit: Int? = null,
     val serverSynced: Boolean = false,
+    val lastSyncedAt: Long = 0L,
 ) {
     val effectiveLimit: Int
         get() = (customLimit?.takeIf { it > 0 } ?: serverLimit?.takeIf { it > 0 } ?: dailyLimit).coerceAtLeast(1)
@@ -50,6 +51,8 @@ data class KomiicQuotaSnapshot(
 internal const val KOMIIC_DEFAULT_ANON_LIMIT = 300
 internal const val KOMIIC_DEFAULT_LOGIN_LIMIT = 800
 internal const val KOMIIC_WARNING_THRESHOLD_PERCENT = 80
+internal const val KOMIIC_AUTO_SYNC_INTERVAL_MS = 4L * 60L * 60L * 1000L
+internal const val KOMIIC_AUTO_SYNC_FAILURE_COOLDOWN_MS = 5L * 60L * 1000L
 
 internal fun defaultKomiicDailyLimit(loggedIn: Boolean): Int =
     if (loggedIn) KOMIIC_DEFAULT_LOGIN_LIMIT else KOMIIC_DEFAULT_ANON_LIMIT
@@ -85,8 +88,27 @@ internal fun rolloverQuotaSnapshot(
             serverExhausted = false,
             serverLimit = null,
             serverSynced = false,
+            lastSyncedAt = 0L,
         )
     }
+}
+
+internal fun shouldAutoSyncKomiicQuota(
+    snapshot: KomiicQuotaSnapshot,
+    todayKey: String,
+    nowMs: Long,
+    sessionSynced: Boolean,
+    lastAttemptAt: Long,
+    syncIntervalMs: Long = KOMIIC_AUTO_SYNC_INTERVAL_MS,
+    failureCooldownMs: Long = KOMIIC_AUTO_SYNC_FAILURE_COOLDOWN_MS,
+): Boolean {
+    if (snapshot.dayKey == todayKey && lastAttemptAt > 0L && (nowMs - lastAttemptAt) in 0L until failureCooldownMs) {
+        return false
+    }
+    if (!sessionSynced) return true
+    if (snapshot.dayKey != todayKey) return true
+    if (!snapshot.serverSynced || snapshot.lastSyncedAt <= 0L) return true
+    return (nowMs - snapshot.lastSyncedAt) >= syncIntervalMs
 }
 
 internal fun formatKomiicQuotaBanner(snapshot: KomiicQuotaSnapshot): String? = when (snapshot.level) {
@@ -114,6 +136,7 @@ internal fun serializeKomiicQuotaState(snapshot: KomiicQuotaSnapshot): String = 
     snapshot.customLimit?.takeIf { it > 0 }?.let { put("customLimit", it) }
     snapshot.serverLimit?.takeIf { it > 0 }?.let { put("serverLimit", it) }
     put("serverSynced", snapshot.serverSynced)
+    put("lastSyncedAt", snapshot.lastSyncedAt)
     put("lastUpdatedAt", snapshot.lastUpdatedAt)
 }.toString()
 
@@ -141,6 +164,7 @@ internal fun deserializeKomiicQuotaState(raw: String?, todayKey: String, loggedI
         lastUpdatedAt = (obj["lastUpdatedAt"] as? kotlinx.serialization.json.JsonPrimitive)?.longOrNull ?: 0L,
         serverLimit = (obj["serverLimit"] as? kotlinx.serialization.json.JsonPrimitive)?.intOrNull?.takeIf { it > 0 },
         serverSynced = (obj["serverSynced"] as? kotlinx.serialization.json.JsonPrimitive)?.booleanOrNull ?: false,
+        lastSyncedAt = (obj["lastSyncedAt"] as? kotlinx.serialization.json.JsonPrimitive)?.longOrNull ?: 0L,
     )
     return rolloverQuotaSnapshot(parsed, todayKey, loggedIn)
 }
@@ -189,6 +213,14 @@ object KomiicQuotaTracker {
     @Volatile
     private var saveHandler: ((String) -> Unit)? = null
 
+    @Volatile
+    private var sessionSynced: Boolean = false
+
+    @Volatile
+    private var lastSyncAttemptAt: Long = 0L
+
+    private val syncInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+
     private val _state = MutableStateFlow(
         KomiicQuotaSnapshot(
             dayKey = LocalDate.now().toString(),
@@ -213,9 +245,54 @@ object KomiicQuotaTracker {
             dayProvider = todayProvider
             clockProvider = nowMsProvider
             saveHandler = save
+            sessionSynced = false
+            lastSyncAttemptAt = 0L
+            syncInFlight.set(false)
             val restored = deserializeKomiicQuotaState(load(), dayProvider(), loggedIn)
             _state.value = restored
         }
+    }
+
+    /**
+     * 判断当前打开 Komiic 详情页时是否应静默同步站方配额（本次启动首次 / 跨日 / 超过间隔），
+     * 并原子占位防重入；未到同步时机时直接沿用本地计数。
+     */
+    fun tryBeginAutoSync(
+        loggedIn: Boolean,
+        syncIntervalMs: Long = KOMIIC_AUTO_SYNC_INTERVAL_MS,
+    ): Boolean {
+        val shouldSync = synchronized(lock) {
+            val today = dayProvider()
+            val now = clockProvider()
+            val current = rolloverQuotaSnapshot(_state.value, today, loggedIn)
+            if (current != _state.value) {
+                _state.value = current
+                persistLocked(current)
+            }
+            shouldAutoSyncKomiicQuota(
+                snapshot = current,
+                todayKey = today,
+                nowMs = now,
+                sessionSynced = sessionSynced,
+                lastAttemptAt = lastSyncAttemptAt,
+                syncIntervalMs = syncIntervalMs,
+            )
+        }
+        if (!shouldSync) return false
+        if (!syncInFlight.compareAndSet(false, true)) return false
+        synchronized(lock) {
+            lastSyncAttemptAt = clockProvider()
+        }
+        return true
+    }
+
+    fun finishAutoSync(succeeded: Boolean) {
+        if (succeeded) {
+            synchronized(lock) {
+                sessionSynced = true
+            }
+        }
+        syncInFlight.set(false)
     }
 
     fun refreshDayAndLogin(loggedIn: Boolean): KomiicQuotaSnapshot = synchronized(lock) {
@@ -247,15 +324,18 @@ object KomiicQuotaTracker {
         val safeLimit = dailyLimit.coerceAtLeast(1)
         val safeUsed = usedPages.coerceAtLeast(0)
         val current = rolloverQuotaSnapshot(_state.value, dayProvider(), loggedIn)
+        val now = clockProvider()
         val next = current.copy(
             usedPages = safeUsed,
             dailyLimit = defaultKomiicDailyLimit(loggedIn),
             serverLimit = safeLimit,
             serverSynced = true,
+            lastSyncedAt = now,
             loggedIn = loggedIn,
             serverExhausted = safeUsed >= safeLimit,
-            lastUpdatedAt = clockProvider(),
+            lastUpdatedAt = now,
         )
+        sessionSynced = true
         _state.value = next
         persistLocked(next)
         next
@@ -293,8 +373,11 @@ object KomiicQuotaTracker {
             usedChapters = 0,
             serverExhausted = false,
             serverSynced = false,
+            lastSyncedAt = 0L,
             lastUpdatedAt = clockProvider(),
         )
+        sessionSynced = false
+        lastSyncAttemptAt = 0L
         _state.value = next
         persistLocked(next)
         next

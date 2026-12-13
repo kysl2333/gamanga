@@ -225,6 +225,39 @@ class DetailHostState internal constructor(
         // 封面缓存不能等 detail（拷贝漫画离线时 detail 要 16 秒且必然失败）
         scope.launch { withContext(Dispatchers.IO) { CoverCache.resolve(initialCover, type) } }
 
+        // Komiic 今日首次（或重启后/跨间隔）进入详情页时，不打开浏览器直接后台静默同步一次当日票据配额
+        if (type == SourceType.KOMIIC) {
+            scope.launch(Dispatchers.IO) {
+                val loggedIn = !repository.getPref(
+                    LibraryRepository.cookiePrefKey(app.gamanga.desktop.data.SourceConfig.domain(SourceType.KOMIIC))
+                ).isNullOrBlank()
+                if (!app.gamanga.desktop.source.KomiicQuotaTracker.tryBeginAutoSync(loggedIn)) {
+                    return@launch
+                }
+                var synced = false
+                try {
+                    val komiic = (adapter as? app.gamanga.desktop.source.KomiicSource)
+                        ?: app.gamanga.desktop.source.KomiicSource(
+                            siteBases = app.gamanga.desktop.data.SourceConfig.bases(SourceType.KOMIIC),
+                            cookies = {
+                                repository.getPref(
+                                    LibraryRepository.cookiePrefKey(
+                                        app.gamanga.desktop.data.SourceConfig.domain(SourceType.KOMIIC)
+                                    )
+                                )
+                            },
+                        )
+                    synced = komiic.fetchDailyQuota() != null
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    AppLog.w("Detail", "Komiic 自动同步配额失败（将沿用本地计数）: ${t.message}")
+                } finally {
+                    app.gamanga.desktop.source.KomiicQuotaTracker.finishAutoSync(synced)
+                }
+            }
+        }
+
         val hasCompleteLocal = local.isNotEmpty() && local.none { it.navigationOnly }
         val hasFreshMeta = cachedMeta != null
 

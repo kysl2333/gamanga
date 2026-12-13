@@ -1,8 +1,10 @@
 package app.gamanga.desktop.core.upscale
 
 import app.gamanga.desktop.core.translate.AiTranslateClient
+import app.gamanga.desktop.core.translate.AiTranslateSettings
 import app.gamanga.desktop.core.translate.GpuCrashSentinel
 import app.gamanga.desktop.core.translate.LocalOcrClient
+import app.gamanga.desktop.core.translate.LocalOcrSettings
 import app.gamanga.desktop.core.translate.PluginDownloadMirror
 import app.gamanga.desktop.core.translate.computeContinuousPrefetchPages
 import app.gamanga.desktop.ui.reader.paceAutoScrollFrame
@@ -192,5 +194,30 @@ class MangaUpscaleTest {
         } finally {
             dir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun localOcrCanActivateRespectsAiTranslateMasterToggle() {
+        val disabledAi = AiTranslateSettings(enabled = false)
+        val enabledOcr = LocalOcrSettings(enabled = true)
+        assertFalse(LocalOcrClient.canActivate(aiSettings = disabledAi, ocrSettings = enabledOcr))
+    }
+
+    @Test
+    fun upscaleStatusKeySeparatesModelsAndClearCacheResetsStatus() {
+        val k1 = MangaUpscaleService.statusKey("https://example.com/1.webp", UpscaleModelId.SPAN_2X)
+        val k2 = MangaUpscaleService.statusKey("https://example.com/1.webp", UpscaleModelId.REAL_CUGAN_2X)
+        assertTrue(k1 != k2)
+        MangaUpscaleService.clearCache()
+        assertTrue(MangaUpscaleService.pageStatus.value.isEmpty())
+    }
+
+    @Test
+    fun forceDownscaleTargetBoundsOversizedBlurryPdfPagesSafely() {
+        val target = MangaUpscaleService.computeForceDownscaleTarget(4096, 3200)
+        assertNotNull(target)
+        assertTrue(maxOf(target.first, target.second) <= 1920)
+        assertTrue(target.first.toLong() * target.second.toLong() <= 2_600_000L)
+        assertNull(MangaUpscaleService.computeForceDownscaleTarget(1200, 1600))
     }
 }

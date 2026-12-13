@@ -20,12 +20,12 @@ enum class PluginDownloadMirror(val id: String, val label: String) {
 
 /** 漫画气泡/文字检测模型档位。 */
 enum class OcrDetectorTier(val id: String, val label: String, val packId: LocalOcrPackId) {
-    FAST_INT8("fast_int8", "轻快版（11 MB · 开箱推荐）", LocalOcrPackId.DETECTOR_FAST),
-    BALANCED_INT8("balanced_int8", "均衡版（43.8 MB · 扩展）", LocalOcrPackId.DETECTOR_BALANCED);
+    BALANCED_INT8("balanced_int8", "GPU 推荐版（43.8 MB · DirectML 加速）", LocalOcrPackId.DETECTOR_BALANCED),
+    FAST_INT8("fast_int8", "CPU 轻量版（11.1 MB · 仅 CPU）", LocalOcrPackId.DETECTOR_FAST);
 
     companion object {
         fun of(id: String?): OcrDetectorTier =
-            entries.firstOrNull { it.id == id } ?: FAST_INT8
+            entries.firstOrNull { it.id == id } ?: BALANCED_INT8
     }
 }
 
@@ -54,11 +54,11 @@ enum class OcrDetectPriority(val id: String, val label: String, val maxSidePx: I
  */
 enum class LocalOcrPackId(val id: String, val requiredForBase: Boolean) {
     BASE_RUNTIME("base_runtime", true),
-    DETECTOR_FAST("detector_fast", true),
+    DETECTOR_BALANCED("detector_balanced", true),
     PPOCR_V6_SMALL("ppocr_v6_small", true),
     INPAINT_LAMA_INT8("inpaint_lama_int8", false),
     OCR_HAYAI_V27_QUANT("ocr_hayai_v27_quant", false),
-    DETECTOR_BALANCED("detector_balanced", false),
+    DETECTOR_FAST("detector_fast", false),
 }
 
 data class PluginFileArtifact(
@@ -164,28 +164,12 @@ object LocalOcrPluginCatalog {
             ),
         ),
         LocalOcrPackSpec(
-            id = LocalOcrPackId.DETECTOR_FAST,
-            title = "漫画气泡检测 · 轻快版",
-            badge = "必选基础",
-            description = "RT-DETR v2 INT8 轻快版（detector-v4-s_int8.onnx），天然区分对白气泡与外部手绘拟声词，开箱即用。",
-            approxSizeLabel = "11.1 MB",
-            requiredForBase = true,
-            files = listOf(
-                PluginFileArtifact(
-                    relativePath = "models/detector/detector-v4-s_int8.onnx",
-                    hfRepo = "ogkalu/comic-text-and-bubble-detector",
-                    hfPath = "detector-v4-s_int8.onnx",
-                    approxBytes = 11_640_000L,
-                ),
-            ),
-        ),
-        LocalOcrPackSpec(
             id = LocalOcrPackId.DETECTOR_BALANCED,
-            title = "漫画气泡检测 · 均衡版",
-            badge = "扩展包",
-            description = "RT-DETR v2 INT8 均衡版（detector_int8.onnx），显著提升小字气泡、密集对话与复杂分镜的检出率。",
+            title = "漫画气泡检测 · GPU 推荐版",
+            badge = "必选基础",
+            description = "RT-DETR v2 DirectML 兼容版（detector_int8.onnx），原生支持 N/A/I 显卡 GPU 加速且小字气泡检出率更高。",
             approxSizeLabel = "43.8 MB",
-            requiredForBase = false,
+            requiredForBase = true,
             files = listOf(
                 PluginFileArtifact(
                     relativePath = "models/detector/detector_int8.onnx",
@@ -196,18 +180,35 @@ object LocalOcrPluginCatalog {
             ),
         ),
         LocalOcrPackSpec(
-            id = LocalOcrPackId.INPAINT_LAMA_INT8,
-            title = "智能背景擦除（LaMa-Manga INT8）",
+            id = LocalOcrPackId.DETECTOR_FAST,
+            title = "漫画气泡检测 · CPU 轻量版",
             badge = "扩展包",
-            description = "纯白气泡保持 0ms 纯色填充，仅对网点底、半透明气泡与彩漫压图文字自动调用 LaMa INT8 做像素级修复。",
-            approxSizeLabel = "57 MB",
+            description = "RT-DETR v2 精简版（detector-v4-s_int8.onnx），体积仅 11.1 MB；该权重仅支持 CPU 推理，无独显/核显加速需求时可选。",
+            approxSizeLabel = "11.1 MB",
             requiredForBase = false,
             files = listOf(
                 PluginFileArtifact(
-                    relativePath = "models/inpaint/lama-manga_int8.onnx",
-                    hfRepo = "Liiesl/lama-manga-onnx-quant",
-                    hfPath = "lama-manga_int8.onnx",
-                    approxBytes = 59_800_000L,
+                    relativePath = "models/detector/detector-v4-s_int8.onnx",
+                    hfRepo = "ogkalu/comic-text-and-bubble-detector",
+                    hfPath = "detector-v4-s_int8.onnx",
+                    approxBytes = 11_640_000L,
+                ),
+            ),
+        ),
+        LocalOcrPackSpec(
+            id = LocalOcrPackId.INPAINT_LAMA_INT8,
+            title = "智能背景擦除（LaMa FP16 GPU）",
+            badge = "扩展包",
+            description = "纯白气泡保持 0ms 纯色填充；遇到网点底与彩漫压图文字时调用矩阵版 LaMa FP16（无 FFT 算子限制，全平台 DirectML GPU 加速）。",
+            approxSizeLabel = "约 107 MB",
+            requiredForBase = false,
+            files = listOf(
+                PluginFileArtifact(
+                    relativePath = "models/inpaint/lama-manga-512-fp16w.onnx",
+                    hfRepo = "c0ffeeOverdose/arn-manga-models",
+                    hfPath = "lama-manga-512-fp16w.onnx",
+                    approxBytes = 111_851_312L,
+                    sha256 = "135e4eadb08c16372b8f212686aa59e03a3b185b7a33b9e947ee1e59d8d5e3c6",
                 ),
             ),
         ),
@@ -246,7 +247,7 @@ object LocalOcrPluginCatalog {
  */
 data class LocalOcrSettings(
     val enabled: Boolean = false,
-    val detectorTier: OcrDetectorTier = OcrDetectorTier.FAST_INT8,
+    val detectorTier: OcrDetectorTier = OcrDetectorTier.BALANCED_INT8,
     val recognizerTier: OcrRecognizerTier = OcrRecognizerTier.PPOCR_V6_SMALL,
     val inpaintEnabled: Boolean = false,
     val detectPriority: OcrDetectPriority = OcrDetectPriority.ACCURACY,
@@ -279,8 +280,10 @@ object LocalOcrStore {
     val settings: StateFlow<LocalOcrSettings> = _settings.asStateFlow()
 
     fun loadFrom(repository: LibraryRepository): LocalOcrSettings {
+        val storedEnabled = repository.getPref(LocalOcrSettings.KEY_ENABLED)
         val loaded = LocalOcrSettings(
-            enabled = repository.getPref(LocalOcrSettings.KEY_ENABLED) == "1",
+            // 首次安装时：完整版已随包携带基础包则默认开启，轻量版未安装则默认关闭
+            enabled = if (storedEnabled != null) storedEnabled == "1" else LocalOcrPluginManager.isBaseReady(),
             detectorTier = OcrDetectorTier.of(repository.getPref(LocalOcrSettings.KEY_DETECTOR_TIER)),
             recognizerTier = OcrRecognizerTier.of(repository.getPref(LocalOcrSettings.KEY_RECOGNIZER_TIER)),
             inpaintEnabled = repository.getPref(LocalOcrSettings.KEY_INPAINT_ENABLED) == "1",

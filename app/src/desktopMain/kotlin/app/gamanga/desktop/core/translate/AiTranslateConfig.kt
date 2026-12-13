@@ -331,12 +331,20 @@ object AiTranslateStore {
     val settings: StateFlow<AiTranslateSettings> = _settings.asStateFlow()
 
     fun loadFrom(repository: LibraryRepository): AiTranslateSettings {
-        val provider = AiProviderPreset.of(repository.getPref(AiTranslateSettings.KEY_PROVIDER))
+        val storedEnabled = repository.getPref(AiTranslateSettings.KEY_ENABLED)
+        val storedProvider = repository.getPref(AiTranslateSettings.KEY_PROVIDER)
+        val provider = if (storedProvider == null) {
+            AiProviderPreset.BILIBILI_INDEX_TRANSLATE
+        } else {
+            AiProviderPreset.of(storedProvider)
+        }
         val storedBaseUrl = repository.getPref(AiTranslateSettings.KEY_BASE_URL)?.trim().orEmpty()
         val storedModel = repository.getPref(AiTranslateSettings.KEY_MODEL)?.trim().orEmpty()
         val rawKey = repository.getPref(AiTranslateSettings.PREF_CREDENTIAL).orEmpty()
         val effort = AiReasoningEffort.of(repository.getPref(AiTranslateSettings.KEY_REASONING_EFFORT))
         val thinkingEnabled = repository.getPref(AiTranslateSettings.KEY_THINKING_ENABLED) == "1"
+        val storedContinuous = repository.getPref(AiTranslateSettings.KEY_CONTINUOUS_TRANSLATE)
+        val storedTwoPages = repository.getPref(AiTranslateSettings.KEY_TRANSLATE_TWO_PAGES)
         val savedApiProviderRaw = AiProviderPreset.of(repository.getPref(AiTranslateSettings.KEY_SAVED_API_PROVIDER))
         val savedApiProvider = when {
             provider.requiresApiKey -> provider
@@ -354,7 +362,7 @@ object AiTranslateStore {
             if (provider == AiProviderPreset.CUSTOM) storedCustomModel else provider.defaultModel
         }
         val loaded = AiTranslateSettings(
-            enabled = repository.getPref(AiTranslateSettings.KEY_ENABLED) == "1",
+            enabled = storedEnabled?.let { it == "1" } ?: true,
             provider = provider,
             baseUrl = resolvedBaseUrl,
             apiKey = SourceConfig.unprotectSecret(rawKey),
@@ -362,8 +370,8 @@ object AiTranslateStore {
             targetLang = TranslateTargetLang.of(repository.getPref(AiTranslateSettings.KEY_TARGET_LANG)),
             thinkingEnabled = thinkingEnabled,
             reasoningEffort = effort,
-            continuousTranslate = repository.getPref(AiTranslateSettings.KEY_CONTINUOUS_TRANSLATE) == "1",
-            translateTwoPages = repository.getPref(AiTranslateSettings.KEY_TRANSLATE_TWO_PAGES) == "1",
+            continuousTranslate = storedContinuous?.let { it == "1" } ?: true,
+            translateTwoPages = storedTwoPages?.let { it == "1" } ?: true,
             customRules = repository.getPref(AiTranslateSettings.KEY_CUSTOM_RULES).orEmpty(),
             savedApiProvider = savedApiProvider,
             savedApiBaseUrl = if (provider.requiresApiKey) resolvedBaseUrl else storedSavedApiBaseUrl.ifEmpty { savedApiProvider.baseUrl },

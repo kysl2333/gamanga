@@ -11,6 +11,7 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.VerticalScrollbar
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -27,6 +28,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -37,6 +39,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.rememberScrollbarAdapter
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -67,8 +70,10 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toComposeImageBitmap
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
@@ -78,6 +83,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -95,6 +101,7 @@ import app.gamanga.desktop.core.upscale.UpscaleModelId
 import app.gamanga.desktop.model.CropRect
 import app.gamanga.desktop.ui.recommend.primaryPress
 import app.gamanga.desktop.ui.shell.DockIcons
+import app.gamanga.desktop.ui.theme.AppFont
 import app.gamanga.desktop.ui.theme.Tokens
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -104,7 +111,6 @@ import java.awt.datatransfer.StringSelection
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.ceil
-import kotlin.math.floor
 import kotlin.math.roundToInt
 
 /** 单页在翻译面板中的状态槽位（单页模式 1 个，双页模式按阅读顺序 2 个）。 */
@@ -113,6 +119,7 @@ internal data class PageTranslateSlot(
     val pageNumber: Int,
     val sideLabel: String? = null,
     val loading: Boolean = false,
+    val timedOutPrompt: Boolean = false,
     val streamingThinking: String = "",
     val streamingRaw: String = "",
     val error: String? = null,
@@ -145,7 +152,9 @@ internal fun ReaderTranslateHost(
     overlayOnPage: Boolean,
     upscaleEnabled: Boolean = false,
     upscaleModel: UpscaleModelId = UpscaleModelId.SPAN_2X,
+    upscaleForceActive: Boolean = false,
     onSelectUpscale: (UpscaleModelId?) -> Unit = {},
+    onDisableForceUpscale: () -> Unit = {},
     onToggleMinimized: () -> Unit,
     onToggleOverlayOnPage: () -> Unit,
     onSwitchTranslateMode: (useFree: Boolean) -> Unit,
@@ -157,6 +166,7 @@ internal fun ReaderTranslateHost(
     onTranslateFullPage: (bypassCache: Boolean) -> Unit,
     onPauseContinuous: () -> Unit,
     onTranslateSingleSlot: (pageIndex: Int, bypassCache: Boolean) -> Unit,
+    onCancelSingleSlot: (pageIndex: Int) -> Unit = {},
     onStartRegionSelect: () -> Unit,
     onCancel: () -> Unit,
     onClose: () -> Unit,
@@ -229,7 +239,9 @@ internal fun ReaderTranslateHost(
                     overlayOnPage = overlayOnPage,
                     upscaleEnabled = upscaleEnabled,
                     upscaleModel = upscaleModel,
+                    upscaleForceActive = upscaleForceActive,
                     onSelectUpscale = onSelectUpscale,
+                    onDisableForceUpscale = onDisableForceUpscale,
                     onMinimize = onToggleMinimized,
                     onToggleOverlayOnPage = onToggleOverlayOnPage,
                     onSwitchTranslateMode = onSwitchTranslateMode,
@@ -252,6 +264,7 @@ internal fun ReaderTranslateHost(
                     onTranslateFullPage = onTranslateFullPage,
                     onPauseContinuous = onPauseContinuous,
                     onTranslateSingleSlot = onTranslateSingleSlot,
+                    onCancelSingleSlot = onCancelSingleSlot,
                     onStartRegionSelect = onStartRegionSelect,
                     onCancel = onCancel,
                     onClose = onClose,
@@ -353,7 +366,9 @@ internal fun ReaderTranslatePanel(
     overlayOnPage: Boolean,
     upscaleEnabled: Boolean = false,
     upscaleModel: UpscaleModelId = UpscaleModelId.SPAN_2X,
+    upscaleForceActive: Boolean = false,
     onSelectUpscale: (UpscaleModelId?) -> Unit = {},
+    onDisableForceUpscale: () -> Unit = {},
     onMinimize: () -> Unit,
     onToggleOverlayOnPage: () -> Unit,
     onSwitchTranslateMode: (useFree: Boolean) -> Unit,
@@ -365,6 +380,7 @@ internal fun ReaderTranslatePanel(
     onTranslateFullPage: (bypassCache: Boolean) -> Unit,
     onPauseContinuous: () -> Unit,
     onTranslateSingleSlot: (pageIndex: Int, bypassCache: Boolean) -> Unit,
+    onCancelSingleSlot: (pageIndex: Int) -> Unit = {},
     onStartRegionSelect: () -> Unit,
     onCancel: () -> Unit,
     onClose: () -> Unit,
@@ -535,67 +551,28 @@ internal fun ReaderTranslatePanel(
             ) {
                 Icon(
                     DockIcons.Close,
-                    contentDescription = "关闭 AI 面板",
+                    contentDescription = "关闭并暂停 AI 翻译",
                     tint = Tokens.Color.ReaderInkSecondary,
                     modifier = Modifier.size(14.dp),
                 )
             }
         }
 
-        // 分段 1：超分辨率
+        // 分段 1：AI 漫画翻译（置顶；占剩余弹性高度并自带滚轮滚动条，确保底部超分卡永远不被遮挡）
+        val bodyScroll = rememberScrollState()
+        val apiModelLabel = apiModelDisplayLabel(settings)
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .weight(1f, fill = false),
+        ) {
         Column(
             Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(10.dp))
-                .background(Tokens.Color.BgSunken)
-                .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(10.dp))
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(7.dp),
+                .verticalScroll(bodyScroll)
+                .padding(end = if (bodyScroll.maxValue > 0) 8.dp else 0.dp),
+            verticalArrangement = Arrangement.spacedBy(9.dp),
         ) {
-            Row(
-                Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    "超分辨率",
-                    color = Tokens.Color.ReaderInk,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Text(
-                    if (upscaleEnabled) "已开启 · ${upscaleModel.shortLabel}" else "已关闭",
-                    color = if (upscaleEnabled) Tokens.Color.ReaderInkAccent else Tokens.Color.ReaderInkSecondary,
-                    fontSize = 11.sp,
-                    fontWeight = if (upscaleEnabled) FontWeight.Medium else FontWeight.Normal,
-                )
-            }
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                AiSegmentOption(
-                    label = "关闭",
-                    selected = !upscaleEnabled,
-                    modifier = Modifier.weight(1f),
-                    onClick = { onSelectUpscale(null) },
-                )
-                UpscaleModelId.entries.forEach { model ->
-                    AiSegmentOption(
-                        label = model.shortLabel,
-                        selected = upscaleEnabled && upscaleModel == model,
-                        modifier = Modifier.weight(1f),
-                        onClick = { onSelectUpscale(model) },
-                    )
-                }
-            }
-        }
-
-        HorizontalDivider(thickness = 0.5.dp, color = Tokens.Color.BorderHairline)
-
-        // 分段 2：AI 漫画翻译
-        val apiModelLabel = apiModelDisplayLabel(settings)
         Row(
             Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -632,122 +609,122 @@ internal fun ReaderTranslatePanel(
             )
         }
 
-        if (!settings.enabled) {
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(Tokens.Color.BgSunken)
-                    .padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                Text(
-                    "AI 漫画翻译尚未开启",
-                    color = Tokens.Color.ReaderInk,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                )
-                Text(
-                    "可前往主界面「设置 → AI 与插件 → AI 漫画翻译」启用后使用。",
-                    color = Tokens.Color.ReaderInkSecondary,
-                    fontSize = 11.5.sp,
-                    lineHeight = 16.sp,
-                )
+        when {
+            !settings.enabled -> {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Tokens.Color.BgSunken)
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        "AI 漫画翻译尚未开启",
+                        color = Tokens.Color.ReaderInk,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        "可前往主界面「设置 → AI 与插件 → AI 漫画翻译」启用后使用。",
+                        color = Tokens.Color.ReaderInkSecondary,
+                        fontSize = 11.5.sp,
+                        lineHeight = 16.sp,
+                    )
+                }
             }
-            return@Column
-        }
 
-        if (!settings.isReady) {
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(Tokens.Color.BgSunken)
-                    .padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(
-                    "尚未配置 AI API 翻译接口",
-                    color = Tokens.Color.ReaderInk,
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.Medium,
-                )
-                Text(
-                    "可前往主界面「设置 → AI 与插件 → AI 漫画翻译」填写 API Key，或直接切换为免 Key 的免费翻译（B站）。",
-                    color = Tokens.Color.ReaderInkSecondary,
-                    fontSize = 11.5.sp,
-                    lineHeight = 16.sp,
-                )
-                TranslateActionChip(
-                    text = "切换为免费翻译（B站）",
-                    primary = true,
-                    enabled = true,
-                    modifier = Modifier.fillMaxWidth(),
-                    onClick = { onSwitchTranslateMode(true) },
-                )
+            !settings.isReady -> {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Tokens.Color.BgSunken)
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        "尚未配置 AI API 翻译接口",
+                        color = Tokens.Color.ReaderInk,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        "可前往主界面「设置 → AI 与插件 → AI 漫画翻译」填写 API Key，或直接切换为免 Key 的免费翻译（B站）。",
+                        color = Tokens.Color.ReaderInkSecondary,
+                        fontSize = 11.5.sp,
+                        lineHeight = 16.sp,
+                    )
+                    TranslateActionChip(
+                        text = "切换为免费翻译（B站）",
+                        primary = true,
+                        enabled = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = { onSwitchTranslateMode(true) },
+                    )
+                }
             }
-            return@Column
-        }
 
-        // 操作按钮行：持续翻译运行中切换为「暂停持续翻译」，否则为整页/双页翻译
-        Row(
-            Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (settings.continuousTranslate && continuousActive) {
-                TranslateActionChip(
-                    text = "暂停持续翻译",
-                    primary = false,
-                    active = true,
-                    enabled = true,
-                    modifier = Modifier.weight(1f),
-                    onClick = onPauseContinuous,
-                )
-            } else {
-                TranslateActionChip(
-                    text = if (hasTwoSlots) "翻译双页" else AiTranslateMode.FULL_PAGE.label,
-                    primary = true,
-                    enabled = !anyLoading,
-                    modifier = Modifier.weight(1f),
-                    onClick = { onTranslateFullPage(anyResult) },
-                )
-            }
-            TranslateActionChip(
-                text = if (regionSelecting) "框选中…" else AiTranslateMode.REGION.label,
-                primary = false,
-                active = regionSelecting,
-                enabled = !anyLoading,
-                modifier = Modifier.weight(1f),
-                onClick = onStartRegionSelect,
-            )
-            if (anyLoading && !(settings.continuousTranslate && continuousActive)) {
-                TranslateActionChip(
-                    text = "取消",
-                    primary = false,
-                    enabled = true,
-                    onClick = onCancel,
-                )
-            }
-        }
+            else -> {
+                // 操作按钮行：持续翻译运行中切换为「暂停持续翻译」，否则为整页/双页翻译
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (settings.continuousTranslate && continuousActive) {
+                        TranslateActionChip(
+                            text = "暂停持续翻译",
+                            primary = false,
+                            active = true,
+                            enabled = true,
+                            modifier = Modifier.weight(1f),
+                            onClick = onPauseContinuous,
+                        )
+                    } else {
+                        TranslateActionChip(
+                            text = if (hasTwoSlots) "翻译双页" else AiTranslateMode.FULL_PAGE.label,
+                            primary = true,
+                            enabled = !anyLoading,
+                            modifier = Modifier.weight(1f),
+                            onClick = { onTranslateFullPage(anyResult) },
+                        )
+                    }
+                    TranslateActionChip(
+                        text = if (regionSelecting) "框选中…" else AiTranslateMode.REGION.label,
+                        primary = false,
+                        active = regionSelecting,
+                        enabled = !anyLoading,
+                        modifier = Modifier.weight(1f),
+                        onClick = onStartRegionSelect,
+                    )
+                    if (anyLoading && !(settings.continuousTranslate && continuousActive)) {
+                        TranslateActionChip(
+                            text = "取消",
+                            primary = false,
+                            enabled = true,
+                            onClick = onCancel,
+                        )
+                    }
+                }
 
-        // 分组设置卡：上行「译为目标语言 + 思考开关」，下行「持续翻译 + 提前预译 + 原文切换」
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(10.dp))
-                .background(Tokens.Color.BgSunken)
-                .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(10.dp))
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(7.dp),
-        ) {
-            Row(
-                Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Text(
-                    "译为",
+                // 分组设置卡：上行「译为目标语言 + 思考开关」，下行「持续翻译 + 提前预译 + 原文切换」
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Tokens.Color.BgSunken)
+                        .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(10.dp))
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            "译为",
                     color = Tokens.Color.ReaderInkSecondary,
                     fontSize = 11.sp,
                 )
@@ -977,10 +954,7 @@ internal fun ReaderTranslatePanel(
             )
         } else {
             Column(
-                Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 430.dp)
-                    .verticalScroll(rememberScrollState()),
+                Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 displaySlots.forEach { slot ->
@@ -1003,6 +977,91 @@ internal fun ReaderTranslatePanel(
                         onRetranslatePage = {
                             onTranslateSingleSlot(slot.pageIndex, slot.result != null)
                         },
+                        onCancelSingleSlot = {
+                            onCancelSingleSlot(slot.pageIndex)
+                        },
+                    )
+                }
+            }
+        }
+            }
+        }
+        }
+        if (bodyScroll.maxValue > 0) {
+            VerticalScrollbar(
+                adapter = rememberScrollbarAdapter(bodyScroll),
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .fillMaxHeight(),
+            )
+        }
+        }
+
+        HorizontalDivider(thickness = 0.5.dp, color = Tokens.Color.BorderHairline)
+
+        // 分段 2：AI 工具（超分辨率，常驻底部，关闭 AI 面板或翻译未开启时依然独立保留）
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(Tokens.Color.BgSunken)
+                .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(10.dp))
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(7.dp),
+        ) {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    "AI 工具 · 超分辨率",
+                    color = Tokens.Color.ReaderInk,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (upscaleEnabled && upscaleForceActive) {
+                        Text(
+                            "强制中 ×",
+                            color = Tokens.Color.Warning,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(5.dp))
+                                .background(Color(0x1AF59E0B))
+                                .clickable(onClick = onDisableForceUpscale)
+                                .padding(horizontal = 5.dp, vertical = 1.dp),
+                        )
+                    }
+                    Text(
+                        if (upscaleEnabled) "已开启 · ${upscaleModel.shortLabel}" else "已关闭",
+                        color = if (upscaleEnabled) Tokens.Color.ReaderInkAccent else Tokens.Color.ReaderInkSecondary,
+                        fontSize = 11.sp,
+                        fontWeight = if (upscaleEnabled) FontWeight.Medium else FontWeight.Normal,
+                    )
+                }
+            }
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                AiSegmentOption(
+                    label = "关闭",
+                    selected = !upscaleEnabled,
+                    modifier = Modifier.weight(1f),
+                    onClick = { onSelectUpscale(null) },
+                )
+                UpscaleModelId.entries.forEach { model ->
+                    AiSegmentOption(
+                        label = model.shortLabel,
+                        selected = upscaleEnabled && upscaleModel == model,
+                        modifier = Modifier.weight(1f),
+                        onClick = { onSelectUpscale(model) },
                     )
                 }
             }
@@ -1047,6 +1106,7 @@ private fun PageSlotContentSection(
     onCopyItem: (index: Int, translated: String) -> Unit,
     onCopyPage: () -> Unit,
     onRetranslatePage: () -> Unit,
+    onCancelSingleSlot: () -> Unit,
 ) {
     Column(
         Modifier.fillMaxWidth(),
@@ -1135,6 +1195,43 @@ private fun PageSlotContentSection(
                     streaming = true,
                     maxHeightDp = if (showSlotHeader) 140 else 190,
                 )
+                if (slot.timedOutPrompt) {
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(Color(0x1AF59E0B))
+                            .border(1.dp, Color(0x55F59E0B), RoundedCornerShape(9.dp))
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(7.dp),
+                    ) {
+                        Text(
+                            "已等待超过 45 秒仍未完成翻译，可能是图片较大、CPU 负载高或网络较慢。",
+                            color = Tokens.Color.ReaderInk,
+                            fontSize = 11.5.sp,
+                            lineHeight = 16.sp,
+                        )
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            TranslateActionChip(
+                                text = "重试",
+                                primary = true,
+                                enabled = true,
+                                modifier = Modifier.weight(1f),
+                                onClick = onRetranslatePage,
+                            )
+                            TranslateActionChip(
+                                text = "超时取消",
+                                primary = false,
+                                enabled = true,
+                                modifier = Modifier.weight(1f),
+                                onClick = onCancelSingleSlot,
+                            )
+                        }
+                    }
+                }
             }
 
             slot.error != null -> Column(
@@ -1552,12 +1649,48 @@ internal fun PageBubbleOverlay(
                     contentAlignment = Alignment.Center,
                 ) {
                     if (peekingIndex != item.index) {
+                        val bubbleFont = AppFont.MangaBubble ?: AppFont.Ui
+                        val inkColor = Color(item.inkColorArgb)
+                        val isEmphasis = item.kind.equals("sfx", ignoreCase = true) ||
+                            item.translated.contains('!') ||
+                            item.translated.contains('！')
+                        val weight = if (isEmphasis || item.inpaintPatchPath != null || !item.isOval) {
+                            FontWeight.SemiBold
+                        } else {
+                            FontWeight.Medium
+                        }
+                        val lineH = (fittedSp * 1.22f).sp
+                        val needsHalo = item.inpaintPatchPath != null || !item.isOval
+                        val haloColor = if (inkColor.luminance() < 0.45f) {
+                            Color(0xE8FFFFFF)
+                        } else {
+                            Color(0xD8141418)
+                        }
+                        val strokePx = with(density) { (fittedSp * 0.14f).coerceIn(1.2f, 2.8f).dp.toPx() }
+                        if (needsHalo) {
+                            Text(
+                                text = item.translated,
+                                color = haloColor,
+                                fontSize = fittedSp.sp,
+                                lineHeight = lineH,
+                                fontFamily = bubbleFont,
+                                fontWeight = weight,
+                                letterSpacing = 0.25.sp,
+                                textAlign = TextAlign.Center,
+                                overflow = TextOverflow.Ellipsis,
+                                style = TextStyle(
+                                    drawStyle = Stroke(width = strokePx, join = StrokeJoin.Round),
+                                ),
+                            )
+                        }
                         Text(
                             text = item.translated,
-                            color = Color(item.inkColorArgb),
+                            color = inkColor,
                             fontSize = fittedSp.sp,
-                            lineHeight = (fittedSp * 1.16f).sp,
-                            fontWeight = FontWeight.Medium,
+                            lineHeight = lineH,
+                            fontFamily = bubbleFont,
+                            fontWeight = weight,
+                            letterSpacing = 0.25.sp,
                             textAlign = TextAlign.Center,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -1568,14 +1701,25 @@ internal fun PageBubbleOverlay(
     }
 }
 
-/** 按气泡可用宽高与折行行数估算最大不裁切字号，避免窄高气泡内文字溢出或过大。 */
+/** 按气泡可用宽高与折行行数估算最大不裁切字号，兼顾显式换行与中英混排宽度。 */
 private fun fitBubbleFontSp(text: String, usableW: Float, usableH: Float): Float {
-    val len = text.length.coerceAtLeast(1)
-    var sp = 18f
+    val paragraphs = text.split('\n').ifEmpty { listOf(" ") }
+    var sp = 19f
     while (sp >= 8.5f) {
-        val charsPerLine = floor(usableW / (sp * 1.02f)).toInt().coerceAtLeast(1)
-        val lines = ceil(len.toFloat() / charsPerLine).toInt().coerceAtLeast(1)
-        val neededH = lines * sp * 1.18f
+        val lineUnits = (usableW / (sp * 1.04f)).coerceAtLeast(1f)
+        var lines = 0
+        paragraphs.forEach { para ->
+            if (para.isEmpty()) {
+                lines += 1
+            } else {
+                var units = 0f
+                para.forEach { ch ->
+                    units += if (ch.code < 0x80) 0.56f else 1.0f
+                }
+                lines += ceil(units / lineUnits).toInt().coerceAtLeast(1)
+            }
+        }
+        val neededH = lines * sp * 1.24f
         if (neededH <= usableH) return sp
         sp -= 0.75f
     }

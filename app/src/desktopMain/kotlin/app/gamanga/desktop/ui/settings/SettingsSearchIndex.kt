@@ -106,9 +106,16 @@ internal object SettingsSearchIndex {
         SettingsSearchItem(
             id = "source.rate_limit",
             category = SettingsCategory.SOURCE_NETWORK,
-            cardKey = "source.guard",
-            title = "安全请求限制与 Komiic 配额",
-            keywords = listOf("限速", "护栏", "jitter", "风控", "komiic", "配额", "票据", "预警"),
+            cardKey = "source.rate_limit",
+            title = "安全请求限制",
+            keywords = listOf("限速", "护栏", "jitter", "风控", "安全请求"),
+        ),
+        SettingsSearchItem(
+            id = "source.komiic_quota",
+            category = SettingsCategory.SOURCE_NETWORK,
+            cardKey = "source.komiic_quota",
+            title = "Komiic 配额",
+            keywords = listOf("komiic", "配额", "票据", "预警", "每日额度"),
         ),
         SettingsSearchItem(
             id = "source.endpoints",

@@ -98,7 +98,10 @@ internal fun SourceAndNetworkSection(
     ChapterRefreshCard(repository = repository, say = say)
 
     Spacer(Modifier.height(12.dp))
-    AccessAndQuotaCard(repository = repository, say = say)
+    RateLimitCard(repository = repository, say = say)
+
+    Spacer(Modifier.height(12.dp))
+    KomiicQuotaCard(repository = repository, say = say)
 
     Spacer(Modifier.height(12.dp))
     SourceEndpointsCard(onNotice = say)
@@ -212,11 +215,53 @@ private fun ChapterRefreshCard(
 }
 
 @Composable
-private fun AccessAndQuotaCard(
+private fun RateLimitCard(
     repository: LibraryRepository,
     say: (String, Boolean) -> Unit,
 ) {
     var rateLimitOn by remember { mutableStateOf(repository.isRateLimitEnabled()) }
+
+    SettingsCollapsibleCard(
+        title = "安全请求限制",
+        cardKey = "source.rate_limit",
+        summary = if (rateLimitOn) "已开启（分源限速与随机 Jitter）" else "已关闭",
+        help = "默认开启。对拷贝漫画、MangaBZ、Komiic 等启用分源令牌桶限速与随机 Jitter，防止并发突刺触发风控封禁。",
+        statusColor = if (rateLimitOn) Tokens.Color.Success else Tokens.Color.TextTertiary,
+        defaultExpanded = false,
+        headerTrailing = {
+            SettingsSwitch(
+                checked = rateLimitOn,
+                onCheckedChange = { checked ->
+                    rateLimitOn = checked
+                    repository.setRateLimitEnabled(checked)
+                    RateLimiterRegistry.enabled = checked
+                    say(
+                        if (checked) "已开启安全请求限制"
+                        else "已关闭安全请求限制",
+                        false,
+                    )
+                },
+            )
+        },
+    ) {
+        SettingsRow(
+            title = "分源护栏策略",
+            help = "开启后按单源速率上限与随机抖动间隔发包，兼顾正常翻页速度与账号/IP 安全；仅在自建内网或排障时建议临时关闭。",
+        ) {
+            MixText(
+                if (rateLimitOn) "运行中" else "已暂停",
+                color = if (rateLimitOn) Tokens.Color.Success else Tokens.Color.TextTertiary,
+                fontSize = 12.sp,
+            )
+        }
+    }
+}
+
+@Composable
+private fun KomiicQuotaCard(
+    repository: LibraryRepository,
+    say: (String, Boolean) -> Unit,
+) {
     val quota by KomiicQuotaTracker.state.collectAsState()
     var limitDraft by remember(quota.customLimit) {
         mutableStateOf(quota.customLimit?.takeIf { it > 0 }?.toString().orEmpty())
@@ -254,31 +299,12 @@ private fun AccessAndQuotaCard(
     }
 
     SettingsCollapsibleCard(
-        title = "安全请求限制与 Komiic 配额",
-        cardKey = "source.guard",
-        summary = "${if (rateLimitOn) "限速已开启" else "限速已关闭"} · Komiic ${quota.usedPages}/${quota.effectiveLimit} 页",
-        help = "默认开启。对拷贝漫画、MangaBZ、Komiic 等启用分源令牌桶限速与随机 Jitter，防止并发突刺触发风控；同时追踪 Komiic 每日看图额度。",
-        statusColor = if (quota.level == KomiicQuotaLevel.NORMAL) {
-            if (rateLimitOn) Tokens.Color.Success else Tokens.Color.TextTertiary
-        } else {
-            statusColor
-        },
-        defaultExpanded = rateLimitOn || quota.level != KomiicQuotaLevel.NORMAL,
-        headerTrailing = {
-            SettingsSwitch(
-                checked = rateLimitOn,
-                onCheckedChange = { checked ->
-                    rateLimitOn = checked
-                    repository.setRateLimitEnabled(checked)
-                    RateLimiterRegistry.enabled = checked
-                    say(
-                        if (checked) "已开启安全请求限制"
-                        else "已关闭安全请求限制",
-                        false,
-                    )
-                },
-            )
-        },
+        title = "Komiic 配额",
+        cardKey = "source.komiic_quota",
+        summary = "今日 ${quota.usedPages}/${quota.effectiveLimit} 页 · $statusLabel",
+        help = "追踪 Komiic 每日看图票据额度；首次进入 Komiic 漫画详情页时自动静默同步站方数据，随后本地累加并定期校准。",
+        statusColor = statusColor,
+        defaultExpanded = quota.level != KomiicQuotaLevel.NORMAL,
     ) {
         SettingsStackRow(
             title = "Komiic 今日票据消耗",

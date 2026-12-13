@@ -74,6 +74,9 @@ internal fun LocalOcrSettingsCard(
     val balancedDetectorInstalled = remember(refreshTick, downloadStateKey) {
         LocalOcrPluginManager.isPackInstalled(LocalOcrPackId.DETECTOR_BALANCED)
     }
+    val fastDetectorInstalled = remember(refreshTick, downloadStateKey) {
+        LocalOcrPluginManager.isPackInstalled(LocalOcrPackId.DETECTOR_FAST)
+    }
     val hayaiInstalled = remember(refreshTick, downloadStateKey) {
         LocalOcrPluginManager.isPackInstalled(LocalOcrPackId.OCR_HAYAI_V27_QUANT)
     }
@@ -103,7 +106,7 @@ internal fun LocalOcrSettingsCard(
         title = "本地 OCR",
         cardKey = "plugin.local_ocr",
         summary = summaryText,
-        help = "默认关闭。使用进程内 Rust ONNX 引擎本地识别气泡文字并智能擦除背景，仅将文字发送给翻译模型；阅读器打开 AI 工具时按需热加载，关闭即释放。",
+        help = "完整版首次安装默认开启（轻量版未装扩展包时默认关闭）。使用进程内 Rust ONNX 引擎本地识别气泡文字，仅将文字发送给翻译模型；阅读器打开 AI 工具时按需热加载，关闭即释放。",
         statusColor = when {
             ocrSettings.enabled && cpuSafeMode -> Tokens.Color.Warning
             ocrSettings.enabled -> Tokens.Color.Success
@@ -124,9 +127,13 @@ internal fun LocalOcrSettingsCard(
         },
     ) {
         SettingsRow(
-            title = "智能背景擦除（LaMa INT8）",
-            desc = if (!inpaintInstalled) "需在下方下载 57 MB 扩展包" else null,
-            help = "默认关闭。纯白气泡保持 0ms 纯色填充；遇到网点底或彩漫压图字时自动调用 LaMa INT8 修复背景。",
+            title = "智能背景擦除（LaMa FP16 GPU）",
+            desc = if (!inpaintInstalled) {
+                "高内存消耗 · 需在下方下载约 107 MB DirectML GPU 扩展包"
+            } else {
+                "高内存消耗：约额外占用 400–700 MB 内存（DirectML GPU 加速）"
+            },
+            help = "默认关闭。纯白气泡保持 0ms 纯色填充；遇到网点底或彩漫压图字时调用矩阵版 LaMa FP16 在显卡上修复背景。注意：该模型较吃内存，低配或内存紧张设备建议关闭。",
         ) {
             SettingsSwitch(
                 checked = ocrSettings.inpaintEnabled && inpaintInstalled,
@@ -183,20 +190,24 @@ internal fun LocalOcrSettingsCard(
                 SettingsDivider()
                 SettingsRow(
                     title = "气泡检测模型",
-                    help = "轻快版（11.1 MB）开箱即用；下载均衡版（43.8 MB）后可在此切换。",
+                    help = "GPU 推荐版（43.8 MB）原生支持 DirectML 全显卡加速；CPU 轻量版（11.1 MB）仅在关闭 GPU 加速或未下载 GPU 版时使用。",
                 ) {
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         OcrDetectorTier.entries.forEach { tier ->
-                            val available = tier == OcrDetectorTier.FAST_INT8 || balancedDetectorInstalled
+                            val available = when (tier) {
+                                OcrDetectorTier.BALANCED_INT8 -> balancedDetectorInstalled
+                                OcrDetectorTier.FAST_INT8 -> fastDetectorInstalled
+                            }
                             SettingsSegmented(
                                 label = if (available) tier.label else "${tier.label}（未下载）",
                                 selected = ocrSettings.detectorTier == tier,
                                 onClick = {
                                     if (!available) {
-                                        say("请先在下方扩展包列表中下载「气泡检测 · 均衡版」", true)
+                                        val packTitle = LocalOcrPluginCatalog.specOf(tier.packId).title
+                                        say("请先在下方扩展包列表中下载「$packTitle」", true)
                                     } else {
                                         updateOcr(ocrSettings.copy(detectorTier = tier))
                                     }

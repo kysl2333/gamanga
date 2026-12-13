@@ -100,13 +100,13 @@ internal fun readerPageVisible(listState: LazyListState, itemKey: Any): Boolean 
 internal fun readerPageVisible(listState: LazyListState, index: Int, url: String): Boolean =
     readerPageVisible(listState, "$index:$url")
 
-/** 拷贝的小窗口：当前屏优先，补足三页；短页同屏超过三页时不牺牲可见内容。 */
+/** 拷贝的小窗口：当前屏优先，补足四页（单页当前+后三、双页当前两页+下两页）；短页同屏超过四页时不牺牲可见内容。 */
 internal fun compactReaderWindow(visible: List<Int>, pageCount: Int): List<Int> {
     val current = visible.filter { it in 0 until pageCount }.distinct().sorted()
     if (current.isEmpty()) return emptyList()
     val window = current.toMutableList()
     var next = current.last() + 1
-    while (window.size < 3 && next < pageCount) window.add(next++)
+    while (window.size < 4 && next < pageCount) window.add(next++)
     return window
 }
 

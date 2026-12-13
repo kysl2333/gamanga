@@ -384,7 +384,7 @@ class PluginAndTranslateTest {
             setOf(
                 LocalOcrPackId.INPAINT_LAMA_INT8,
                 LocalOcrPackId.OCR_HAYAI_V27_QUANT,
-                LocalOcrPackId.DETECTOR_BALANCED,
+                LocalOcrPackId.DETECTOR_FAST,
             ),
             optionals,
         )
@@ -405,16 +405,18 @@ class PluginAndTranslateTest {
         assertTrue(v6Rec.sha256.length == 64)
 
         val readyAi = AiTranslateSettings(
+            enabled = true,
             provider = AiProviderPreset.BILIBILI_INDEX_TRANSLATE,
             baseUrl = AiProviderPreset.BILIBILI_INDEX_TRANSLATE.baseUrl,
             apiKey = "",
             model = AiProviderPreset.BILIBILI_INDEX_TRANSLATE.defaultModel,
         )
-        val unreadyAi = AiTranslateSettings(provider = AiProviderPreset.OPENAI, apiKey = "")
+        val unreadyAi = AiTranslateSettings(enabled = true, provider = AiProviderPreset.OPENAI, apiKey = "")
         val ocrOn = LocalOcrSettings(enabled = true)
         val ocrOff = LocalOcrSettings(enabled = false)
 
         assertTrue(LocalOcrClient.canActivate(readyAi, ocrOn, baseReady = true))
+        assertFalse(LocalOcrClient.canActivate(readyAi.copy(enabled = false), ocrOn, baseReady = true))
         assertFalse(LocalOcrClient.canActivate(unreadyAi, ocrOn, baseReady = true))
         assertFalse(LocalOcrClient.canActivate(readyAi, ocrOff, baseReady = true))
         assertFalse(LocalOcrClient.canActivate(readyAi, ocrOn, baseReady = false))

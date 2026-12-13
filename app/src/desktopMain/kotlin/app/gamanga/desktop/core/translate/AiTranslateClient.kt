@@ -7,8 +7,11 @@ import app.gamanga.desktop.model.CropRect
 import app.gamanga.desktop.source.Http
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.future.await
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -111,6 +114,30 @@ object AiTranslateClient {
     private val httpClientLock = Any()
     @Volatile private var cachedProxyKey: String? = null
     @Volatile private var cachedHttpClient: HttpClient? = null
+
+    // CONSTRAINT: B站免费翻译公共接口对单 IP 并发敏感；串行化请求并让前台可见页优先于后台预译，避免并发排队拖慢首屏响应。
+    private val freeModeSemaphore = Semaphore(1)
+    private val freeModeForegroundWaiters = java.util.concurrent.atomic.AtomicInteger(0)
+
+    private suspend fun <T> withFreeModeGate(
+        settings: AiTranslateSettings,
+        isPrefetch: Boolean,
+        block: suspend () -> T,
+    ): T {
+        if (!settings.isFreeMode) return block()
+        if (!isPrefetch) {
+            freeModeForegroundWaiters.incrementAndGet()
+            return try {
+                freeModeSemaphore.withPermit { block() }
+            } finally {
+                freeModeForegroundWaiters.decrementAndGet()
+            }
+        }
+        while (freeModeForegroundWaiters.get() > 0) {
+            delay(80L)
+        }
+        return freeModeSemaphore.withPermit { block() }
+    }
 
     private fun validateHttpUri(endpoint: String): URI? {
         val uri = runCatching { URI.create(endpoint) }.getOrNull() ?: return null
@@ -389,6 +416,20 @@ object AiTranslateClient {
         mode: AiTranslateMode,
         readingOrderRtl: Boolean,
         cropRect: CropRect? = null,
+        isPrefetch: Boolean = false,
+        onProgress: (thinking: String, rawAnswer: String) -> Unit = { _, _ -> },
+    ): Result<AiTranslateResult> = withContext(Dispatchers.IO) {
+        withFreeModeGate(settings, isPrefetch) {
+            translateImageStreamInternal(settings, jpegBytes, mode, readingOrderRtl, cropRect, onProgress)
+        }
+    }
+
+    private suspend fun translateImageStreamInternal(
+        settings: AiTranslateSettings,
+        jpegBytes: ByteArray,
+        mode: AiTranslateMode,
+        readingOrderRtl: Boolean,
+        cropRect: CropRect? = null,
         onProgress: (thinking: String, rawAnswer: String) -> Unit = { _, _ -> },
     ): Result<AiTranslateResult> = withContext(Dispatchers.IO) {
         val started = System.currentTimeMillis()
@@ -606,6 +647,20 @@ object AiTranslateClient {
      * 并将译文按编号精确映射回本地 OCR 检出的坐标与 LaMa 擦除贴图。
      */
     suspend fun translateOcrRegionsStream(
+        settings: AiTranslateSettings,
+        regions: List<LocalOcrDetectedRegion>,
+        readingOrderRtl: Boolean,
+        ocrElapsedMs: Long = 0L,
+        providerLabel: String = "local-ocr",
+        isPrefetch: Boolean = false,
+        onProgress: (thinking: String, rawAnswer: String) -> Unit = { _, _ -> },
+    ): Result<AiTranslateResult> = withContext(Dispatchers.IO) {
+        withFreeModeGate(settings, isPrefetch) {
+            translateOcrRegionsStreamInternal(settings, regions, readingOrderRtl, ocrElapsedMs, providerLabel, onProgress)
+        }
+    }
+
+    private suspend fun translateOcrRegionsStreamInternal(
         settings: AiTranslateSettings,
         regions: List<LocalOcrDetectedRegion>,
         readingOrderRtl: Boolean,
@@ -1468,6 +1523,7 @@ object AiTranslateClient {
         bitmap: ImageBitmap,
         cropNormalized: CropRect? = null,
         maxSide: Int = 1280,
+        jpegQuality: Int = 82,
     ): ByteArray {
         val srcW = bitmap.width.coerceAtLeast(1)
         val srcH = bitmap.height.coerceAtLeast(1)
@@ -1494,7 +1550,7 @@ object AiTranslateClient {
                 )
             }
             surface.makeImageSnapshot().use { snap ->
-                snap.encodeToData(org.jetbrains.skia.EncodedImageFormat.JPEG, 82)?.use { it.bytes }
+                snap.encodeToData(org.jetbrains.skia.EncodedImageFormat.JPEG, jpegQuality.coerceIn(55, 95))?.use { it.bytes }
                     ?: error("JPEG encode returned null")
             }
         }

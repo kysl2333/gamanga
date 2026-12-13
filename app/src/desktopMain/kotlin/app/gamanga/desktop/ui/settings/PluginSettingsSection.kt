@@ -170,7 +170,7 @@ internal fun PluginSettingsSection(
         title = "AI 漫画翻译",
         cardKey = "plugin.ai_translate",
         summary = aiSummary,
-        help = "默认关闭。开启后在阅读器底栏「AI」面板中可使用整页翻译与框选气泡翻译（快捷键 T），支持在免费翻译与自定义 OpenAI 兼容 API 间切换。",
+        help = "首次安装默认开启（简体中文、思考关、持续翻译与提前预译开启）。在阅读器底栏「AI」面板中可使用整页/双页与框选气泡翻译（快捷键 T），支持在免费翻译（B站）与自定义 API 间切换。",
         statusColor = if (aiEnabled) Tokens.Color.Success else Tokens.Color.TextTertiary,
         defaultExpanded = aiEnabled,
         headerTrailing = {

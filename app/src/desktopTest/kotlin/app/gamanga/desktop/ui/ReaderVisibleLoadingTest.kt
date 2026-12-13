@@ -140,8 +140,8 @@ class ReaderVisibleLoadingTest {
         }
     }
 
-    @Test fun `copy window downloads current and next two concurrently without old broad prefetch`() {
-        val arrived = CountDownLatch(3)
+    @Test fun `copy window downloads current and next three concurrently without old broad prefetch`() {
+        val arrived = CountDownLatch(4)
         val release = CountDownLatch(1)
         val requested = ConcurrentHashMap.newKeySet<String>()
         server { x ->
@@ -157,11 +157,11 @@ class ReaderVisibleLoadingTest {
                     ReaderPrefetch(pages, ReaderMode.SINGLE, LazyListState(), visibleOnly = compact.value) { 59 }
                 }
                 rule.waitUntil(3000) { arrived.count == 0L }
-                assertEquals(setOf("/prefetch/59", "/prefetch/60", "/prefetch/61"), requested)
+                assertEquals(setOf("/prefetch/59", "/prefetch/60", "/prefetch/61", "/prefetch/62"), requested)
                 release.countDown()
-                rule.waitUntil(3000) { (59..61).all { ImageCache.has(pages[it].url) } }
+                rule.waitUntil(3000) { (59..62).all { ImageCache.has(pages[it].url) } }
                 rule.runOnIdle { compact.value = false }
-                rule.waitUntil(3000) { requested.size > 3 }
+                rule.waitUntil(3000) { requested.size > 4 }
             } finally { release.countDown() }
         }
     }
@@ -184,18 +184,18 @@ class ReaderVisibleLoadingTest {
                 }
                 rule.runOnIdle { page.value = 20 }
                 rule.runOnIdle { page.value = 59 }
-                rule.waitUntil(3000) { requested.size == 3 }
-                assertEquals(setOf("/compact/59", "/compact/60", "/compact/61"), requested.keys)
+                rule.waitUntil(3000) { requested.size == 4 }
+                assertEquals(setOf("/compact/59", "/compact/60", "/compact/61", "/compact/62"), requested.keys)
                 rule.runOnIdle { page.value = 60 }
-                rule.waitUntil(3000) { requested.containsKey("/compact/62") }
+                rule.waitUntil(3000) { requested.containsKey("/compact/63") }
                 assertTrue(requested.values.all { it.get() == 1 }, "窗口重叠页不能取消后重复下载")
                 rule.runOnIdle { page.value = 90 }
-                rule.waitUntil(3000) { requested.containsKey("/compact/92") }
+                rule.waitUntil(3000) { requested.containsKey("/compact/93") }
                 release.countDown()
-                rule.waitUntil(3000) { (90..92).all { ImageCache.has(pages[it].url) } }
+                rule.waitUntil(3000) { (90..93).all { ImageCache.has(pages[it].url) } }
                 assertFalse(ImageCache.has(pages[60].url), "最后等待者离开旧窗口后不能继续填缓存")
                 rule.runOnIdle { page.value = 60 }
-                rule.waitUntil(3000) { (60..62).all { ImageCache.has(pages[it].url) } }
+                rule.waitUntil(3000) { (60..63).all { ImageCache.has(pages[it].url) } }
                 assertEquals(2, requested["/compact/60"]?.get(), "取消不记失败，回看允许正常重取")
             } finally { release.countDown() }
         }
@@ -212,9 +212,9 @@ class ReaderVisibleLoadingTest {
             rule.setContent {
                 ReaderPrefetch(pages, ReaderMode.SINGLE, LazyListState(), visibleOnly = true) { page.value }
             }
-            rule.waitUntil(3000) { requested.size == 3 && (0..2).all { !ImageCache.canPrefetch(pages[it].url, emptyMap()) } }
+            rule.waitUntil(3000) { requested.size == 4 && (0..3).all { !ImageCache.canPrefetch(pages[it].url, emptyMap()) } }
             rule.runOnIdle { page.value = 6 }
-            rule.waitUntil(3000) { requested.size == 6 }
+            rule.waitUntil(3000) { requested.size == 8 }
             rule.runOnIdle { page.value = 0 }
             rule.waitForIdle()
             assertFalse(CountDownLatch(1).await(500, TimeUnit.MILLISECONDS))
@@ -236,12 +236,12 @@ class ReaderVisibleLoadingTest {
                 }
             }
             rule.runOnIdle { scope.launch { state.scrollToItem(59) } }
-            rule.waitUntil(3000) { (59..61).all { ImageCache.has(pages[it].url) } }
-            assertEquals(setOf("/compact-vertical/59", "/compact-vertical/60", "/compact-vertical/61"), requested)
+            rule.waitUntil(3000) { (59..62).all { ImageCache.has(pages[it].url) } }
+            assertEquals(setOf("/compact-vertical/59", "/compact-vertical/60", "/compact-vertical/61", "/compact-vertical/62"), requested)
         }
     }
 
-    @Test fun `compact double mode requests only three pages and end does not wrap`() {
+    @Test fun `compact double mode requests four pages and end does not wrap`() {
         val requested = ConcurrentHashMap.newKeySet<String>()
         server { x -> requested.add(x.requestURI.path); reply(x) }.use { f ->
             val page = mutableStateOf(4)
@@ -249,11 +249,11 @@ class ReaderVisibleLoadingTest {
             rule.setContent {
                 ReaderPrefetch(pages, ReaderMode.DOUBLE, LazyListState(), visibleOnly = true) { page.value }
             }
-            rule.waitUntil(3000) { (4..6).all { ImageCache.has(pages[it].url) } }
-            assertEquals(setOf("/compact-double/4", "/compact-double/5", "/compact-double/6"), requested)
+            rule.waitUntil(3000) { (4..7).all { ImageCache.has(pages[it].url) } }
+            assertEquals(setOf("/compact-double/4", "/compact-double/5", "/compact-double/6", "/compact-double/7"), requested)
             rule.runOnIdle { page.value = 9 }
             rule.waitUntil(3000) { ImageCache.has(pages[9].url) }
-            assertEquals(setOf("/compact-double/4", "/compact-double/5", "/compact-double/6", "/compact-double/9"), requested)
+            assertEquals(setOf("/compact-double/4", "/compact-double/5", "/compact-double/6", "/compact-double/7", "/compact-double/9"), requested)
         }
         assertEquals(listOf(2, 3, 4, 5), app.gamanga.desktop.ui.reader.compactReaderWindow(listOf(2, 3, 4, 5), 10))
         assertEquals(emptyList(), app.gamanga.desktop.ui.reader.compactReaderWindow(emptyList(), 10))

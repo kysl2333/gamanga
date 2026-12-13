@@ -61,6 +61,8 @@ object LocalOcrClient {
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
     private val rpcMutex = Mutex()
     private val activeOcrWaiters = java.util.concurrent.atomic.AtomicInteger(0)
+    private val activeForegroundUpscaleWaiters = java.util.concurrent.atomic.AtomicInteger(0)
+    private val lifecycleGeneration = java.util.concurrent.atomic.AtomicLong(0L)
     private val processLock = Any()
     private val idleScheduler = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "gamanga-ocr-idle-reaper").apply { isDaemon = true }
@@ -76,7 +78,7 @@ object LocalOcrClient {
         aiSettings: AiTranslateSettings = AiTranslateStore.settings.value,
         ocrSettings: LocalOcrSettings = LocalOcrStore.settings.value,
         baseReady: Boolean = LocalOcrPluginManager.isBaseReady(),
-    ): Boolean = aiSettings.isReady && ocrSettings.enabled && baseReady
+    ): Boolean = aiSettings.enabled && aiSettings.isReady && ocrSettings.enabled && baseReady
 
     fun isRunning(): Boolean = LocalOcrNativeBridge.isLoaded() || process?.isAlive == true
 
@@ -122,9 +124,14 @@ object LocalOcrClient {
     suspend fun analyzePage(
         imageFile: File,
         ocrSettings: LocalOcrSettings = LocalOcrStore.settings.value,
+        isPrefetch: Boolean = false,
     ): Result<LocalOcrPageReport> = withContext(Dispatchers.IO) {
         if (!LocalOcrPluginManager.isBaseReady()) {
             return@withContext Result.failure(IllegalStateException("本地 OCR 基础包尚未就绪"))
+        }
+        // CONSTRAINT: 后台预译 OCR 避让前台交互式超分辨率，防止双页翻译时手动切换超分被长队列饿死。
+        while (isPrefetch && activeForegroundUpscaleWaiters.get() > 0) {
+            kotlinx.coroutines.delay(50L)
         }
         activeOcrWaiters.incrementAndGet()
         try {
@@ -197,43 +204,48 @@ object LocalOcrClient {
         while (isPrefetch && activeOcrWaiters.get() > 0) {
             kotlinx.coroutines.delay(50L)
         }
-        rpcMutex.withLock {
-            cancelIdleShutdownLocked()
-            try {
-                ensureWorkerReadyLocked()
-                val effectiveGpu = LocalOcrNativeBridge.gpuSentinel.effectiveGpu(gpuAcceleration)
-                val req = buildJsonObject {
-                    put("cmd", "upscale_page")
-                    put("image_path", imageFile.absolutePath)
-                    put("output_path", outputFile.absolutePath)
-                    put("model_path", modelFile.absolutePath)
-                    put("range_255", range255)
-                    put("tile_size", tileSize)
-                    put("tile_pad", tilePad)
-                    put("gpu", effectiveGpu)
-                }.toString()
-                val armed = if (LocalOcrNativeBridge.isLoaded()) {
-                    LocalOcrNativeBridge.gpuSentinel.beginGpuCall(effectiveGpu)
-                } else {
-                    false
+        if (!isPrefetch) activeForegroundUpscaleWaiters.incrementAndGet()
+        try {
+            rpcMutex.withLock {
+                cancelIdleShutdownLocked()
+                try {
+                    ensureWorkerReadyLocked()
+                    val effectiveGpu = LocalOcrNativeBridge.gpuSentinel.effectiveGpu(gpuAcceleration)
+                    val req = buildJsonObject {
+                        put("cmd", "upscale_page")
+                        put("image_path", imageFile.absolutePath)
+                        put("output_path", outputFile.absolutePath)
+                        put("model_path", modelFile.absolutePath)
+                        put("range_255", range255)
+                        put("tile_size", tileSize)
+                        put("tile_pad", tilePad)
+                        put("gpu", effectiveGpu)
+                    }.toString()
+                    val armed = if (LocalOcrNativeBridge.isLoaded()) {
+                        LocalOcrNativeBridge.gpuSentinel.beginGpuCall(effectiveGpu)
+                    } else {
+                        false
+                    }
+                    var usedDirectMl = false
+                    val report = try {
+                        val respLine = sendCommandLocked(req)
+                        val parsed = parseUpscaleResponse(respLine, outputFile)
+                        usedDirectMl = parsed.providerUsed.equals("directml", ignoreCase = true)
+                        parsed
+                    } finally {
+                        LocalOcrNativeBridge.gpuSentinel.endGpuCall(armed, usedDirectMl)
+                    }
+                    scheduleIdleShutdownLocked(2)
+                    Result.success(report)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    shutdownLocked()
+                    Result.failure(e)
                 }
-                var usedDirectMl = false
-                val report = try {
-                    val respLine = sendCommandLocked(req)
-                    val parsed = parseUpscaleResponse(respLine, outputFile)
-                    usedDirectMl = parsed.providerUsed.equals("directml", ignoreCase = true)
-                    parsed
-                } finally {
-                    LocalOcrNativeBridge.gpuSentinel.endGpuCall(armed, usedDirectMl)
-                }
-                scheduleIdleShutdownLocked(2)
-                Result.success(report)
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                shutdownLocked()
-                Result.failure(e)
             }
+        } finally {
+            if (!isPrefetch) activeForegroundUpscaleWaiters.decrementAndGet()
         }
     }
 
@@ -254,28 +266,37 @@ object LocalOcrClient {
 
     /** 阅读器关闭或应用退出时异步卸载进程内模型并停止外部回退进程，避免阻塞 UI 线程。 */
     fun shutdown() {
+        val gen = lifecycleGeneration.incrementAndGet()
         idleFuture?.cancel(false)
         idleFuture = null
         synchronized(processLock) {
             shutdownLegacyProcessLocked()
         }
         if (LocalOcrNativeBridge.isLoaded()) {
-            // CONSTRAINT: unloadAllQuietly 会获取 Rust 全局推理互斥锁，必须投递至后台线程防止阻塞 Compose UI。
+            // CONSTRAINT: unloadAllQuietly 会获取 Rust 全局推理互斥锁，必须投递至后台线程防止阻塞 Compose UI；
+            // 校验 lifecycleGeneration 防止前一个阅读器关闭的异步卸载误杀紧接着打开的新阅读器会话。
             runCatching {
-                idleScheduler.execute { LocalOcrNativeBridge.unloadAllQuietly() }
+                idleScheduler.execute {
+                    if (lifecycleGeneration.get() == gen) {
+                        LocalOcrNativeBridge.unloadAllQuietly()
+                    }
+                }
             }
         }
     }
 
     private fun resolveDetectorPath(settings: LocalOcrSettings): File {
-        val preferred = if (settings.detectorTier == OcrDetectorTier.BALANCED_INT8 &&
-            LocalOcrPluginManager.isPackInstalled(LocalOcrPackId.DETECTOR_BALANCED)
-        ) {
-            LocalOcrPluginCatalog.specOf(LocalOcrPackId.DETECTOR_BALANCED).files.first()
-        } else {
-            LocalOcrPluginCatalog.specOf(LocalOcrPackId.DETECTOR_FAST).files.first()
+        val balancedReady = LocalOcrPluginManager.isPackInstalled(LocalOcrPackId.DETECTOR_BALANCED)
+        val fastReady = LocalOcrPluginManager.isPackInstalled(LocalOcrPackId.DETECTOR_FAST)
+        // CONSTRAINT: detector-v4-s_int8.onnx 在 DirectML 下会初始化失败并回退 CPU；
+        // 开启 GPU 加速且 GPU 兼容版（detector_int8.onnx）已就绪时优先走 GPU 版。
+        val preferredPack = when {
+            settings.gpuAcceleration && balancedReady -> LocalOcrPackId.DETECTOR_BALANCED
+            settings.detectorTier == OcrDetectorTier.BALANCED_INT8 && balancedReady -> LocalOcrPackId.DETECTOR_BALANCED
+            fastReady -> LocalOcrPackId.DETECTOR_FAST
+            else -> LocalOcrPackId.DETECTOR_BALANCED
         }
-        return LocalOcrPluginManager.resolveArtifactFile(preferred)
+        return LocalOcrPluginManager.resolveArtifactFile(LocalOcrPluginCatalog.specOf(preferredPack).files.first())
     }
 
     private fun buildWarmupCommand(settings: LocalOcrSettings, effectiveGpu: Boolean): String = buildJsonObject {
@@ -288,6 +309,7 @@ object LocalOcrClient {
     }.toString()
 
     private fun ensureWorkerReadyLocked() {
+        lifecycleGeneration.incrementAndGet()
         // CONSTRAINT: 优先使用进程内 gamanga_ai_core.dll，零子进程拉起以避免杀软行为拦截；
         // 仅当 DLL 缺失或加载失败时平滑回退到传统 gamanga-ocr-worker.exe。
         if (LocalOcrNativeBridge.ensureLoaded() != null) {

@@ -82,6 +82,8 @@ internal fun PageSpread(
     rotationDegrees: Int = 0,
     upscaleModel: UpscaleModelId? = null,
     upscaleGpu: Boolean = true,
+    upscaleRevision: Int = 0,
+    upscaleForce: Boolean = false,
     onPageBoundsChanged: (pageIndex: Int, boundsInRoot: Rect) -> Unit = { _, _ -> },
     pageTranslations: Map<Int, List<AiTranslateItem>> = emptyMap(),
     showTranslationOverlay: Boolean = false,
@@ -258,6 +260,8 @@ internal fun PageSpread(
                             rotationDegrees = rotationDegrees,
                             upscaleModel = upscaleModel,
                             upscaleGpu = upscaleGpu,
+                            upscaleRevision = upscaleRevision,
+                            upscaleForce = upscaleForce,
                             onRatioKnown = { r -> onPageRatioKnown(actualIdx, r) },
                         )
                         val overlayItems = pageTranslations[actualIdx]

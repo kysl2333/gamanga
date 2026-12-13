@@ -118,6 +118,10 @@ fun RemoteImage(
     upscaleModel: UpscaleModelId? = null,
     /** 超分辨率是否启用 DirectML GPU 加速。 */
     upscaleGpu: Boolean = true,
+    /** 超分辨率显式切换代次；递增时即使仍停留在当前页也立即重触发超分。 */
+    upscaleRevision: Int = 0,
+    /** 是否对超过高清上限的糊图（如 PDF 切片）强行先降采样再 2× 超分。 */
+    upscaleForce: Boolean = false,
 ) {
     // CONSTRAINT: state 必须按 (url, headers, maxDecodeSide, maxDecodePixels, allowVerticalTiling) 重建，避免换页或切档位复用上一张位图。
     val cached = remember(url, headers, maxDecodeSide, maxDecodePixels, allowVerticalTiling) {
@@ -197,17 +201,17 @@ fun RemoteImage(
         if (loadedPayload != null) onLoadSuccess?.invoke()
     }
     val payload by payloadState
-    var upscaledPayload by remember(url, headers, upscaleModel, allowVerticalTiling) {
+    var upscaledPayload by remember(url, headers, upscaleModel, allowVerticalTiling, upscaleRevision, upscaleForce) {
         mutableStateOf(
-            if (upscaleModel != null) MangaUpscaleService.peek(url, upscaleModel, allowVerticalTiling) else null,
+            if (upscaleModel != null) MangaUpscaleService.peek(url, upscaleModel, allowVerticalTiling, upscaleForce) else null,
         )
     }
-    LaunchedEffect(url, headers, upscaleModel, upscaleGpu, allowVerticalTiling, payload, loadEnabled) {
+    LaunchedEffect(url, headers, upscaleModel, upscaleGpu, allowVerticalTiling, payload, loadEnabled, upscaleRevision, upscaleForce) {
         if (!loadEnabled || url.isNullOrBlank() || upscaleModel == null || payload == null) {
             if (upscaleModel == null) upscaledPayload = null
             return@LaunchedEffect
         }
-        MangaUpscaleService.peek(url, upscaleModel, allowVerticalTiling)?.let { hit ->
+        MangaUpscaleService.peek(url, upscaleModel, allowVerticalTiling, upscaleForce)?.let { hit ->
             upscaledPayload = hit
             return@LaunchedEffect
         }
@@ -221,6 +225,7 @@ fun RemoteImage(
             allowVerticalTiling = allowVerticalTiling,
             maxSide = maxDecodeSide,
             maxPixels = maxDecodePixels,
+            forceUpscale = upscaleForce,
         )
         if (enhanced != null) {
             upscaledPayload = enhanced

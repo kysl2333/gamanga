@@ -104,4 +104,55 @@ class KomiicQuotaTest {
         assertEquals(KomiicQuotaLevel.EXHAUSTED, over.level)
         assertTrue(formatKomiicQuotaBanner(over)?.contains("1200 / 1200") == true)
     }
+
+    @Test
+    fun `auto sync runs once on first detail open today respects 4h interval and failure cooldown and resyncs on restart`() {
+        var persisted: String? = null
+        var day = "2026-12-12"
+        var now = 10_000L
+
+        KomiicQuotaTracker.installStorage(
+            load = { persisted },
+            save = { persisted = it },
+            loggedIn = true,
+            todayProvider = { day },
+            nowMsProvider = { now },
+        )
+
+        // 当日首次打开详情页：需要静默同步一次；并发重复进入应被 in-flight 拦截
+        assertTrue(KomiicQuotaTracker.tryBeginAutoSync(loggedIn = true))
+        assertFalse(KomiicQuotaTracker.tryBeginAutoSync(loggedIn = true))
+
+        // 若首次失败：进入 5 分钟冷却，不反复打接口；过冷却后允许重试
+        KomiicQuotaTracker.finishAutoSync(succeeded = false)
+        now += 60_000L
+        assertFalse(KomiicQuotaTracker.tryBeginAutoSync(loggedIn = true))
+        now += KOMIIC_AUTO_SYNC_FAILURE_COOLDOWN_MS
+        assertTrue(KomiicQuotaTracker.tryBeginAutoSync(loggedIn = true))
+
+        // 同步成功后：同会话 4 小时内不再重复拉取，本地自行递增消耗
+        KomiicQuotaTracker.applyServerQuota(usedPages = 80, dailyLimit = 800, loggedIn = true)
+        KomiicQuotaTracker.finishAutoSync(succeeded = true)
+        now += 60_000L
+        assertFalse(KomiicQuotaTracker.tryBeginAutoSync(loggedIn = true))
+
+        // 超过 4 小时后再次点开 Komiic 详情页：重新同步
+        now += KOMIIC_AUTO_SYNC_INTERVAL_MS
+        assertTrue(KomiicQuotaTracker.tryBeginAutoSync(loggedIn = true))
+        KomiicQuotaTracker.applyServerQuota(usedPages = 120, dailyLimit = 800, loggedIn = true)
+        KomiicQuotaTracker.finishAutoSync(succeeded = true)
+
+        // 模拟程序重启：installStorage 重置 sessionSynced，下次打开详情页会重新同步一次
+        now += 30_000L
+        KomiicQuotaTracker.installStorage(
+            load = { persisted },
+            save = { persisted = it },
+            loggedIn = true,
+            todayProvider = { day },
+            nowMsProvider = { now },
+        )
+        assertEquals(120, KomiicQuotaTracker.state.value.usedPages)
+        assertTrue(KomiicQuotaTracker.tryBeginAutoSync(loggedIn = true))
+        KomiicQuotaTracker.finishAutoSync(succeeded = true)
+    }
 }

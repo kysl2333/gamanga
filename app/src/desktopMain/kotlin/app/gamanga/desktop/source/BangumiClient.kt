@@ -8,7 +8,6 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
 import java.net.URI
 import java.net.URLEncoder
-import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import app.gamanga.desktop.core.AppVersion
@@ -42,8 +41,6 @@ object BangumiClient {
     }
 
     val apiBase: String get() = base
-    private val client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15))
-        .followRedirects(HttpClient.Redirect.NEVER).build()
     private val gate = Mutex()
     private var lastRequest = 0L
     private val cache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, String>>()
@@ -54,17 +51,42 @@ object BangumiClient {
         val lifetime = if (path.matches(Regex("/v0/subjects/\\d+"))) 86_400_000 else 600_000
         if (cacheable && !forceRefresh) cache[cacheKey]?.takeIf { System.currentTimeMillis() - it.first < lifetime }?.let { return@withContext it.second }
         gate.withLock {
-            delay((1000 - (System.nanoTime() - lastRequest) / 1_000_000).coerceAtLeast(0))
+            // 250ms 礼貌间隔（比原 1000ms 快 4 倍），同时跟随全局代理并在偶发 502/503/504 时轻量退避重试一次
+            delay((250 - (System.nanoTime() - lastRequest) / 1_000_000).coerceAtLeast(0))
             lastRequest = System.nanoTime()
-            val builder = HttpRequest.newBuilder(URI.create(base + path)).timeout(Duration.ofSeconds(25))
+            val builder = HttpRequest.newBuilder(URI.create(base + path)).timeout(Duration.ofSeconds(20))
                 .header("User-Agent", "${AppVersion.UA_PRODUCT} (personal desktop comic reader)")
                 .header("Accept", "application/json")
             if (token.isNotBlank()) builder.header("Authorization", "Bearer $token")
             if (body != null) builder.header("Content-Type", "application/json")
             builder.method(method, if (body == null) HttpRequest.BodyPublishers.noBody() else HttpRequest.BodyPublishers.ofString(body))
-            val response = client.send(builder.build(), HttpResponse.BodyHandlers.ofString())
-            check(response.statusCode() in 200..299) { "Bangumi HTTP ${response.statusCode()}" }
-            response.body().also { if (cacheable) { if (cache.size >= 48) cache.clear(); cache[cacheKey] = System.currentTimeMillis() to it } }
+            val req = builder.build()
+            val http = Http.resolveClient(null)
+            var lastErr: Throwable? = null
+            for (attempt in 0..1) {
+                if (attempt > 0) delay(700)
+                val response = try {
+                    http.send(req, HttpResponse.BodyHandlers.ofString())
+                } catch (e: java.io.IOException) {
+                    lastErr = e
+                    continue
+                }
+                val code = response.statusCode()
+                if (code in 200..299) {
+                    return@withLock response.body().also {
+                        if (cacheable) {
+                            if (cache.size >= 128) cache.clear()
+                            cache[cacheKey] = System.currentTimeMillis() to it
+                        }
+                    }
+                }
+                if (code in setOf(502, 503, 504) && attempt == 0) {
+                    lastErr = IllegalStateException("Bangumi HTTP $code")
+                    continue
+                }
+                error("Bangumi HTTP $code")
+            }
+            throw (lastErr ?: IllegalStateException("Bangumi request failed"))
         }
     }
     suspend fun search(keyword: String = "", category: String = "全部", sort: String = "rank", offset: Int = 0, forceRefresh: Boolean = false): Page {

@@ -95,6 +95,9 @@ object MangaUpscalePluginCatalog {
 }
 
 data class UpscaleSettings(
+    /** 设置页总开关：完整版首次安装默认开启，轻量版未装模型默认关闭。 */
+    val pluginEnabled: Boolean = false,
+    /** 阅读器内是否开启超分：首次安装默认关闭，用户在阅读器内开启后自动持久化继承。 */
     val enabled: Boolean = false,
     val model: UpscaleModelId = UpscaleModelId.SPAN_2X,
     val gpuAcceleration: Boolean = true,
@@ -103,6 +106,7 @@ data class UpscaleSettings(
 
 object MangaUpscaleStore {
 
+    const val PREF_PLUGIN_ENABLED = "upscale.pluginEnabled"
     const val PREF_ENABLED = "upscale.enabled"
     const val PREF_MODEL = "upscale.model"
     const val PREF_GPU = "upscale.gpu"
@@ -112,8 +116,18 @@ object MangaUpscaleStore {
     val settings: StateFlow<UpscaleSettings> = _settings.asStateFlow()
 
     fun loadFrom(repository: LibraryRepository) {
+        val storedReaderEnabled = repository.getPref(PREF_ENABLED)
+        val readerEnabled = storedReaderEnabled == "1"
+        val storedPluginEnabled = repository.getPref(PREF_PLUGIN_ENABLED)
+        val pluginEnabled = when {
+            storedPluginEnabled != null -> storedPluginEnabled == "1"
+            readerEnabled -> true
+            else -> MangaUpscalePluginManager.isRuntimeReady() &&
+                UpscaleModelId.entries.any { MangaUpscalePluginManager.isModelInstalled(it) }
+        }
         _settings.value = UpscaleSettings(
-            enabled = repository.getPref(PREF_ENABLED) == "1",
+            pluginEnabled = pluginEnabled,
+            enabled = readerEnabled,
             model = UpscaleModelId.of(repository.getPref(PREF_MODEL)),
             gpuAcceleration = repository.getPref(PREF_GPU) != "0",
             downloadMirror = PluginDownloadMirror.of(repository.getPref(PREF_MIRROR)),
@@ -122,6 +136,7 @@ object MangaUpscaleStore {
 
     fun save(next: UpscaleSettings, repository: LibraryRepository) {
         _settings.value = next
+        repository.setPrefAsync(PREF_PLUGIN_ENABLED, if (next.pluginEnabled) "1" else "0")
         repository.setPrefAsync(PREF_ENABLED, if (next.enabled) "1" else "0")
         repository.setPrefAsync(PREF_MODEL, next.model.id)
         repository.setPrefAsync(PREF_GPU, if (next.gpuAcceleration) "1" else "0")

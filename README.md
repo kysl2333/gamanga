@@ -1,103 +1,125 @@
 <div align="center">
 
-<img src="docs/images/logo.png" width="96" height="96" alt="Gaaa漫画 · Gamanga Logo" />
+<img src="docs/images/logo.png" width="104" height="104" alt="Gaaa漫画 · Gamanga Logo" />
 
 # Gaaa漫画 · Gamanga
 
-**面向 Windows 的现代化桌面漫画阅读器**
+**面向 Windows 的现代化桌面漫画阅读器 · 全链路 DirectML GPU 加速**
 
-支持多源并行搜索、本地 8 种格式书库与 Komga/Kavita/OPDS、AI 漫画翻译（含本地 Rust OCR + 智能擦除）、2× AI 漫画超分辨率、沉浸式多开阅读器与 WebDAV 双向合并同步
+集多源并行搜索、本地 8 格式书库与 Komga/Kavita/OPDS、**AI 漫画翻译（本地 Rust OCR + LaMa GPU 智能擦除）**、**2× 双模型漫画超分辨率**、沉浸式多开阅读器与 WebDAV 双向合并同步于一身
 
-[![Release](https://img.shields.io/github/v/release/kysl2333/gamanga?label=Release&color=0A84FF&style=flat-square)](https://github.com/kysl2333/gamanga/releases/tag/v1.4.0)
-[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6?style=flat-square&logo=windows)](https://github.com/kysl2333/gamanga/releases/tag/v1.4.0)
-[![Tech](https://img.shields.io/badge/Kotlin%20%2B%20Compose%20%2B%20Rust-JDK%2021-7F52FF?style=flat-square&logo=kotlin)](#技术栈与从源码构建)
-[![License](https://img.shields.io/badge/License-Apache%202.0-34C759?style=flat-square)](LICENSE)
+<p>
+  <a href="https://github.com/kysl2333/gamanga/releases/tag/v1.4.1"><img src="https://img.shields.io/github/v/release/kysl2333/gamanga?label=Release&color=0A84FF&style=for-the-badge" alt="Release" /></a>
+  <a href="https://github.com/kysl2333/gamanga/releases/tag/v1.4.1"><img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D6?style=for-the-badge&logo=windows" alt="Windows x64" /></a>
+  <a href="#技术栈与从源码构建"><img src="https://img.shields.io/badge/Kotlin%20%2B%20Compose%20%2B%20Rust-JDK%2021-7F52FF?style=for-the-badge&logo=kotlin" alt="Tech Stack" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-34C759?style=for-the-badge" alt="License" /></a>
+</p>
 
-[下载 v1.4.0](https://github.com/kysl2333/gamanga/releases/tag/v1.4.0) · [功能亮点](#核心功能) · [更新日志](CHANGELOG.md) · [使用注意](#使用注意) · [从源码构建](#技术栈与从源码构建)
+[立即下载 v1.4.1](https://github.com/kysl2333/gamanga/releases/tag/v1.4.1) · [界面与效果预览](#界面与效果预览) · [核心功能](#核心功能) · [发行包对比](#下载与运行) · [更新日志](CHANGELOG.md) · [从源码构建](#技术栈与从源码构建)
 
 </div>
 
-> 本程序不提供、托管或分发任何漫画内容。在线内容均由第三方站点提供，版权归各权利人所有；本地内容由用户自行导入管理。
+> **免责声明**：本程序不提供、托管或分发任何漫画内容。在线内容均由第三方站点提供，版权归各权利人所有；本地内容由用户自行导入管理。
 
 ---
 
-## 界面预览
+## 界面与效果预览
 
-| 书架与分类管理 | 发现与 Bangumi 推荐 |
+### 1. 书架、发现与独立书库浏览器
+
+| 书架与堆叠分类 | 发现与 Bangumi 推荐 |
 | :---: | :---: |
-| ![书架](docs/images/shelf.png) | ![发现](docs/images/discover.jpg) |
+| ![书架与分类](docs/images/shelf.png) | ![发现与推荐](docs/images/discover.jpg) |
+
+<div align="center">
+  <img src="docs/images/library-browser.jpg" width="92%" alt="书库浏览器（本地 8 格式与 Komga/Kavita/OPDS）" />
+  <br />
+  <sub><b>独立「书库浏览器」窗口</b>：本地文件夹 / CBZ / CBR / CB7 / PDF / EPUB 与 Komga / Kavita / OPDS 一键切换，支持拖拽导入、增量扫描与智能归类</sub>
+</div>
+
+### 2. 2× AI 漫画超分辨率（Real-CUGAN v3 高精度对比）
+
+| 超分前（原图） | 开启高精度超分后（Real-CUGAN v3 2× · DirectML GPU） |
+| :---: | :---: |
+| ![超分前](docs/images/upscale-before.jpg) | ![高精度超分后](docs/images/upscale-after.jpg) |
+
+> 线稿边缘、网点细节与小字清晰度显著增强；采用后台渐进式 2× 无缝替换，原图零等待即刻呈现，快速翻页自动取消不占算力。
+
+### 3. 高精度超分 + 实时 AI 漫画翻译 + 智能擦除
+
+<div align="center">
+  <img src="docs/images/ai-translate-upscale.jpg" width="96%" alt="双页高精度超分与实时 AI 漫画翻译效果" />
+  <br />
+  <sub><b>双页同步 AI 翻译 + 高精度超分</b>：本地 Rust DirectML GPU 气泡检测 + PP-OCRv6 + LaMa FP16 GPU 彩底擦除，原位自动排版并支持左键按住透视原文</sub>
+</div>
 
 ---
 
-## 核心功能
+## 核心功能一览
 
-### 书架、分类与更新流
-- **堆叠动效多维分类**：支持创建和管理自定义分类，顶部筛选胶囊支持堆叠展开弹簧动效、右键单本归类与多选批量归类，底部卡片展示漫画源名称。
-- **独立「更新流」时间线**：章节刷新发现新话后按「今天 / 昨天 / 更早」分组展示，附带未读更新绿点，支持点卡进详情或直接开读。
-- **多源并发搜索与话卷分离**：并行搜索多个在线图源与本地源，支持持久化搜索历史、首屏折叠收敛、书名一键复制与切页保活；同一作品的「话」与「卷」支持滑动开关独立切换，全详情页均支持点击封面全屏高清预览。
-- **Bangumi 发现与账号联动**：按标签筛选或随机浏览 Bangumi 漫画推荐（支持多镜像自动测速排序），详情页标题旁一键跳转 Bangumi 搜索，绑定账号后可同步收藏与阅读状态。
+| 模块 | 核心特性 |
+| :--- | :--- |
+| **AI 漫画翻译** | 支持 **B 站免费翻译** 与 **多家 OpenAI 兼容 API**（OpenAI / MiMo / Gemini / DeepSeek / 通义千问 / 硅基流动 / 自定义），支持 SSE 流式输出、双页同译、框选翻译、持续翻译、提前预译下一屏与左键按住透视原文 |
+| **本地 Rust GPU 引擎** | 进程内 `gamanga_ai_core.dll` 零子进程架构（DirectML 全显卡硬件加速 + 驱动异常 CPU 安全模式熔断），全 4 模型（气泡检测 GPU 版 + PP-OCRv6 + 矩阵版 LaMa FP16 GPU 擦除）均原生运行于 GPU |
+| **2× AI 漫画超分辨率** | 内置 **轻量（SPAN 2×）** 与 **高精度（Real-CUGAN v3 2×）** 双模型，跨本记忆档位、支持低清 PDF 切片条漫强制超分、有界内存池与空闲自动释放 |
+| **沉浸式多开阅读器** | 条漫 / 单页 / 双页无隙拼接、四向旋转（`R`）、手动四向切白边、纸质纤维护眼滤镜、右键 2.2× 放大镜、真时步进自动滚动、页内书签与一键无损截图 |
+| **本地 8 格式 & 自建书库** | 文件夹 / `.cbz` / `.zip` / `.cbr` / `.rar`（含 RAR5）/ `.cb7` / `.7z` / `.pdf` / `.epub` 流式直读（含 SMB 共享）+ **Komga / Kavita / OPDS** 远端书库一键切换与离线无损导出 `.cbz` |
+| **书架、同步与桌面体验** | 堆叠动效多维分类、更新流时间线、Bangumi 多镜像测速与账号联动、WebDAV 双向合并同步、Mihon `.tachibk` 备份导入、常驻系统托盘、单实例守护与全设置行级搜索 |
 
-### AI 漫画翻译、本地 OCR 与 2× 漫画超分辨率（v1.4 新增）
-- **统一阅读器「AI 工具」面板**：阅读器底栏常驻「AI」按钮（支持收起为跟手拖动悬浮球），分段整合 **超分辨率** 与 **AI 漫画翻译**，两者可独立使用。
-- **AI 漫画翻译（B 站免费翻译 & 多家 OpenAI 兼容 API）**：
-  - 支持「免费翻译（B 站 `Index-Translate`）」与「AI API 接口翻译」（内置 OpenAI、小米 MiMo、Google Gemini、DeepSeek、通义千问、硅基流动与自定义预设，一键自动获取模型，API Key 经 Windows DPAPI 加密保护）。
-  - 支持 **SSE 流式思考/输出**（思考强度支持 `关 / 低 / 中 / 高`，默认「关」）、**持续翻译**、**提前预译下一屏**、多页框选翻译、自动忽略气泡外手绘拟声词，以及 **左键按住译文气泡透视原文**。
-- **本地 Rust OCR + LaMa 智能擦除引擎（进程内 DLL · DirectML GPU + CPU）**：
-  - 进程内 `gamanga_ai_core.dll` 零子进程架构（配合 GPU 驱动崩溃自动降级 CPU 熔断保护），内置轻快气泡检测 + PP-OCRv6 小型多语识别（中/日/英等 50 语），并可按需扩展高精度 Hayai-OCR v2.7、均衡气泡检测与 `LaMa-Manga INT8` 像素级背景擦除。
-- **2× AI 漫画超分辨率（轻量 SPAN 2× / 高精度 Real-CUGAN 2×）**：
-  - DirectML GPU 亚秒级推理（兼容自动回落 CPU），原图即刻展示、停留防抖后后台渐进式 2× 无缝替换，快滑自动取消不占算力；内置有界内存池与空闲自动释放。
+---
+
+## 详细功能亮点
+
+### AI 漫画翻译、本地 OCR 与 2× 超分辨率
+- **阅读器统一「AI 工具」面板**：底栏常驻「AI」入口（可收起为跟手拖动悬浮球），独立滚轮承载 **AI 漫画翻译（上）** 与 **AI 超分辨率（下）**；点击关闭按钮仅暂停翻译，保留当前超分状态。
+- **全链路 DirectML GPU 加速（兼容 NVIDIA / AMD / Intel 核显）**：
+  - 基础三件套（气泡检测 `detector_int8.onnx` + `PP-OCRv6_det_small` + `PP-OCRv6_rec_small`）随全量版开箱即用，实机热态单页仅需约 260 ms。
+  - 可选扩展 **智能背景擦除（矩阵版 `LaMa FP16 GPU`）** 在设置页按需下载，纯白气泡走 0ms 椭圆快路径、彩底/网点/框外压图文字由 GPU 执行像素级背景修复。
+- **双模型 2× 漫画超分**：同时内置轻量 `SPAN 2×` 与高精度 `Real-CUGAN v3 2×`，支持跨作品继承开启状态与档位，并在低清切片条漫触发高分上限提示时支持二次确认强制超分。
 
 ### 沉浸式独立阅读器
-- **多窗口独立阅读与画面控制**：支持独立窗口多开、中心单击瞬显菜单 / 双击非置顶全屏、**画面四向旋转（`0° / 90° / 180° / 270°`，快捷键 `R`）**、**手动四向切白边**（`0%–20%` 含上下/左右联动锁）及单本独立阅读设置记忆。
-- **灵活排版与条漫增强**：
-  - 支持 **条漫 / 单页 / 双页** 阅读（双页无隙拼接 + 智能跨页检测 + 首页单页偏移），支持竖长条与大页数切片 PDF 条漫自动识别与一键撤回。
-  - 话末无缝拼接下一话瀑布流、真时步进平滑自动滚动（兼容高刷屏与超分，40–600 px/s 可调、空格暂停），进度条支持缓存缩略图气泡与条漫点击直达。
-- **纸质护眼与效率工具**：
-  - 内置阅读底色（护眼灰 / 纯黑 / 暖纸 / 白色）、**程序化无缝纸质纤维纹理护眼滤镜**、反色与亮度/对比度调节。
-  - 支持 **右键按住 2.2× 局部放大镜**、**页内书签**（目录/书签双页签）、**一键无损原图截图** 与 **自定义快捷键录制**。
+- **灵活排版与条漫增强**：支持条漫 / 单页 / 双页（无隙拼接 + 智能跨页检测 + 首页单页偏移），自动识别竖长条与大页数切片 PDF 条漫并支持一键撤回；支持话末无缝拼接下一话与恒速平滑自动滚动（40–600 px/s 可调、空格暂停）。
+- **画面控制与护眼**：支持 `0° / 90° / 180° / 270°` 四向旋转（单本记忆）、手动四向切白边（`0%–20%` 含上下/左右联动锁）、护眼灰/纯黑/暖纸/白底色、程序化无缝纸质纤维纹理护眼滤镜、反色与亮度/对比度微调。
+- **效率工具**：中心单击瞬显菜单 / 双击非置顶全屏、右键按住 2.2× 局部放大镜、进度条本地缩略图气泡、页内书签、一键无损原图截图与自定义快捷键录制。
 
-### 本地 8 格式书库浏览器与自建书库协议（v1.4 升级）
-- **8 种本地格式流式直读**：支持本机文件夹、**`.cbz` / `.zip` / `.cbr` / `.rar`（含 RAR5）/ `.cb7` / `.7z` / `.pdf` / `.epub`** 流式按需读图（零临时解压目录，PDF 受控 LRU 句柄复用且关闭阅读器自动释放文件锁）以及 **SMB / UNC 网络共享**。
-- **独立「书库浏览器」窗口**：支持打开后静默增量扫描、拖拽导入、筛选排序、源文件失踪标示与无损重定位、忽略清单与可选移至回收站；自动解析 `ComicInfo.xml` 与 EPUB 元数据。
-- **Komga / Kavita / OPDS 自建书库**：支持配置多个自建远端书库，顶栏一键切换浏览、子书库筛选、远端搜索、自定义封面与一键入架；离线下载支持断点续传、无损导出 `.cbz` 与一键转存。
+### 本地 8 格式书库浏览器与自建书库协议
+- **零临时解压流式直读**：支持本机文件夹、`.cbz` / `.zip` / `.cbr` / `.rar`（含 RAR5）/ `.cb7` / `.7z` / `.pdf` / `.epub` 与 SMB / UNC 网络共享，受控 PDF 句柄复用且关闭阅读器自动释放文件锁。
+- **Komga / Kavita / OPDS 接入**：在独立「书库浏览器」窗口顶栏一键切换本地与远端自建书库，支持子书库筛选、远端搜索、自定义封面、一键入架与离线无损导出 `.cbz`。
 
-### 模块化设置、网络同步与桌面体验
-- **7 项 4 组设置页与行级全文搜索**：重构设置侧栏、统一可折叠卡片与 `?` 帮助气泡（注明首次启动默认状态），搜索框支持直达 20 项子配置并自动展开高亮；「源站与网络」内置健康状态灯与一键自检。
-- **安全请求限制、分源独立代理与配额同步**：支持分源限速与独立代理策略、Komiic 站方当日配额校准与预警。
-- **WebDAV 双向合并同步 & Mihon 备份导入**：支持本机与 WebDAV 双向合并同步及 `.tachibk` 备份导入。
-- **桌面级细节**：支持 **常驻系统托盘**、**单实例守护唤醒**、统一纯英文插件目录（`PluginPaths`）、在线阅读 L2 磁盘缓存、应用内检查更新与一键导出脱敏诊断包。
+### 书架、联网与数据安全
+- **书架与 Bangumi 联动**：堆叠弹簧动效多维分类、按日分组「更新流」时间线、多源并行搜索与话卷分离；Bangumi 推荐与镜像探测全面跟随全局代理并支持 502/503 瞬态重试。
+- **模块化设置与隐私保护**：7 项 4 组可折叠设置页与 20 项行级全文搜索；支持「安全请求限制」与「Komiic 当日配额校准」独立控制；API Key 与自建书库凭据均经 **Windows DPAPI** 加密保存。
 
 ---
 
 ## 下载与运行
 
-当前最新版本为 **[v1.4.0](https://github.com/kysl2333/gamanga/releases/tag/v1.4.0)**，适用于 **Windows 10 / 11 (x64)**。两种绿色免安装 ZIP 均自带精简 Java 运行时，解压后运行 `Gamanga\Gamanga.exe` 即可使用。
+当前最新版本为 **[v1.4.1](https://github.com/kysl2333/gamanga/releases/tag/v1.4.1)**，适用于 **Windows 10 / 11 (x64)**。两种绿色免安装 ZIP 均自带精简 Java 运行时，解压后运行 `Gamanga\Gamanga.exe` 即可使用。
 
-| 发行包 | 下载大小 | 内置组件与插件 | 适用场景 |
-| --- | :---: | --- | --- |
-| **轻量版** `Gamanga-1.4.0-windows-x64-slim.zip` | 约 112 MB | **不含任何插件**（浏览器内核、本地 OCR、超分均按需下载） | 体积最小、纯阅读/在线使用、或复用本机已有插件目录 |
-| **全量版** `Gamanga-1.4.0-windows-x64-full.zip` | 约 330 MB | **内置浏览器内核（JCEF）+ AI 推理底座（DirectML/CPU）+ 最轻量 OCR（轻快气泡检测 + PP-OCRv6 小型）+ 最轻量超分（SPAN 2×）** | **推荐开箱即用**，免去首次下载浏览器内核与本地 AI 基础包 |
+| 发行包 | 内置组件与插件 | 适用场景 |
+| --- | --- | --- |
+| **全量版（推荐）**<br>`Gamanga-1.4.1-windows-x64-full.zip` | **内置浏览器内核（JCEF）+ AI 推理底座（DirectML GPU/CPU）+ GPU OCR 基础三件套（气泡检测 GPU 推荐版 + PP-OCRv6）+ 双超分模型（SPAN 2× & Real-CUGAN v3 2×）** | **开箱即用**，首次安装即开启本地 OCR 与超分总开关，免去基础模型下载；智能擦除（LaMa FP16 GPU）按需在设置页一键下载 |
+| **轻量版**<br>`Gamanga-1.4.1-windows-x64-slim.zip` | **不含任何插件**（浏览器内核、本地 OCR、超分均按需下载） | 体积最小、纯本地/在线阅读，或直接复用本机已有的插件目录 |
 
 ### 安装与升级提示
-- **中文路径兼容**：若解压目录包含非 ASCII 字符，全量版会自动将随包浏览器内核与 AI 插件补齐/迁移至纯 ASCII 插件目录（默认 `%LOCALAPPDATA%\Gamanga\plugins`，可在设置「AI 与插件」与「书库与存储」中管理）。
-- **覆盖升级**：升级前请先彻底退出程序（包括系统托盘图标），替换新版的 `app\` 与 `runtime\` 目录即可保留全部用户数据。
+- **中文路径兼容**：若解压路径含非 ASCII 字符，全量版会在首次启动时自动将内置浏览器内核与 AI 插件补齐/迁移至纯 ASCII 目录（默认 `%LOCALAPPDATA%\Gamanga\plugins`，可在设置中自定义）。
+- **平滑覆盖升级**：升级前请先彻底退出程序（包括系统托盘图标），覆盖新版的 `app\` 与 `runtime\` 目录即可保留全部书架、进度与设置。
 
 ---
 
 ## 使用注意
 
-- **拷贝漫画**：已内置请求节流与异常保护；短时间内高频刷新或大批量下载仍可能触发站点限流，遇到异常提示时请暂停批量操作。
-- **MangaBZ**：部分网络环境无法直连，可在设置「源站与网络」中配置全局或按源独立代理。
-- **网页登录（拷贝漫画、Komiic）**：遇到需要登录或验证的页面时，可在内置浏览器完成登录，登录态仅保存在本机。
-- **Komiic 配额**：站点对每日阅读图片数有限额，可在设置「源站与网络」中查看当日消耗并按账号等级调整预警阈值。
+- **在线图源限流**：程序已内置安全请求节流与保护机制；高频批量刷新或大批量下载仍可能触发源站限流，遇到提示时请适当放缓操作。
+- **代理与网络**：部分站点或推荐源在直连环境下可能较慢或不可达，可在「设置 → 源站与网络」配置全局 HTTP/SOCKS5 代理或按源独立代理策略。
+- **网页登录与配额**：需要登录验证的源可在内置浏览器完成登录，登录态仅留存本机；Komiic 每日配额可在设置页查看校准并自定义预警阈值。
 
 ---
 
 ## 数据位置与备份
 
-- **用户数据目录**：`%LOCALAPPDATA%\Gamanga\` 保存 SQLite 书库、图源配置、封面缓存、在线阅读临时缓存、日志与默认下载目录（可在设置中修改自定义下载路径、书库浏览器根目录与截图保存路径）。
-- **凭据安全**：推荐页设置、自建书库协议密钥/密码与账号凭据存储在本地，敏感凭据使用 **Windows DPAPI** 加密保护。
-- **升级与清理**：解压升级默认保留全部数据；彻底移除程序或执行「清除所有数据」前，建议先通过本地备份或 WebDAV 备份书架与阅读进度。
+- **用户数据目录**：`%LOCALAPPDATA%\Gamanga\` 存放 SQLite 书库、图源配置、封面缓存、日志与默认下载目录（下载、书库与截图目录均支持自定义）。
+- **凭据加密**：AI API Key、Bangumi 令牌与自建书库密码均经 **Windows DPAPI** 加密存储。
+- **同步与迁移**：支持 WebDAV 双向合并同步、本地备份导出与 Mihon `.tachibk` 备份导入。
 
 ---
 
@@ -109,8 +131,6 @@
 | **本地 AI 推理引擎** | Rust (`cdylib`) · ONNX Runtime · DirectML GPU / CPU |
 | **数据与存储** | SQLDelight · SQLite (WAL) · kotlinx.serialization · WebDAV · PDFBox / junrar / Commons Compress |
 | **内嵌浏览器** | JCEF (Chromium Embedded Framework) |
-
-### 构建命令
 
 需要 **JDK 21**，在项目根目录执行：
 
@@ -133,7 +153,5 @@
 
 本项目采用 **Apache License 2.0** 开源许可。任何再分发（含修改版）均须遵守许可条文并保留归属声明；许可证不授予项目名称（`Gamanga` / `Gaaa漫画`）与图标的商标使用权，衍生版本请清晰区分来源与标识。
 
-- 完整许可与第三方组件归属见：[LICENSE](LICENSE) · [NOTICE](NOTICE)
-- 版本变更详情见：[CHANGELOG.md](CHANGELOG.md)
-
-本程序不包含也不托管任何第三方漫画内容。使用者应遵守所访问站点的服务条款及所在地区适用的法律法规。
+- 完整许可与第三方组件归属：[LICENSE](LICENSE) · [NOTICE](NOTICE)
+- 版本变更详情：[CHANGELOG.md](CHANGELOG.md)

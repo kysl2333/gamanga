@@ -73,9 +73,9 @@ internal fun parseProtobuf(bytes: ByteArray): List<ProtoField> {
                 out += ProtoField(number, ProtoValue.VarInt(v))
             }
             1 -> { // 64-bit
-                if (i + 8 > bytes.size) throw IllegalArgumentException("truncated fixed64")
+                if (i > bytes.size - 8) throw IllegalArgumentException("truncated fixed64")
                 var v = 0L
-                for (k in 0 until 8) v = (v shl 8) or (bytes[i + k].toLong() and 0xFF)
+                for (k in 0 until 8) v = v or ((bytes[i + k].toLong() and 0xFF) shl (k * 8))
                 i += 8
                 out += ProtoField(number, ProtoValue.Fixed64(v))
             }
@@ -90,14 +90,14 @@ internal fun parseProtobuf(bytes: ByteArray): List<ProtoField> {
                     s += 7
                     if (s > 31) throw IllegalArgumentException("length too long")
                 }
-                if (i + len > bytes.size || len < 0) throw IllegalArgumentException("truncated bytes")
+                if (len < 0 || len > bytes.size - i) throw IllegalArgumentException("truncated bytes")
                 out += ProtoField(number, ProtoValue.Bytes(bytes.copyOfRange(i, i + len)))
                 i += len
             }
             5 -> { // 32-bit
-                if (i + 4 > bytes.size) throw IllegalArgumentException("truncated fixed32")
+                if (i > bytes.size - 4) throw IllegalArgumentException("truncated fixed32")
                 var v = 0
-                for (k in 0 until 4) v = (v shl 8) or (bytes[i + k].toInt() and 0xFF)
+                for (k in 0 until 4) v = v or ((bytes[i + k].toInt() and 0xFF) shl (k * 8))
                 i += 4
                 out += ProtoField(number, ProtoValue.Fixed32(v))
             }

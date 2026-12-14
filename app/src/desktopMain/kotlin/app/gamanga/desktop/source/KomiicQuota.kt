@@ -77,7 +77,19 @@ internal fun rolloverQuotaSnapshot(
 ): KomiicQuotaSnapshot {
     val defaultLimit = defaultKomiicDailyLimit(loggedIn)
     return if (snapshot.dayKey == todayKey) {
-        snapshot.copy(loggedIn = loggedIn, dailyLimit = defaultLimit)
+        if (snapshot.loggedIn != loggedIn) {
+            // CONSTRAINT: 匿名与登录态切换后，站方额度完全不同，必须清除旧身份的 serverLimit/serverExhausted 并触发重同步。
+            snapshot.copy(
+                loggedIn = loggedIn,
+                dailyLimit = defaultLimit,
+                serverExhausted = false,
+                serverLimit = null,
+                serverSynced = false,
+                lastSyncedAt = 0L,
+            )
+        } else {
+            snapshot.copy(loggedIn = loggedIn, dailyLimit = defaultLimit)
+        }
     } else {
         snapshot.copy(
             dayKey = todayKey,

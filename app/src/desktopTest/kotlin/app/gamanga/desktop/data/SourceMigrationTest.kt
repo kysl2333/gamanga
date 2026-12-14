@@ -106,4 +106,83 @@ class SourceMigrationTest {
         assertEquals(1, results.first { it.manga.sourceId == "b" }.chapters.size)
         assertTrue(results.first { it.manga.sourceId == "a" }.chapters.isEmpty())
     }
+
+    @Test
+    fun `migration preserves old manga and downloads when old book has downloaded chapters`() {
+        val (_, db, repo) = fixture()
+        db.downloadQueries.upsertDownload(
+            id = "komiic:old#c1",
+            mangaId = "komiic:old",
+            chapterId = "komiic:old#c1",
+            name = "第一话",
+            pageCount = 20L,
+            downloadedPages = 20L,
+            status = "COMPLETED",
+            error = null,
+            totalBytes = 1024L,
+            updatedAt = 100L,
+            createdAt = 100L,
+        )
+        assertEquals("goda:new", SourceMigration.execute(repo, plan(repo)))
+        val oldRow = db.mangaQueries.selectMangaById("komiic:old").executeAsOneOrNull()
+        assertTrue(oldRow != null, "旧源有下载记录时必须保留旧源漫画行")
+        assertEquals(0L, oldRow.inLibrary, "旧源应移出书架，避免与新源重复展示")
+        assertNull(repo.progressOf("komiic:old"), "旧源阅读进度应已迁移并清理")
+        assertTrue(repo.hasDownloads("komiic:old"), "旧源下载记录应完整保留")
+        assertEquals("goda:new", repo.getPref(LibraryRepository.PREF_PINNED))
+        assertEquals(2, repo.progressOf("goda:new")?.page)
+    }
+
+    @Test
+    fun `failed migration with downloads rolls back inLibrary and progress on old book`() {
+        val (driver, db, repo) = fixture()
+        db.downloadQueries.upsertDownload(
+            id = "komiic:old#c1",
+            mangaId = "komiic:old",
+            chapterId = "komiic:old#c1",
+            name = "第一话",
+            pageCount = 20L,
+            downloadedPages = 20L,
+            status = "COMPLETED",
+            error = null,
+            totalBytes = 1024L,
+            updatedAt = 100L,
+            createdAt = 100L,
+        )
+        val beforeProgress = repo.progressOf("komiic:old")
+        driver.execute(null, """
+            CREATE TRIGGER fail_new_after_hide BEFORE INSERT ON manga WHEN NEW.id = 'goda:new'
+            BEGIN SELECT RAISE(ABORT, 'insert fault after hide'); END
+        """.trimIndent(), 0)
+        assertFails { SourceMigration.execute(repo, plan(repo)) }
+        val oldRow = db.mangaQueries.selectMangaById("komiic:old").executeAsOneOrNull()
+        assertTrue(oldRow != null && oldRow.inLibrary == 1L, "回滚后旧书应仍在书架中")
+        assertEquals(beforeProgress, repo.progressOf("komiic:old"), "回滚后旧书进度应完整恢复")
+        assertTrue(repo.hasDownloads("komiic:old"), "回滚后旧书下载记录应完整保留")
+        assertEquals("komiic:old", repo.getPref(LibraryRepository.PREF_PINNED))
+        assertNull(db.mangaQueries.selectMangaById("goda:new").executeAsOneOrNull())
+    }
+
+    @Test
+    fun `candidatesFrom appends up to two extra fallback candidates per source`() = kotlinx.coroutines.runBlocking {
+        val fakeGoda = object : app.gamanga.desktop.source.SourceAdapter {
+            override val type = SourceType.GODA
+            override val displayName = "GoDa 漫画"
+            override suspend fun search(keyword: String, page: Int, pageSize: Int) = listOf(
+                SourceManga("1", "出包女王"),
+                SourceManga("2", "完全无关作品A"),
+                SourceManga("3", "完全无关作品B"),
+                SourceManga("4", "完全无关作品C"),
+            )
+            override suspend fun detail(mangaId: String) = SourceManga(mangaId, mangaId)
+            override suspend fun chapters(mangaId: String) = listOf(SourceChapter("$mangaId#1", "第1话", 0))
+            override suspend fun pages(chapterId: String) = emptyList<app.gamanga.desktop.source.PageImage>()
+        }
+        val entry = MangaEntry("copymanga:1", "出包女王", SourceType.COPYMANGA, "1")
+        val results = SourceMigration.candidatesFrom(fakeGoda, entry, "出包女王")
+        assertEquals(3, results.size, "除 1 个高分命中外应额外追加最多 2 个相近结果候选")
+        assertEquals("1", results[0].manga.sourceId)
+        assertEquals(listOf("2", "3"), results.drop(1).map { it.manga.sourceId })
+        assertTrue(results.drop(1).all { it.matchLabel == "相近结果" })
+    }
 }

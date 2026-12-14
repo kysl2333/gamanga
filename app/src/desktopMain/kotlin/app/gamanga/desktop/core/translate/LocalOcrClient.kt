@@ -36,6 +36,7 @@ data class LocalOcrDetectedRegion(
     val confidence: Float = 1f,
     val isWhiteBubble: Boolean = true,
     val inpaintPatchPath: String? = null,
+    val inkColorArgb: Int? = null,
 )
 
 data class LocalOcrPageReport(
@@ -48,6 +49,17 @@ data class LocalUpscaleReport(
     val outputFile: File,
     val width: Int,
     val height: Int,
+    val providerUsed: String,
+    val elapsedMs: Long,
+)
+
+class LocalUpscaleMemReport(
+    val rgbaBytes: ByteArray,
+    val width: Int,
+    val height: Int,
+    val inputWidth: Int,
+    val inputHeight: Int,
+    val downscaledFrom: Pair<Int, Int>? = null,
     val providerUsed: String,
     val elapsedMs: Long,
 )
@@ -69,6 +81,7 @@ object LocalOcrClient {
     private val nativePipelinePermits = Semaphore(2)
     private val activeOcrWaiters = java.util.concurrent.atomic.AtomicInteger(0)
     private val activeForegroundUpscaleWaiters = java.util.concurrent.atomic.AtomicInteger(0)
+    private val inFlightNativeCalls = java.util.concurrent.atomic.AtomicInteger(0)
     private val lifecycleGeneration = java.util.concurrent.atomic.AtomicLong(0L)
     private val lifecycleLock = Any()
     private val processLock = Any()
@@ -101,30 +114,52 @@ object LocalOcrClient {
         if (!canActivate(aiSettings, ocrSettings) || !ocrSettings.residentProcess) {
             return@withContext false
         }
-        rpcMutex.withLock {
-            cancelIdleShutdownLocked()
-            runCatching {
-                ensureWorkerReadyLocked()
-                scheduleIdleShutdownLocked(ocrSettings.idleShutdownMinutes)
-                if (ocrSettings.effectiveWarmup) {
-                    val effectiveGpu = LocalOcrNativeBridge.gpuSentinel.effectiveGpu(ocrSettings.gpuAcceleration)
-                    val armed = if (LocalOcrNativeBridge.isLoaded()) {
-                        LocalOcrNativeBridge.gpuSentinel.beginGpuCall(effectiveGpu)
+        inFlightNativeCalls.incrementAndGet()
+        var warmupSucceeded = false
+        try {
+            return@withContext rpcMutex.withLock {
+                cancelIdleShutdownLocked()
+                try {
+                    ensureWorkerReadyLocked()
+                    if (ocrSettings.effectiveWarmup) {
+                        val effectiveGpu = LocalOcrNativeBridge.gpuSentinel.effectiveGpu(ocrSettings.gpuAcceleration)
+                        val armed = if (LocalOcrNativeBridge.isLoaded()) {
+                            LocalOcrNativeBridge.gpuSentinel.beginGpuCall(effectiveGpu)
+                        } else {
+                            false
+                        }
+                        var usedGpu = false
+                        var warmupOk = false
+                        try {
+                            val resp = sendCommandLocked(buildWarmupCommand(ocrSettings, effectiveGpu))
+                            val root = runCatching { json.parseToJsonElement(resp).jsonObject }.getOrNull()
+                            warmupOk = root?.get("ok")?.jsonPrimitive?.booleanOrNull == true
+                            val provider = root?.get("provider")?.jsonPrimitive?.contentOrNull
+                            usedGpu = warmupOk && isGpuProviderLabel(provider)
+                            if (!warmupOk) {
+                                val err = root?.get("error")?.jsonPrimitive?.contentOrNull ?: resp
+                                AppLog.w("LocalOcr", "预热本地 OCR 引擎返回失败：$err")
+                            }
+                        } finally {
+                            LocalOcrNativeBridge.gpuSentinel.endGpuCall(armed, usedGpu)
+                        }
+                        warmupSucceeded = warmupOk
+                        warmupOk
                     } else {
-                        false
+                        warmupSucceeded = true
+                        true
                     }
-                    var usedDirectMl = false
-                    try {
-                        val resp = sendCommandLocked(buildWarmupCommand(ocrSettings, effectiveGpu))
-                        usedDirectMl = resp.contains("\"directml\"")
-                    } finally {
-                        LocalOcrNativeBridge.gpuSentinel.endGpuCall(armed, usedDirectMl)
-                    }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (err: Throwable) {
+                    AppLog.w("LocalOcr", "预热本地 OCR 引擎失败：${err.message}")
+                    false
                 }
-                true
-            }.onFailure { err ->
-                AppLog.w("LocalOcr", "预热本地 OCR 引擎失败：${err.message}")
-            }.getOrDefault(false)
+            }
+        } finally {
+            if (inFlightNativeCalls.decrementAndGet() == 0 && warmupSucceeded) {
+                scheduleIdleShutdownLocked(ocrSettings.idleShutdownMinutes)
+            }
         }
     }
 
@@ -142,6 +177,8 @@ object LocalOcrClient {
             kotlinx.coroutines.delay(50L)
         }
         activeOcrWaiters.incrementAndGet()
+        inFlightNativeCalls.incrementAndGet()
+        var scheduleIdle = false
         try {
             rpcMutex.withLock {
                 cancelIdleShutdownLocked()
@@ -164,17 +201,19 @@ object LocalOcrClient {
                     } else {
                         false
                     }
-                    var usedDirectMl = false
+                    var usedGpu = false
                     val report = try {
                         val respLine = sendCommandLocked(req)
                         val parsed = parseAnalyzeResponse(respLine)
-                        usedDirectMl = parsed.providerUsed.equals("directml", ignoreCase = true)
+                        usedGpu = isGpuProviderLabel(parsed.providerUsed)
                         parsed
                     } finally {
-                        LocalOcrNativeBridge.gpuSentinel.endGpuCall(armed, usedDirectMl)
+                        LocalOcrNativeBridge.gpuSentinel.endGpuCall(armed, usedGpu)
                     }
                     if (ocrSettings.residentProcess) {
-                        scheduleIdleShutdownLocked(ocrSettings.idleShutdownMinutes)
+                        scheduleIdle = true
+                    } else if (LocalOcrNativeBridge.isLoaded()) {
+                        runCatching { LocalOcrNativeBridge.callJson("""{"cmd":"unload","target":"ocr"}""") }
                     } else {
                         shutdownLocked()
                     }
@@ -182,17 +221,94 @@ object LocalOcrClient {
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (e: Throwable) {
-                    shutdownLocked()
+                    if (!LocalOcrNativeBridge.isLoaded()) shutdownLocked()
                     Result.failure(e)
                 }
             }
         } finally {
             activeOcrWaiters.decrementAndGet()
+            if (inFlightNativeCalls.decrementAndGet() == 0 && scheduleIdle) {
+                scheduleIdleShutdownLocked(ocrSettings.idleShutdownMinutes)
+            }
         }
     }
 
-    internal fun resolveUpscaleTileSize(effectiveGpu: Boolean, requestedTileSize: Int): Int =
-        if (requestedTileSize > 0) requestedTileSize else if (effectiveGpu) 512 else 256
+    /** 零磁盘内存缓冲本地 OCR 分析（仅在进程内 DLL ABI v2+ 可用时调用）。 */
+    suspend fun analyzePageMem(
+        imageBytes: ByteArray,
+        ocrSettings: LocalOcrSettings = LocalOcrStore.settings.value,
+        isPrefetch: Boolean = false,
+    ): Result<LocalOcrPageReport> = withContext(Dispatchers.IO) {
+        if (!LocalOcrPluginManager.isBaseReady()) {
+            return@withContext Result.failure(IllegalStateException("本地 OCR 基础包尚未就绪"))
+        }
+        if (LocalOcrNativeBridge.ensureLoaded() == null || !LocalOcrNativeBridge.supportsMemoryApi()) {
+            return@withContext Result.failure(UnsupportedOperationException("当前本地引擎不支持内存缓冲 OCR"))
+        }
+        while (isPrefetch && activeForegroundUpscaleWaiters.get() > 0) {
+            kotlinx.coroutines.delay(50L)
+        }
+        activeOcrWaiters.incrementAndGet()
+        inFlightNativeCalls.incrementAndGet()
+        var scheduleIdle = false
+        try {
+            rpcMutex.withLock {
+                cancelIdleShutdownLocked()
+                try {
+                    lifecycleGeneration.incrementAndGet()
+                    val effectiveGpu = LocalOcrNativeBridge.gpuSentinel.effectiveGpu(ocrSettings.gpuAcceleration)
+                    val req = buildJsonObject {
+                        put("detector_model", resolveDetectorPath(ocrSettings).absolutePath)
+                        put("recognizer_tier", ocrSettings.recognizerTier.id)
+                        put("models_dir", LocalOcrPluginManager.translateDir().absolutePath)
+                        put("max_side", ocrSettings.detectPriority.maxSidePx)
+                        put("gpu", effectiveGpu)
+                        put("inpaint", ocrSettings.inpaintEnabled && LocalOcrPluginManager.isPackInstalled(LocalOcrPackId.INPAINT_LAMA_INT8))
+                        put("exclude_external_sfx", true)
+                    }.toString()
+                    val armed = LocalOcrNativeBridge.gpuSentinel.beginGpuCall(effectiveGpu)
+                    var usedGpu = false
+                    val report = try {
+                        val respLine = LocalOcrNativeBridge.analyzeMem(req, imageBytes)
+                        val parsed = parseAnalyzeResponse(respLine)
+                        usedGpu = isGpuProviderLabel(parsed.providerUsed)
+                        parsed
+                    } finally {
+                        LocalOcrNativeBridge.gpuSentinel.endGpuCall(armed, usedGpu)
+                    }
+                    if (ocrSettings.residentProcess) {
+                        scheduleIdle = true
+                    } else {
+                        runCatching { LocalOcrNativeBridge.callJson("""{"cmd":"unload","target":"ocr"}""") }
+                    }
+                    Result.success(report)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    Result.failure(e)
+                }
+            }
+        } finally {
+            activeOcrWaiters.decrementAndGet()
+            if (inFlightNativeCalls.decrementAndGet() == 0 && scheduleIdle) {
+                scheduleIdleShutdownLocked(ocrSettings.idleShutdownMinutes)
+            }
+        }
+    }
+
+    // CONSTRAINT: GPU tile size balances throughput against DirectML VRAM footprint:
+    // Real-CUGAN (range255=true) has wide UNet feature maps where 768x768 peaks >6 GiB VRAM,
+    // while 384 (416x416 padded) keeps it ~1.6 GiB; SPAN (range255=false) stays ~0.85 GiB at 512.
+    internal fun resolveUpscaleTileSize(
+        effectiveGpu: Boolean,
+        requestedTileSize: Int,
+        range255: Boolean = false,
+    ): Int = when {
+        requestedTileSize > 0 -> requestedTileSize
+        !effectiveGpu -> 256
+        range255 -> 384
+        else -> 512
+    }
 
     private suspend inline fun <T> withWorkerAccess(crossinline block: () -> T): T {
         if (LocalOcrNativeBridge.ensureLoaded() != null) {
@@ -232,13 +348,14 @@ object LocalOcrClient {
             kotlinx.coroutines.delay(40L)
         }
         if (!isPrefetch) activeForegroundUpscaleWaiters.incrementAndGet()
+        inFlightNativeCalls.incrementAndGet()
         try {
             withWorkerAccess {
                 cancelIdleShutdownLocked()
                 try {
                     lifecycleGeneration.incrementAndGet()
                     val effectiveGpu = LocalOcrNativeBridge.gpuSentinel.effectiveGpu(gpuAcceleration)
-                    val resolvedTileSize = resolveUpscaleTileSize(effectiveGpu, tileSize)
+                    val resolvedTileSize = resolveUpscaleTileSize(effectiveGpu, tileSize, range255)
                     val req = buildJsonObject {
                         put("cmd", "upscale_page")
                         put("image_path", imageFile.absolutePath)
@@ -254,26 +371,100 @@ object LocalOcrClient {
                     } else {
                         false
                     }
-                    var usedDirectMl = false
+                    var usedGpu = false
                     val report = try {
                         val respLine = sendCommandLocked(req)
                         val parsed = parseUpscaleResponse(respLine, outputFile)
-                        usedDirectMl = parsed.providerUsed.equals("directml", ignoreCase = true)
+                        usedGpu = isGpuProviderLabel(parsed.providerUsed)
                         parsed
                     } finally {
-                        LocalOcrNativeBridge.gpuSentinel.endGpuCall(armed, usedDirectMl)
+                        LocalOcrNativeBridge.gpuSentinel.endGpuCall(armed, usedGpu)
                     }
-                    scheduleIdleShutdownLocked(2)
                     Result.success(report)
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (e: Throwable) {
-                    shutdownLocked()
+                    if (!LocalOcrNativeBridge.isLoaded()) shutdownLocked()
                     Result.failure(e)
                 }
             }
         } finally {
             if (!isPrefetch) activeForegroundUpscaleWaiters.decrementAndGet()
+            if (inFlightNativeCalls.decrementAndGet() == 0) {
+                scheduleIdleShutdownLocked(2)
+            }
+        }
+    }
+
+    /** 零磁盘内存缓冲 2× AI 超分辨率（ABI v2+ 专用，Rust 侧内置 SIMD 预降采样并直出 RGBA8888）。 */
+    suspend fun upscalePageMem(
+        imageBytes: ByteArray,
+        modelFile: File,
+        range255: Boolean,
+        gpuAcceleration: Boolean = true,
+        tileSize: Int = 0,
+        tilePad: Int = 16,
+        maxInputLongSide: Int = 0,
+        maxInputPixels: Long = 0L,
+        isPrefetch: Boolean = false,
+        promotedToForeground: java.util.concurrent.atomic.AtomicBoolean? = null,
+    ): Result<LocalUpscaleMemReport> = withContext(Dispatchers.IO) {
+        if (!LocalOcrPluginManager.isPackInstalled(LocalOcrPackId.BASE_RUNTIME)) {
+            return@withContext Result.failure(IllegalStateException("本地 ONNX 推理底座尚未就绪"))
+        }
+        if (!modelFile.isFile) {
+            return@withContext Result.failure(IllegalStateException("超分辨率模型文件不存在"))
+        }
+        if (LocalOcrNativeBridge.ensureLoaded() == null || !LocalOcrNativeBridge.supportsMemoryApi()) {
+            return@withContext Result.failure(UnsupportedOperationException("当前本地引擎不支持内存缓冲超分"))
+        }
+        while (
+            isPrefetch &&
+            promotedToForeground?.get() != true &&
+            (activeOcrWaiters.get() > 0 || activeForegroundUpscaleWaiters.get() > 0)
+        ) {
+            kotlinx.coroutines.delay(40L)
+        }
+        if (!isPrefetch) activeForegroundUpscaleWaiters.incrementAndGet()
+        inFlightNativeCalls.incrementAndGet()
+        try {
+            nativePipelinePermits.withPermit {
+                cancelIdleShutdownLocked()
+                try {
+                    lifecycleGeneration.incrementAndGet()
+                    val effectiveGpu = LocalOcrNativeBridge.gpuSentinel.effectiveGpu(gpuAcceleration)
+                    val resolvedTileSize = resolveUpscaleTileSize(effectiveGpu, tileSize, range255)
+                    val req = buildJsonObject {
+                        put("model_path", modelFile.absolutePath)
+                        put("range_255", range255)
+                        put("tile_size", resolvedTileSize)
+                        put("tile_pad", tilePad)
+                        put("gpu", effectiveGpu)
+                        if (maxInputLongSide > 0) put("max_input_long_side", maxInputLongSide)
+                        if (maxInputPixels > 0L) put("max_input_pixels", maxInputPixels)
+                    }.toString()
+                    val armed = LocalOcrNativeBridge.gpuSentinel.beginGpuCall(effectiveGpu)
+                    var usedGpu = false
+                    val report = try {
+                        val (respLine, rgbaBytes) = LocalOcrNativeBridge.upscaleMem(req, imageBytes)
+                        val parsed = parseUpscaleMemResponse(respLine, rgbaBytes)
+                        usedGpu = isGpuProviderLabel(parsed.providerUsed)
+                        parsed
+                    } finally {
+                        LocalOcrNativeBridge.gpuSentinel.endGpuCall(armed, usedGpu)
+                    }
+                    Result.success(report)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    Result.failure(e)
+                }
+            }
+        } finally {
+            if (!isPrefetch) activeForegroundUpscaleWaiters.decrementAndGet()
+            if (inFlightNativeCalls.decrementAndGet() == 0) {
+                scheduleIdleShutdownLocked(2)
+            }
         }
     }
 
@@ -282,12 +473,16 @@ object LocalOcrClient {
         if (!isRunning()) return@withContext
         rpcMutex.withLock {
             if (!isRunning()) return@withContext
-            runCatching {
+            try {
                 val req = buildJsonObject {
                     put("cmd", "unload")
                     put("target", target)
                 }.toString()
                 sendCommandLocked(req)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                Unit
             }
         }
     }
@@ -295,8 +490,10 @@ object LocalOcrClient {
     /** 阅读器关闭或应用退出时异步卸载进程内模型并停止外部回退进程，避免阻塞 UI 线程。 */
     fun shutdown() {
         val gen = lifecycleGeneration.incrementAndGet()
-        idleFuture?.cancel(false)
-        idleFuture = null
+        synchronized(lifecycleLock) {
+            idleFuture?.cancel(false)
+            idleFuture = null
+        }
         synchronized(processLock) {
             shutdownLegacyProcessLocked()
         }
@@ -382,10 +579,13 @@ object LocalOcrClient {
     }
 
     private fun scheduleIdleShutdownLocked(minutes: Int) {
+        if (inFlightNativeCalls.get() > 0) return
         synchronized(lifecycleLock) {
+            if (inFlightNativeCalls.get() > 0) return
             idleFuture?.cancel(false)
             idleFuture = idleScheduler.schedule(
                 {
+                    if (inFlightNativeCalls.get() > 0) return@schedule
                     AppLog.i("LocalOcr", "本地 AI 引擎空闲超过 ${minutes} 分钟，自动释放模型与显存")
                     shutdown()
                 },
@@ -397,7 +597,9 @@ object LocalOcrClient {
 
     private fun shutdownLocked() {
         LocalOcrNativeBridge.unloadAllQuietly()
-        shutdownLegacyProcessLocked()
+        synchronized(processLock) {
+            shutdownLegacyProcessLocked()
+        }
     }
 
     private fun shutdownLegacyProcessLocked() {
@@ -451,9 +653,48 @@ object LocalOcrClient {
                 confidence = obj["confidence"]?.jsonPrimitive?.floatOrNull ?: 1f,
                 isWhiteBubble = obj["is_white_bubble"]?.jsonPrimitive?.booleanOrNull ?: true,
                 inpaintPatchPath = sanitizeInpaintPatchPath(obj["inpaint_patch"]?.jsonPrimitive?.contentOrNull),
+                inkColorArgb = obj["ink_color_argb"]?.jsonPrimitive?.intOrNull,
             )
         }
         return LocalOcrPageReport(regions = regions, providerUsed = provider, elapsedMs = elapsedMs)
+    }
+
+    internal fun parseUpscaleMemResponse(
+        rawLine: String,
+        rgbaBytes: ByteArray?,
+    ): LocalUpscaleMemReport {
+        val root = json.parseToJsonElement(rawLine).jsonObject
+        val ok = root["ok"]?.jsonPrimitive?.booleanOrNull ?: false
+        if (!ok) {
+            val err = root["error"]?.jsonPrimitive?.contentOrNull ?: "本地超分辨率推理失败"
+            throw IllegalStateException(err)
+        }
+        val provider = root["provider"]?.jsonPrimitive?.contentOrNull ?: "cpu"
+        val elapsedMs = root["elapsed_ms"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: 0L
+        val width = root["output_width"]?.jsonPrimitive?.intOrNull ?: 0
+        val height = root["output_height"]?.jsonPrimitive?.intOrNull ?: 0
+        val inputWidth = root["input_width"]?.jsonPrimitive?.intOrNull ?: 0
+        val inputHeight = root["input_height"]?.jsonPrimitive?.intOrNull ?: 0
+        val downW = root["downscaled_from_width"]?.jsonPrimitive?.intOrNull
+        val downH = root["downscaled_from_height"]?.jsonPrimitive?.intOrNull
+        val downscaledFrom = if (downW != null && downH != null && downW > 0 && downH > 0) downW to downH else null
+        if (width !in 1..65536 || height !in 1..65536) {
+            throw IllegalStateException("本地超分辨率输出尺寸异常：${width}x$height")
+        }
+        val expectedBytes = Math.multiplyExact(Math.multiplyExact(width.toLong(), height.toLong()), 4L)
+        if (rgbaBytes == null || rgbaBytes.size.toLong() != expectedBytes) {
+            throw IllegalStateException("本地超分辨率内存缓冲尺寸异常（期望 $expectedBytes 字节，实际 ${rgbaBytes?.size ?: 0}）")
+        }
+        return LocalUpscaleMemReport(
+            rgbaBytes = rgbaBytes,
+            width = width,
+            height = height,
+            inputWidth = inputWidth,
+            inputHeight = inputHeight,
+            downscaledFrom = downscaledFrom,
+            providerUsed = provider,
+            elapsedMs = elapsedMs,
+        )
     }
 
     internal fun parseUpscaleResponse(rawLine: String, outputFile: File): LocalUpscaleReport {
@@ -474,6 +715,16 @@ object LocalOcrClient {
             providerUsed = provider,
             elapsedMs = elapsedMs,
         )
+    }
+
+    /** 识别后端返回的 provider 标签是否命中任意 GPU 执行提供程序（DirectML / WebGPU / NVRTX，含混合 `+cpu`）。 */
+    internal fun isGpuProviderLabel(provider: String?): Boolean {
+        val norm = provider?.trim()?.lowercase().orEmpty()
+        if (norm.isEmpty()) return false
+        return norm.split('+').any { seg ->
+            val t = seg.trim()
+            t == "directml" || t == "webgpu" || t == "nvrtx"
+        }
     }
 
     /** 仅接受落在系统临时目录 `gamanga-ocr-inpaint` 下的贴图路径，防止异常输出越权读文件。 */

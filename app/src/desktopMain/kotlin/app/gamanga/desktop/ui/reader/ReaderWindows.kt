@@ -185,6 +185,9 @@ fun ReaderWindowHost(entry: ReaderWindowEntry, repository: LibraryRepository) {
             }
         },
     ) {
+        androidx.compose.runtime.DisposableEffect(window) {
+            onDispose { ReaderFullscreen.forget(window) }
+        }
         LaunchedEffect(Unit) {
             // 透明底 + 最小尺寸：AWT 默认浅灰会在圆角外露出一圈
             window.background = java.awt.Color(0, 0, 0, 0)

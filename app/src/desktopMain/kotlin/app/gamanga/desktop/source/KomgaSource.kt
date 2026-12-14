@@ -1,6 +1,9 @@
 package app.gamanga.desktop.source
 
+import app.gamanga.desktop.core.suspendRunCatching
+import app.gamanga.desktop.data.SourceConfig
 import app.gamanga.desktop.model.SourceType
+import java.net.URI
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -230,10 +233,27 @@ private val KOMGA_SERIES_THUMB_REGEX = Regex("""^(https?://.+)/api/v1/series/([^
  * Komga 封面兜底：部分 PDF / 尚未生成缩略图的系列请求 `/api/v1/series/{id}/thumbnail` 会返回 404/空数据。
  * 自动查询该系列第一册，依次尝试册缩略图与第 1 页内容作为预览封面。
  */
+internal fun isSameOriginUrl(urlA: String, urlB: String): Boolean {
+    val a = runCatching { URI(urlA.trim()) }.getOrNull() ?: return false
+    val b = runCatching { URI(urlB.trim()) }.getOrNull() ?: return false
+    val schemeA = a.scheme?.lowercase() ?: return false
+    val schemeB = b.scheme?.lowercase() ?: return false
+    if (schemeA != schemeB || (schemeA != "http" && schemeA != "https")) return false
+    val hostA = a.host?.lowercase() ?: return false
+    val hostB = b.host?.lowercase() ?: return false
+    if (hostA != hostB) return false
+    val portA = if (a.port > 0) a.port else if (schemeA == "https") 443 else 80
+    val portB = if (b.port > 0) b.port else if (schemeB == "https") 443 else 80
+    return portA == portB
+}
+
 internal suspend fun fetchKomgaFallbackCoverBytes(
     seriesThumbnailUrl: String,
     extraHeaders: Map<String, String> = emptyMap(),
 ): ByteArray? {
+    val configuredBase = SourceConfig.baseUrl(SourceType.KOMGA).trim()
+    // CONSTRAINT: 必须与已配置的 Komga 服务器严格同源，严禁携带 DPAPI 解密的 X-API-Key/Basic 凭据访问第三方域名。
+    if (configuredBase.isBlank() || !isSameOriginUrl(seriesThumbnailUrl, configuredBase)) return null
     val m = KOMGA_SERIES_THUMB_REGEX.matchEntire(seriesThumbnailUrl.trim()) ?: return null
     val cleanBase = m.groupValues[1].trimEnd('/')
     val seriesId = m.groupValues[2]
@@ -241,7 +261,7 @@ internal suspend fun fetchKomgaFallbackCoverBytes(
         put("Accept", "application/json")
         putAll(extraHeaders)
     }
-    val booksBody = runCatching {
+    val booksBody = suspendRunCatching {
         Http.getText(
             url = "$cleanBase/api/v1/series/$seriesId/books?size=1&sort=metadata.numberSort,asc",
             headers = jsonHeaders,
@@ -256,8 +276,8 @@ internal suspend fun fetchKomgaFallbackCoverBytes(
         "$cleanBase/api/v1/books/$firstBookId/pages/1",
     )
     for (candidate in candidates) {
-        val bytes = runCatching {
-            Http.getBytes(candidate, extraHeaders, sourceType = SourceType.KOMGA)
+        val bytes = suspendRunCatching {
+            Http.getImageBytes(candidate, extraHeaders, sourceType = SourceType.KOMGA, isCover = true)
         }.getOrNull() ?: continue
         if (bytes.isEmpty()) continue
         val decodable = runCatching {

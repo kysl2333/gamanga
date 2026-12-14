@@ -163,27 +163,28 @@ fun BrowseScreen(
      * 用 [app.gamanga.desktop.data.SearchAll]：各源独立协程，谁先回来先显示谁
      * （拷贝漫画 6~8 秒，等全部回来再渲染会让用户以为卡死）。
      */
-    fun search() {
-        val submitted = keyword.trim()
+    fun search(overrideKeyword: String? = null) {
+        // CONSTRAINT: 读取实时会话词 BrowseSearchSession.keyword 而非当前帧局部快照 keyword，
+        // 避免刚更新 keyword 后同帧调用 search()（点击历史胶囊或推荐页自动搜索）命中旧词或空词。
+        val submitted = (overrideKeyword ?: BrowseSearchSession.keyword).trim()
         if (submitted.isEmpty()) return
         searchHistoryStore.record(submitted)
         BrowseSearchSession.sourceSearchStarted = true
         BrowseSearchSession.sourceStates = emptyMap()
         // 重复搜索先取消上一批，否则两批结果会混进同一个 map
         BrowseSearchSession.searchJob?.cancel()
+        val searchToken = app.gamanga.desktop.ui.search.SearchStatus.beginSearch()
         BrowseSearchSession.searchJob = BrowseSearchSession.scope.launch {
-            // 通知壳层：dock 的浏览按钮要播搜索动效
-            app.gamanga.desktop.ui.search.SearchStatus.searching()
             try {
                 app.gamanga.desktop.data.SearchAll.search(submitted).collect { (type, state) ->
                     BrowseSearchSession.sourceStates = BrowseSearchSession.sourceStates + (type to state)
                 }
                 // flow 正常收完 = 各源都回来了（或失败）→ 播一次「完成」动效
-                app.gamanga.desktop.ui.search.SearchStatus.done()
+                app.gamanga.desktop.ui.search.SearchStatus.done(searchToken)
             } finally {
-                // 被新搜索取消时不播「完成」——但也不能永远停在 Searching
+                // 仅当仍是当前世代且被取消时才复位，避免旧任务取消覆写新一轮搜索的 Searching 状态
                 if (!currentCoroutineContext().isActive) {
-                    app.gamanga.desktop.ui.search.SearchStatus.idle()
+                    app.gamanga.desktop.ui.search.SearchStatus.idle(searchToken)
                 }
             }
         }

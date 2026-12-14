@@ -44,6 +44,12 @@ object ReaderFullscreen {
 
     fun isFullscreen(window: Window?): Boolean = window != null && active[window] == true
 
+    /** 窗口销毁时清理对 AWT Window 的强引用，防止已关闭阅读器窗口持续滞留内存。 */
+    fun forget(window: Window) {
+        active.remove(window)
+        savedBounds.remove(window)
+    }
+
     /**
      * 切换全屏。返回**实际生效的状态**（拿不到屏幕信息时保持原状，图标不能停在错的状态）。
      *

@@ -72,12 +72,18 @@ internal fun compareAppVersion(current: String, target: String): Int {
 
 internal fun sanitizeReleaseUrl(rawUrl: String?): String {
     val candidate = rawUrl?.trim().orEmpty()
-    val allowedPrefix = "https://github.com/${UpdateChecker.GITHUB_OWNER}/${UpdateChecker.GITHUB_REPO}"
-    return if (candidate.startsWith(allowedPrefix, ignoreCase = true)) {
-        candidate
-    } else {
-        UpdateChecker.RELEASES_PAGE_URL
-    }
+    if (candidate.isEmpty()) return UpdateChecker.RELEASES_PAGE_URL
+    val uri = runCatching { URI(candidate) }.getOrNull() ?: return UpdateChecker.RELEASES_PAGE_URL
+    if (!uri.scheme.equals("https", ignoreCase = true)) return UpdateChecker.RELEASES_PAGE_URL
+    if (!uri.host.equals("github.com", ignoreCase = true)) return UpdateChecker.RELEASES_PAGE_URL
+    if (uri.userInfo != null) return UpdateChecker.RELEASES_PAGE_URL
+    val rawPath = uri.rawPath.orEmpty()
+    if (rawPath.contains("..") || rawPath.contains('\\')) return UpdateChecker.RELEASES_PAGE_URL
+    val repoRoot = "/${UpdateChecker.GITHUB_OWNER}/${UpdateChecker.GITHUB_REPO}"
+    val normalizedPath = uri.normalize().path.orEmpty()
+    val matchesRepo = normalizedPath.equals(repoRoot, ignoreCase = true) ||
+        normalizedPath.startsWith("$repoRoot/", ignoreCase = true)
+    return if (matchesRepo) candidate else UpdateChecker.RELEASES_PAGE_URL
 }
 
 internal fun parseGitHubLatestRelease(

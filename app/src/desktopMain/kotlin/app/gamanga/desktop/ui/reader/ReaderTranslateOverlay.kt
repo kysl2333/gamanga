@@ -15,6 +15,7 @@ import androidx.compose.foundation.VerticalScrollbar
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
@@ -71,6 +72,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toComposeImageBitmap
 import androidx.compose.ui.input.pointer.PointerIcon
@@ -81,24 +83,30 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.gamanga.desktop.core.translate.AiReasoningEffort
 import app.gamanga.desktop.core.translate.AiTranslateItem
 import app.gamanga.desktop.core.translate.AiTranslateMode
 import app.gamanga.desktop.core.translate.AiTranslateResult
 import app.gamanga.desktop.core.translate.AiTranslateSettings
 import app.gamanga.desktop.core.translate.TranslateTargetLang
+import app.gamanga.desktop.core.translate.TranslateTextDirection
 import app.gamanga.desktop.core.upscale.UpscaleModelId
 import app.gamanga.desktop.ui.AppCompactDropdown
 import app.gamanga.desktop.ui.AppDropdownOption
 import app.gamanga.desktop.model.CropRect
+import app.gamanga.desktop.model.ReaderMode
 import app.gamanga.desktop.ui.recommend.primaryPress
 import app.gamanga.desktop.ui.shell.DockIcons
 import app.gamanga.desktop.ui.theme.AppFont
@@ -110,7 +118,6 @@ import java.awt.Toolkit
 import java.awt.datatransfer.StringSelection
 import java.util.Locale
 import kotlin.math.abs
-import kotlin.math.ceil
 import kotlin.math.roundToInt
 
 /** 单页在翻译面板中的状态槽位（单页模式 1 个，双页模式按阅读顺序 2 个）。 */
@@ -129,6 +136,17 @@ internal data class PageTranslateSlot(
         get() = if (sideLabel != null) "第 $pageNumber 页（$sideLabel）" else "第 $pageNumber 页"
 }
 
+private fun shouldShowMultiSlotTabs(pageSlots: List<PageTranslateSlot>): Boolean {
+    if (pageSlots.size < 2) return false
+    return pageSlots.any { slot ->
+        slot.loading ||
+            slot.result != null ||
+            slot.error != null ||
+            slot.streamingThinking.isNotBlank() ||
+            slot.streamingRaw.isNotBlank()
+    }
+}
+
 private fun apiModelDisplayLabel(settings: AiTranslateSettings): String =
     (if (!settings.isFreeMode) settings.model else settings.savedApiModel)
         .trim()
@@ -144,6 +162,7 @@ internal fun ReaderTranslateHost(
     pageSlots: List<PageTranslateSlot>,
     backgroundTranslating: Boolean = false,
     pageCount: Int,
+    readerMode: ReaderMode = ReaderMode.SINGLE,
     isDoublePage: Boolean,
     readingOrderRtl: Boolean,
     minimized: Boolean,
@@ -156,8 +175,9 @@ internal fun ReaderTranslateHost(
     onToggleMinimized: () -> Unit,
     onToggleOverlayOnPage: () -> Unit,
     onSwitchTranslateMode: (useFree: Boolean) -> Unit,
-    onToggleThinking: () -> Unit,
+    onChangeReasoningEffort: (AiReasoningEffort) -> Unit,
     onChangeTargetLang: (TranslateTargetLang) -> Unit,
+    onChangeTextDirection: (TranslateTextDirection) -> Unit = {},
     onToggleContinuous: () -> Unit,
     onTogglePrefetchNext: () -> Unit,
     viewportSize: IntSize,
@@ -224,12 +244,13 @@ internal fun ReaderTranslateHost(
                     onExpand = onToggleMinimized,
                 )
             } else {
-                val targetWidthDp = if (isDoublePage && pageSlots.size >= 2) 440.dp else 376.dp
+                val targetWidthDp = if (shouldShowMultiSlotTabs(pageSlots)) 440.dp else 388.dp
                 val panelWidthPx = with(density) { targetWidthDp.toPx() }
                 ReaderTranslatePanel(
                     settings = settings,
                     pageSlots = pageSlots,
                     pageCount = pageCount,
+                    readerMode = readerMode,
                     isDoublePage = isDoublePage,
                     readingOrderRtl = readingOrderRtl,
                     continuousActive = continuousActive,
@@ -241,8 +262,9 @@ internal fun ReaderTranslateHost(
                     onMinimize = onToggleMinimized,
                     onToggleOverlayOnPage = onToggleOverlayOnPage,
                     onSwitchTranslateMode = onSwitchTranslateMode,
-                    onToggleThinking = onToggleThinking,
+                    onChangeReasoningEffort = onChangeReasoningEffort,
                     onChangeTargetLang = onChangeTargetLang,
+                    onChangeTextDirection = onChangeTextDirection,
                     onToggleContinuous = onToggleContinuous,
                     onTogglePrefetchNext = onTogglePrefetchNext,
                     onDrag = { delta ->
@@ -355,6 +377,7 @@ internal fun ReaderTranslatePanel(
     settings: AiTranslateSettings,
     pageSlots: List<PageTranslateSlot>,
     pageCount: Int,
+    readerMode: ReaderMode = ReaderMode.SINGLE,
     isDoublePage: Boolean,
     readingOrderRtl: Boolean,
     continuousActive: Boolean,
@@ -366,8 +389,9 @@ internal fun ReaderTranslatePanel(
     onMinimize: () -> Unit,
     onToggleOverlayOnPage: () -> Unit,
     onSwitchTranslateMode: (useFree: Boolean) -> Unit,
-    onToggleThinking: () -> Unit,
+    onChangeReasoningEffort: (AiReasoningEffort) -> Unit,
     onChangeTargetLang: (TranslateTargetLang) -> Unit,
+    onChangeTextDirection: (TranslateTextDirection) -> Unit = {},
     onToggleContinuous: () -> Unit,
     onTogglePrefetchNext: () -> Unit,
     onDrag: (Offset) -> Unit,
@@ -384,19 +408,28 @@ internal fun ReaderTranslatePanel(
     var showThinkingBox by remember { mutableStateOf(false) }
     var showItemsList by remember { mutableStateOf(false) }
     var copiedNotice by remember { mutableStateOf<String?>(null) }
-    // 双页视图筛选：-1 表示双页同览，否则为对应 pageIndex
+    // 多页视图筛选（双页模式 / 条漫同屏多页）：-1 表示同屏全部，否则为对应 pageIndex
     var focusedPageIndex by remember { mutableIntStateOf(-1) }
 
     val hasTwoSlots = isDoublePage && pageSlots.size >= 2
+    val hasMultiSlots = pageSlots.size >= 2
     val anyLoading = pageSlots.any { it.loading }
     val totalItemsCount = pageSlots.sumOf { it.result?.items?.size ?: 0 }
     val anyItems = totalItemsCount > 0
     val anyResult = pageSlots.any { it.result != null }
+    val anyError = pageSlots.any { it.error != null }
     val anyThinkingOrRaw = pageSlots.any { slot ->
         slot.streamingThinking.isNotBlank() ||
             slot.streamingRaw.isNotBlank() ||
             slot.result?.thinking?.isNotBlank() == true ||
             slot.result?.rawText?.isNotBlank() == true
+    }
+    val showMultiSlotTabs = shouldShowMultiSlotTabs(pageSlots)
+
+    LaunchedEffect(showMultiSlotTabs) {
+        if (!showMultiSlotTabs) {
+            focusedPageIndex = -1
+        }
     }
 
     LaunchedEffect(pageSlots.map { it.pageIndex }) {
@@ -424,23 +457,41 @@ internal fun ReaderTranslatePanel(
     }
 
     val panelWidth by animateDpAsState(
-        targetValue = if (hasTwoSlots) 440.dp else 376.dp,
+        targetValue = if (showMultiSlotTabs) 440.dp else 388.dp,
         animationSpec = spring(dampingRatio = 0.86f, stiffness = 420f),
         label = "translatePanelWidth",
     )
     val shape = RoundedCornerShape(Tokens.Radius.Drawer)
-    val displaySlots = remember(pageSlots, focusedPageIndex, hasTwoSlots) {
-        if (!hasTwoSlots || focusedPageIndex == -1) pageSlots
+    val displaySlots = remember(pageSlots, focusedPageIndex, showMultiSlotTabs) {
+        if (!showMultiSlotTabs || focusedPageIndex == -1) pageSlots
         else pageSlots.filter { it.pageIndex == focusedPageIndex }.ifEmpty { pageSlots }
     }
 
-    val headerPageText = remember(pageSlots, pageCount, isDoublePage, readingOrderRtl) {
+    val modeTagLabel = when (readerMode) {
+        ReaderMode.VERTICAL -> "条漫"
+        ReaderMode.DOUBLE -> "双页"
+        ReaderMode.SINGLE -> "单页"
+    }
+
+    val headerPageText = remember(pageSlots, pageCount, readerMode, isDoublePage, readingOrderRtl) {
         if (pageCount <= 0 || pageSlots.isEmpty()) ""
-        else if (pageSlots.size >= 2) {
-            val dir = if (readingOrderRtl) "右→左" else "左→右"
-            "第 ${pageSlots.first().pageNumber}-${pageSlots.last().pageNumber}/$pageCount 页 · $dir"
-        } else {
-            "第 ${pageSlots.first().pageNumber}/$pageCount 页"
+        else when (readerMode) {
+            ReaderMode.VERTICAL -> {
+                if (pageSlots.size >= 2) {
+                    "第 ${pageSlots.first().pageNumber}-${pageSlots.last().pageNumber}/$pageCount 页 · 条漫"
+                } else {
+                    "第 ${pageSlots.first().pageNumber}/$pageCount 页 · 条漫"
+                }
+            }
+            ReaderMode.DOUBLE -> {
+                if (pageSlots.size >= 2) {
+                    val dir = if (readingOrderRtl) "右→左" else "左→右"
+                    "第 ${pageSlots.first().pageNumber}-${pageSlots.last().pageNumber}/$pageCount 页 · 双页 $dir"
+                } else {
+                    "第 ${pageSlots.first().pageNumber}/$pageCount 页 · 双页"
+                }
+            }
+            ReaderMode.SINGLE -> "第 ${pageSlots.first().pageNumber}/$pageCount 页 · 单页"
         }
     }
 
@@ -700,7 +751,7 @@ internal fun ReaderTranslatePanel(
                     }
                 }
 
-                // 分组设置卡：上行「译为目标语言 + 思考开关」，下行「持续翻译 + 提前预译 + 原文切换」
+                // 分组设置卡：上行「译为 + 翻译引擎」，下行「思考强度 + 持续翻译 + 提前预译 + 原文切换」
                 Column(
                     Modifier
                         .fillMaxWidth()
@@ -723,9 +774,9 @@ internal fun ReaderTranslatePanel(
                         AppCompactDropdown(
                             selectedLabel = settings.targetLang.label,
                             enabled = !anyLoading,
-                            maxTriggerWidth = 92.dp,
+                            maxTriggerWidth = 78.dp,
                             triggerFontSize = 11.sp,
-                            triggerHorizontalPadding = 8.dp,
+                            triggerHorizontalPadding = 7.dp,
                             triggerVerticalPadding = 4.dp,
                             options = TranslateTargetLang.entries.map { lang ->
                                 val selected = lang == settings.targetLang
@@ -736,10 +787,40 @@ internal fun ReaderTranslatePanel(
                                 )
                             },
                         )
+                        Text(
+                            "排版",
+                            color = Tokens.Color.ReaderInkSecondary,
+                            fontSize = 11.sp,
+                        )
+                        AppCompactDropdown(
+                            selectedLabel = settings.textDirection.label,
+                            enabled = true,
+                            maxTriggerWidth = 54.dp,
+                            triggerFontSize = 11.sp,
+                            triggerHorizontalPadding = 7.dp,
+                            triggerVerticalPadding = 4.dp,
+                            options = TranslateTextDirection.entries.map { dir ->
+                                val selected = dir == settings.textDirection
+                                AppDropdownOption(
+                                    label = when (dir) {
+                                        TranslateTextDirection.AUTO -> "自动（推荐）"
+                                        TranslateTextDirection.VERTICAL -> "竖排（右→左）"
+                                        TranslateTextDirection.HORIZONTAL -> "横排"
+                                    },
+                                    selected = selected,
+                                    onSelect = { if (!selected) onChangeTextDirection(dir) },
+                                )
+                            },
+                        )
+                        Text(
+                            "引擎",
+                            color = Tokens.Color.ReaderInkSecondary,
+                            fontSize = 11.sp,
+                        )
                         AppCompactDropdown(
                             selectedLabel = if (settings.isFreeMode) "免费翻译(B站)" else apiModelLabel,
                             enabled = !anyLoading,
-                            maxTriggerWidth = 136.dp,
+                            maxTriggerWidth = if (hasMultiSlots) 170.dp else 130.dp,
                             triggerFontSize = 11.sp,
                             triggerHorizontalPadding = 8.dp,
                             triggerVerticalPadding = 4.dp,
@@ -756,52 +837,183 @@ internal fun ReaderTranslatePanel(
                                 ),
                             ),
                         )
-                Spacer(Modifier.weight(1f))
-                MiniTogglePill(
-                    label = if (settings.thinkingEnabled) "思考：开" else "思考：关",
-                    active = settings.thinkingEnabled,
-                    onClick = { if (!anyLoading) onToggleThinking() },
-                )
-            }
+                    }
 
-            HorizontalDivider(thickness = 0.5.dp, color = Tokens.Color.BorderHairline)
+                    HorizontalDivider(thickness = 0.5.dp, color = Tokens.Color.BorderHairline)
 
+                    val currentEffort = settings.effectiveReasoningEffort
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            "思考",
+                            color = Tokens.Color.ReaderInkSecondary,
+                            fontSize = 11.sp,
+                        )
+                        AppCompactDropdown(
+                            selectedLabel = if (settings.isFreeMode) "关" else currentEffort.label,
+                            enabled = !anyLoading && !settings.isFreeMode,
+                            maxTriggerWidth = 56.dp,
+                            triggerFontSize = 11.sp,
+                            triggerHorizontalPadding = 8.dp,
+                            triggerVerticalPadding = 4.dp,
+                            options = AiReasoningEffort.entries.map { effort ->
+                                val selected = effort == currentEffort
+                                AppDropdownOption(
+                                    label = when (effort) {
+                                        AiReasoningEffort.OFF -> "关（最快）"
+                                        AiReasoningEffort.LOW -> "低"
+                                        AiReasoningEffort.MEDIUM -> "中"
+                                        AiReasoningEffort.HIGH -> "高"
+                                    },
+                                    selected = selected,
+                                    onSelect = { if (!selected) onChangeReasoningEffort(effort) },
+                                )
+                            },
+                        )
+                        MiniTogglePill(
+                            label = "持续翻译",
+                            active = settings.continuousTranslate,
+                            onClick = onToggleContinuous,
+                        )
+                        MiniTogglePill(
+                            label = "提前预译",
+                            active = settings.effectivePrefetchNext,
+                            enabled = settings.continuousTranslate,
+                            onClick = onTogglePrefetchNext,
+                        )
+                        Spacer(Modifier.weight(1f))
+                        if (anyItems) {
+                            MiniTogglePill(
+                                label = if (overlayOnPage) "看原文" else "看译文",
+                                active = !overlayOnPage,
+                                onClick = onToggleOverlayOnPage,
+                            )
+                        }
+                    }
+                }
+
+        // 多页模式识别（双页模式 / 条漫同屏多页）：仅在翻译中或存在翻译缓存/报错时显示分段筛选条，空闲滑页隐藏
+        if (showMultiSlotTabs) {
+            val scrollableTabs = pageSlots.size >= 3
+            val tabRowModifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(Tokens.Color.BgSunken)
+                .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(10.dp))
+                .padding(3.dp)
+                .let { if (scrollableTabs) it.horizontalScroll(rememberScrollState()) else it }
             Row(
-                Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                tabRowModifier,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                MiniTogglePill(
-                    label = "持续翻译",
-                    active = settings.continuousTranslate,
-                    onClick = onToggleContinuous,
+                DualViewTab(
+                    label = if (hasTwoSlots) "双页同览" else "同屏全部",
+                    selected = focusedPageIndex == -1,
+                    modifier = if (scrollableTabs) Modifier else Modifier.weight(1f),
+                    onClick = { focusedPageIndex = -1 },
                 )
-                MiniTogglePill(
-                    label = "提前预译",
-                    active = settings.effectivePrefetchNext,
-                    enabled = settings.continuousTranslate,
-                    onClick = onTogglePrefetchNext,
-                )
-                Spacer(Modifier.weight(1f))
-                if (anyItems) {
-                    MiniTogglePill(
-                        label = if (overlayOnPage) "看原文" else "看译文",
-                        active = !overlayOnPage,
-                        onClick = onToggleOverlayOnPage,
+                pageSlots.forEach { slot ->
+                    val statusMark = when {
+                        slot.loading -> "…"
+                        slot.error != null -> "!"
+                        slot.result != null -> " (${slot.result.items.size})"
+                        else -> ""
+                    }
+                    DualViewTab(
+                        label = "${slot.displayTitle}$statusMark",
+                        selected = focusedPageIndex == slot.pageIndex,
+                        modifier = if (scrollableTabs) Modifier else Modifier.weight(1f),
+                        onClick = { focusedPageIndex = slot.pageIndex },
                     )
                 }
             }
         }
 
-        // 长条折叠条：思考过程 & 译文列表（默认折叠，点击整条展开/收起）
-        if (anyThinkingOrRaw || anyLoading) {
-            CollapsiblePanelBar(
-                title = "思考过程与输出",
-                badge = if (anyLoading) "生成中…" else if (showThinkingBox) "收起" else "展开",
-                expanded = showThinkingBox || anyLoading,
-                onClick = { showThinkingBox = !showThinkingBox },
-            )
+        // 独立「思考过程与输出」折叠框：原始输出与思考直接收纳于此，并明确标注每页页码与当前模式（单页/双页/条漫）
+        val thinkingSlots = remember(displaySlots) {
+            displaySlots.filter { slot ->
+                slot.loading ||
+                    slot.streamingThinking.isNotBlank() ||
+                    slot.streamingRaw.isNotBlank() ||
+                    slot.result?.thinking?.isNotBlank() == true ||
+                    slot.result?.rawText?.isNotBlank() == true
+            }
         }
+        if (anyThinkingOrRaw || anyLoading) {
+            val slotsLoading = thinkingSlots.any { it.loading }
+            val thinkingPageSummary = remember(thinkingSlots, displaySlots, modeTagLabel, showThinkingBox, slotsLoading) {
+                val src = thinkingSlots.ifEmpty { displaySlots }
+                val pageSpan = when {
+                    src.isEmpty() -> ""
+                    src.size == 1 -> src.first().displayTitle
+                    else -> "第 ${src.first().pageNumber}-${src.last().pageNumber} 页"
+                }
+                val stateLabel = when {
+                    slotsLoading -> "生成中…"
+                    showThinkingBox -> "收起"
+                    else -> "展开"
+                }
+                if (pageSpan.isNotEmpty()) "$pageSpan · $modeTagLabel · $stateLabel" else stateLabel
+            }
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Tokens.Color.BgSunken)
+                    .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(10.dp)),
+            ) {
+                CollapsiblePanelBar(
+                    title = "思考过程与输出",
+                    badge = thinkingPageSummary,
+                    expanded = showThinkingBox,
+                    embeddedInCard = true,
+                    onClick = { showThinkingBox = !showThinkingBox },
+                )
+                if (showThinkingBox) {
+                    HorizontalDivider(thickness = 0.5.dp, color = Tokens.Color.BorderHairline)
+                    if (thinkingSlots.isEmpty()) {
+                        Text(
+                            "当前页暂无思考或原始输出",
+                            color = Tokens.Color.ReaderInkSecondary,
+                            fontSize = 11.5.sp,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                        )
+                    } else {
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            thinkingSlots.forEach { slot ->
+                                key(slot.pageIndex) {
+                                    val thinkingText = if (slot.loading) slot.streamingThinking else slot.result?.thinking.orEmpty()
+                                    val rawText = if (slot.loading) slot.streamingRaw else slot.result?.rawText.orEmpty()
+                                    val slotStatus = when {
+                                        slot.loading -> if (slot.streamingRaw.isNotBlank()) "生成译文中…" else if (slot.streamingThinking.isNotBlank()) "思考中…" else "等待响应…"
+                                        slot.result != null -> "${formatElapsedSeconds(slot.result.elapsedMs)} · ${slot.result.model}"
+                                        else -> ""
+                                    }
+                                    LiveThinkingAndRawBox(
+                                        pageLabel = "${slot.displayTitle} · $modeTagLabel",
+                                        statusText = slotStatus,
+                                        thinking = thinkingText,
+                                        rawAnswer = rawText,
+                                        streaming = slot.loading,
+                                        showThinkingSection = settings.effectiveReasoningEffort != AiReasoningEffort.OFF || thinkingText.isNotBlank(),
+                                        maxHeightDp = if (thinkingSlots.size >= 2) 140 else 190,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if (anyItems) {
             CollapsiblePanelBar(
                 title = "译文列表",
@@ -827,40 +1039,7 @@ internal fun ReaderTranslatePanel(
             )
         }
 
-        // 双页模式识别：显示「双页同览 / 第 X 页 / 第 Y 页」分段筛选条
-        if (hasTwoSlots) {
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(Tokens.Color.BgSunken)
-                    .padding(3.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                DualViewTab(
-                    label = "双页同览",
-                    selected = focusedPageIndex == -1,
-                    modifier = Modifier.weight(1f),
-                    onClick = { focusedPageIndex = -1 },
-                )
-                pageSlots.forEach { slot ->
-                    val statusMark = when {
-                        slot.loading -> "…"
-                        slot.error != null -> "!"
-                        slot.result != null -> " (${slot.result.items.size})"
-                        else -> ""
-                    }
-                    DualViewTab(
-                        label = "${slot.displayTitle}$statusMark",
-                        selected = focusedPageIndex == slot.pageIndex,
-                        modifier = Modifier.weight(1f),
-                        onClick = { focusedPageIndex = slot.pageIndex },
-                    )
-                }
-            }
-        }
-
-        // 内容区：单页紧凑展示，双页按阅读顺序独立展示两页的思考与译文
+        // 内容区：仅展示翻译状态、超时提示、错误及（展开后的）译文条目；思考与原始输出已独立收纳在上方折叠框
         val hasAnyContent = displaySlots.any { it.loading || it.error != null || it.result != null }
         if (!hasAnyContent) {
             Text(
@@ -872,17 +1051,16 @@ internal fun ReaderTranslatePanel(
         } else {
             Column(
                 Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 displaySlots.forEach { slot ->
                     PageSlotContentSection(
                         slot = slot,
-                        showSlotHeader = hasTwoSlots,
-                        showThinkingBox = showThinkingBox || slot.loading,
+                        showSlotHeader = hasMultiSlots,
                         showItemsList = showItemsList,
                         onCopyItem = { idx, text ->
                             copyToClipboard(text)
-                            copiedNotice = if (hasTwoSlots) "已复制 P${slot.pageNumber} #$idx" else "已复制 #$idx"
+                            copiedNotice = if (hasMultiSlots) "已复制 P${slot.pageNumber} #$idx" else "已复制 #$idx"
                         },
                         onCopyPage = {
                             val txt = slot.result?.items.orEmpty().joinToString("\n") { it.translated }
@@ -975,12 +1153,24 @@ private fun DualViewTab(
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
-    val shape = RoundedCornerShape(6.dp)
+    val shape = RoundedCornerShape(8.dp)
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val bg by animateColorAsState(
+        targetValue = when {
+            selected -> Tokens.Color.Accent
+            hovered -> Tokens.Color.HoverNeutral
+            else -> Tokens.Color.HoverNeutral.copy(alpha = 0f)
+        },
+        animationSpec = tween(120),
+        label = "dualViewTabBg",
+    )
     Box(
         modifier
             .height(26.dp)
             .clip(shape)
-            .background(if (selected) Tokens.Color.Accent else Color.Transparent)
+            .background(bg)
+            .hoverable(interaction)
             .clickable(onClick = onClick)
             .padding(horizontal = 6.dp),
         contentAlignment = Alignment.Center,
@@ -1000,7 +1190,6 @@ private fun DualViewTab(
 private fun PageSlotContentSection(
     slot: PageTranslateSlot,
     showSlotHeader: Boolean,
-    showThinkingBox: Boolean,
     showItemsList: Boolean,
     onCopyItem: (index: Int, translated: String) -> Unit,
     onCopyPage: () -> Unit,
@@ -1015,9 +1204,9 @@ private fun PageSlotContentSection(
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(7.dp))
+                    .clip(RoundedCornerShape(8.dp))
                     .background(Tokens.Color.BgSunken)
-                    .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(7.dp))
+                    .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(8.dp))
                     .padding(horizontal = 9.dp, vertical = 5.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1069,11 +1258,11 @@ private fun PageSlotContentSection(
                 Row(
                     Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
+                        .clip(RoundedCornerShape(8.dp))
                         .background(Tokens.Color.BgSunken)
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     CircularProgressIndicator(
                         Modifier.size(14.dp),
@@ -1088,19 +1277,13 @@ private fun PageSlotContentSection(
                         modifier = Modifier.weight(1f),
                     )
                 }
-                LiveThinkingAndRawBox(
-                    thinking = slot.streamingThinking,
-                    rawAnswer = slot.streamingRaw,
-                    streaming = true,
-                    maxHeightDp = if (showSlotHeader) 140 else 190,
-                )
                 if (slot.timedOutPrompt) {
                     Column(
                         Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(9.dp))
+                            .clip(RoundedCornerShape(8.dp))
                             .background(Color(0x1AF59E0B))
-                            .border(1.dp, Color(0x55F59E0B), RoundedCornerShape(9.dp))
+                            .border(1.dp, Color(0x55F59E0B), RoundedCornerShape(8.dp))
                             .padding(horizontal = 10.dp, vertical = 8.dp),
                         verticalArrangement = Arrangement.spacedBy(7.dp),
                     ) {
@@ -1136,7 +1319,7 @@ private fun PageSlotContentSection(
             slot.error != null -> Column(
                 Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
+                    .clip(RoundedCornerShape(8.dp))
                     .background(Color(0x14E53935))
                     .padding(10.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -1162,18 +1345,9 @@ private fun PageSlotContentSection(
                     )
                 }
 
-                if (showThinkingBox && (res.thinking.isNotBlank() || res.rawText.isNotBlank())) {
-                    LiveThinkingAndRawBox(
-                        thinking = res.thinking,
-                        rawAnswer = res.rawText,
-                        streaming = false,
-                        maxHeightDp = if (showSlotHeader) 135 else 185,
-                    )
-                }
-
                 if (res.items.isEmpty()) {
                     Text(
-                        "未解析到有效译文，可展开思考查看原始输出。",
+                        "未解析到有效译文，可展开上方「思考过程与输出」查看原始输出。",
                         color = Tokens.Color.ReaderInkSecondary,
                         fontSize = 11.5.sp,
                         lineHeight = 16.sp,
@@ -1238,59 +1412,98 @@ private fun PageSlotContentSection(
 
 @Composable
 private fun LiveThinkingAndRawBox(
+    pageLabel: String,
+    statusText: String,
     thinking: String,
     rawAnswer: String,
     streaming: Boolean,
+    showThinkingSection: Boolean = true,
     maxHeightDp: Int = 185,
 ) {
     val scroll = rememberScrollState()
-    LaunchedEffect(thinking.length, rawAnswer.length) {
-        if (streaming) {
+    LaunchedEffect(thinking.length, thinking.takeLast(32), rawAnswer.length, rawAnswer.takeLast(32)) {
+        if (streaming && scroll.maxValue - scroll.value < 64) {
             scroll.scrollTo(scroll.maxValue)
         }
     }
     Column(
         Modifier
             .fillMaxWidth()
-            .heightIn(min = 64.dp, max = maxHeightDp.dp)
             .clip(RoundedCornerShape(8.dp))
-            .background(Tokens.Color.BgSunken)
+            .background(Tokens.Color.BgElevatedSolid)
             .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(8.dp))
-            .verticalScroll(scroll)
-            .padding(10.dp),
-        verticalArrangement = Arrangement.spacedBy(7.dp),
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        if (thinking.isNotBlank() || streaming) {
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Box(
+                Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(Tokens.Color.AccentSoft)
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+            ) {
+                Text(
+                    pageLabel,
+                    color = Tokens.Color.ReaderInkAccent,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                )
+            }
+            if (statusText.isNotBlank()) {
+                Text(
+                    statusText,
+                    color = Tokens.Color.ReaderInkSecondary,
+                    fontSize = 10.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp, max = maxHeightDp.dp)
+                .verticalScroll(scroll),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            if (showThinkingSection || thinking.isNotBlank()) {
+                Text(
+                    "思考过程",
+                    color = Tokens.Color.ReaderInkSecondary,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                SelectionContainer {
+                    Text(
+                        thinking.ifBlank { if (streaming) "等待思考输出…" else "（无）" },
+                        color = Tokens.Color.ReaderInkSecondary,
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
+            }
             Text(
-                "思考过程",
+                "原始输出",
                 color = Tokens.Color.ReaderInkSecondary,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.SemiBold,
             )
             SelectionContainer {
                 Text(
-                    thinking.ifBlank { if (streaming) "等待输出…" else "（无）" },
-                    color = Tokens.Color.ReaderInkSecondary,
+                    rawAnswer.ifBlank { if (streaming) "等待输出…" else "（无）" },
+                    color = Tokens.Color.ReaderInk,
                     fontSize = 11.sp,
                     lineHeight = 16.sp,
                     fontFamily = FontFamily.Monospace,
                 )
             }
-        }
-        Text(
-            "原始输出",
-            color = Tokens.Color.ReaderInkSecondary,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.SemiBold,
-        )
-        SelectionContainer {
-            Text(
-                rawAnswer.ifBlank { if (streaming) "等待输出…" else "（无）" },
-                color = Tokens.Color.ReaderInk,
-                fontSize = 11.sp,
-                lineHeight = 16.sp,
-                fontFamily = FontFamily.Monospace,
-            )
         }
     }
 }
@@ -1298,23 +1511,38 @@ private fun LiveThinkingAndRawBox(
 private fun formatElapsedSeconds(elapsedMs: Long): String =
     String.format(Locale.US, "%.1fs", elapsedMs.coerceAtLeast(0L) / 1000.0)
 
-/** 宽幅长条折叠栏：点击整条展开/收起思考或译文，统一中性灰白表面，右侧可选附带快捷操作（如复制）。 */
+/** 宽幅长条折叠栏：点击整条展开/收起思考或译文，统一 8dp 倒角与悬停反馈。 */
 @Composable
 private fun CollapsiblePanelBar(
     title: String,
     badge: String,
     expanded: Boolean,
+    embeddedInCard: Boolean = false,
     actionLabel: String? = null,
     onActionClick: (() -> Unit)? = null,
     onClick: () -> Unit,
 ) {
-    val shape = RoundedCornerShape(9.dp)
+    val shape = RoundedCornerShape(8.dp)
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val bg by animateColorAsState(
+        targetValue = if (hovered) {
+            Tokens.Color.HoverCollapsible
+        } else if (embeddedInCard) {
+            Tokens.Color.HoverCollapsible.copy(alpha = 0f)
+        } else {
+            Tokens.Color.BgSunken
+        },
+        animationSpec = tween(120),
+        label = "collapsiblePanelBarBg",
+    )
     Row(
         Modifier
             .fillMaxWidth()
-            .clip(shape)
-            .background(Tokens.Color.BgSunken)
-            .border(1.dp, Tokens.Color.BorderHairline, shape)
+            .then(if (embeddedInCard) Modifier.clip(RoundedCornerShape(topStart = 10.dp, topEnd = 10.dp, bottomStart = if (expanded) 0.dp else 10.dp, bottomEnd = if (expanded) 0.dp else 10.dp)) else Modifier.clip(shape))
+            .background(bg)
+            .then(if (embeddedInCard) Modifier else Modifier.border(1.dp, Tokens.Color.BorderHairline, shape))
+            .hoverable(interaction)
             .clickable(onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -1332,6 +1560,7 @@ private fun CollapsiblePanelBar(
             color = Tokens.Color.ReaderInkSecondary,
             fontSize = 10.5.sp,
             maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
         )
         if (actionLabel != null && onActionClick != null) {
@@ -1341,7 +1570,7 @@ private fun CollapsiblePanelBar(
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Medium,
                 modifier = Modifier
-                    .clip(RoundedCornerShape(5.dp))
+                    .clip(RoundedCornerShape(6.dp))
                     .clickable(onClick = onActionClick)
                     .padding(horizontal = 5.dp, vertical = 1.dp),
             )
@@ -1361,16 +1590,28 @@ private fun MiniTogglePill(
     enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
-    val shape = RoundedCornerShape(6.dp)
+    val shape = RoundedCornerShape(8.dp)
     val isActive = active && enabled
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val bg by animateColorAsState(
+        targetValue = when {
+            isActive -> Tokens.Color.Accent
+            hovered && enabled -> Tokens.Color.HoverNeutral
+            else -> Tokens.Color.BgElevatedSolid
+        },
+        animationSpec = tween(120),
+        label = "miniTogglePillBg",
+    )
     Box(
         Modifier
             .alpha(if (enabled) 1f else 0.48f)
             .clip(shape)
-            .background(if (isActive) Tokens.Color.Accent else Tokens.Color.ReaderSurface)
+            .background(bg)
             .then(
                 if (isActive) Modifier else Modifier.border(1.dp, Tokens.Color.BorderHairline, shape),
             )
+            .hoverable(interaction, enabled = enabled)
             .then(if (enabled) Modifier.clickable(onClick = onClick) else Modifier)
             .padding(horizontal = 8.dp, vertical = 4.dp),
         contentAlignment = Alignment.Center,
@@ -1434,6 +1675,8 @@ private fun TranslateActionChip(
 @Composable
 internal fun PageBubbleOverlay(
     items: List<AiTranslateItem>,
+    textDirection: TranslateTextDirection = TranslateTextDirection.AUTO,
+    targetLang: TranslateTargetLang = TranslateTargetLang.ZH_CN,
     modifier: Modifier = Modifier,
 ) {
     val positioned = remember(items) { items.filter { it.box != null } }
@@ -1442,6 +1685,7 @@ internal fun PageBubbleOverlay(
 
     BoxWithConstraints(modifier) {
         val density = LocalDensity.current
+        val pageTextMeasurer = rememberTextMeasurer(cacheSize = 128)
         val pageW = with(density) { maxWidth.toPx() }
         val pageH = with(density) { maxHeight.toPx() }
         if (pageW < 16f || pageH < 16f) return@BoxWithConstraints
@@ -1519,7 +1763,22 @@ internal fun PageBubbleOverlay(
                 val padV = if (item.isOval) (heightDp * 0.08f).coerceIn(3.dp, 10.dp) else 2.dp
                 val usableW = (widthDp.value - padH.value * 2f).coerceAtLeast(14f)
                 val usableH = (heightDp.value - padV.value * 2f).coerceAtLeast(14f)
-                val fittedSp = fitBubbleFontSp(item.translated, usableW, usableH)
+                val useVertical = shouldUseVerticalLayout(
+                    direction = textDirection,
+                    targetLang = targetLang,
+                    text = item.translated,
+                    boxWidthPx = widthPx,
+                    boxHeightPx = heightPx,
+                )
+                val verticalLayout = if (useVertical) {
+                    remember(item.translated, usableW, usableH) {
+                        layoutVerticalBubble(item.translated, usableW, usableH)
+                    }
+                } else {
+                    null
+                }
+                val fittedSp = verticalLayout?.fontSizeSp
+                    ?: fitHorizontalBubbleFontSp(item.translated, usableW, usableH)
 
                 Box(
                     Modifier
@@ -1566,10 +1825,37 @@ internal fun PageBubbleOverlay(
                             Color(0xD8141418)
                         }
                         val strokePx = with(density) { (fittedSp * 0.14f).coerceIn(1.2f, 2.8f).dp.toPx() }
-                        if (needsHalo) {
+                        if (verticalLayout != null) {
+                            VerticalBubbleText(
+                                layout = verticalLayout,
+                                textMeasurer = pageTextMeasurer,
+                                inkColor = inkColor,
+                                haloColor = if (needsHalo) haloColor else null,
+                                haloStrokePx = strokePx,
+                                fontFamily = bubbleFont,
+                                fontWeight = weight,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        } else {
+                            if (needsHalo) {
+                                Text(
+                                    text = item.translated,
+                                    color = haloColor,
+                                    fontSize = fittedSp.sp,
+                                    lineHeight = lineH,
+                                    fontFamily = bubbleFont,
+                                    fontWeight = weight,
+                                    letterSpacing = 0.25.sp,
+                                    textAlign = TextAlign.Center,
+                                    overflow = TextOverflow.Ellipsis,
+                                    style = TextStyle(
+                                        drawStyle = Stroke(width = strokePx, join = StrokeJoin.Round),
+                                    ),
+                                )
+                            }
                             Text(
                                 text = item.translated,
-                                color = haloColor,
+                                color = inkColor,
                                 fontSize = fittedSp.sp,
                                 lineHeight = lineH,
                                 fontFamily = bubbleFont,
@@ -1577,22 +1863,8 @@ internal fun PageBubbleOverlay(
                                 letterSpacing = 0.25.sp,
                                 textAlign = TextAlign.Center,
                                 overflow = TextOverflow.Ellipsis,
-                                style = TextStyle(
-                                    drawStyle = Stroke(width = strokePx, join = StrokeJoin.Round),
-                                ),
                             )
                         }
-                        Text(
-                            text = item.translated,
-                            color = inkColor,
-                            fontSize = fittedSp.sp,
-                            lineHeight = lineH,
-                            fontFamily = bubbleFont,
-                            fontWeight = weight,
-                            letterSpacing = 0.25.sp,
-                            textAlign = TextAlign.Center,
-                            overflow = TextOverflow.Ellipsis,
-                        )
                     }
                 }
             }
@@ -1600,29 +1872,144 @@ internal fun PageBubbleOverlay(
     }
 }
 
-/** 按气泡可用宽高与折行行数估算最大不裁切字号，兼顾显式换行与中英混排宽度。 */
-private fun fitBubbleFontSp(text: String, usableW: Float, usableH: Float): Float {
-    val paragraphs = text.split('\n').ifEmpty { listOf(" ") }
-    var sp = 19f
-    while (sp >= 8.5f) {
-        val lineUnits = (usableW / (sp * 1.04f)).coerceAtLeast(1f)
-        var lines = 0
-        paragraphs.forEach { para ->
-            if (para.isEmpty()) {
-                lines += 1
-            } else {
-                var units = 0f
-                para.forEach { ch ->
-                    units += if (ch.code < 0x80) 0.56f else 1.0f
+/**
+ * 竖排漫画对白气泡绘制器（右到左列、竖排标点字形、句逗号偏右上、纵中横与 90° 西文旋转、可选白边描边）。
+ */
+@Composable
+private fun VerticalBubbleText(
+    layout: VerticalBubbleLayout,
+    textMeasurer: TextMeasurer,
+    inkColor: Color,
+    haloColor: Color?,
+    haloStrokePx: Float,
+    fontFamily: FontFamily?,
+    fontWeight: FontWeight,
+    modifier: Modifier = Modifier,
+) {
+    val baseStyle = TextStyle(
+        color = inkColor,
+        fontSize = layout.fontSizeSp.sp,
+        fontFamily = fontFamily,
+        fontWeight = fontWeight,
+    )
+    val tcyStyle = baseStyle.copy(fontSize = (layout.fontSizeSp * 0.80f).sp)
+    val rotStyle = baseStyle.copy(fontSize = (layout.fontSizeSp * 0.86f).sp)
+    val haloStroke = haloColor?.let { Stroke(width = haloStrokePx, join = StrokeJoin.Round) }
+
+    Canvas(modifier) {
+        val cols = layout.columns
+        if (cols.isEmpty() || size.width <= 1f || size.height <= 1f) return@Canvas
+        val cellPx = layout.fontSizeSp.sp.toPx() * 1.12f
+        val colPitchPx = layout.fontSizeSp.sp.toPx() * 1.28f
+        val totalW = cols.size * colPitchPx
+        val startRightX = (size.width + totalW) / 2f - colPitchPx / 2f
+
+        cols.forEachIndexed { colIdx, col ->
+            val colCenterX = startRightX - colIdx * colPitchPx
+            val colHeightPx = col.sumOf { (it.verticalCells * cellPx).toDouble() }.toFloat()
+            var cursorY = ((size.height - colHeightPx) / 2f).coerceAtLeast(0f)
+
+            col.forEach { token ->
+                val tokenH = token.verticalCells * cellPx
+                val centerY = cursorY + tokenH / 2f
+                when (token.kind) {
+                    VerticalTokenKind.UPRIGHT -> {
+                        val measured = textMeasurer.measure(
+                            text = token.text,
+                            style = baseStyle,
+                            overflow = TextOverflow.Visible,
+                            softWrap = false,
+                            maxLines = 1,
+                        )
+                        val tl = Offset(
+                            x = colCenterX - measured.size.width / 2f,
+                            y = centerY - measured.size.height / 2f,
+                        )
+                        if (haloColor != null && haloStroke != null) {
+                            drawText(
+                                textLayoutResult = measured,
+                                color = haloColor,
+                                topLeft = tl,
+                                drawStyle = haloStroke,
+                            )
+                        }
+                        drawText(textLayoutResult = measured, color = inkColor, topLeft = tl)
+                    }
+                    VerticalTokenKind.CORNER_PUNCT -> {
+                        val measured = textMeasurer.measure(
+                            text = token.text,
+                            style = baseStyle,
+                            overflow = TextOverflow.Visible,
+                            softWrap = false,
+                            maxLines = 1,
+                        )
+                        val tl = Offset(
+                            x = colCenterX - measured.size.width / 2f + cellPx * 0.22f,
+                            y = centerY - measured.size.height / 2f - cellPx * 0.22f,
+                        )
+                        if (haloColor != null && haloStroke != null) {
+                            drawText(
+                                textLayoutResult = measured,
+                                color = haloColor,
+                                topLeft = tl,
+                                drawStyle = haloStroke,
+                            )
+                        }
+                        drawText(textLayoutResult = measured, color = inkColor, topLeft = tl)
+                    }
+                    VerticalTokenKind.TATE_CHU_YOKO -> {
+                        val measured = textMeasurer.measure(
+                            text = token.text,
+                            style = tcyStyle,
+                            overflow = TextOverflow.Visible,
+                            softWrap = false,
+                            maxLines = 1,
+                        )
+                        val tl = Offset(
+                            x = colCenterX - measured.size.width / 2f,
+                            y = centerY - measured.size.height / 2f,
+                        )
+                        if (haloColor != null && haloStroke != null) {
+                            drawText(
+                                textLayoutResult = measured,
+                                color = haloColor,
+                                topLeft = tl,
+                                drawStyle = haloStroke,
+                            )
+                        }
+                        drawText(textLayoutResult = measured, color = inkColor, topLeft = tl)
+                    }
+                    VerticalTokenKind.ROTATED_RUN -> {
+                        val measured = textMeasurer.measure(
+                            text = token.text,
+                            style = rotStyle,
+                            overflow = TextOverflow.Visible,
+                            softWrap = false,
+                            maxLines = 1,
+                        )
+                        val tl = Offset(
+                            x = colCenterX - measured.size.width / 2f,
+                            y = centerY - measured.size.height / 2f,
+                        )
+                        withTransform({
+                            rotate(degrees = 90f, pivot = Offset(colCenterX, centerY))
+                        }) {
+                            if (haloColor != null && haloStroke != null) {
+                                drawText(
+                                    textLayoutResult = measured,
+                                    color = haloColor,
+                                    topLeft = tl,
+                                    drawStyle = haloStroke,
+                                )
+                            }
+                            drawText(textLayoutResult = measured, color = inkColor, topLeft = tl)
+                        }
+                    }
                 }
-                lines += ceil(units / lineUnits).toInt().coerceAtLeast(1)
+                cursorY += tokenH
             }
         }
-        val neededH = lines * sp * 1.24f
-        if (neededH <= usableH) return sp
-        sp -= 0.75f
     }
-    return 8.5f
 }
 
 /**
@@ -1760,7 +2147,7 @@ private fun AiSegmentOption(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    val shape = RoundedCornerShape(7.dp)
+    val shape = RoundedCornerShape(8.dp)
     val bg by animateColorAsState(
         targetValue = when {
             selected -> Tokens.Color.Accent

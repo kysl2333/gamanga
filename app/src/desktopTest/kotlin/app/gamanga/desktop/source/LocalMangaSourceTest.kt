@@ -234,4 +234,43 @@ class LocalMangaSourceTest {
         assertEquals("86-示例战区", formatLocalTitleDisplayName("86-示例战区"))
         assertEquals("[CG 1280x720 720p] 示例画集 (1)", formatLocalTitleDisplayName("[CG 1280x720 720p] 示例画集 (1)"))
     }
+
+    @Test
+    fun `hasLocalDetailsChanged skips rescan when directory chapters match and detects additions or removals`() {
+        val dir = Files.createTempDirectory("gamanga-local-change-test")
+        try {
+            val mangaDir = dir.resolve("demo_manga")
+            Files.createDirectories(mangaDir)
+            val png = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 1)
+            val vol1 = mangaDir.resolve("Vol.01.cbz")
+            val vol2 = mangaDir.resolve("Vol.02.cbz")
+            createZip(vol1, listOf("001.png" to png))
+            createZip(vol2, listOf("001.png" to png))
+
+            val inspected = LocalMangaSource.inspectPath(mangaDir)
+            assertNotNull(inspected)
+            val mangaId = inspected.first.sourceId
+            val chapters = inspected.second
+
+            // 未变化且已有封面 -> 跳过全量重扫
+            assertFalse(LocalMangaSource.hasLocalDetailsChanged(mangaId, chapters, hasCover = true))
+            // 缺少封面 -> 需要刷新
+            assertTrue(LocalMangaSource.hasLocalDetailsChanged(mangaId, chapters, hasCover = false))
+
+            // 新增一卷 -> 立即感知变化
+            val vol3 = mangaDir.resolve("Vol.03.cbz")
+            createZip(vol3, listOf("001.png" to png))
+            assertTrue(LocalMangaSource.hasLocalDetailsChanged(mangaId, chapters, hasCover = true))
+
+            // 删掉新增卷恢复原状 -> 再次命中快速跳过
+            Files.delete(vol3)
+            assertFalse(LocalMangaSource.hasLocalDetailsChanged(mangaId, chapters, hasCover = true))
+
+            // 删除已有卷 -> 感知变化
+            Files.delete(vol2)
+            assertTrue(LocalMangaSource.hasLocalDetailsChanged(mangaId, chapters, hasCover = true))
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
+    }
 }

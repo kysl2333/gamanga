@@ -130,8 +130,7 @@ object PageDiskCache {
                 Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING)
                 estimatedBytes = (estimatedBytes - prevSize + bytes.size.toLong()).coerceAtLeast(0L)
                 if (estimatedBytes > limit) {
-                    val freed = trimLocked(dir, limit)
-                    estimatedBytes = (estimatedBytes - freed).coerceAtLeast(0L)
+                    trimLocked(dir, limit)
                 }
             }.onFailure {
                 runCatching { Files.deleteIfExists(temp) }
@@ -217,16 +216,21 @@ object PageDiskCache {
     private fun trimLocked(dir: Path, limit: Long): Long {
         if (Files.notExists(dir.resolve(MARKER_NAME))) return 0L
         val entries = scanLocked(dir)
+        val totalBefore = entries.sumOf { it.size }
         val victims = selectEvictions(entries, limit)
-        if (victims.isEmpty()) return 0L
-        val sizeMap = entries.associate { it.name to it.size }
         var freed = 0L
-        victims.forEach { name ->
-            val target = dir.resolve(name)
-            if (runCatching { Files.deleteIfExists(target) }.getOrDefault(false)) {
-                freed += sizeMap[name] ?: 0L
+        if (victims.isNotEmpty()) {
+            val sizeMap = entries.associate { it.name to it.size }
+            victims.forEach { name ->
+                val target = dir.resolve(name)
+                if (runCatching { Files.deleteIfExists(target) }.getOrDefault(false)) {
+                    freed += sizeMap[name] ?: 0L
+                }
             }
         }
+        // CONSTRAINT: 每次驱逐后以实扫总量校准内存账本，避免 trimToLimit() 或外部清理导致 estimatedBytes 永久漂移。
+        trackedDir = dir
+        estimatedBytes = (totalBefore - freed).coerceAtLeast(0L)
         return freed
     }
 }

@@ -164,13 +164,14 @@ internal class SingleInstanceGuard(
         runCatching { server?.close() }
         server = null
         listenerThread = null
+        // CONSTRAINT: 必须在释放 fileLock 之前删除 instance.ipc，避免快速重启时新实例抢先获锁并写出新端点后被旧实例误删。
+        if (hadLock) {
+            runCatching { Files.deleteIfExists(ipcFile) }
+        }
         runCatching { fileLock?.release() }
         fileLock = null
         runCatching { channel?.close() }
         channel = null
-        if (hadLock) {
-            runCatching { Files.deleteIfExists(ipcFile) }
-        }
     }
 
     companion object {

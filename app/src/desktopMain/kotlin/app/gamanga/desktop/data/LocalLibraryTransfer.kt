@@ -8,6 +8,7 @@ import app.gamanga.desktop.source.Http
 import app.gamanga.desktop.source.LocalArchiveContainer
 import app.gamanga.desktop.source.LocalMangaSource
 import app.gamanga.desktop.source.isSupportedArchivePath
+import app.gamanga.desktop.source.sourceNameOf
 import java.awt.Desktop
 import java.io.File
 import java.net.URI
@@ -288,9 +289,12 @@ internal object LocalLibraryTransfer {
         }
 
         val movedPairs = mutableListOf<Pair<Path, Path>>()
+        val relocatedDbRecords = mutableListOf<Pair<String, Path>>()
         var staging: Path? = null
         val published = mutableListOf<Path>()
         try {
+            // CONSTRAINT: 迁库前主动释放所有打开的归档与 PDF 句柄，避免 Windows 锁文件导致旧目录删除失败。
+            LocalArchiveContainer.clearAllHandles()
             if (oldChildren.isNotEmpty()) {
                 val stage = Files.createTempDirectory(newPath, ".gamanga-move-")
                 staging = stage
@@ -328,20 +332,30 @@ internal object LocalLibraryTransfer {
                     val rel = oldPath.relativize(oldItemPath)
                     val newItemPath = newPath.resolve(rel).normalize()
                     if (Files.exists(newItemPath)) {
-                        repository.relocateLocalManga(item.shelfItem.entry.id, newItemPath).getOrThrow()
+                        val newLocalId = repository.relocateLocalManga(item.shelfItem.entry.id, newItemPath).getOrThrow()
+                        relocatedDbRecords.add(newLocalId to oldItemPath)
                         migratedCount++
                     }
                 }
             }
 
             repository.setPref(LibraryRepository.PREF_LOCAL_LIBRARY_ROOT, newPath.toString())
+            LocalArchiveContainer.clearAllHandles()
             movedPairs.forEach { (oldSrc, _) ->
-                runCatching { oldSrc.toFile().deleteRecursively() }
+                val ok = runCatching { oldSrc.toFile().deleteRecursively() }.getOrDefault(false)
+                if (!ok && Files.exists(oldSrc)) {
+                    AppLog.w("LocalLibrary", "relocate cleanup could not delete old path: $oldSrc")
+                }
             }
             runCatching { Files.deleteIfExists(oldPath.resolve(MARKER_NAME)) }
             AppLog.i("LocalLibrary", "relocated root from $oldPath to $newPath ($migratedCount book(s))")
             migratedCount
         } catch (e: Throwable) {
+            // CONSTRAINT: 中途失败时必须先将已提交的新路径 DB 记录反向回滚到旧路径，再清理新目录文件，避免产生悬空死链。
+            relocatedDbRecords.asReversed().forEach { (newLocalId, oldItemPath) ->
+                runCatching { repository.relocateLocalManga(newLocalId, oldItemPath) }
+                    .onFailure { rbErr -> AppLog.e("LocalLibrary", "rollback relocate failed for $newLocalId", rbErr) }
+            }
             published.forEach { runCatching { it.toFile().deleteRecursively() } }
             throw e
         } finally {
@@ -380,11 +394,14 @@ internal object LocalLibraryTransfer {
         }
         require(pairs.isNotEmpty()) { "《$mangaTitle》暂无已下载完成的章节" }
 
+        val sourceLabel = DownloadManager.sourceTypeOf(mangaId)?.let(::sourceNameOf)
         val batch = CbzExporter.exportMangaToCbzDirectory(
             mangaTitle = mangaTitle,
             author = author,
             chapters = pairs,
             targetParentDir = targetRoot,
+            sourceLabel = sourceLabel,
+            originId = mangaId,
         ).getOrThrow()
 
         val comicInfoPath = batch.outputDir.resolve("ComicInfo.xml")
@@ -457,24 +474,7 @@ internal object LocalLibraryTransfer {
         )
     }
 
-    private fun Path.isDangerousLocalLibraryRoot(): Boolean {
-        val p = toAbsolutePath().normalize()
-        if (p.parent == null || p.nameCount == 0) return true
-        val home = runCatching { Paths.get(System.getProperty("user.home")).toAbsolutePath().normalize() }
-            .getOrNull() ?: return false
-        val shell = listOf("Desktop", "Documents", "Downloads", "Pictures", "Videos", "Music", "OneDrive")
-        val bad = buildList {
-            add(Paths.get("C:\\"))
-            add(Paths.get("C:\\Windows"))
-            add(Paths.get("C:\\Program Files"))
-            add(Paths.get("C:\\Program Files (x86)"))
-            add(home)
-            shell.forEach { add(home.resolve(it)) }
-            System.getenv("LOCALAPPDATA")?.let { add(Paths.get(it, "Gamanga")) }
-            System.getenv("APPDATA")?.let { add(Paths.get(it, "Gamanga")) }
-        }
-        return bad.any { p == it.toAbsolutePath().normalize() }
-    }
+    private fun Path.isDangerousLocalLibraryRoot(): Boolean = isDangerousUserOrSystemRoot()
 
     private fun copyCoverIfMissing(mangaId: String, coverUrl: String?, outDir: Path) {
         val hasExistingCover = runCatching {
@@ -571,4 +571,41 @@ internal object LocalLibraryTransfer {
         }
         return "jpg"
     }
+}
+
+/**
+ * 判断路径是否为系统盘根目录、Windows/Program Files、用户主目录、常见个人 Shell 目录或 Gamanga 数据根目录，
+ * 防止下载缓存或本地书库根目录与系统/个人文件混住导致误清理。
+ */
+internal fun Path.isDangerousUserOrSystemRoot(): Boolean {
+    val p = toAbsolutePath().normalize()
+    if (p.parent == null || p.nameCount == 0) return true
+    val home = runCatching { Paths.get(System.getProperty("user.home")).toAbsolutePath().normalize() }
+        .getOrNull()
+    val shell = listOf("Desktop", "Documents", "Downloads", "Pictures", "Videos", "Music", "OneDrive")
+    // 系统目录自身及其任意子目录均视为高危路径（读取环境变量避免硬编码 C 盘）
+    val systemTrees = buildList {
+        val sysRoot = System.getenv("SystemRoot")?.takeIf { it.isNotBlank() } ?: "C:\\Windows"
+        val progFiles = System.getenv("ProgramFiles")?.takeIf { it.isNotBlank() } ?: "C:\\Program Files"
+        val progFiles86 = System.getenv("ProgramFiles(x86)")?.takeIf { it.isNotBlank() } ?: "C:\\Program Files (x86)"
+        val progData = System.getenv("ProgramData")?.takeIf { it.isNotBlank() } ?: "C:\\ProgramData"
+        add(Paths.get(sysRoot))
+        add(Paths.get(progFiles))
+        add(Paths.get(progFiles86))
+        add(Paths.get(progData))
+        add(Paths.get("C:\\Windows"))
+        add(Paths.get("C:\\Program Files"))
+        add(Paths.get("C:\\Program Files (x86)"))
+    }.map { it.toAbsolutePath().normalize() }
+    if (systemTrees.any { p.startsWith(it) }) return true
+
+    val exactBad = buildList {
+        if (home != null) {
+            add(home)
+            shell.forEach { add(home.resolve(it)) }
+        }
+        System.getenv("LOCALAPPDATA")?.takeIf { it.isNotBlank() }?.let { add(Paths.get(it, "Gamanga")) }
+        System.getenv("APPDATA")?.takeIf { it.isNotBlank() }?.let { add(Paths.get(it, "Gamanga")) }
+    }.map { it.toAbsolutePath().normalize() }
+    return exactBad.any { p == it }
 }

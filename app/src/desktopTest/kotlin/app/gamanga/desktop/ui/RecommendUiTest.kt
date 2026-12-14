@@ -343,9 +343,9 @@ class RecommendUiTest {
         val task = app.gamanga.desktop.data.DownloadTask("test", "komiic:7", "8", "第八话", "测试漫画", 20, 20, app.gamanga.desktop.data.DownloadStatus.COMPLETED)
         rule.setContent { MaterialTheme { Box(Modifier.width(800.dp)) { DownloadTaskCard(task, false, { read = true }, {}, { deleted = true }) } } }
         rule.onNodeWithText("第八话").assertExists()
-        rule.onNodeWithText("阅读").performClick()
+        rule.onNodeWithContentDescription("阅读").performClick()
         rule.runOnIdle { assertTrue(read); assertFalse(deleted) }
-        rule.onNodeWithText("删除").performClick()
+        rule.onNodeWithContentDescription("删除").performClick()
         rule.runOnIdle { assertTrue(deleted) }
     }
     @Test fun windowsCredentialIsEncryptedRestoredAndCleared() {

@@ -22,6 +22,7 @@ import androidx.compose.ui.unit.sp
 import app.gamanga.desktop.core.AppLog
 import app.gamanga.desktop.core.suspendRunCatching
 import app.gamanga.desktop.data.LibraryRepository
+import app.gamanga.desktop.data.SourceConfig
 import app.gamanga.desktop.data.WebDavClient
 import app.gamanga.desktop.data.WebDavEntry
 import app.gamanga.desktop.data.backup.BackupManager
@@ -51,11 +52,19 @@ internal fun BackupRestoreSection(
     val fileDialog = LocalFileDialogState.current
     var url by remember { mutableStateOf(repository.getPref(WebDavClient.PREF_URL) ?: "") }
     var user by remember { mutableStateOf(repository.getPref(WebDavClient.PREF_USER) ?: "") }
-    var pass by remember { mutableStateOf(repository.getPref(WebDavClient.PREF_PASS) ?: "") }
+    var pass by remember {
+        mutableStateOf(SourceConfig.unprotectSecret(repository.getPref(WebDavClient.PREF_PASS) ?: ""))
+    }
     var dir by remember { mutableStateOf(repository.getPref(WebDavClient.PREF_DIR) ?: WebDavClient.BACKUP_DIR) }
     var localBusy by remember { mutableStateOf(false) }
     var webdavBusy by remember { mutableStateOf(false) }
     var backups by remember { mutableStateOf<List<WebDavEntry>>(emptyList()) }
+    var pendingDeleteBackup by remember { mutableStateOf<WebDavEntry?>(null) }
+    var pendingForceBackup by remember { mutableStateOf(false) }
+    var pendingCloudRestore by remember { mutableStateOf<WebDavEntry?>(null) }
+    var pendingLocalRestoreFile by remember { mutableStateOf<java.io.File?>(null) }
+    var listJob by remember { mutableStateOf<Job?>(null) }
+    var listGen by remember { mutableStateOf(0L) }
 
     var mihonBytes by remember { mutableStateOf<ByteArray?>(null) }
     var mihonPreview by remember { mutableStateOf<MihonImportPreview?>(null) }
@@ -68,15 +77,20 @@ internal fun BackupRestoreSection(
 
     fun refreshList(silentError: Boolean = false) {
         if (url.isBlank()) return
-        scope.launch {
-            suspendRunCatching { withContext(Dispatchers.IO) { client.list() } }
-                .onSuccess { backups = it }
+        listJob?.cancel()
+        val gen = ++listGen
+        val reqClient = client
+        val reqUrl = url.trim()
+        listJob = scope.launch {
+            suspendRunCatching { withContext(Dispatchers.IO) { reqClient.list() } }
+                .onSuccess { if (gen == listGen) backups = it }
                 .onFailure {
+                    if (gen != listGen) return@onFailure
                     backups = emptyList()
                     if (!silentError) {
                         say("读取云端列表失败：${it.message ?: "未知错误"}", true)
                     }
-                    AppLog.w("WebDav", "list failed url=${url.trim()}", it)
+                    AppLog.w("WebDav", "list failed url=$reqUrl", it)
                 }
         }
     }
@@ -263,14 +277,14 @@ internal fun BackupRestoreSection(
                                 confirmText = "导入并恢复",
                                 extensions = setOf("zip"),
                                 scopeKey = "backup",
-                                onPickFiles = { files -> files.firstOrNull()?.let(::runRestoreBackup) },
+                                onPickFiles = { files -> files.firstOrNull()?.let { pendingLocalRestoreFile = it } },
                             )
                         )
                     } else {
                         val f = showFileDialog(java.awt.FileDialog.LOAD, null) {
                             it.lowercase().endsWith(".zip")
                         } ?: return@SettingsButton
-                        runRestoreBackup(f)
+                        pendingLocalRestoreFile = f
                     }
                 },
             ) { MixText("选择备份文件…", fontSize = 12.5.sp) }
@@ -390,7 +404,7 @@ internal fun BackupRestoreSection(
                     onClick = {
                         repository.setPref(WebDavClient.PREF_URL, url.trim())
                         repository.setPref(WebDavClient.PREF_USER, user.trim())
-                        repository.setPref(WebDavClient.PREF_PASS, pass)
+                        repository.setPref(WebDavClient.PREF_PASS, SourceConfig.protectSecret(pass))
                         repository.setPref(WebDavClient.PREF_DIR, dir.trim())
                         say("配置已保存", false)
                         refreshList(silentError = true)
@@ -491,7 +505,7 @@ internal fun BackupRestoreSection(
                     enabled = !webdavBusy && url.isNotBlank(),
                 ) { MixText("立即备份", fontSize = 12.5.sp) }
                 SettingsTextButton(
-                    onClick = { doBackup(force = true) },
+                    onClick = { pendingForceBackup = true },
                     enabled = !webdavBusy && url.isNotBlank(),
                 ) { MixText("强制覆盖", color = Tokens.Color.TextSecondary, fontSize = 12.5.sp) }
             }
@@ -503,48 +517,11 @@ internal fun BackupRestoreSection(
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                         SettingsButton(
                             enabled = !webdavBusy,
-                            onClick = {
-                                webdavBusy = true
-                                scope.launch {
-                                    try {
-                                        val bytes = withContext(Dispatchers.IO) {
-                                            client.download(joinUrl(client.dir, entry.name))
-                                        }
-                                        val report = backupManager.restoreBackup(bytes, skipDeviceLocalPrefs = true)
-                                        say(
-                                            "已从 ${entry.name} 恢复：${report.mangaCount} 部漫画、" +
-                                                "${report.chapterCount} 章、${report.progressCount} 条进度",
-                                            false,
-                                        )
-                                    } catch (e: CancellationException) {
-                                        throw e
-                                    } catch (e: Exception) {
-                                        say("恢复失败：${e.message ?: "未知错误"}", true)
-                                        AppLog.e("WebDav", "restore failed name=${entry.name}", e)
-                                    } finally {
-                                        webdavBusy = false
-                                    }
-                                }
-                            },
+                            onClick = { pendingCloudRestore = entry },
                         ) { MixText("恢复", fontSize = 12.5.sp) }
                         SettingsTextButton(
                             enabled = !webdavBusy,
-                            onClick = {
-                                webdavBusy = true
-                                scope.launch {
-                                    try {
-                                        val ok = suspendRunCatching {
-                                            withContext(Dispatchers.IO) {
-                                                client.delete(joinUrl(client.dir, entry.name))
-                                            }
-                                        }.getOrDefault(false)
-                                        say(if (ok) "已删除 ${entry.name}" else "删除失败", !ok)
-                                        refreshList()
-                                    } finally {
-                                        webdavBusy = false
-                                    }
-                                }
-                            },
+                            onClick = { pendingDeleteBackup = entry },
                         ) { MixText("删除", color = Tokens.Color.Danger, fontSize = 12.5.sp) }
                     }
                 }
@@ -643,6 +620,91 @@ internal fun BackupRestoreSection(
                 mihonBusy = false
                 mihonProgress = null
             },
+        )
+    }
+
+    if (pendingForceBackup) {
+        SettingsConfirm(
+            title = "确认强制覆盖云端备份？",
+            message = "将跳过「防反向备份」检查，直接用当前本机书库覆盖云端最新备份（${BackupManager.LATEST_BACKUP_NAME}）。",
+            confirmLabel = "确认覆盖",
+            onConfirm = {
+                pendingForceBackup = false
+                doBackup(force = true)
+            },
+            onDismiss = { pendingForceBackup = false },
+        )
+    }
+
+    pendingCloudRestore?.let { entry ->
+        SettingsConfirm(
+            title = "确认从云端备份恢复？",
+            message = "将拉取「${entry.name}」并合并恢复到本机书库（本地已读与较新进度保留）。",
+            confirmLabel = "确认恢复",
+            onConfirm = {
+                pendingCloudRestore = null
+                webdavBusy = true
+                scope.launch {
+                    try {
+                        val bytes = withContext(Dispatchers.IO) {
+                            client.download(joinUrl(client.dir, entry.name))
+                        }
+                        val report = backupManager.restoreBackup(bytes, skipDeviceLocalPrefs = true)
+                        say(
+                            "已从 ${entry.name} 恢复：${report.mangaCount} 部漫画、" +
+                                "${report.chapterCount} 章、${report.progressCount} 条进度",
+                            false,
+                        )
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        say("恢复失败：${e.message ?: "未知错误"}", true)
+                        AppLog.e("WebDav", "restore failed name=${entry.name}", e)
+                    } finally {
+                        webdavBusy = false
+                    }
+                }
+            },
+            onDismiss = { pendingCloudRestore = null },
+        )
+    }
+
+    pendingLocalRestoreFile?.let { file ->
+        SettingsConfirm(
+            title = "确认从本地备份恢复？",
+            message = "将把「${file.name}」合并恢复到本机书库（本地已读与较新进度保留）。",
+            confirmLabel = "确认恢复",
+            onConfirm = {
+                pendingLocalRestoreFile = null
+                runRestoreBackup(file)
+            },
+            onDismiss = { pendingLocalRestoreFile = null },
+        )
+    }
+
+    pendingDeleteBackup?.let { entry ->
+        SettingsConfirm(
+            title = "确认删除云端备份？",
+            message = "将从 WebDAV 永久删除「${entry.name}」，删除后无法恢复。",
+            confirmLabel = "确认删除",
+            onConfirm = {
+                pendingDeleteBackup = null
+                webdavBusy = true
+                scope.launch {
+                    try {
+                        val ok = suspendRunCatching {
+                            withContext(Dispatchers.IO) {
+                                client.delete(joinUrl(client.dir, entry.name))
+                            }
+                        }.getOrDefault(false)
+                        say(if (ok) "已删除 ${entry.name}" else "删除失败", !ok)
+                        refreshList()
+                    } finally {
+                        webdavBusy = false
+                    }
+                }
+            },
+            onDismiss = { pendingDeleteBackup = null },
         )
     }
 }

@@ -2,6 +2,7 @@ package app.gamanga.desktop.core.upscale
 
 import app.gamanga.desktop.core.AppLog
 import app.gamanga.desktop.core.translate.LocalOcrClient
+import app.gamanga.desktop.core.translate.LocalOcrNativeBridge
 import app.gamanga.desktop.model.DECODE_MAX_PIXELS
 import app.gamanga.desktop.model.DECODE_MAX_SIDE
 import app.gamanga.desktop.ui.ImageCache
@@ -123,9 +124,13 @@ object MangaUpscaleService {
         if (longSide <= FORCE_INPUT_MAX_LONG_SIDE && pixels <= FORCE_INPUT_MAX_PIXELS) return null
         val scaleBySide = FORCE_INPUT_MAX_LONG_SIDE.toDouble() / longSide.toDouble()
         val scaleByPixels = kotlin.math.sqrt(FORCE_INPUT_MAX_PIXELS.toDouble() / pixels.toDouble())
-        val scale = minOf(scaleBySide, scaleByPixels).coerceIn(0.1, 1.0)
-        val tw = (width * scale).toInt().coerceAtLeast(64)
-        val th = (height * scale).toInt().coerceAtLeast(64)
+        val scale = minOf(scaleBySide, scaleByPixels).coerceIn(0.01, 1.0)
+        var tw = kotlin.math.round(width * scale).toInt().coerceIn(64, FORCE_INPUT_MAX_LONG_SIDE)
+        var th = kotlin.math.round(height * scale).toInt().coerceIn(64, FORCE_INPUT_MAX_LONG_SIDE)
+        if (tw.toLong() * th.toLong() > FORCE_INPUT_MAX_PIXELS) {
+            tw = (width * scale).toInt().coerceIn(64, FORCE_INPUT_MAX_LONG_SIDE)
+            th = (height * scale).toInt().coerceIn(64, FORCE_INPUT_MAX_LONG_SIDE)
+        }
         return tw to th
     }
 
@@ -133,17 +138,15 @@ object MangaUpscaleService {
         url: String,
         model: UpscaleModelId,
         allowVerticalTiling: Boolean,
-        forceUpscale: Boolean = false,
-    ): String = "$url|m=${model.id}|t=${if (allowVerticalTiling) 1 else 0}|f=${if (forceUpscale) 1 else 0}"
+    ): String = "$url|m=${model.id}|t=${if (allowVerticalTiling) 1 else 0}"
 
     internal fun peek(
         url: String?,
         model: UpscaleModelId,
         allowVerticalTiling: Boolean,
-        forceUpscale: Boolean = false,
     ): PageBitmapPayload? {
         if (url.isNullOrBlank()) return null
-        val key = cacheKey(url, model, allowVerticalTiling, forceUpscale)
+        val key = cacheKey(url, model, allowVerticalTiling)
         return synchronized(cacheLock) { cache[key] }
     }
 
@@ -161,21 +164,17 @@ object MangaUpscaleService {
         url: String?,
         model: UpscaleModelId,
         allowVerticalTiling: Boolean,
-        forceUpscale: Boolean = false,
     ): Boolean {
         if (url.isNullOrBlank()) return false
-        val key = cacheKey(url, model, allowVerticalTiling, forceUpscale)
+        val key = cacheKey(url, model, allowVerticalTiling)
         return synchronized(inFlight) { inFlight.containsKey(key) }
     }
 
     internal fun isTerminalSkippedOrFailed(
         url: String?,
         model: UpscaleModelId,
-        forceUpscale: Boolean = false,
     ): Boolean {
         if (url.isNullOrBlank()) return false
-        @Suppress("UNUSED_EXPRESSION")
-        forceUpscale
         val st = _pageStatus.value[statusKey(url, model)]
         return st is UpscalePageStatus.Failed
     }
@@ -197,26 +196,28 @@ object MangaUpscaleService {
         allowVerticalTiling: Boolean,
         maxSide: Int,
         maxPixels: Long,
-        forceUpscale: Boolean,
     ) {
         if (!MangaUpscalePluginManager.isModelReady(model)) {
             cancelPrefetchJobs()
             return
         }
+        val keepKeys = keepUrls.mapTo(HashSet(keepUrls.size)) { cacheKey(it, model, allowVerticalTiling) }
         val toCancel = ArrayList<Job>()
         synchronized(prefetchLock) {
             val it = prefetchJobs.entries.iterator()
             while (it.hasNext()) {
                 val e = it.next()
-                if (e.key !in keepUrls || !e.value.isActive) {
-                    if (e.key !in keepUrls) toCancel.add(e.value)
+                if (e.key !in keepKeys || !e.value.isActive) {
+                    if (e.key !in keepKeys) toCancel.add(e.value)
                     it.remove()
                 }
             }
             targets.forEach { target ->
-                if (prefetchJobs.containsKey(target.url)) return@forEach
-                if (peek(target.url, model, allowVerticalTiling, forceUpscale) != null) return@forEach
-                if (isTerminalSkippedOrFailed(target.url, model, forceUpscale)) return@forEach
+                val jobKey = cacheKey(target.url, model, allowVerticalTiling)
+                if (prefetchJobs.containsKey(jobKey)) return@forEach
+                if (peek(target.url, model, allowVerticalTiling) != null) return@forEach
+                if (isTerminalSkippedOrFailed(target.url, model)) return@forEach
+                var jobRef: Job? = null
                 val job = scope.launch {
                     try {
                         prefetchPermits.withPermit {
@@ -229,18 +230,18 @@ object MangaUpscaleService {
                                 maxSide = maxSide,
                                 maxPixels = maxPixels,
                                 isPrefetch = true,
-                                forceUpscale = forceUpscale,
                             )
                         }
                     } finally {
                         synchronized(prefetchLock) {
-                            if (prefetchJobs[target.url]?.isCompleted == true) {
-                                prefetchJobs.remove(target.url)
+                            if (prefetchJobs[jobKey] === jobRef) {
+                                prefetchJobs.remove(jobKey)
                             }
                         }
                     }
                 }
-                prefetchJobs[target.url] = job
+                jobRef = job
+                prefetchJobs[jobKey] = job
             }
         }
         toCancel.forEach { it.cancel() }
@@ -344,10 +345,9 @@ object MangaUpscaleService {
         maxSide: Int = DECODE_MAX_SIDE,
         maxPixels: Long = DECODE_MAX_PIXELS,
         isPrefetch: Boolean = false,
-        forceUpscale: Boolean = false,
     ): PageBitmapPayload? {
         if (!MangaUpscalePluginManager.isModelReady(model)) return null
-        val key = cacheKey(url, model, allowVerticalTiling, forceUpscale)
+        val key = cacheKey(url, model, allowVerticalTiling)
         synchronized(cacheLock) { cache[key] }?.let { return it }
 
         val flight = synchronized(inFlight) {
@@ -372,7 +372,6 @@ object MangaUpscaleService {
                             key = key,
                             isPrefetch = isPrefetch,
                             promotedToForeground = promoted,
-                            forceUpscale = forceUpscale,
                         )
                     },
                 ).also { created ->
@@ -422,7 +421,7 @@ object MangaUpscaleService {
     ): PreparedUpscaleInput {
         val rawBytes = ImageCache.fetchRawBytesForUpscale(url, headers) ?: return PreparedUpscaleInput.Unavailable
         val (dims, workerBytes, workerExt, downscaledFrom) = runCatching {
-            org.jetbrains.skia.Image.makeFromEncoded(rawBytes).use { img ->
+            ImageCache.decodeSkiaImage(rawBytes).use { img ->
                 val d = img.width to img.height
                 if (d.first < 64 || d.second < 64) {
                     return@use null
@@ -482,11 +481,26 @@ object MangaUpscaleService {
         key: String,
         isPrefetch: Boolean,
         promotedToForeground: AtomicBoolean,
-        forceUpscale: Boolean,
     ): PageBitmapPayload? = withContext(Dispatchers.IO) {
+        updateStatus(url, model, UpscalePageStatus.Processing)
+        // CONSTRAINT: ABI v2+ 进程内 DLL 走全内存零磁盘通道（Rust 侧直接解码、SIMD 预降采样并直出 RGBA8888），
+        // 旧版 ABI v1 DLL 或外部 .exe 回退原有临时文件通道以保持 100% 兼容。
+        if (LocalOcrNativeBridge.ensureLoaded() != null && LocalOcrNativeBridge.supportsMemoryApi()) {
+            return@withContext runUpscalePipelineInMemory(
+                url = url,
+                headers = headers,
+                model = model,
+                gpuAcceleration = gpuAcceleration,
+                allowVerticalTiling = allowVerticalTiling,
+                maxSide = maxSide,
+                maxPixels = maxPixels,
+                key = key,
+                isPrefetch = isPrefetch,
+                promotedToForeground = promotedToForeground,
+            )
+        }
         val tmpDir = File(System.getProperty("java.io.tmpdir"), "gamanga-upscale-tmp").apply { mkdirs() }
         val token = UUID.randomUUID().toString().replace("-", "").take(12)
-        updateStatus(url, model, UpscalePageStatus.Processing)
         val prepared = prepareInputFile(url, headers, tmpDir, token)
         val ready = when (prepared) {
             is PreparedUpscaleInput.Ready -> prepared
@@ -558,6 +572,103 @@ object MangaUpscaleService {
         } finally {
             runCatching { inFile.delete() }
             runCatching { outFile.delete() }
+        }
+    }
+
+    private suspend fun runUpscalePipelineInMemory(
+        url: String,
+        headers: Map<String, String>,
+        model: UpscaleModelId,
+        gpuAcceleration: Boolean,
+        allowVerticalTiling: Boolean,
+        maxSide: Int,
+        maxPixels: Long,
+        key: String,
+        isPrefetch: Boolean,
+        promotedToForeground: AtomicBoolean,
+    ): PageBitmapPayload? {
+        val rawBytes = ImageCache.fetchRawBytesForUpscale(url, headers)
+        if (rawBytes == null || rawBytes.isEmpty()) {
+            updateStatus(url, model, UpscalePageStatus.Failed)
+            return null
+        }
+        val (workerBytes, needsDownscale) = runCatching {
+            if (detectWorkerImageExt(rawBytes) != null) {
+                // CONSTRAINT: 仅读取图片头获取宽高，避免为已知格式（PNG/JPEG/WebP）做整图 Skia 解码造成冗余 CPU/堆外内存开销。
+                org.jetbrains.skia.Data.makeFromBytes(rawBytes).use { data ->
+                    org.jetbrains.skia.Codec.makeFromData(data).use { codec ->
+                        val info = codec.imageInfo
+                        if (info.width < 64 || info.height < 64) return@use null
+                        rawBytes to !shouldUpscaleImage(info.width, info.height)
+                    }
+                }
+            } else {
+                ImageCache.decodeSkiaImage(rawBytes).use { img ->
+                    if (img.width < 64 || img.height < 64) return@use null
+                    val shouldDownscale = !shouldUpscaleImage(img.width, img.height)
+                    val bytes = img.encodeToData(org.jetbrains.skia.EncodedImageFormat.PNG)?.use { it.bytes }
+                        ?: return@use null
+                    bytes to shouldDownscale
+                }
+            }
+        }.getOrNull() ?: run {
+            updateStatus(url, model, UpscalePageStatus.Failed)
+            return null
+        }
+        return try {
+            val modelFile = MangaUpscalePluginManager.resolveModelFile(model)
+            val result = LocalOcrClient.upscalePageMem(
+                imageBytes = workerBytes,
+                modelFile = modelFile,
+                range255 = model.range255,
+                gpuAcceleration = gpuAcceleration,
+                maxInputLongSide = if (needsDownscale) FORCE_INPUT_MAX_LONG_SIDE else 0,
+                maxInputPixels = if (needsDownscale) FORCE_INPUT_MAX_PIXELS else 0L,
+                isPrefetch = isPrefetch,
+                promotedToForeground = promotedToForeground,
+            )
+            val report = result.getOrElse { err ->
+                AppLog.w("Upscale", "超分推理失败 model=${model.id}: ${err.message}")
+                updateStatus(url, model, UpscalePageStatus.Failed)
+                return null
+            }
+            val decoded = ImageCache.decodePayloadFromRawRgba(
+                rgbaBytes = report.rgbaBytes,
+                width = report.width,
+                height = report.height,
+                maxSide = maxOf(maxSide, 4096),
+                maxPixels = maxOf(maxPixels, 16_000_000L),
+                allowVerticalTiling = allowVerticalTiling,
+            )
+            putCache(key, decoded)
+            val downscaledFrom = report.downscaledFrom
+            val finalStatus = if (downscaledFrom != null) {
+                UpscalePageStatus.AppliedDownscaled(
+                    origWidth = downscaledFrom.first,
+                    origHeight = downscaledFrom.second,
+                    targetWidth = report.inputWidth,
+                    targetHeight = report.inputHeight,
+                )
+            } else {
+                UpscalePageStatus.Applied
+            }
+            updateStatus(url, model, finalStatus)
+            val sizeDesc = if (downscaledFrom != null) {
+                "downscale=${downscaledFrom.first}x${downscaledFrom.second}->${report.inputWidth}x${report.inputHeight}->${report.width}x${report.height}"
+            } else {
+                "${report.inputWidth}x${report.inputHeight}->${report.width}x${report.height}"
+            }
+            AppLog.i(
+                "Upscale",
+                "model=${model.id} provider=${report.providerUsed} mode=mem $sizeDesc elapsedMs=${report.elapsedMs}",
+            )
+            decoded
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            AppLog.w("Upscale", "超分处理异常 model=${model.id}: ${t.message}")
+            updateStatus(url, model, UpscalePageStatus.Failed)
+            null
         }
     }
 

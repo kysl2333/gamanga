@@ -7,7 +7,9 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.CircularProgressIndicator
@@ -68,10 +70,9 @@ import java.util.concurrent.ConcurrentHashMap
  *
  * [headers] 用于防盗链（Komiic 的 `X-Image-Ticket`、GoDa 的 Referer）。
  *
- * [dynamicRatio] 给竖向连排（条漫）用：源站不下发宽高时（G社 width/height=0），
- * 调用方只能猜比例占位，猜错时 `FillWidth` 会在图下方露灰底或把图伸进下一格
- * （用户实测「条漫中间有白色间隔」）。开启后先按 [fallbackRatio] 占位，
- * 加载完成按**真实宽高比**重布——每张图紧贴排列，不再有断裂感。
+ * [dynamicRatio] 给竖向连排（条漫）用：源站不下发宽高时（width/height=0），
+ * 调用方只能猜比例占位，猜错时 `FillWidth` 会在图下方露灰底或把图伸进下一格。
+ * 开启后先按 [fallbackRatio] 占位，加载完成按**真实宽高比**重布，确保相邻图紧贴排列。
  */
 @Composable
 fun RemoteImage(
@@ -122,8 +123,8 @@ fun RemoteImage(
     upscaleGpu: Boolean = true,
     /** 超分辨率显式切换代次；递增时即使仍停留在当前页也立即重触发超分。 */
     upscaleRevision: Int = 0,
-    /** 是否对超过高清上限的糊图（如 PDF 切片）强行先降采样再 2× 超分。 */
-    upscaleForce: Boolean = false,
+    /** 图片在容器内的对齐方式（双页模式左页 CenterEnd / 右页 CenterStart 贴紧中缝，消除翻页瞬间的分离感）。 */
+    alignment: Alignment = Alignment.Center,
 ) {
     // CONSTRAINT: state 必须按 (url, headers, maxDecodeSide, maxDecodePixels, allowVerticalTiling) 重建，避免换页或切档位复用上一张位图。
     val cached = remember(url, headers, maxDecodeSide, maxDecodePixels, allowVerticalTiling) {
@@ -213,23 +214,23 @@ fun RemoteImage(
         if (loadedPayload != null) onLoadSuccess?.invoke()
     }
     val payload by payloadState
-    var upscaledPayload by remember(url, headers, upscaleModel, allowVerticalTiling, upscaleRevision, upscaleForce) {
+    var upscaledPayload by remember(url, headers, upscaleModel, allowVerticalTiling, upscaleRevision) {
         mutableStateOf(
-            if (upscaleModel != null) MangaUpscaleService.peek(url, upscaleModel, allowVerticalTiling, upscaleForce) else null,
+            if (upscaleModel != null) MangaUpscaleService.peek(url, upscaleModel, allowVerticalTiling) else null,
         )
     }
-    LaunchedEffect(url, headers, upscaleModel, upscaleGpu, allowVerticalTiling, payload, loadEnabled, upscaleRevision, upscaleForce) {
+    LaunchedEffect(url, headers, upscaleModel, upscaleGpu, allowVerticalTiling, payload, loadEnabled, upscaleRevision) {
         if (!loadEnabled || url.isNullOrBlank() || upscaleModel == null || payload == null) {
             if (upscaleModel == null) upscaledPayload = null
             return@LaunchedEffect
         }
-        MangaUpscaleService.peek(url, upscaleModel, allowVerticalTiling, upscaleForce)?.let { hit ->
+        MangaUpscaleService.peek(url, upscaleModel, allowVerticalTiling)?.let { hit ->
             upscaledPayload = hit
             return@LaunchedEffect
         }
         // CONSTRAINT: 若预超分已在跑当前页，0ms 立即接管并提权为前景；
         // 仅在从头新起任务时保留短防抖，防止条漫快滑瞬间占用 GPU 队列。
-        if (!MangaUpscaleService.isInFlight(url, upscaleModel, allowVerticalTiling, upscaleForce)) {
+        if (!MangaUpscaleService.isInFlight(url, upscaleModel, allowVerticalTiling)) {
             kotlinx.coroutines.delay(if (allowVerticalTiling) 180L else 60L)
         }
         val enhanced = MangaUpscaleService.upscaleForReader(
@@ -240,7 +241,6 @@ fun RemoteImage(
             allowVerticalTiling = allowVerticalTiling,
             maxSide = maxDecodeSide,
             maxPixels = maxDecodePixels,
-            forceUpscale = upscaleForce,
         )
         if (enhanced != null) {
             upscaledPayload = enhanced
@@ -262,10 +262,28 @@ fun RemoteImage(
     } else {
         croppedRatio
     }
+    // 120ms 静默宽限期：本地 SSD 缩略图 / 已缓存图片通常在 1–30ms 内解码完成，避免每张卡片启动时闪出转圈图标。
+    var showSpinner by remember(url, headers, maxDecodeSide, maxDecodePixels, allowVerticalTiling) {
+        mutableStateOf(false)
+    }
+    LaunchedEffect(url, loaded, finished) {
+        if (url != null && loaded == null && !finished) {
+            kotlinx.coroutines.delay(120L)
+            showSpinner = true
+        } else {
+            showSpinner = false
+        }
+    }
     Box(
         modifier
             // clipToBounds：比例收敛前图片可能高于盒子，不裁会画到下一格上
-            .then(if (dynamicRatio) Modifier.aspectRatio(displayedRatio).clipToBounds() else Modifier)
+            .then(
+                if (dynamicRatio) {
+                    Modifier.aspectRatio(displayedRatio, matchHeightConstraintsFirst = quarterTurn).clipToBounds()
+                } else {
+                    Modifier
+                }
+            )
             .background(Tokens.Color.ImagePlaceholder)
     ) {
         when {
@@ -273,6 +291,7 @@ fun RemoteImage(
                 loaded.primary,
                 contentDescription,
                 Modifier.fillMaxSize(),
+                alignment = alignment,
                 contentScale = contentScale,
                 filterQuality = filterQuality,
                 colorFilter = colorFilter,
@@ -284,8 +303,27 @@ fun RemoteImage(
                 filterQuality = filterQuality,
                 colorFilter = colorFilter,
                 rotationDegrees = normalizedRotation,
+                alignment = alignment,
                 modifier = Modifier.fillMaxSize(),
             )
+            loaded != null && loaded.tiles.isNotEmpty() && effectiveCrop == null && quarterTurn -> Row(
+                Modifier.fillMaxSize(),
+            ) {
+                val orderedTiles = if (normalizedRotation == 90) loaded.tiles.reversed() else loaded.tiles
+                orderedTiles.forEach { tile ->
+                    CroppedImageCanvas(
+                        image = tile,
+                        crop = CropRect.FULL,
+                        contentScale = ContentScale.FillBounds,
+                        filterQuality = filterQuality,
+                        colorFilter = colorFilter,
+                        rotationDegrees = normalizedRotation,
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .weight(tile.height.toFloat().coerceAtLeast(1f)),
+                    )
+                }
+            }
             loaded != null && loaded.tiles.isNotEmpty() && effectiveCrop == null -> Column(
                 Modifier.fillMaxSize().graphicsLayer { rotationZ = normalizedRotation.toFloat() },
             ) {
@@ -300,37 +338,63 @@ fun RemoteImage(
                     )
                 }
             }
-            loaded != null && loaded.tiles.isNotEmpty() && effectiveCrop != null -> Column(
-                Modifier.fillMaxSize().graphicsLayer { rotationZ = normalizedRotation.toFloat() },
-            ) {
+            loaded != null && loaded.tiles.isNotEmpty() && effectiveCrop != null -> {
                 val totalH = loaded.totalHeight.coerceAtLeast(1).toFloat()
                 var accY = 0f
-                loaded.tiles.forEach { tile ->
-                    val tileStart = accY / totalH
-                    val tileEnd = (accY + tile.height) / totalH
-                    accY += tile.height
-                    val visStart = maxOf(tileStart, effectiveCrop.top)
-                    val visEnd = minOf(tileEnd, effectiveCrop.bottom)
-                    if (visEnd > visStart + 0.0005f) {
-                        val span = (tileEnd - tileStart).coerceAtLeast(0.0001f)
-                        val localTop = ((visStart - tileStart) / span).coerceIn(0f, 1f)
-                        val localBottom = ((visEnd - tileStart) / span).coerceIn(localTop + 0.001f, 1f)
-                        val tileCrop = CropRect(
-                            left = effectiveCrop.left,
-                            top = localTop,
-                            right = effectiveCrop.right,
-                            bottom = localBottom,
-                        )
-                        CroppedImageCanvas(
-                            image = tile,
-                            crop = tileCrop,
-                            contentScale = ContentScale.FillBounds,
-                            filterQuality = filterQuality,
-                            colorFilter = colorFilter,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .weight(((visEnd - visStart) * totalH).coerceAtLeast(1f)),
-                        )
+                val sliceEntries = buildList {
+                    loaded.tiles.forEach { tile ->
+                        val tileStart = accY / totalH
+                        val tileEnd = (accY + tile.height) / totalH
+                        accY += tile.height
+                        val visStart = maxOf(tileStart, effectiveCrop.top)
+                        val visEnd = minOf(tileEnd, effectiveCrop.bottom)
+                        if (visEnd > visStart + 0.0005f) {
+                            val span = (tileEnd - tileStart).coerceAtLeast(0.0001f)
+                            val localTop = ((visStart - tileStart) / span).coerceIn(0f, 0.999f)
+                            val localBottom = ((visEnd - tileStart) / span).coerceIn(minOf(localTop + 0.001f, 1f), 1f)
+                            val tileCrop = CropRect(
+                                left = effectiveCrop.left,
+                                top = localTop,
+                                right = effectiveCrop.right,
+                                bottom = localBottom,
+                            )
+                            add(Triple(tile, tileCrop, ((visEnd - visStart) * totalH).coerceAtLeast(1f)))
+                        }
+                    }
+                }
+                if (quarterTurn) {
+                    val orderedSlices = if (normalizedRotation == 90) sliceEntries.reversed() else sliceEntries
+                    Row(Modifier.fillMaxSize()) {
+                        orderedSlices.forEach { (tile, tileCrop, weight) ->
+                            CroppedImageCanvas(
+                                image = tile,
+                                crop = tileCrop,
+                                contentScale = ContentScale.FillBounds,
+                                filterQuality = filterQuality,
+                                colorFilter = colorFilter,
+                                rotationDegrees = normalizedRotation,
+                                modifier = Modifier
+                                    .fillMaxHeight()
+                                    .weight(weight),
+                            )
+                        }
+                    }
+                } else {
+                    Column(
+                        Modifier.fillMaxSize().graphicsLayer { rotationZ = normalizedRotation.toFloat() },
+                    ) {
+                        sliceEntries.forEach { (tile, tileCrop, weight) ->
+                            CroppedImageCanvas(
+                                image = tile,
+                                crop = tileCrop,
+                                contentScale = ContentScale.FillBounds,
+                                filterQuality = filterQuality,
+                                colorFilter = colorFilter,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .weight(weight),
+                            )
+                        }
                     }
                 }
             }
@@ -340,12 +404,12 @@ fun RemoteImage(
                 onClick = { retryKey++ },
                 modifier = Modifier.align(Alignment.Center),
             )
-            // 匀速弧线 spinner（默认 CircularProgressIndicator 的
-            // 分段变速在主线程繁忙时「转得很奇怪」）
-            else -> LoadingArc(
+            // 匀速弧线 spinner（超过 120ms 仍在加载才显示，避免本地/SSD 缓存命中时闪烁转圈）
+            showSpinner -> LoadingArc(
                 Modifier.align(Alignment.Center).fillMaxSize(0.2f),
                 color = Tokens.Color.CoverFallbackTint
             )
+            else -> Unit
         }
     }
 }
@@ -358,6 +422,7 @@ private fun CroppedImageCanvas(
     filterQuality: FilterQuality,
     colorFilter: androidx.compose.ui.graphics.ColorFilter?,
     rotationDegrees: Int = 0,
+    alignment: Alignment = Alignment.Center,
     modifier: Modifier = Modifier,
 ) {
     Canvas(modifier) {
@@ -390,7 +455,14 @@ private fun CroppedImageCanvas(
         }
         val dstX = ((cw - dstW) / 2f).roundToInt()
         val dstY = ((ch - dstH) / 2f).roundToInt()
+        val visW = if (quarterTurn) dstH else dstW
+        val shiftX = when (alignment) {
+            Alignment.CenterEnd, Alignment.TopEnd, Alignment.BottomEnd -> (cw - visW) / 2f
+            Alignment.CenterStart, Alignment.TopStart, Alignment.BottomStart -> -(cw - visW) / 2f
+            else -> 0f
+        }
         withTransform({
+            if (shiftX != 0f) translate(left = shiftX)
             if (rot != 0) rotate(rot.toFloat(), pivot = Offset(cw / 2f, ch / 2f))
         }) {
             drawImage(
@@ -409,6 +481,8 @@ private fun CroppedImageCanvas(
 internal data class PageBitmapPayload(
     val tiles: List<ImageBitmap>,
     val cappedByBudget: Boolean = false,
+    /** 为 true 表示此单图未经过条漫切片检查（如在单/双页模式下按降采样预算解码），切到条漫模式时可能需要重解切片。 */
+    val needsVerticalTileRecheck: Boolean = false,
 ) {
     val primary: ImageBitmap get() = tiles.first()
     val totalWidth: Int get() = tiles.firstOrNull()?.width ?: 0
@@ -419,9 +493,9 @@ internal data class PageBitmapPayload(
 /**
  * 简易 LRU 图片缓存（按 URL + 请求头区分，按**字节预算**淘汰）。
  *
- * ## 加固（用户报「放大缩小卡顿、会闪退」）
+ * ## 内存与并发约束
  *
- * | 问题 | 现象 | 修法 |
+ * | 问题 | 现象 | 处理策略 |
  * |---|---|---|
  * | 同一张图被并发解多次 | 预加载 worker 和可见页同时要一张图 → 两份 48MB 解码、两次下载 | `inFlight` 表按 key 合并，后到者等前一个的结果 |
  * | 解码并发无上限 | 快速翻页时 6~8 张原图同时解码，瞬时几百 MB | 解码信号量限 2 个（下载仍可并发） |
@@ -561,7 +635,7 @@ object ImageCache {
         return synchronized(pool) {
             if (allowVerticalTiling && !isCoverRequest(maxSide)) {
                 pool.entries[tileKeyOf(baseKey)]
-                    ?: pool.entries[baseKey]?.takeUnless { it.cappedByBudget }
+                    ?: pool.entries[baseKey]?.takeUnless { it.cappedByBudget && it.needsVerticalTileRecheck }
             } else {
                 pool.entries[baseKey]
             }
@@ -596,7 +670,7 @@ object ImageCache {
         return synchronized(pool) {
             if (allowVerticalTiling && !isCoverRequest(maxSide)) {
                 pool.entries.containsKey(tileKeyOf(baseKey)) ||
-                    pool.entries[baseKey]?.let { !it.cappedByBudget } == true
+                    pool.entries[baseKey]?.let { !(it.cappedByBudget && it.needsVerticalTileRecheck) } == true
             } else {
                 pool.entries.containsKey(baseKey)
             }
@@ -624,7 +698,7 @@ object ImageCache {
     /** 清除全部本地/SMB 图片失败记录（用于 SMB 重连或手动刷新后立即恢复加载）。 */
     fun clearFailedLocal() {
         failedAt.keys.removeIf { key ->
-            key.startsWith("file:") || key.startsWith("cbz://")
+            key.startsWith("file:", ignoreCase = true) || key.startsWith("cbz://")
         }
     }
 
@@ -639,7 +713,7 @@ object ImageCache {
     private const val LOCAL_LOAD_TIMEOUT_MS = 15_000L
 
     private fun isLocalUri(url: String): Boolean =
-        url.startsWith("file:") || app.gamanga.desktop.source.LocalArchiveImageReader.isLocalArchiveUri(url)
+        url.startsWith("file:", ignoreCase = true) || app.gamanga.desktop.source.LocalArchiveImageReader.isLocalArchiveUri(url)
 
     internal fun clearAllForTest() {
         synchronized(pagePool) { pagePool.clearLocked() }
@@ -739,8 +813,12 @@ object ImageCache {
 
     internal fun foregroundLoadCount(): Int = foregroundLoads.get()
 
-    internal fun canPrefetch(url: String, headers: Map<String, String>): Boolean =
-        !failedAt.containsKey(baseKeyOf(url, headers))
+    internal fun canPrefetch(
+        url: String,
+        headers: Map<String, String>,
+        maxSide: Int = DECODE_MAX_SIDE,
+        maxPixels: Long = DECODE_MAX_PIXELS,
+    ): Boolean = !failedAt.containsKey(baseKeyOf(url, headers, maxSide, maxPixels))
 
     /**
      * 解码并在超限时等比降采样。
@@ -752,7 +830,7 @@ object ImageCache {
         bytes: ByteArray,
         maxSide: Int = DECODE_MAX_SIDE,
         maxPixels: Long = DECODE_MAX_PIXELS,
-    ): ImageBitmap = org.jetbrains.skia.Image.makeFromEncoded(bytes).use { img ->
+    ): ImageBitmap = decodeSkiaImage(bytes).use { img ->
         decodeSkiaImageDownscaled(img, maxSide = maxSide, maxPixels = maxPixels)
     }
 
@@ -791,21 +869,34 @@ object ImageCache {
         maxSide: Int,
         maxPixels: Long,
         allowVerticalTiling: Boolean,
+    ): PageBitmapPayload = decodePayload(bytes, maxSide, maxPixels, allowVerticalTiling)
+
+    /** 直接由内存中的连续 RGBA8888 字节构建 Skia 位图载荷（零磁盘读写、零 PNG 编解码）。 */
+    internal fun decodePayloadFromRawRgba(
+        rgbaBytes: ByteArray,
+        width: Int,
+        height: Int,
+        maxSide: Int,
+        maxPixels: Long,
+        allowVerticalTiling: Boolean,
     ): PageBitmapPayload {
-        val rawHeader = parseGrgbHeader(bytes)
-        if (rawHeader != null && bytes.size.toLong() == 16L + rawHeader.first.toLong() * rawHeader.second.toLong() * 4L) {
-            val (w, h) = rawHeader
-            val info = org.jetbrains.skia.ImageInfo(
-                w,
-                h,
-                org.jetbrains.skia.ColorType.RGBA_8888,
-                org.jetbrains.skia.ColorAlphaType.OPAQUE,
-            )
-            return org.jetbrains.skia.Image.makeRaster(info, bytes.copyOfRange(16, bytes.size), w * 4).use { img ->
-                decodeSkiaImageToPayload(img, maxSide, maxPixels, allowVerticalTiling)
-            }
+        require(width in 1..65536 && height in 1..65536) {
+            "Invalid raw RGBA dimensions: ${width}x$height"
         }
-        return decodePayload(bytes, maxSide, maxPixels, allowVerticalTiling)
+        val rowBytes = Math.multiplyExact(width, 4)
+        val expectedBytes = Math.multiplyExact(rowBytes.toLong(), height.toLong())
+        require(rgbaBytes.size.toLong() == expectedBytes) {
+            "Invalid raw RGBA payload: ${width}x$height bytes=${rgbaBytes.size}"
+        }
+        val info = org.jetbrains.skia.ImageInfo(
+            width,
+            height,
+            org.jetbrains.skia.ColorType.RGBA_8888,
+            org.jetbrains.skia.ColorAlphaType.OPAQUE,
+        )
+        return org.jetbrains.skia.Image.makeRaster(info, rgbaBytes, rowBytes).use { img ->
+            decodeSkiaImageToPayload(img, maxSide, maxPixels, allowVerticalTiling)
+        }
     }
 
     /**
@@ -820,29 +911,21 @@ object ImageCache {
     ): PageBitmapPayload {
         val fileLen = file.length()
         if (fileLen > 16L) {
-            val header = ByteArray(16)
-            val headerRead = java.io.FileInputStream(file).use { fis ->
-                var off = 0
-                while (off < 16) {
-                    val n = fis.read(header, off, 16 - off)
+            var grgbResult: PageBitmapPayload? = null
+            java.io.FileInputStream(file).use { fis ->
+                val header = ByteArray(16)
+                var headerRead = 0
+                while (headerRead < 16) {
+                    val n = fis.read(header, headerRead, 16 - headerRead)
                     if (n <= 0) break
-                    off += n
+                    headerRead += n
                 }
-                off
-            }
-            val rawHeader = if (headerRead == 16) parseGrgbHeader(header) else null
-            if (rawHeader != null) {
-                val (w, h) = rawHeader
-                val expectedBytes = w.toLong() * h.toLong() * 4L
-                if (expectedBytes in 1L..Int.MAX_VALUE.toLong() && fileLen == 16L + expectedBytes) {
-                    val pixels = ByteArray(expectedBytes.toInt())
-                    java.io.FileInputStream(file).use { fis ->
-                        var skipped = 0L
-                        while (skipped < 16L) {
-                            val s = fis.skip(16L - skipped)
-                            if (s <= 0L) break
-                            skipped += s
-                        }
+                val rawHeader = if (headerRead == 16) parseGrgbHeader(header) else null
+                if (rawHeader != null) {
+                    val (w, h) = rawHeader
+                    val expectedBytes = w.toLong() * h.toLong() * 4L
+                    if (expectedBytes in 1L..Int.MAX_VALUE.toLong() && fileLen == 16L + expectedBytes) {
+                        val pixels = ByteArray(expectedBytes.toInt())
                         var off = 0
                         while (off < pixels.size) {
                             val n = fis.read(pixels, off, pixels.size - off)
@@ -852,18 +935,19 @@ object ImageCache {
                         if (off != pixels.size) {
                             throw java.io.EOFException("Truncated GRGB upscale payload")
                         }
-                    }
-                    val info = org.jetbrains.skia.ImageInfo(
-                        w,
-                        h,
-                        org.jetbrains.skia.ColorType.RGBA_8888,
-                        org.jetbrains.skia.ColorAlphaType.OPAQUE,
-                    )
-                    return org.jetbrains.skia.Image.makeRaster(info, pixels, w * 4).use { img ->
-                        decodeSkiaImageToPayload(img, maxSide, maxPixels, allowVerticalTiling)
+                        val info = org.jetbrains.skia.ImageInfo(
+                            w,
+                            h,
+                            org.jetbrains.skia.ColorType.RGBA_8888,
+                            org.jetbrains.skia.ColorAlphaType.OPAQUE,
+                        )
+                        grgbResult = org.jetbrains.skia.Image.makeRaster(info, pixels, w * 4).use { img ->
+                            decodeSkiaImageToPayload(img, maxSide, maxPixels, allowVerticalTiling)
+                        }
                     }
                 }
             }
+            if (grgbResult != null) return grgbResult
         }
         return decodePayload(file.readBytes(), maxSide, maxPixels, allowVerticalTiling)
     }
@@ -898,7 +982,7 @@ object ImageCache {
         try {
             val isLocalZip = app.gamanga.desktop.source.LocalArchiveImageReader.isLocalArchiveUri(url)
             when {
-                url.startsWith("file:") -> java.nio.file.Files.readAllBytes(java.nio.file.Paths.get(java.net.URI(url)))
+                url.startsWith("file:", ignoreCase = true) -> java.nio.file.Files.readAllBytes(java.nio.file.Paths.get(java.net.URI(url)))
                 isLocalZip -> app.gamanga.desktop.source.LocalArchiveImageReader.readBytes(url)
                 else -> fetchImageBytesShared(url, headers, isCover = false, useDiskCache = true)
             }
@@ -909,12 +993,48 @@ object ImageCache {
         }
     }
 
-    private fun decodePayload(
+    /** 解码任意受支持的图片字节或零解码 GRGB Raw RGBA 载荷为 Skia [org.jetbrains.skia.Image]（调用方负责 `.use {}`）。 */
+    internal fun decodeSkiaImage(bytes: ByteArray): org.jetbrains.skia.Image {
+        val rawHeader = parseGrgbHeader(bytes)
+        if (rawHeader != null) {
+            val (w, h) = rawHeader
+            if (w in 1..65536 && h in 1..65536) {
+                val rowBytes = Math.multiplyExact(w, 4)
+                val expectedBytes = Math.multiplyExact(rowBytes.toLong(), h.toLong())
+                if (bytes.size.toLong() == 16L + expectedBytes) {
+                    val info = org.jetbrains.skia.ImageInfo(
+                        w,
+                        h,
+                        org.jetbrains.skia.ColorType.RGBA_8888,
+                        org.jetbrains.skia.ColorAlphaType.OPAQUE,
+                    )
+                    return org.jetbrains.skia.Data.makeFromBytes(bytes, 16, bytes.size - 16).use { data ->
+                        org.jetbrains.skia.Image.makeRaster(info, data, rowBytes)
+                    }
+                }
+            }
+        }
+        if (app.gamanga.desktop.source.NativeArchiveBridge.isJxlBytes(bytes)) {
+            app.gamanga.desktop.source.NativeArchiveBridge.decodeJxlRgba(bytes)?.let { decoded ->
+                val rowBytes = Math.multiplyExact(decoded.width, 4)
+                val info = org.jetbrains.skia.ImageInfo(
+                    decoded.width,
+                    decoded.height,
+                    org.jetbrains.skia.ColorType.RGBA_8888,
+                    org.jetbrains.skia.ColorAlphaType.UNPREMUL,
+                )
+                return org.jetbrains.skia.Image.makeRaster(info, decoded.rgbaBytes, rowBytes)
+            }
+        }
+        return org.jetbrains.skia.Image.makeFromEncoded(bytes)
+    }
+
+    internal fun decodePayload(
         bytes: ByteArray,
         maxSide: Int,
         maxPixels: Long,
         allowVerticalTiling: Boolean,
-    ): PageBitmapPayload = org.jetbrains.skia.Image.makeFromEncoded(bytes).use { img ->
+    ): PageBitmapPayload = decodeSkiaImage(bytes).use { img ->
         decodeSkiaImageToPayload(img, maxSide, maxPixels, allowVerticalTiling)
     }
 
@@ -932,9 +1052,14 @@ object ImageCache {
         if (slices.isEmpty()) {
             val target = decodeTargetSize(img.width, img.height, maxSide = maxSide, maxPixels = maxPixels)
             val capped = target.width != img.width || target.height != img.height
+            // CONSTRAINT: 若已在条漫模式下检查过无需分片（高分但非超长图），标记 needsVerticalTileRecheck=false，
+            // 否则后续 peekTiles/hasTiles 会因 cappedByBudget=true 产生 100% 缓存穿透。
+            val needsRecheck = !allowVerticalTiling && !isCoverRequest(maxSide) &&
+                planVerticalTiles(img.width, img.height, TILE_HEIGHT_PX, DECODE_MAX_SIDE).isNotEmpty()
             return PageBitmapPayload(
                 tiles = listOf(decodeSkiaImageDownscaled(img, maxSide, maxPixels)),
                 cappedByBudget = capped,
+                needsVerticalTileRecheck = needsRecheck,
             )
         }
         val tileMaxWidth = minOf(maxSide, READER_TILE_MAX_WIDTH)
@@ -1060,8 +1185,9 @@ object ImageCache {
         return try {
             val payload = withContext(Dispatchers.IO) {
                 val isLocalZip = app.gamanga.desktop.source.LocalArchiveImageReader.isLocalArchiveUri(url)
-                val useDiskCache = !isCoverRequest(maxSide) && !url.startsWith("file:") && !isLocalZip
-                if (url.startsWith("file:")) {
+                val isFileUri = url.startsWith("file:", ignoreCase = true)
+                val useDiskCache = !isCoverRequest(maxSide) && !isFileUri && !isLocalZip
+                if (isFileUri) {
                     val bytes = java.nio.file.Files.readAllBytes(java.nio.file.Paths.get(java.net.URI(url)))
                     decodeGuarded(bytes, maxSide, maxPixels, allowVerticalTiling, pool, foreground)
                 } else if (isLocalZip) {

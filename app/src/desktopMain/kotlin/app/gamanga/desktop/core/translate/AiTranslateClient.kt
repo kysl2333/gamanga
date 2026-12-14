@@ -5,11 +5,15 @@ import androidx.compose.ui.graphics.asSkiaBitmap
 import app.gamanga.desktop.core.sanitizeText
 import app.gamanga.desktop.model.CropRect
 import app.gamanga.desktop.source.Http
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.future.await
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
@@ -28,6 +32,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import java.io.BufferedReader
 import java.io.File
+import java.io.InputStream
 import java.io.InputStreamReader
 import java.net.InetSocketAddress
 import java.net.Proxy
@@ -37,8 +42,11 @@ import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
+import java.net.http.HttpTimeoutException
 import java.time.Duration
 import java.util.Base64
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.roundToInt
@@ -78,6 +86,8 @@ data class AiTranslateItem(
     val isOval: Boolean = false,
     /** 可选 LaMa 智能擦除生成的背景修补图本地路径（非白底气泡优先贴图抹除原文）。 */
     val inpaintPatchPath: String? = null,
+    /** 是否已由原生 OCR/LaMa 侧直接计算好文字前景色，避免 Kotlin 侧二次解码贴图。 */
+    val inkColorFromNative: Boolean = false,
 ) {
     companion object {
         const val DEFAULT_BUBBLE_BG: Int = 0xFFFCFCFD.toInt()
@@ -127,16 +137,73 @@ object AiTranslateClient {
         if (!settings.isFreeMode) return block()
         if (!isPrefetch) {
             freeModeForegroundWaiters.incrementAndGet()
-            return try {
-                freeModeSemaphore.withPermit { block() }
+            var acquired = false
+            try {
+                return freeModeSemaphore.withPermit {
+                    acquired = true
+                    freeModeForegroundWaiters.decrementAndGet()
+                    block()
+                }
             } finally {
-                freeModeForegroundWaiters.decrementAndGet()
+                if (!acquired) {
+                    freeModeForegroundWaiters.decrementAndGet()
+                }
             }
         }
         while (freeModeForegroundWaiters.get() > 0) {
             delay(80L)
         }
         return freeModeSemaphore.withPermit { block() }
+    }
+
+    /**
+     * 在 JDK 25 上包装 SSE 阻塞流读取：
+     * 1) 协程取消时立即关闭底层 InputStream 唤醒阻塞中的 readLine()，避免泄露 IO 线程与死锁免费翻译信号量；
+     * 2) 独立看门狗在空闲或总时长超限时主动关闭流，补齐 JDK-8208693 响应头到达后无流读超时的缺口。
+     */
+    private suspend fun withCancellableStream(
+        stream: InputStream,
+        idleTimeoutMs: Long = SSE_IDLE_TIMEOUT_MS,
+        totalTimeoutMs: Long = REQUEST_TIMEOUT_SEC * 1000L,
+        block: suspend (touchActivity: () -> Unit) -> Unit,
+    ) = coroutineScope {
+        val lastActivityMs = AtomicLong(System.currentTimeMillis())
+        val startedMs = lastActivityMs.get()
+        val timedOut = AtomicBoolean(false)
+        // CONSTRAINT: 必须通过独立子协程的 awaitCancellation() finally 在 Cancelling 阶段立刻关闭流，
+        // 若用默认的 Job.invokeOnCompletion(onCancelling=false)，阻塞在 readLine() 的线程永远无法完成，形成死锁。
+        val cancelCloser = launch(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
+            try {
+                awaitCancellation()
+            } finally {
+                runCatching { stream.close() }
+            }
+        }
+        val watchdog = launch(Dispatchers.Default) {
+            while (true) {
+                delay(1_000L)
+                val now = System.currentTimeMillis()
+                if (now - lastActivityMs.get() >= idleTimeoutMs || now - startedMs >= totalTimeoutMs) {
+                    timedOut.set(true)
+                    runCatching { stream.close() }
+                    break
+                }
+            }
+        }
+        try {
+            stream.use {
+                block { lastActivityMs.set(System.currentTimeMillis()) }
+            }
+        } catch (t: Throwable) {
+            currentCoroutineContext().ensureActive()
+            if (timedOut.get()) {
+                throw HttpTimeoutException("SSE 流式读取超时（无响应或总耗时超限）")
+            }
+            throw t
+        } finally {
+            watchdog.cancel()
+            cancelCloser.cancel()
+        }
     }
 
     private fun validateHttpUri(endpoint: String): URI? {
@@ -149,6 +216,7 @@ object AiTranslateClient {
 
     private const val CONNECT_TIMEOUT_SEC = 15L
     private const val REQUEST_TIMEOUT_SEC = 180L
+    private const val SSE_IDLE_TIMEOUT_MS = 90_000L
     private const val TEST_TIMEOUT_SEC = 20L
     private const val MODELS_TIMEOUT_SEC = 20L
     internal const val MAX_OUTPUT_TOKENS = 15_000
@@ -362,7 +430,39 @@ object AiTranslateClient {
         }
     }
 
-    private fun buildTranslatePayload(
+    private fun supportsEnableThinkingParam(provider: AiProviderPreset): Boolean =
+        provider == AiProviderPreset.QWEN || provider == AiProviderPreset.SILICONFLOW
+
+    private fun isUnknownParamError(errLower: String): Boolean =
+        "unknown parameter" in errLower ||
+            "unknown field" in errLower ||
+            "unrecognized" in errLower ||
+            "extra inputs" in errLower
+
+    private fun kotlinx.serialization.json.JsonObjectBuilder.appendReasoningParams(
+        settings: AiTranslateSettings,
+        includeReasoningEffort: Boolean,
+        includeEnableThinking: Boolean,
+        temperature: Double = 0.2,
+    ) {
+        if (settings.isFreeMode) {
+            put("temperature", temperature)
+            return
+        }
+        val effectiveEffort = settings.effectiveReasoningEffort
+        val thinkingOn = effectiveEffort != AiReasoningEffort.OFF
+        if (includeReasoningEffort) {
+            put("reasoning_effort", effectiveEffort.apiValue)
+        }
+        if (includeEnableThinking && supportsEnableThinkingParam(settings.provider)) {
+            put("enable_thinking", thinkingOn)
+        }
+        if (!thinkingOn || !includeReasoningEffort) {
+            put("temperature", temperature)
+        }
+    }
+
+    internal fun buildTranslatePayload(
         settings: AiTranslateSettings,
         dataUrl: String,
         systemPrompt: String,
@@ -370,19 +470,19 @@ object AiTranslateClient {
         stream: Boolean,
         includeReasoningEffort: Boolean,
         includeMaxTokens: Boolean,
+        includeEnableThinking: Boolean = true,
     ): String = buildJsonObject {
         put("model", settings.model.trim())
         put("stream", stream)
         if (includeMaxTokens) {
             put("max_tokens", MAX_OUTPUT_TOKENS)
         }
-        val effectiveEffort = settings.effectiveReasoningEffort
-        if (includeReasoningEffort) {
-            put("reasoning_effort", effectiveEffort.apiValue)
-        }
-        if (effectiveEffort == AiReasoningEffort.OFF || !includeReasoningEffort) {
-            put("temperature", 0.2)
-        }
+        appendReasoningParams(
+            settings = settings,
+            includeReasoningEffort = includeReasoningEffort,
+            includeEnableThinking = includeEnableThinking,
+            temperature = 0.2,
+        )
         put("messages", buildJsonArray {
             add(buildJsonObject {
                 put("role", "system")
@@ -453,11 +553,12 @@ object AiTranslateClient {
 
         try {
             val client = buildHttpClient()
-            var includeEffort = true
+            var includeEffort = !settings.isFreeMode
+            var includeEnableThinking = !settings.isFreeMode && supportsEnableThinkingParam(settings.provider)
             var includeMaxTokens = true
             var attempt = 0
 
-            while (attempt < 2) {
+            while (attempt < 3) {
                 attempt++
                 val payload = buildTranslatePayload(
                     settings = settings,
@@ -467,6 +568,7 @@ object AiTranslateClient {
                     stream = true,
                     includeReasoningEffort = includeEffort,
                     includeMaxTokens = includeMaxTokens,
+                    includeEnableThinking = includeEnableThinking,
                 )
                 val req = HttpRequest.newBuilder(uri)
                     .timeout(Duration.ofSeconds(REQUEST_TIMEOUT_SEC))
@@ -486,14 +588,17 @@ object AiTranslateClient {
                 if (status !in 200..299) {
                     val errBody = resp.body().use { it.bufferedReader(Charsets.UTF_8).readText() }
                     val errLower = errBody.lowercase()
-                    val shouldRetry = attempt == 1 && status == 400 && (
-                        (includeEffort && ("reasoning_effort" in errLower || "reasoning" in errLower || "unknown" in errLower)) ||
-                            (includeMaxTokens && "max_tokens" in errLower)
-                        )
-                    if (shouldRetry) {
-                        if ("reasoning" in errLower || "unknown" in errLower) includeEffort = false
-                        if ("max_tokens" in errLower) includeMaxTokens = false
-                        continue
+                    if (status == 400 && attempt < 3) {
+                        val unknownParam = isUnknownParamError(errLower)
+                        val dropEffort = includeEffort && ("reasoning_effort" in errLower || "reasoning" in errLower || unknownParam)
+                        val dropEnableThinking = includeEnableThinking && ("enable_thinking" in errLower || "thinking" in errLower || unknownParam)
+                        val dropMaxTokens = includeMaxTokens && "max_tokens" in errLower
+                        if (dropEffort || dropEnableThinking || dropMaxTokens) {
+                            if (dropEffort) includeEffort = false
+                            if (dropEnableThinking) includeEnableThinking = false
+                            if (dropMaxTokens) includeMaxTokens = false
+                            continue
+                        }
                     }
                     val errDetail = extractApiError(errBody)
                     return@withContext Result.failure(IllegalStateException("HTTP $status：$errDetail"))
@@ -505,10 +610,11 @@ object AiTranslateClient {
                 var finishReason = ""
                 var lastEmitMs = 0L
 
-                resp.body().use { stream ->
+                withCancellableStream(resp.body()) { touchActivity ->
                     if (!contentType.contains("event-stream") && contentType.contains("json")) {
                         // 某些代理忽略 stream=true 直接返回整包 JSON
-                        val fullBody = BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).readText()
+                        val fullBody = BufferedReader(InputStreamReader(resp.body(), Charsets.UTF_8)).readText()
+                        touchActivity()
                         val parts = extractAssistantResponse(fullBody)
                         rawReasoning.append(parts.reasoning)
                         rawContent.append(parts.content)
@@ -517,12 +623,13 @@ object AiTranslateClient {
                         val mergedThink = listOf(rawReasoning.toString().trim(), inlineT).filter { it.isNotEmpty() }.joinToString("\n\n")
                         onProgress(mergedThink, cleanC)
                     } else {
-                        val reader = BufferedReader(InputStreamReader(stream, Charsets.UTF_8))
+                        val reader = BufferedReader(InputStreamReader(resp.body(), Charsets.UTF_8))
                         val nonSseBuf = StringBuilder()
                         var sawSseLine = false
                         while (true) {
                             currentCoroutineContext().ensureActive()
                             val line = reader.readLine() ?: break
+                            touchActivity()
                             val trimmed = line.trim()
                             if (trimmed.isEmpty()) continue
                             if (trimmed.startsWith("data:")) {
@@ -577,7 +684,7 @@ object AiTranslateClient {
                 return@withContext Result.success(
                     AiTranslateResult(
                         items = items,
-                        rawText = cleanContent.ifBlank { rawContent.toString() },
+                        rawText = if (cleanContent.isNotBlank()) cleanContent else if (combinedThinking.isNotEmpty()) "" else rawContent.toString(),
                         thinking = combinedThinking,
                         finishReason = finishReason,
                         elapsedMs = elapsed,
@@ -593,14 +700,19 @@ object AiTranslateClient {
         }
     }
 
-    /** 将已解码的漫画页写出为临时 PNG，供本地 Rust OCR Sidecar 读取。 */
-    fun writeBitmapToTempPng(bitmap: ImageBitmap): File {
+    /** 将已解码的漫画页编码为内存 PNG 字节，供零磁盘本地 OCR 通道直接传递。 */
+    fun encodeBitmapToPngBytes(bitmap: ImageBitmap): ByteArray {
         val skia = bitmap.asSkiaBitmap()
-        val bytes = org.jetbrains.skia.Image.makeFromBitmap(skia).use { img ->
+        return org.jetbrains.skia.Image.makeFromBitmap(skia).use { img ->
             val encoded = img.encodeToData(org.jetbrains.skia.EncodedImageFormat.PNG)
                 ?: throw IllegalStateException("PNG 编码失败")
             encoded.use { it.bytes }
         }
+    }
+
+    /** 将已解码的漫画页写出为临时 PNG，供传统文件接口 OCR Sidecar 读取。 */
+    fun writeBitmapToTempPng(bitmap: ImageBitmap): File {
+        val bytes = encodeBitmapToPngBytes(bitmap)
         val tmp = File.createTempFile("gamanga-ocr-page-", ".png")
         tmp.writeBytes(bytes)
         return tmp
@@ -681,7 +793,12 @@ object AiTranslateClient {
         val glossary = settings.customRules.trim().takeIf { it.isNotEmpty() }?.let { "\n额外术语/风格约束：$it" }.orEmpty()
         val isBilibiliIndex = settings.provider == AiProviderPreset.BILIBILI_INDEX_TRANSLATE
 
-        fun buildOcrRequestBody(temperature: Double, includeMaxTokens: Boolean): String = if (isBilibiliIndex) {
+        fun buildOcrRequestBody(
+            temperature: Double,
+            includeMaxTokens: Boolean,
+            includeEffort: Boolean,
+            includeEnableThinking: Boolean,
+        ): String = if (isBilibiliIndex) {
             // CONSTRAINT: Bilibili Index-Translate 官方接口规范要求单条 user 消息 + {"1":"..."} 扁平键值 JSON 原位翻译 + 英文目标语言名。
             val flatJson = buildJsonObject {
                 regions.forEach { r -> put(r.index.toString(), r.text) }
@@ -693,7 +810,12 @@ object AiTranslateClient {
                 put("model", settings.model.trim())
                 put("stream", true)
                 if (includeMaxTokens) put("max_tokens", MAX_OUTPUT_TOKENS)
-                put("temperature", temperature)
+                appendReasoningParams(
+                    settings = settings,
+                    includeReasoningEffort = includeEffort,
+                    includeEnableThinking = includeEnableThinking,
+                    temperature = temperature,
+                )
                 put("messages", buildJsonArray {
                     add(buildJsonObject {
                         put("role", "user")
@@ -724,7 +846,12 @@ object AiTranslateClient {
                 put("model", settings.model.trim())
                 put("stream", true)
                 if (includeMaxTokens) put("max_tokens", MAX_OUTPUT_TOKENS)
-                put("temperature", temperature)
+                appendReasoningParams(
+                    settings = settings,
+                    includeReasoningEffort = includeEffort,
+                    includeEnableThinking = includeEnableThinking,
+                    temperature = temperature,
+                )
                 put("messages", buildJsonArray {
                     add(buildJsonObject {
                         put("role", "system")
@@ -741,11 +868,14 @@ object AiTranslateClient {
         try {
             val client = buildHttpClient()
             var includeMaxTokens = true
+            var includeEffort = !settings.isFreeMode
+            var includeEnableThinking = !settings.isFreeMode && supportsEnableThinkingParam(settings.provider)
             var temperature = 0.2
+            var repetitionRetried = false
             var attempt = 0
-            while (attempt < 2) {
+            while (attempt < 3) {
                 attempt++
-                val requestBody = buildOcrRequestBody(temperature, includeMaxTokens)
+                val requestBody = buildOcrRequestBody(temperature, includeMaxTokens, includeEffort, includeEnableThinking)
                 val req = HttpRequest.newBuilder(uri)
                     .timeout(Duration.ofSeconds(REQUEST_TIMEOUT_SEC))
                     .header("Content-Type", "application/json")
@@ -761,36 +891,51 @@ object AiTranslateClient {
                 val status = resp.statusCode()
                 if (status !in 200..299) {
                     val errBody = resp.body().use { it.bufferedReader(Charsets.UTF_8).readText() }
-                    if (attempt == 1 && status == 400 && includeMaxTokens && "max_tokens" in errBody.lowercase()) {
-                        includeMaxTokens = false
-                        continue
+                    val errLower = errBody.lowercase()
+                    if (status == 400 && attempt < 3) {
+                        val unknownParam = isUnknownParamError(errLower)
+                        val dropEffort = includeEffort && ("reasoning_effort" in errLower || "reasoning" in errLower || unknownParam)
+                        val dropEnableThinking = includeEnableThinking && ("enable_thinking" in errLower || "thinking" in errLower || unknownParam)
+                        val dropMaxTokens = includeMaxTokens && "max_tokens" in errLower
+                        if (dropEffort || dropEnableThinking || dropMaxTokens) {
+                            if (dropEffort) includeEffort = false
+                            if (dropEnableThinking) includeEnableThinking = false
+                            if (dropMaxTokens) includeMaxTokens = false
+                            continue
+                        }
                     }
                     return@withContext Result.failure(IllegalStateException("HTTP $status：${extractApiError(errBody)}"))
                 }
 
                 val contentType = resp.headers().firstValue("Content-Type").orElse("").lowercase()
+                val rawReasoning = StringBuilder()
                 val rawContent = StringBuilder()
                 var finishReason = ""
                 var lastEmitMs = 0L
 
-                resp.body().use { stream ->
+                withCancellableStream(resp.body()) { touchActivity ->
                     if (!contentType.contains("event-stream") && contentType.contains("json")) {
-                        val fullBody = BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).readText()
+                        val fullBody = BufferedReader(InputStreamReader(resp.body(), Charsets.UTF_8)).readText()
+                        touchActivity()
                         val parts = extractAssistantResponse(fullBody)
+                        rawReasoning.append(parts.reasoning)
                         rawContent.append(parts.content)
                         finishReason = parts.finishReason
                         detectRepetitionLoop(rawContent)?.let { loopAt ->
                             rawContent.setLength(loopAt)
                             finishReason = "repetition_abort"
                         }
-                        onProgress("", clipStreamPreview(splitThinkTags(rawContent.toString()).second))
+                        val (inlineT, cleanC) = splitThinkTags(rawContent.toString())
+                        val mergedThink = listOf(rawReasoning.toString().trim(), inlineT).filter { it.isNotEmpty() }.joinToString("\n\n")
+                        onProgress(clipStreamPreview(mergedThink), clipStreamPreview(cleanC))
                     } else {
-                        val reader = BufferedReader(InputStreamReader(stream, Charsets.UTF_8))
+                        val reader = BufferedReader(InputStreamReader(resp.body(), Charsets.UTF_8))
                         val nonSseBuf = StringBuilder()
                         var sawSseLine = false
                         while (true) {
                             currentCoroutineContext().ensureActive()
                             val line = reader.readLine() ?: break
+                            touchActivity()
                             val trimmed = line.trim()
                             if (trimmed.isEmpty()) continue
                             if (trimmed.startsWith("data:")) {
@@ -798,6 +943,7 @@ object AiTranslateClient {
                                 val data = trimmed.removePrefix("data:").trim()
                                 if (data == "[DONE]") break
                                 val delta = parseSseDelta(data) ?: continue
+                                if (delta.reasoning.isNotEmpty()) rawReasoning.append(delta.reasoning)
                                 if (delta.content.isNotEmpty()) rawContent.append(delta.content)
                                 if (delta.finishReason.isNotEmpty()) finishReason = delta.finishReason
                                 val loopAt = detectRepetitionLoop(rawContent)
@@ -807,10 +953,20 @@ object AiTranslateClient {
                                     finishReason = "repetition_abort"
                                     break
                                 }
+                                val thinkLoopAt = detectRepetitionLoop(rawReasoning)
+                                if (thinkLoopAt != null) {
+                                    rawReasoning.setLength(thinkLoopAt)
+                                    finishReason = "repetition_abort"
+                                    break
+                                }
                                 val now = System.currentTimeMillis()
                                 if (now - lastEmitMs >= SSE_PROGRESS_INTERVAL_MS) {
                                     lastEmitMs = now
-                                    onProgress("", clipStreamPreview(splitThinkTags(rawContent.toString()).second))
+                                    val (inlineT, cleanC) = splitThinkTags(rawContent.toString())
+                                    val mergedThink = listOf(rawReasoning.toString().trim(), inlineT)
+                                        .filter { it.isNotEmpty() }
+                                        .joinToString("\n\n")
+                                    onProgress(clipStreamPreview(mergedThink), clipStreamPreview(cleanC))
                                 }
                             } else if (!sawSseLine) {
                                 nonSseBuf.append(line).append('\n')
@@ -818,28 +974,35 @@ object AiTranslateClient {
                         }
                         if (!sawSseLine && nonSseBuf.isNotEmpty()) {
                             val parts = extractAssistantResponse(nonSseBuf.toString())
+                            rawReasoning.append(parts.reasoning)
                             rawContent.append(parts.content)
                             finishReason = parts.finishReason
                         }
                     }
                 }
 
-                val cleanContent = splitThinkTags(rawContent.toString()).second
+                val (inlineThink, cleanContent) = splitThinkTags(rawContent.toString())
+                val combinedThinking = listOf(rawReasoning.toString().trim(), inlineThink)
+                    .filter { it.isNotEmpty() }
+                    .joinToString("\n\n")
                 val hasStructured = parseFlatNumberedJsonMap(cleanContent).isNotEmpty() ||
                     parseTranslationItems(cleanContent, preserveExplicitIndex = true).isNotEmpty()
-                if (finishReason == "repetition_abort" && !hasStructured && attempt == 1) {
-                    // CONSTRAINT: 触发重复循环熔断且未截得有效 JSON 时，提高采样温度重试一次跳出贪心死循环。
+                if (finishReason == "repetition_abort" && !hasStructured && !repetitionRetried && attempt < 3) {
+                    // CONSTRAINT: 触发重复循环熔断且未截得有效 JSON 时，关闭思考参数并提高采样温度重试一次跳出贪心死循环。
+                    repetitionRetried = true
+                    includeEffort = false
+                    includeEnableThinking = false
                     temperature = 0.55
                     continue
                 }
-                onProgress("", clipStreamPreview(cleanContent))
+                onProgress(combinedThinking, clipStreamPreview(cleanContent))
                 val mergedItems = mergeOcrTranslations(regions, cleanContent)
                 val elapsed = (System.currentTimeMillis() - started + ocrElapsedMs).coerceAtLeast(1L)
                 return@withContext Result.success(
                     AiTranslateResult(
                         items = mergedItems,
-                        rawText = cleanContent.ifBlank { rawContent.toString() },
-                        thinking = "",
+                        rawText = if (cleanContent.isNotBlank()) cleanContent else if (combinedThinking.isNotEmpty()) "" else rawContent.toString(),
+                        thinking = combinedThinking,
                         finishReason = finishReason,
                         elapsedMs = elapsed,
                         model = "${settings.model.trim()} + OCR($providerLabel)",
@@ -868,8 +1031,10 @@ object AiTranslateClient {
                     original = r.text,
                     translated = translated,
                     box = r.box,
+                    inkColorArgb = r.inkColorArgb ?: AiTranslateItem.DEFAULT_BUBBLE_INK,
                     isOval = r.isWhiteBubble && r.inpaintPatchPath == null,
                     inpaintPatchPath = r.inpaintPatchPath,
+                    inkColorFromNative = r.inkColorArgb != null,
                 )
             }
         }
@@ -886,8 +1051,10 @@ object AiTranslateClient {
                 original = r.text,
                 translated = translated,
                 box = r.box,
+                inkColorArgb = r.inkColorArgb ?: AiTranslateItem.DEFAULT_BUBBLE_INK,
                 isOval = r.isWhiteBubble && r.inpaintPatchPath == null,
                 inpaintPatchPath = r.inpaintPatchPath,
+                inkColorFromNative = r.inkColorArgb != null,
             )
         }
     }
@@ -932,8 +1099,8 @@ object AiTranslateClient {
             }.joinToString("")
             else -> ""
         }
-        val reasoning = delta["reasoning_content"]?.jsonPrimitive?.contentOrNull
-            ?: delta["reasoning"]?.jsonPrimitive?.contentOrNull
+        val reasoning = (delta["reasoning_content"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() }
+            ?: (delta["reasoning"] as? JsonPrimitive)?.contentOrNull
             ?: ""
         return AssistantResponseParts(content = content, reasoning = reasoning, finishReason = finishReason)
     }
@@ -952,8 +1119,8 @@ object AiTranslateClient {
             }.joinToString("\n")
             else -> ""
         }
-        val reasoning = (message["reasoning_content"]?.jsonPrimitive?.contentOrNull
-            ?: message["reasoning"]?.jsonPrimitive?.contentOrNull
+        val reasoning = ((message["reasoning_content"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() }
+            ?: (message["reasoning"] as? JsonPrimitive)?.contentOrNull
             ?: "").trim()
         return AssistantResponseParts(content = content.trim(), reasoning = reasoning, finishReason = finishReason)
     }
@@ -972,6 +1139,13 @@ object AiTranslateClient {
             if (t.isNotEmpty()) thinks += t
             ""
         }.trim()
+        // 兼容部分推理模型省略起始 <think> 标签、直接以 </think> 结束思考的输出格式
+        val closeIdx = remainder.indexOf("</think>", ignoreCase = true)
+        if (closeIdx >= 0) {
+            val head = remainder.substring(0, closeIdx).trim()
+            if (head.isNotEmpty()) thinks += head
+            remainder = remainder.substring(closeIdx + "</think>".length).trim()
+        }
         // 兼容流式进行中或被截断、尚未闭合的 <think> 标签
         val openIdx = remainder.indexOf("<think>", ignoreCase = true)
         if (openIdx >= 0) {

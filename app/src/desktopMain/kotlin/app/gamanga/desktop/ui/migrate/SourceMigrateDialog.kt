@@ -124,7 +124,7 @@ private fun Modifier.softDialogShadow(shape: Shape): Modifier = this
     )
 
 /**
- * 手动换源弹窗（roadmap 第 5 节 / ）。
+ * 手动换源弹窗。
  *
  * ## 为什么是「一屏五步」而不是多步向导
  *
@@ -159,7 +159,7 @@ fun SourceMigrateDialog(
 ) {
     val scope = rememberCoroutineScope()
 
-    // ---- 入场动画：200ms 淡入 + 0.96→1（UI-SPEC 第 5 节，DrawerEasing） ----
+    // ---- 入场动画：200ms 淡入 + 0.96→1（DrawerEasing） ----
     var shown by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { shown = true }
     val appear by animateFloatAsState(
@@ -185,6 +185,7 @@ fun SourceMigrateDialog(
     var shownPreview by remember { mutableStateOf<Preview?>(null) }
 
     var planning by remember { mutableStateOf(false) }
+    var fetchingChapters by remember { mutableStateOf(false) }
     var migrating by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
 
@@ -212,34 +213,56 @@ fun SourceMigrateDialog(
         if (cur == null || candidates.none { it.key() == cur.key() }) selected = candidates.firstOrNull()
     }
 
-    // 选中变化 → 重算预览（读库放 IO，别在主线程查两次 SQLite）
+    // 选中变化 → 若章节未预拉则按需拉取，再重算预览（读库放 IO，别在主线程查两次 SQLite）
     LaunchedEffect(selected?.key()) {
-        val cand = selected
-        if (cand == null) {
+        val initialCand = selected
+        if (initialCand == null) {
             preview = null
+            fetchingChapters = false
+            planning = false
             return@LaunchedEffect
         }
+        val targetKey = initialCand.key()
         planning = true
         // 先清掉旧预览：否则用户改选后、新计划算完前，卡片上还是上一个候选的话数
         preview = null
-        preview = withContext(Dispatchers.IO) {
-            try {
-                val plan = SourceMigration.plan(repository, entry, cand)
-                val progress = repository.progressOf(entry.id)
-                val oldPos = if (progress == null) -1 else {
-                    repository.chaptersOf(entry.id)
-                        .sortedBy { it.index }
-                        .indexOfFirst { it.id == progress.chapterId }
+        try {
+            val cand = if (initialCand.chapters.isEmpty()) {
+                fetchingChapters = true
+                val loaded = try {
+                    SourceMigration.fetchChaptersForCandidate(initialCand)
+                } finally {
+                    if (selected?.key() == targetKey) fetchingChapters = false
                 }
-                Preview(plan, oldPos, progress?.page ?: 0)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                error = "读取迁移预览失败 · 这本书的旧章节状态没读到 · 重选一次候选"
-                null
+                if (loaded.chapters.isNotEmpty()) {
+                    candidates = candidates.map { if (it.key() == loaded.key()) loaded else it }
+                    if (selected?.key() == loaded.key()) selected = loaded
+                }
+                loaded
+            } else {
+                fetchingChapters = false
+                initialCand
             }
+            preview = withContext(Dispatchers.IO) {
+                try {
+                    val plan = SourceMigration.plan(repository, entry, cand)
+                    val progress = repository.progressOf(entry.id)
+                    val oldPos = if (progress == null) -1 else {
+                        repository.chaptersOf(entry.id)
+                            .sortedBy { it.index }
+                            .indexOfFirst { it.id == progress.chapterId }
+                    }
+                    Preview(plan, oldPos, progress?.page ?: 0)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    error = "读取迁移预览失败 · 这本书的旧章节状态没读到 · 重选一次候选"
+                    null
+                }
+            }
+        } finally {
+            if (selected?.key() == targetKey) planning = false
         }
-        planning = false
     }
 
     val canConfirm = selected != null &&
@@ -370,8 +393,15 @@ fun SourceMigrateDialog(
                 )
             }
 
-            // 选中了「章节未知」的候选：说清为什么不能点确认
-            if (selected != null && selected?.chapters?.isEmpty() == true) {
+            // 选中了「章节未知」的候选：按需加载中提示加载，加载完仍空则提示换候选
+            if (fetchingChapters) {
+                MixText(
+                    text = "正在获取该候选的章节列表…",
+                    modifier = Modifier.padding(horizontal = Tokens.Space.Xxl, vertical = Tokens.Space.Md),
+                    color = Tokens.Color.TextSecondary,
+                    style = Tokens.Type.Caption.toTextStyle(),
+                )
+            } else if (selected != null && selected?.chapters?.isEmpty() == true) {
                 MixText(
                     text = "这个源没有返回章节列表 · 迁移后无法阅读 · 换一个候选",
                     modifier = Modifier.padding(horizontal = Tokens.Space.Xxl, vertical = Tokens.Space.Md),
@@ -547,7 +577,7 @@ private fun metaLine(candidate: MigrateCandidate): String {
     return "${sourceNameOf(candidate.source)} · $author · $chapters"
 }
 
-// ---- 加载骨架（呼吸式明度循环，不用旋转圈：UI-SPEC 第 5 节禁止旋转 loading） ----
+// ---- 加载骨架（呼吸式明度循环） ----
 
 @Composable
 private fun SkeletonRow() {
@@ -634,13 +664,15 @@ private fun EmptyCandidates(entry: MangaEntry) {
 @Composable
 private fun PreviewCard(preview: Preview, modifier: Modifier = Modifier) {
     val plan = preview.plan
+    val previewShape = RoundedCornerShape(Tokens.Radius.Control)
     Column(
         Modifier
             .fillMaxWidth()
             .then(modifier)
             .padding(horizontal = Tokens.Space.Xxl)
-            .clip(RoundedCornerShape(Tokens.Radius.Control))
+            .clip(previewShape)
             .background(Tokens.Color.BgSunken)
+            .border(1.dp, Tokens.Color.BorderHairline, previewShape)
             .padding(Tokens.Space.Md),
         // 标题 / 新旧对比 / 说明三块之间 8，原来 4 太挤，三行像一段连续文字
         verticalArrangement = Arrangement.spacedBy(Tokens.Space.Sm),

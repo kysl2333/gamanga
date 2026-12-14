@@ -136,16 +136,21 @@ object BangumiMirrors {
         }
     }
 
-    /** 启动时恢复上次线路；配置缺失或损坏一律回落官方。 */
+    /** 启动时恢复上次线路；支持内置、已缓存目录镜像（dir:*）与自定义线路，配置缺失或损坏才回落官方。 */
     fun restore(prefs: Preferences) {
         val id = runCatching { prefs.get(KEY_ID, OFFICIAL_ID) }.getOrDefault(OFFICIAL_ID)
-        val saved = catalog.firstOrNull { it.id == id } ?: run {
-            val api = runCatching { prefs.get(KEY_API, "") }.getOrDefault("")
-            val image = runCatching { prefs.get(KEY_IMAGE, "") }.getOrDefault("")
-            if (id == "custom" && isHttps(api) && isHttps(image)) {
-                BangumiMirror("custom", "自定义线路", api.trimEnd('/'), image.trimEnd('/'), "手动填写")
-            } else Official
-        }
+        val known = loadCatalog(prefs)
+        val saved = known.firstOrNull { it.id == id }
+            ?: catalog.firstOrNull { it.id == id }
+            ?: run {
+                val api = runCatching { prefs.get(KEY_API, "") }.getOrDefault("")
+                val image = runCatching { prefs.get(KEY_IMAGE, "") }.getOrDefault("")
+                if (id != OFFICIAL_ID && isHttps(api) && isHttps(image)) {
+                    val label = if (id == "custom") "自定义线路" else id.removePrefix("dir:")
+                    val note = if (id == "custom") "手动填写" else "上次使用的镜像线路"
+                    BangumiMirror(id, label, api.trimEnd('/'), image.trimEnd('/'), note)
+                } else Official
+            }
         apply(saved)
     }
 

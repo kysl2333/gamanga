@@ -251,7 +251,7 @@ fun DetailCoverPreview(
                 .size(36.dp)
                 .shadow(4.dp, CircleShape)
                 .clip(CircleShape)
-                .background(if (closeHovered) Color(0xFFF2F2F7) else Color.White)
+                .background(if (closeHovered) Tokens.Color.HoverNeutral else Tokens.Color.BgElevatedSolid)
                 .hoverable(closeInteraction)
                 .clickable(interactionSource = closeInteraction, indication = null, onClick = onDismiss),
             contentAlignment = Alignment.Center,

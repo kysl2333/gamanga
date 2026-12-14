@@ -528,10 +528,14 @@ internal fun Modifier.readerWheelInput(
     controller: ReaderScrollController,
     mode: ReaderMode,
     pagesCount: Int,
+    horizontalAxis: Boolean = false,
+    reverseHorizontal: Boolean = false,
     onZoomStep: (Float) -> Unit,
     onPageWheel: (forward: Boolean) -> Unit,
 ): Modifier = composed {
     val currentMode by rememberUpdatedState(mode)
+    val horizontalAxisState by rememberUpdatedState(horizontalAxis)
+    val reverseHorizontalState by rememberUpdatedState(reverseHorizontal)
     val onZoomStepState by rememberUpdatedState(onZoomStep)
     val onPageWheelState by rememberUpdatedState(onPageWheel)
     // CONSTRAINT: 挂在 Initial pass 并消费事件，杜绝与 LazyColumn 原生滚轮双重滚动；
@@ -560,7 +564,14 @@ internal fun Modifier.readerWheelInput(
                     }
                     currentMode == ReaderMode.VERTICAL -> {
                         pageWheelAccum = 0f
-                        controller.enqueueWheel(dy * WHEEL_SCROLL_PX_PER_LINE)
+                        val effectiveDelta = when {
+                            dy != 0f -> dy
+                            horizontalAxisState -> if (reverseHorizontalState) -dx else dx
+                            else -> 0f
+                        }
+                        if (effectiveDelta != 0f) {
+                            controller.enqueueWheel(effectiveDelta * WHEEL_SCROLL_PX_PER_LINE)
+                        }
                     }
                     else -> {
                         controller.interruptMotion()
@@ -583,6 +594,8 @@ internal fun Modifier.readerVerticalDragAndTap(
     controller: ReaderScrollController,
     hScroll: ScrollState,
     needsHScroll: Boolean,
+    horizontalAxis: Boolean = false,
+    reverseHorizontal: Boolean = false,
     onTapPrev: () -> Unit,
     onTapNext: () -> Unit,
     onTapCenter: () -> Unit,
@@ -590,6 +603,8 @@ internal fun Modifier.readerVerticalDragAndTap(
 ): Modifier = composed {
     val needsHScrollState by rememberUpdatedState(needsHScroll)
     val hScrollState by rememberUpdatedState(hScroll)
+    val horizontalAxisState by rememberUpdatedState(horizontalAxis)
+    val reverseHorizontalState by rememberUpdatedState(reverseHorizontal)
     val onTapPrevState by rememberUpdatedState(onTapPrev)
     val onTapNextState by rememberUpdatedState(onTapNext)
     val onTapCenterState by rememberUpdatedState(onTapCenter)
@@ -605,8 +620,10 @@ internal fun Modifier.readerVerticalDragAndTap(
             var dragged = false
             var totalDx = 0f
             var totalDy = 0f
-            var lastDy = 0f
+            var lastPrimaryDelta = 0f
             val hScrollNow = if (needsHScrollState) hScrollState else null
+            val horizontalNow = horizontalAxisState
+            val reverseNow = reverseHorizontalState
             val velocityTracker = VelocityTracker()
             velocityTracker.addPosition(down.uptimeMillis, down.position)
 
@@ -625,15 +642,27 @@ internal fun Modifier.readerVerticalDragAndTap(
                 totalDy += delta.y
                 velocityTracker.addPosition(change.uptimeMillis, change.position)
                 if (!dragged && abs(totalDx) < touchSlop && abs(totalDy) < touchSlop) continue
-                if (!dragged) onDragStartLogState(down.position.y)
+                if (!dragged) onDragStartLogState(if (horizontalNow) down.position.x else down.position.y)
                 dragged = true
                 change.consume()
-                lastDy = delta.y
-                controller.enqueueDrag(delta.x, delta.y, hScrollNow)
+                val primaryDelta = if (horizontalNow) {
+                    if (reverseNow) -delta.x else delta.x
+                } else {
+                    delta.y
+                }
+                val crossDelta = if (horizontalNow) delta.y else delta.x
+                lastPrimaryDelta = primaryDelta
+                controller.enqueueDrag(crossDelta, primaryDelta, hScrollNow)
             }
 
             if (dragged) {
-                controller.startFling(velocityTracker.calculateVelocity().y, lastDy)
+                val velocity = velocityTracker.calculateVelocity()
+                val primaryVelocity = if (horizontalNow) {
+                    if (reverseNow) -velocity.x else velocity.x
+                } else {
+                    velocity.y
+                }
+                controller.startFling(primaryVelocity, lastPrimaryDelta)
             } else if (!down.isConsumed && !upConsumed) {
                 val w = size.width.toFloat()
                 val x = down.position.x

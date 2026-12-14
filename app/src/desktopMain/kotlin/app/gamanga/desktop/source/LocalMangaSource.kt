@@ -1,9 +1,7 @@
 package app.gamanga.desktop.source
 
 import app.gamanga.desktop.model.SourceType
-import org.w3c.dom.Element
 import java.io.ByteArrayInputStream
-import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
@@ -11,8 +9,6 @@ import java.nio.file.Paths
 import java.util.Base64
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
-import javax.xml.XMLConstants
-import javax.xml.parsers.DocumentBuilderFactory
 import kotlin.io.path.extension
 import kotlin.io.path.isDirectory
 import kotlin.io.path.isHidden
@@ -159,7 +155,7 @@ internal data class ComicInfoMeta(
     val tags: List<String> = emptyList(),
 )
 
-private val SUPPORTED_IMAGE_EXTS = setOf("jpg", "jpeg", "png", "webp", "bmp", "gif")
+private val SUPPORTED_IMAGE_EXTS = setOf("jpg", "jpeg", "png", "webp", "bmp", "gif", "jxl")
 internal val SUPPORTED_ARCHIVE_EXTS = setOf("cbz", "zip", "cbr", "rar", "cb7", "7z", "pdf", "epub")
 
 /** 判断文件名是否为本地源支持的图片（排除 macOS 资源叉与隐藏文件）。 */
@@ -176,7 +172,9 @@ internal fun isSupportedArchivePath(path: Path): Boolean =
     path.isRegularFile() && path.extension.lowercase() in SUPPORTED_ARCHIVE_EXTS
 
 /**
- * 自然排序比较：数字段按真实数值比较（第2话 < 第10话），文字段按忽略大小写比较。
+ * 自然排序比较：ASCII 数字段按真实数值比较（第2话 < 第10话），文字段按忽略大小写比较。
+ *
+ * CONSTRAINT: 仅识别 ASCII `'0'..'9'`，避免 Unicode 全角数字与普通字符混用破坏严格弱序触发 TimSort 崩溃。
  */
 internal fun naturalCompare(a: String, b: String): Int {
     var i = 0
@@ -186,11 +184,11 @@ internal fun naturalCompare(a: String, b: String): Int {
     while (i < na && j < nb) {
         val ca = a[i]
         val cb = b[j]
-        if (ca.isDigit() && cb.isDigit()) {
+        if (ca in '0'..'9' && cb in '0'..'9') {
             var ei = i
-            while (ei < na && a[ei].isDigit()) ei++
+            while (ei < na && a[ei] in '0'..'9') ei++
             var ej = j
-            while (ej < nb && b[ej].isDigit()) ej++
+            while (ej < nb && b[ej] in '0'..'9') ej++
             val sa = a.substring(i, ei).trimStart('0')
             val sb = b.substring(j, ej).trimStart('0')
             if (sa.length != sb.length) return sa.length.compareTo(sb.length)
@@ -212,16 +210,7 @@ internal fun naturalCompare(a: String, b: String): Int {
 
 /** 安全解析 ComicInfo.xml 字节，禁用外部实体，损坏或缺失字段时降级返回 null。 */
 internal fun parseComicInfoXml(bytes: ByteArray): ComicInfoMeta? = runCatching {
-    val factory = DocumentBuilderFactory.newInstance().apply {
-        isNamespaceAware = false
-        setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true)
-        runCatching { setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
-        runCatching { setFeature("http://xml.org/sax/features/external-general-entities", false) }
-        runCatching { setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
-        isXIncludeAware = false
-        isExpandEntityReferences = false
-    }
-    val doc = factory.newDocumentBuilder().parse(ByteArrayInputStream(bytes))
+    val doc = LocalArchiveContainer.secureXmlFactory().newDocumentBuilder().parse(ByteArrayInputStream(bytes))
     val root = doc.documentElement ?: return@runCatching null
 
     fun textOf(tag: String): String? {
@@ -296,40 +285,36 @@ internal object LocalArchiveImageReader {
     internal fun readZipEntryBytes(zipPath: Path, entryName: String): ByteArray =
         LocalArchiveContainer.readZipEntryBytesCached(zipPath, entryName)
 
-    internal fun <T> openZipReadingEntry(zipPath: Path, block: (ZipFile) -> T): T {
-        val file = zipPath.toFile()
-        try {
-            ZipFile(file, StandardCharsets.UTF_8).use { zip ->
-                return block(zip)
-            }
-        } catch (utf8Err: Throwable) {
-            // CONSTRAINT: 仅在文件存在且发生 ZIP 编码/CEN 头部异常时回退 GBK；SMB 断连等 IO 错误不得二次重开，避免超时翻倍。
-            val isEncodingErr = utf8Err is java.util.zip.ZipException ||
-                utf8Err is IllegalArgumentException ||
-                utf8Err is java.nio.charset.CharacterCodingException ||
-                utf8Err.cause is java.nio.charset.CharacterCodingException
-            if (!isEncodingErr || !Files.isRegularFile(zipPath)) throw utf8Err
-            return ZipFile(file, Charset.forName("GBK")).use { zip ->
-                block(zip)
-            }
+    internal fun <T> openZipReadingEntry(zipPath: Path, block: (ZipFile) -> T): T =
+        LocalArchiveContainer.openZipFile(zipPath).use(block)
+
+    internal fun listZipEntries(zipPath: Path): List<String> {
+        NativeArchiveBridge.listZipEntries(zipPath)?.let { return it }
+        return openZipReadingEntry(zipPath) { zip ->
+            zip.entries().asSequence()
+                .filterNot { it.isDirectory }
+                .map { it.name }
+                .toList()
         }
     }
 
-    internal fun listZipEntries(zipPath: Path): List<String> = openZipReadingEntry(zipPath) { zip ->
-        zip.entries().asSequence()
-            .filterNot { it.isDirectory }
-            .map { it.name }
-            .toList()
-    }
-
-    internal fun readOptionalZipEntry(zipPath: Path, exactOrSuffix: String): ByteArray? = runCatching {
-        openZipReadingEntry(zipPath) { zip ->
-            val entry: ZipEntry? = zip.getEntry(exactOrSuffix)
-                ?: zip.entries().asSequence().firstOrNull { !it.isDirectory && it.name.equals(exactOrSuffix, ignoreCase = true) }
-                ?: zip.entries().asSequence().firstOrNull { !it.isDirectory && it.name.substringAfterLast('/').equals(exactOrSuffix, ignoreCase = true) }
-            entry?.let { zip.getInputStream(it).use { s -> s.readBytes() } }
+    internal fun readOptionalZipEntry(zipPath: Path, exactOrSuffix: String): ByteArray? {
+        when (val native = NativeArchiveBridge.readOptionalZipEntry(zipPath, exactOrSuffix)) {
+            is NativeOptionalReadResult.Found -> return native.bytes
+            is NativeOptionalReadResult.NotFound,
+            is NativeOptionalReadResult.RejectedLimit,
+            -> return null
+            is NativeOptionalReadResult.Unavailable -> Unit
         }
-    }.getOrNull()
+        return runCatching {
+            openZipReadingEntry(zipPath) { zip ->
+                val entry: ZipEntry? = zip.getEntry(exactOrSuffix)
+                    ?: zip.entries().asSequence().firstOrNull { !it.isDirectory && it.name.equals(exactOrSuffix, ignoreCase = true) }
+                    ?: zip.entries().asSequence().firstOrNull { !it.isDirectory && it.name.substringAfterLast('/').equals(exactOrSuffix, ignoreCase = true) }
+                entry?.let { zip.getInputStream(it).use { s -> LocalArchiveContainer.readBoundedBytes(s) } }
+            }
+        }.getOrNull()
+    }
 
     internal fun readOptionalEntry(archivePath: Path, exactOrSuffix: String): ByteArray? =
         LocalArchiveContainer.readOptionalEntry(archivePath, exactOrSuffix)
@@ -366,11 +351,74 @@ object LocalMangaSource : SourceAdapter {
     }
 
     /** 探测并构建本地路径（文件夹或 `.cbz` / `.zip`）对应的详情与章节目录。 */
-    fun inspectPath(path: Path): Pair<SourceManga, List<SourceChapter>>? {
+    fun inspectPath(path: Path, forceRefresh: Boolean = false): Pair<SourceManga, List<SourceChapter>>? {
         val norm = path.toAbsolutePath().normalize()
-        if (norm.isDirectory()) return inspectDirectory(norm)
-        if (isSupportedArchivePath(norm)) return inspectArchive(norm)
+        if (norm.isDirectory()) return inspectDirectory(norm, forceRefresh)
+        if (isSupportedArchivePath(norm)) return inspectArchive(norm, forceRefresh)
         return null
+    }
+
+    /**
+     * 轻量变化检测：仅做单次顶层 `Files.list` / 文件存在性检查，不打开目录内任何压缩包或 PDF。
+     * 用于详情页已有完整数据库章节时跳过 5 秒以上的全量归档重扫；若新增/删除章节文件则返回 true 触发自动刷新。
+     */
+    internal fun hasLocalDetailsChanged(
+        mangaId: String,
+        knownChapters: List<SourceChapter>,
+        hasCover: Boolean,
+    ): Boolean {
+        if (knownChapters.isEmpty() || !hasCover) return true
+        val path = decodePathId(mangaId)?.toAbsolutePath()?.normalize() ?: return true
+        if (!Files.exists(path)) return true
+        if (isSupportedArchivePath(path)) {
+            val size = runCatching { Files.size(path) }.getOrDefault(0L)
+            return size <= 0L || LocalArchiveContainer.isArchiveStaleInCache(path)
+        }
+        if (!path.isDirectory()) return true
+
+        val entries = runCatching { Files.list(path).use { it.toList() } }.getOrNull() ?: return true
+        val knownIds = knownChapters.mapTo(HashSet(knownChapters.size)) { it.id }
+
+        val archiveChildren = mutableListOf<Path>()
+        val dirChildren = mutableListOf<Path>()
+        for (child in entries) {
+            if (child.name.startsWith('.')) continue
+            when {
+                isSupportedArchivePath(child) -> archiveChildren.add(child)
+                child.isDirectory() -> dirChildren.add(child)
+            }
+        }
+
+        if (archiveChildren.isEmpty() && dirChildren.isEmpty()) {
+            // 扁平单话图片目录：只核对单章 ID 与图片数量
+            val selfId = encodeDirChapterId(path)
+            if (knownChapters.size != 1 || knownChapters[0].id != selfId) return true
+            val imgCount = entries.count { it.isRegularFile() && isSupportedImageName(it.name) }
+            return imgCount == 0 || imgCount != knownChapters[0].pageCount
+        }
+
+        val currentCandidateIds = HashSet<String>(archiveChildren.size + dirChildren.size)
+        for (archive in archiveChildren) {
+            val cid = encodeArchiveChapterId(archive)
+            currentCandidateIds += cid
+            if (cid !in knownIds) return true
+        }
+        for (subDir in dirChildren) {
+            val cid = encodeDirChapterId(subDir)
+            currentCandidateIds += cid
+            if (cid !in knownIds && listDirImages(subDir).isNotEmpty()) return true
+        }
+        // 只要已知章节中有一项已从目录中消失或重命名，即触发刷新
+        return knownIds.any { it !in currentCandidateIds }
+    }
+
+    /** 仅读取目录根下的 `ComicInfo.xml`（< 1ms，不碰任何压缩包），用于详情页快速补全作者/简介。 */
+    internal fun readFastRootComicInfo(mangaId: String): ComicInfoMeta? {
+        val path = decodePathId(mangaId)?.toAbsolutePath()?.normalize() ?: return null
+        if (!path.isDirectory()) return null
+        val xml = path.resolve("ComicInfo.xml")
+        if (!xml.isRegularFile()) return null
+        return runCatching { Files.readAllBytes(xml) }.getOrNull()?.let(::parseComicInfoXml)
     }
 
     /**
@@ -461,7 +509,7 @@ object LocalMangaSource : SourceAdapter {
     )
     private val NUMERIC_DIR_REGEX = Regex("""^(?:v?\d{1,4}(?:[._-]\d{1,2})?)$""", RegexOption.IGNORE_CASE)
 
-    private fun inspectDirectory(dir: Path): Pair<SourceManga, List<SourceChapter>>? {
+    private fun inspectDirectory(dir: Path, forceRefresh: Boolean = false): Pair<SourceManga, List<SourceChapter>>? {
         val comicInfo = dir.resolve("ComicInfo.xml").takeIf { it.isRegularFile() }
             ?.let { runCatching { Files.readAllBytes(it) }.getOrNull()?.let(::parseComicInfoXml) }
 
@@ -470,44 +518,55 @@ object LocalMangaSource : SourceAdapter {
             it.isRegularFile() && it.nameWithoutExtension.equals("cover", ignoreCase = true) && isSupportedImageName(it.name)
         }
 
-        val chapterSources = mutableListOf<Pair<String, SourceChapter>>()
+        val chapterSources = mutableListOf<Triple<String, SourceChapter, String?>>()
         entries.forEach { child ->
+            if (child.name.startsWith('.')) return@forEach
             when {
                 child.isDirectory() -> {
                     val imgs = listDirImages(child)
                     if (imgs.isNotEmpty()) {
-                        chapterSources += child.name to SourceChapter(
-                            id = encodeDirChapterId(child),
-                            name = child.name,
-                            index = 0,
-                            pageCount = imgs.size,
-                            kind = ChapterKind.CHAPTER,
+                        chapterSources += Triple(
+                            child.name,
+                            SourceChapter(
+                                id = encodeDirChapterId(child),
+                                name = child.name,
+                                index = 0,
+                                pageCount = imgs.size,
+                                kind = ChapterKind.CHAPTER,
+                            ),
+                            imgs.first().toUri().toString(),
                         )
                     }
                 }
                 isSupportedArchivePath(child) -> {
-                    val inspected = runCatching { LocalArchiveContainer.inspect(child) }.getOrNull()
+                    val inspected = runCatching { LocalArchiveContainer.inspect(child, forceRefresh) }.getOrNull()
                     val imgs = inspected?.orderedImageEntries.orEmpty()
                     if (imgs.isNotEmpty()) {
                         val childMeta = inspected?.meta
                         val displayName = childMeta?.title?.takeIf { it.isNotBlank() }
                             ?: child.nameWithoutExtension
-                        chapterSources += child.nameWithoutExtension to SourceChapter(
-                            id = encodeArchiveChapterId(child),
-                            name = displayName,
-                            index = 0,
-                            pageCount = imgs.size,
-                            kind = ChapterKind.CHAPTER,
+                        val firstCover = (inspected?.coverEntry ?: imgs.firstOrNull())?.let {
+                            LocalArchiveImageReader.buildUri(child, it)
+                        }
+                        chapterSources += Triple(
+                            child.nameWithoutExtension,
+                            SourceChapter(
+                                id = encodeArchiveChapterId(child),
+                                name = displayName,
+                                index = 0,
+                                pageCount = imgs.size,
+                                kind = ChapterKind.CHAPTER,
+                            ),
+                            firstCover,
                         )
                     }
                 }
             }
         }
 
-        val chapters = if (chapterSources.isNotEmpty()) {
-            chapterSources
-                .sortedWith { a, b -> naturalCompare(a.first, b.first) }
-                .mapIndexed { idx, (_, ch) -> ch.copy(index = idx) }
+        val (chapters, firstChapterCover) = if (chapterSources.isNotEmpty()) {
+            val sorted = chapterSources.sortedWith { a, b -> naturalCompare(a.first, b.first) }
+            sorted.mapIndexed { idx, (_, ch, _) -> ch.copy(index = idx) } to sorted.first().third
         } else {
             val rootImages = listDirImages(dir)
             if (rootImages.isEmpty()) return null
@@ -519,11 +578,10 @@ object LocalMangaSource : SourceAdapter {
                     pageCount = rootImages.size,
                     kind = ChapterKind.CHAPTER,
                 )
-            )
+            ) to rootImages.first().toUri().toString()
         }
 
-        val fallbackCover = coverFile?.toUri()?.toString()
-            ?: firstImageUrlOfChapter(chapters.first().id)
+        val fallbackCover = coverFile?.toUri()?.toString() ?: firstChapterCover
 
         val manga = SourceManga(
             sourceId = encodePathId(dir),
@@ -537,8 +595,8 @@ object LocalMangaSource : SourceAdapter {
         return manga to chapters
     }
 
-    private fun inspectArchive(archive: Path): Pair<SourceManga, List<SourceChapter>>? {
-        val inspected = runCatching { LocalArchiveContainer.inspect(archive) }.getOrNull() ?: return null
+    private fun inspectArchive(archive: Path, forceRefresh: Boolean = false): Pair<SourceManga, List<SourceChapter>>? {
+        val inspected = runCatching { LocalArchiveContainer.inspect(archive, forceRefresh) }.getOrNull() ?: return null
         val imageEntries = inspected.orderedImageEntries
         if (imageEntries.isEmpty()) return null
 
@@ -606,9 +664,6 @@ object LocalMangaSource : SourceAdapter {
         }.sortedWith { a, b -> naturalCompare(a.name, b.name) }
     }
 
-    private fun firstImageUrlOfChapter(chapterId: String): String? =
-        pagesSync(chapterId).firstOrNull()?.url
-
     override suspend fun search(keyword: String, page: Int, pageSize: Int): List<SourceManga> = emptyList()
 
     override suspend fun detail(mangaId: String): SourceManga? {
@@ -623,7 +678,7 @@ object LocalMangaSource : SourceAdapter {
 
     override suspend fun loadDetails(mangaId: String, forceRefresh: Boolean): SourceDetails {
         val path = decodePathId(mangaId) ?: return SourceDetails(null, emptyList())
-        val pair = inspectPath(path) ?: return SourceDetails(null, emptyList())
+        val pair = inspectPath(path, forceRefresh) ?: return SourceDetails(null, emptyList())
         return SourceDetails(pair.first, pair.second, chaptersComplete = pair.second.isNotEmpty())
     }
 

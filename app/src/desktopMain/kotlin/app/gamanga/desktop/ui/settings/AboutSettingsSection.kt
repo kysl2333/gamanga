@@ -402,7 +402,7 @@ internal fun AboutSettingsSection(
     SettingsCollapsibleCard(
         title = "许可与第三方组件",
         cardKey = "about.licenses",
-        summary = "Apache License 2.0 · 8 个开源组件与字体",
+        summary = "Apache License 2.0 · 7 个开源组件与字体",
         help = "本程序不提供、不托管、不分发任何漫画内容，仅作为本地阅读与管理工具。",
         defaultExpanded = false,
     ) {
@@ -417,8 +417,6 @@ internal fun AboutSettingsSection(
         AboutComponent("SQLDelight", "Apache License 2.0 · 本地数据库")
         SettingsDivider()
         AboutComponent("JCEF / jcefmaven", "BSD 3-Clause · 内嵌 Chromium")
-        SettingsDivider()
-        AboutComponent("JNA", "Apache License 2.0 / LGPL 2.1 · 系统调用")
         SettingsDivider()
         AboutComponent("MiSans", "小米免费商用许可 · 正文字体")
         SettingsDivider()

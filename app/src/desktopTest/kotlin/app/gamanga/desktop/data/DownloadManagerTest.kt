@@ -1091,4 +1091,73 @@ class DownloadManagerTest {
             app.gamanga.desktop.source.CopyGuard.shared.clear()
         }
     }
+
+    @Test
+    fun `copymanga downloads pages strictly one by one in page order with pacing`() = runBlocking {
+        repository.setCopymangaDownloadAllowed(true)
+        repository.importFromSource(
+            SourceType.COPYMANGA,
+            SourceManga(sourceId = "cp5", title = "顺序单张"),
+            listOf(SourceChapter("c1", "第1话", 0)),
+        )
+        val inFlight = AtomicInteger(0)
+        val maxInFlight = AtomicInteger(0)
+        val fetchedOrder = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val pacingCalls = AtomicInteger(0)
+        val m = DownloadManager(
+            db = db,
+            rootDir = rootDir,
+            libraryRepository = repository,
+            maxParallelChapters = 2,
+            maxParallelPages = 4,
+            pagesOf = { _, chId ->
+                (0..4).map { idx -> PageImage(url = "https://img.example.com/$chId/p$idx.jpg") }
+            },
+            fetchPage = { page, _ ->
+                val cur = inFlight.incrementAndGet()
+                maxInFlight.updateAndGet { prev -> maxOf(prev, cur) }
+                delay(15)
+                fetchedOrder += page.url.substringAfterLast('/')
+                inFlight.decrementAndGet()
+                ByteArray(16)
+            },
+            copymangaPageDelayMs = {
+                pacingCalls.incrementAndGet()
+                5L
+            },
+        )
+
+        m.enqueue("copymanga:cp5", listOf(SourceChapter("c1", "第1话", 0)), "顺序单张")
+        awaitIdle(m)
+
+        assertEquals(1, maxInFlight.get(), "拷贝漫画强制下载必须严格单张串行，不得并发抓图")
+        assertEquals(
+            listOf("p0.jpg", "p1.jpg", "p2.jpg", "p3.jpg", "p4.jpg"),
+            fetchedOrder.toList(),
+            "拷贝漫画必须严格按页序依次下载",
+        )
+        assertEquals(4, pacingCalls.get(), "5 页顺序下载应在后 4 页之间触发 4 次节奏间隔")
+        assertEquals(DownloadStatus.COMPLETED, m.tasks.value["copymanga:cp5#c1"]?.status)
+    }
+
+    @Test
+    fun `resumed download preserves existing page bytes and ignores out-of-range stale files`() = runBlocking {
+        importManga()
+        val dir = chapterDirOf("komiic:228", "286")
+        Files.createDirectories(dir)
+        // 预先落盘第 0 页（100 字节）与 1 个越界残留文件 0009.jpg（999 字节）
+        Files.write(dir.resolve("0000.jpg"), ByteArray(100))
+        Files.write(dir.resolve("0009.jpg"), ByteArray(999))
+
+        val m = manager()
+        m.enqueue("komiic:228", listOf(SourceChapter(id = "286", name = "286 续传", index = 0)))
+        awaitIdle(m)
+
+        val task = m.tasks.value["komiic:228#286"]
+        assertNotNull(task)
+        assertEquals(DownloadStatus.COMPLETED, task.status)
+        assertEquals(3, task.downloadedPages)
+        // 100 (已有 p0) + 10 (p1) + 10 (p2) = 120，不能丢失 p0，也不得计入越界 0009.jpg
+        assertEquals(120L, task.totalBytes)
+    }
 }

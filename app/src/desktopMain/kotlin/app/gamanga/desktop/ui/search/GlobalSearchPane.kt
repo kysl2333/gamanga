@@ -388,7 +388,7 @@ private fun SkeletonGrid(columns: Int) {
                             .clip(RoundedCornerShape(Tokens.Radius.Card))
                             .background(
                                 Brush.verticalGradient(
-                                    listOf(Tokens.Color.BgSunken, Color(0xFFEDEDF0)),
+                                    listOf(Tokens.Color.BgElevatedSolid, Tokens.Color.BgSunken),
                                 )
                             )
                     )

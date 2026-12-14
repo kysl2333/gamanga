@@ -9,6 +9,7 @@ local.properties
 
 # Local CEF runtime & logs
 app/jcef-bundle/
+app/hs_err_pid*.log
 logs/
 
 # IDE & OS
@@ -20,3 +21,8 @@ Thumbs.db
 # Python cache
 __pycache__/
 *.pyc
+
+# Rust sidecar build outputs
+sidecar/target/
+sidecar/ocr-worker/target/
+sidecar/archive-engine/target/

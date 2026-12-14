@@ -42,7 +42,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.foundation.focusable
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.toPainter
+import androidx.compose.ui.graphics.painter.BitmapPainter
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.isAltPressed
@@ -409,7 +409,12 @@ private fun BrowserBody(
                 )
                 TextButton(
                     onClick = {
-                        runCatching { java.awt.Desktop.getDesktop().browse(java.net.URI.create(dlUrl)) }
+                        val safeUri = sanitizeExternalBrowserUrl(dlUrl)
+                        if (safeUri != null) {
+                            scope.launch(Dispatchers.IO) {
+                                runCatching { java.awt.Desktop.getDesktop().browse(safeUri) }
+                            }
+                        }
                         host.dismissInterceptedDownload()
                     }
                 ) { Text("用系统浏览器下载", fontSize = 12.sp) }
@@ -458,7 +463,7 @@ private fun BrowserCanvas(
     // 早期用「帧序号 + 每 vsync 轮询」，在 240Hz 屏上等于每秒逼出 240 次无意义呈现，
     // 与 CEF 的 paint 节奏拍频，是 G-Sync 闪烁的来源之一。
     val frame by host.frameFlow.collectAsState()
-    val painter: Painter? = frame?.let { remember(it) { it.toPainter() } }
+    val painter: Painter? = frame?.let { remember(it) { BitmapPainter(it) } }
 
     if (painter != null) {
         Image(
@@ -572,4 +577,15 @@ private fun modifiersOf(m: androidx.compose.ui.input.pointer.PointerKeyboardModi
     if (m.isAltPressed) mask = mask or InputEvent.ALT_DOWN_MASK
     if (m.isMetaPressed) mask = mask or InputEvent.META_DOWN_MASK
     return mask
+}
+
+/** 仅允许标准 http/https URL 交由系统浏览器打开，阻断 file://、UNC 与自定义危险协议。 */
+internal fun sanitizeExternalBrowserUrl(rawUrl: String): java.net.URI? {
+    val trimmed = rawUrl.trim()
+    if (trimmed.isEmpty()) return null
+    val uri = runCatching { java.net.URI(trimmed) }.getOrNull() ?: return null
+    val scheme = uri.scheme?.lowercase() ?: return null
+    if (scheme != "http" && scheme != "https") return null
+    if (uri.host.isNullOrBlank()) return null
+    return uri
 }

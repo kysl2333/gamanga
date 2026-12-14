@@ -56,7 +56,7 @@ val generateBuildInfo by tasks.registering {
 }
 
 kotlin {
-    jvmToolchain(21)
+    jvmToolchain(25)
     jvm("desktop") {
         if (providers.gradleProperty("gamanga.werror").orNull == "1") {
             compilerOptions {
@@ -74,11 +74,10 @@ kotlin {
                 implementation(libs.sqldelight.coroutines.extensions)
                 implementation(libs.jcefmaven)
                 implementation(libs.kotlinx.serialization.json)
-                implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
+                implementation(libs.kotlinx.coroutines.core)
                 // CONSTRAINT: 必须保留 kotlinx-coroutines-swing。Compose Desktop 默认不注册 Dispatchers.Main，
                 // 缺失会导致依赖 Main dispatcher 的协程（如备份导入进度回调）直接抛 IllegalStateException。
-                implementation("org.jetbrains.kotlinx:kotlinx-coroutines-swing:1.10.2")
-                implementation("net.java.dev.jna:jna-platform:5.17.0")
+                implementation(libs.kotlinx.coroutines.swing)
                 implementation(libs.junrar)
                 implementation(libs.commons.compress)
                 implementation(libs.tukaani.xz)
@@ -90,7 +89,7 @@ kotlin {
                 implementation(kotlin("test"))
                 implementation(libs.sqldelight.sqlite.driver)
                 implementation(libs.sqldelight.coroutines.extensions)
-                implementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
+                implementation(libs.kotlinx.coroutines.test)
                 implementation(compose.desktop.uiTestJUnit4)
             }
         }
@@ -109,8 +108,10 @@ sqldelight {
 // 否则 JCEF OSR 反射 sun.awt 完成 WGL 像素格式匹配会失败；CEF 首次初始化较慢，需保留 5 分钟超时。
 tasks.withType<Test>().configureEach {
     jvmArgs(
+        "-XX:+UseCompactObjectHeaders",
+        "--enable-native-access=ALL-UNNAMED",
         "--add-opens=java.desktop/sun.awt=ALL-UNNAMED",
-        "--add-opens=java.desktop/sun.awt.windows=ALL-UNNAMED"
+        "--add-opens=java.desktop/sun.awt.windows=ALL-UNNAMED",
     )
     timeout.set(Duration.ofMinutes(5))
     System.getProperty("gamanga.adblock")?.let { systemProperty("gamanga.adblock", it) }
@@ -131,18 +132,25 @@ val appJvmArgs = listOf(
     "-Xmx1024m",
     "-XX:SoftMaxHeapSize=384m",
     "-XX:+UseG1GC",
+    "-XX:+UseCompactObjectHeaders",
     "-XX:MaxGCPauseMillis=16",
     "-XX:+G1PeriodicGCInvokesConcurrent",
     "-XX:G1PeriodicGCInterval=10000",
     "-XX:G1PeriodicGCSystemLoadThreshold=0",
+    "--enable-native-access=ALL-UNNAMED",
     "--add-opens=java.desktop/sun.awt=ALL-UNNAMED",
-    "--add-opens=java.desktop/sun.awt.windows=ALL-UNNAMED"
+    "--add-opens=java.desktop/sun.awt.windows=ALL-UNNAMED",
 )
 
 compose {
     desktop {
         application {
             mainClass = "app.gamanga.desktop.MainKt"
+            // CONSTRAINT: Gradle Daemon 运行在 JDK 21，必须显式将打包与运行时的 javaHome 绑定至 JDK 25 Toolchain，
+            // 否则 jlink/jpackage 会误打入 JDK 21 运行时导致 class v69 与 -XX:+UseCompactObjectHeaders 启动失败。
+            javaHome = javaToolchains.launcherFor {
+                languageVersion.set(JavaLanguageVersion.of(25))
+            }.get().metadata.installationPath.asFile.absolutePath
             jvmArgs += appJvmArgs
             nativeDistributions {
                 // CONSTRAINT: jpackage 精简 JRE 不会自动包含 java.sql、java.net.http 等模块，
@@ -155,12 +163,12 @@ compose {
                     "java.prefs",        // jdeps 依赖
                     "java.instrument",   // sqlite-jdbc
                     "java.compiler",     // sqlite-jdbc
-                    "jdk.unsupported",   // JNA / sun.misc.Unsafe
                     "java.logging",      // JCEF / java.util.logging
                     "java.naming",       // JDBC / URL 处理
                     "java.management",   // MXBean 探测
                     "java.xml",          // 备份与序列化
                     "jdk.crypto.ec",     // HTTPS ECDHE 曲线，缺失会导致多数站点 TLS 握手失败
+                    "jdk.charsets",      // GBK/GB18030 等扩展字符集，缺失会导致打包版读取中文 ZIP/SMB 抛异常
                     "jdk.zipfs",         // jar 文件系统
                 )
                 targetFormats(TargetFormat.Exe, TargetFormat.Msi)

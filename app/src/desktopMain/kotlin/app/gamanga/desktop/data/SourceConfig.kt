@@ -1,9 +1,9 @@
 package app.gamanga.desktop.data
 
 import app.gamanga.desktop.core.AppLog
+import app.gamanga.desktop.core.Win32FfmInterop
 import app.gamanga.desktop.model.SourceType
 import app.gamanga.desktop.source.Sources
-import com.sun.jna.platform.win32.Crypt32Util
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.serialization.json.Json
@@ -16,6 +16,8 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.Base64
 
 /**
@@ -128,8 +130,7 @@ object SourceConfig {
         ),
         SourceType.MANGABZ to SourceEndpoint(
             baseUrl = "https://www.mangabz.com",
-            // 翻页器（/m{cid}-p{n}）与 asHx 取图路径没模板化：改那两条时解析代码也要改，
-            // 只改路径救不回来（见 AD档 1 的范围）
+            // 翻页器（/m{cid}-p{n}）与 asHx 取图路径未模板化，需与解析逻辑同步变更
             paths = mapOf(
                 "search" to "/search?title={kw}",
                 "detail" to "/{id}bz/",
@@ -357,8 +358,22 @@ object SourceConfig {
                 password = e.password,
             )
         }.filterValues { !it.isEmpty }
-        to.parentFile?.mkdirs()
-        to.writeText(encode(normalized), Charsets.UTF_8)
+        val target = to.toPath().toAbsolutePath().normalize()
+        val parent = target.parent
+        parent?.let { Files.createDirectories(it) }
+        val encoded = encode(normalized)
+        val tmp = Files.createTempFile(parent, "sources-", ".tmp")
+        try {
+            Files.writeString(tmp, encoded, Charsets.UTF_8)
+            try {
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            } catch (_: Exception) {
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING)
+            }
+        } catch (t: Throwable) {
+            runCatching { Files.deleteIfExists(tmp) }
+            throw t
+        }
         raw = normalized
         loaded = true
         _revision.value++
@@ -372,17 +387,14 @@ object SourceConfig {
     private fun isWindowsOs(): Boolean =
         System.getProperty("os.name").orEmpty().startsWith("Windows", ignoreCase = true)
 
-    /** 使用 Windows DPAPI（CurrentUser）加密敏感凭据；非 Windows 环境原样透传。 */
+    /** 使用 Windows DPAPI（CurrentUser）加密敏感凭据（fail-closed，严禁明文降级）；非 Windows 环境原样透传。 */
     internal fun protectSecret(plain: String): String {
         if (plain.isBlank() || plain.startsWith(DPAPI_PREFIX)) return plain
         if (!isWindowsOs()) return plain
         val bytes = plain.toByteArray(Charsets.UTF_8)
         return try {
-            val encrypted = Crypt32Util.cryptProtectData(bytes)
+            val encrypted = Win32FfmInterop.dpapiProtectWithFallback(bytes)
             DPAPI_PREFIX + Base64.getEncoder().encodeToString(encrypted)
-        } catch (e: Throwable) {
-            AppLog.w("SourceConfig", "DPAPI 加密凭据失败，回退原值", e)
-            plain
         } finally {
             bytes.fill(0)
         }
@@ -396,7 +408,8 @@ object SourceConfig {
         val payload = stored.removePrefix(DPAPI_PREFIX).trim()
         if (payload.isEmpty()) return ""
         return try {
-            val plain = Crypt32Util.cryptUnprotectData(Base64.getDecoder().decode(payload))
+            val decoded = Base64.getDecoder().decode(payload)
+            val plain = Win32FfmInterop.dpapiUnprotectWithFallback(decoded)
             try {
                 String(plain, Charsets.UTF_8)
             } finally {

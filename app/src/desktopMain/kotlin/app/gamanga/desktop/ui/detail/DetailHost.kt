@@ -67,19 +67,10 @@ import kotlinx.coroutines.withContext
 /**
  * 详情二级页的**宿主**。
  *
- * ## 为什么要有这一层
+ * 将状态机与渲染收口于单一组件，由书架、阅览、历史等一级页面各自挂载 `DetailHost(state = ...)`，
+ * 避免多处复制导致交互分叉。
  *
- * 「在书架页点击漫画封面时，在**该书架页内**展示二级详情页；在阅览页点击
- * 漫画封面时，在**该阅览页内**展示二级详情页」。
- *
- * 上一轮的详情页只长在浏览页里——状态（选中的书 / 章节 / 多选下载 / 换源目标）和渲染
- * 全都写在 `BrowseScreen` 内部。书架页要用它，只有两条路：复制一份（必然飘，UI-SPEC 3.6
- * 的教训），或者跳转到浏览页（正是用户这次否掉的行为）。
- *
- * 所以抽成这里：**状态机 + 渲染**都收进来，三个页面各自 `DetailHost(state = ...)`，
- * 谁都不再自己持有详情状态。`open()` 之后面板立刻上屏（见下面的时序），数据到了再补内容。
- *
- * ## 打开时序（用户硬要求：「点击封面后立即弹出详情页，并先显示加载中状态」）
+ * ## 打开时序
  *
  * ```
  * open(manga) ──① 同步：selected = manga、loading = true ──→ 面板开始上滑（骨架态）
@@ -87,9 +78,11 @@ import kotlinx.coroutines.withContext
  *             ──③ 后台：detail + chapters，成功才覆盖，最后 loading = false
  * ```
  *
- * ①② 都是同步的，所以「点下去」和「面板开始动」之间没有任何等待。上一轮的实现在
- * `openDetail` 里先读库再赋值，拷贝漫画那种 6~8 秒的源会让用户点完以为没反应。
+ * ①② 均为同步执行，确保点击封面后面板立即响应并展示骨架/本地章节，不等待慢源站网络返回。
  */
+
+/** 详情页内换源完成后的全局导航回调（切回主书架并弹出新换源作品详情页）。 */
+val LocalOnMangaMigrated = androidx.compose.runtime.staticCompositionLocalOf<((newLocalId: String) -> Unit)?> { null }
 
 /** 面板宽度占可用宽度的比例。 */
 private const val PanelWidthFraction = 0.62f
@@ -264,6 +257,35 @@ class DetailHostState internal constructor(
         // ---- ② 后台刷新：网络成功才覆盖 ----
         openJob = scope.launch {
             try {
+                if (type == SourceType.LOCAL && hasCompleteLocal) {
+                    val changed = withContext(Dispatchers.IO) {
+                        app.gamanga.desktop.source.LocalMangaSource.hasLocalDetailsChanged(
+                            manga.sourceId,
+                            local,
+                            hasCover = !initialCover.isNullOrBlank(),
+                        )
+                    }
+                    if (!changed) {
+                        if (!hasFreshMeta) {
+                            val fastMeta = withContext(Dispatchers.IO) {
+                                app.gamanga.desktop.source.LocalMangaSource.readFastRootComicInfo(manga.sourceId)
+                            }
+                            if (fastMeta != null && selected?.sourceId == manga.sourceId && sourceType == type) {
+                                val currentSelected = selected ?: merged
+                                val enriched = currentSelected.copy(
+                                    title = fastMeta.series ?: fastMeta.title ?: currentSelected.title,
+                                    author = fastMeta.writer ?: currentSelected.author,
+                                    year = fastMeta.year ?: currentSelected.year,
+                                    description = fastMeta.summary ?: currentSelected.description,
+                                    tags = fastMeta.tags.ifEmpty { currentSelected.tags },
+                                )
+                                DetailMetaCache.put(id, enriched)
+                                selected = enriched
+                            }
+                        }
+                        return@launch
+                    }
+                }
                 val lastRefreshedAt = if (type == SourceType.COPYMANGA) {
                     withContext(Dispatchers.IO) {
                         repository.getPref(PREF_COPY_DETAIL_LAST_REFRESH_PREFIX + id)?.toLongOrNull()
@@ -308,11 +330,12 @@ class DetailHostState internal constructor(
         } else {
             ImageCache.clearFailedUrl(manga.coverUrl)
         }
-        coverReloadKey++
         loading = true
         chapterNotice = null
         openJob = scope.launch {
             try {
+                withContext(Dispatchers.IO) { CoverCache.invalidate(manga.coverUrl) }
+                coverReloadKey++
                 refresh(manga, type, adapter, id, forceRefresh = true)
             } catch (e: CancellationException) {
                 throw e
@@ -370,15 +393,21 @@ class DetailHostState internal constructor(
     fun enterDownloadMode() = guardCopymangaDownload {
         val id = localId ?: return@guardCopymangaDownload
         val manga = selected ?: return@guardCopymangaDownload
+        val type = sourceType ?: return@guardCopymangaDownload
+        val currentChapters = chapters
         if (repository.libraryItems.value.none { it.entry.id == id }) {
             // 下载有 manga 外键，没入书架先自动导入（移出书架会连带清掉下载）
             scope.launch {
-                runCatching {
+                try {
                     withContext(Dispatchers.IO) {
-                        repository.importFromSource(sourceType!!, manga, chapters)
+                        repository.importFromSource(type, manga, currentChapters)
                     }
+                    showHint("已加入书架，进入多选下载：点章节格勾选，『取消』退出")
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    showHint("自动入架失败：${t.message ?: "未知原因"}")
                 }
-                showHint("已加入书架，进入多选下载：点章节格勾选，『取消』退出")
             }
         } else {
             showHint("已进入多选下载：点章节格勾选，『取消』退出")
@@ -388,23 +417,26 @@ class DetailHostState internal constructor(
     }
 
     /**
-     * 从章节右键菜单进入**多选模式**（实测）。
+     * 从章节右键菜单进入**多选模式**。
      *
-     * 和「下载」按钮进的是同一套勾选界面（复用现有下载勾选界面），
-     * 区别只在于进来之后工具条多了「标记已读 / 标记未读」两个批量动作。
-     * [seedChapterId] = 右键点中的那一章，进来就顺手勾上——用户已经指着它了，
-     * 不勾等于让他再点一次。
+     * 复用下载勾选界面，工具条额外提供「标记已读 / 标记未读」批量动作；
+     * [seedChapterId] 为右键点中的章节，进入即默认勾选。
      */
     fun enterMultiSelect(seedChapterId: String? = null) {
         val id = localId ?: return
+        val type = sourceType ?: return
+        val currentChapters = chapters
         if (repository.libraryItems.value.none { it.entry.id == id }) {
             // 标记已读 / 下载都写库，需要 manga 行存在；没入书架就先入架
             val manga = selected ?: return
             scope.launch {
-                runCatching {
+                try {
                     withContext(Dispatchers.IO) {
-                        repository.importFromSource(sourceType!!, manga, chapters)
+                        repository.importFromSource(type, manga, currentChapters)
                     }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
                 }
             }
         }
@@ -436,7 +468,7 @@ class DetailHostState internal constructor(
             .toSet()
     }
 
-    /** 全选**全部**章节（实测）。 */
+    /** 全选**全部**章节。 */
     fun selectAll() {
         downloadSelected = chapters.map { it.id }.toSet()
     }
@@ -447,10 +479,10 @@ class DetailHostState internal constructor(
     }
 
     /**
-     * 批量标记已读 / 未读（实测）。
+     * 批量标记已读 / 未读。
      *
-     * 逐章调 [LibraryRepository.setChapterRead]：它自己会补幽灵行、推进
-     * `progressVersion`，详情页的章节状态随之重读（颜色立刻变），不需要额外刷新。
+     * 逐章调 [LibraryRepository.setChapterRead]：自动补全缺失章节行并推进 `progressVersion`，
+     * 详情页章节状态随之重读，不需要额外刷新。
      */
     fun markSelectedRead(read: Boolean) {
         val id = localId ?: return
@@ -478,10 +510,13 @@ class DetailHostState internal constructor(
         scope.launch {
             // 下载表带 manga 外键：未入架的局域网/网络漫画先确保落库，再入队下载
             if (repository.allMangaIds.value?.contains(id) != true) {
-                runCatching {
+                try {
                     withContext(Dispatchers.IO) {
                         repository.importFromSource(type, manga, allChapters)
                     }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
                 }
             }
             downloadManager.enqueue(id, chosen, manga.title)
@@ -496,10 +531,13 @@ class DetailHostState internal constructor(
         val allChapters = chapters
         scope.launch {
             if (repository.allMangaIds.value?.contains(id) != true) {
-                runCatching {
+                try {
                     withContext(Dispatchers.IO) {
                         repository.importFromSource(type, manga, allChapters)
                     }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
                 }
             }
             downloadManager.enqueue(id, listOf(chapter), manga.title)
@@ -511,30 +549,26 @@ class DetailHostState internal constructor(
     }
 
     fun addToShelf() {
-        val id = localId ?: return
         val manga = selected ?: return
+        val type = sourceType ?: return
+        val currentChapters = chapters
         scope.launch {
-            runCatching {
+            try {
                 withContext(Dispatchers.IO) {
-                    repository.importFromSource(sourceType!!, manga, chapters)
+                    repository.importFromSource(type, manga, currentChapters)
                 }
-            }.onFailure { showHint("加入书架失败：${it.message ?: "未知原因"}") }
-            showHint("已加入书架：${manga.title}")
+                showHint("已加入书架：${manga.title}")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                showHint("加入书架失败：${t.message ?: "未知原因"}")
+            }
         }
     }
 
     /**
-     * 移出书架 = **软移出**（只把 `inLibrary` 置 0）。
-     *
-     * 用户：「移除书架后会把记录都消除掉，要求保留记录防止误点被删」。
-     * 根因就在这里：上一版调的是 `removeFromLibrary` —— 那是**硬删**，
-     * 一个事务里把 `readingProgress` → `chapter` → `manga` 三张表按顺序删光，
-     * 阅读位置、已读标记、历史记录全部消失，误点一下不可恢复。
-     *
-     * 书架页的多选删除早就改成了 `hideFromLibrary`（只翻标志位，可撤销），
-     * 详情页这颗按钮漏改，于是出现「同一件事两套语义」。
-     * 现在两边一致：**行还在库里，只是不在书架上**，重新加入书架时阅读位置原样回来。
-     * 代价只有一行 `manga` + 若干 `chapter` + 一条 `progress`，一本书几十 KB 量级。
+     * 移出书架采用软移出（仅将 `inLibrary` 置 0，与书架页多选删除共用 `hideFromLibrary` 语义），
+     * 保留 `manga` / `chapter` / `readingProgress` 记录，重新加入书架后可完整恢复阅读进度。
      */
     fun removeFromShelf() {
         val id = localId ?: return
@@ -547,10 +581,11 @@ class DetailHostState internal constructor(
     fun requestMigrate() {
         val id = localId ?: return
         val manga = selected ?: return
+        val type = sourceType ?: return
         migrateTarget = MangaEntry(
             id = id,
             title = manga.title,
-            source = sourceType!!,
+            source = type,
             sourceMangaId = manga.sourceId,
             coverUrl = manga.coverUrl,
             author = manga.author,
@@ -809,12 +844,16 @@ fun DetailHost(
         }
 
         // 换源弹窗：整页最前（盖住详情面板）
+        val onGlobalMigrated = LocalOnMangaMigrated.current
         state.migrateTarget?.let { target ->
             SourceMigrateDialog(
                 entry = target,
                 repository = repository,
                 onDismiss = { state.dismissMigrate() },
-                onMigrated = { newLocalId -> state.onMigrated(newLocalId) },
+                onMigrated = { newLocalId ->
+                    state.onMigrated(newLocalId)
+                    onGlobalMigrated?.invoke(newLocalId)
+                },
             )
         }
 
@@ -874,7 +913,7 @@ private val DetailPanelShape = RoundedCornerShape(
  * ## 为什么包成独立函数而不是直接写 `AnimatedVisibility`
  *
  * 调用点在 `BoxScope` 里，`AnimatedVisibility` 会匹配到 `BoxScope.AnimatedVisibility`；
- * 挪进这个不带 LayoutScope 接收者的函数里，顶层那个重载就能正常解析（上一轮踩过）。
+ * 拆到不带 `LayoutScope` 接收者的函数里，顶层重载才能正常解析。
  */
 @Composable
 private fun DetailPanelSlide(
@@ -914,14 +953,10 @@ private fun DetailPanelSlide(
 }
 
 /**
- * 详情面板外面的**透明点击层**（没有底色）。
+ * 详情面板外面的**透明点击层**（无底色遮罩）。
  *
- * 用户：「在浏览页打开的二级详情页不要再有遮盖一级菜单的灰色阴影背景」。
- * 上一版铺了一层 8% 黑，目的是「提示这里浮了一层」——但面板自己已经有 28dp 阴影，
- * 再压一层灰只会让一级菜单（dock、封面墙）发闷，看起来像整页被停用了。
- *
- * 所以底色去掉，**只保留点击语义**：点面板外的任何地方仍然收回详情（用户早前的口径
- * 「点一级菜单就把二级菜单收回去」不能丢）。淡入淡出保留，纯为了和面板同步出现。
+ * 面板自身已有 28dp 阴影区分层级，透明点击层仅保留点击面板外部收起详情的交互语义，
+ * 避免对一级菜单与封面墙叠加灰暗遮罩；淡入淡出用于与面板动画同步。
  */
 @Composable
 private fun DetailScrim(visible: Boolean, onClick: () -> Unit) {

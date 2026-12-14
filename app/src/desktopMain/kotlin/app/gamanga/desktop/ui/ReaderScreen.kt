@@ -25,14 +25,18 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -420,7 +424,8 @@ fun ReaderScreen(
     var continuousSessionActive by remember { mutableStateOf(false) }
     // 本话级翻译持久化与按页独立并发状态（支持双页与提前预译独立并发，同话翻页保留，换话/关阅读器清空）
     val chapterTranslations = remember(index) { mutableStateMapOf<Int, AiTranslateResult>() }
-    val translateJobs = remember(index) { mutableStateMapOf<Int, Job>() }
+    // CONSTRAINT: translateJobs 不可绑定 remember(index)，否则换话重组瞬间即丢弃旧 Map，导致旧话翻译协程全量逃逸泄漏。
+    val translateJobs = remember { mutableStateMapOf<Int, Job>() }
     val translatingPages = remember(index) { mutableStateMapOf<Int, Boolean>() }
     val pageTranslateTimedOut = remember(index) { mutableStateMapOf<Int, Boolean>() }
     val pageStreamingThinking = remember(index) { mutableStateMapOf<Int, String>() }
@@ -464,6 +469,13 @@ fun ReaderScreen(
         )
     }
 
+    DisposableEffect(index) {
+        onDispose {
+            translateJobs.values.forEach { it.cancel() }
+            translateJobs.clear()
+        }
+    }
+
     LaunchedEffect(index) {
         pageBoundsInRoot.clear()
         MangaUpscaleService.clearCache()
@@ -486,6 +498,8 @@ fun ReaderScreen(
         aiSettings.baseUrl,
         aiSettings.model,
         aiSettings.targetLang,
+        aiSettings.thinkingEnabled,
+        aiSettings.reasoningEffort,
         localOcrSettings.inpaintEnabled,
         localOcrSettings.detectorTier,
         localOcrSettings.recognizerTier,
@@ -538,8 +552,13 @@ fun ReaderScreen(
         cropRect: CropRect?,
         bypassCache: Boolean,
         isPrefetch: Boolean = false,
+        waitBeforeLlm: kotlinx.coroutines.CompletableDeferred<Unit>? = null,
+        signalEnteredLlm: kotlinx.coroutines.CompletableDeferred<Unit>? = null,
     ) {
-        val targetPage = pages.getOrNull(pageIdx) ?: return
+        val targetPage = pages.getOrNull(pageIdx) ?: run {
+            signalEnteredLlm?.complete(Unit)
+            return
+        }
         val cfg = aiSettings
         val ocrCfg = localOcrSettings
         val useLocalOcr = mode == AiTranslateMode.FULL_PAGE && LocalOcrClient.canActivate(aiSettings = cfg, ocrSettings = ocrCfg)
@@ -561,6 +580,7 @@ fun ReaderScreen(
                 pageTranslateErrors[pageIdx] = null
                 chapterTranslations[pageIdx] = cached
                 translateOverlayOnPage = true
+                signalEnteredLlm?.complete(Unit)
                 return
             }
         }
@@ -570,7 +590,8 @@ fun ReaderScreen(
         pageTranslateErrors[pageIdx] = null
         pageStreamingThinking[pageIdx] = ""
         pageStreamingRaw[pageIdx] = ""
-        translateJobs[pageIdx] = scope.launch {
+        lateinit var selfJob: Job
+        selfJob = scope.launch {
             val slowWatcher = launch {
                 delay(TRANSLATE_SLOW_TIMEOUT_MS)
                 if (translatingPages[pageIdx] == true) {
@@ -604,16 +625,35 @@ fun ReaderScreen(
                 val readingOrderRtl = settings.direction == ReaderDirection.RTL && settings.mode != ReaderMode.VERTICAL
                 var ocrHandled = false
                 if (useLocalOcr) {
-                    val tempPng = runCatching {
-                        withContext(Dispatchers.IO) { AiTranslateClient.writeBitmapToTempPng(bmp) }
-                    }.getOrNull()
-                    if (tempPng != null) {
-                        val ocrReport = try {
-                            LocalOcrClient.analyzePage(tempPng, ocrSettings = ocrCfg, isPrefetch = isPrefetch).getOrNull()
-                        } finally {
-                            runCatching { tempPng.delete() }
+                    val useMemOcr = withContext(Dispatchers.IO) {
+                        app.gamanga.desktop.core.translate.LocalOcrNativeBridge.ensureLoaded() != null &&
+                            app.gamanga.desktop.core.translate.LocalOcrNativeBridge.supportsMemoryApi()
+                    }
+                    val ocrReport = if (useMemOcr) {
+                        val pngBytes = runCatching {
+                            withContext(Dispatchers.Default) { AiTranslateClient.encodeBitmapToPngBytes(bmp) }
+                        }.getOrNull()
+                        if (pngBytes != null) {
+                            LocalOcrClient.analyzePageMem(pngBytes, ocrSettings = ocrCfg, isPrefetch = isPrefetch).getOrNull()
+                        } else {
+                            null
                         }
-                        if (ocrReport != null && ocrReport.regions.isEmpty()) {
+                    } else {
+                        val tempPng = runCatching {
+                            withContext(Dispatchers.IO) { AiTranslateClient.writeBitmapToTempPng(bmp) }
+                        }.getOrNull()
+                        if (tempPng != null) {
+                            try {
+                                LocalOcrClient.analyzePage(tempPng, ocrSettings = ocrCfg, isPrefetch = isPrefetch).getOrNull()
+                            } finally {
+                                runCatching { tempPng.delete() }
+                            }
+                        } else {
+                            null
+                        }
+                    }
+                    if (ocrReport != null) {
+                        if (ocrReport.regions.isEmpty()) {
                             ocrHandled = true
                             val emptyResult = app.gamanga.desktop.core.translate.AiTranslateResult(
                                 items = emptyList(),
@@ -624,8 +664,11 @@ fun ReaderScreen(
                             AiTranslateCache.put(cacheKey, emptyResult)
                             chapterTranslations[pageIdx] = emptyResult
                             pageTranslateErrors[pageIdx] = null
-                        } else if (ocrReport != null && ocrReport.regions.isNotEmpty()) {
+                        } else if (ocrReport.regions.isNotEmpty()) {
                             ocrHandled = true
+                            waitBeforeLlm?.await()
+                            if (waitBeforeLlm != null) delay(25L)
+                            signalEnteredLlm?.complete(Unit)
                             val res = AiTranslateClient.translateOcrRegionsStream(
                                 settings = cfg,
                                 regions = ocrReport.regions,
@@ -634,11 +677,9 @@ fun ReaderScreen(
                                 providerLabel = ocrReport.providerUsed,
                                 isPrefetch = isPrefetch,
                                 onProgress = { liveThink, liveRaw ->
-                                    if (!translateMinimized) {
-                                        scope.launch {
-                                            pageStreamingThinking[pageIdx] = liveThink
-                                            pageStreamingRaw[pageIdx] = liveRaw
-                                        }
+                                    scope.launch {
+                                        pageStreamingThinking[pageIdx] = liveThink
+                                        pageStreamingRaw[pageIdx] = liveRaw
                                     }
                                 },
                             )
@@ -654,8 +695,12 @@ fun ReaderScreen(
                                             emptyList()
                                         }
                                         val refinedInpaint = inpaintItems.map { item ->
-                                            val ink = AiTranslateClient.estimatePatchInkColor(item.inpaintPatchPath!!)
-                                            item.copy(inkColorArgb = ink)
+                                            if (item.inkColorFromNative) {
+                                                item
+                                            } else {
+                                                val ink = AiTranslateClient.estimatePatchInkColor(item.inpaintPatchPath!!)
+                                                item.copy(inkColorArgb = ink)
+                                            }
                                         }
                                         (refinedPlain + refinedInpaint).sortedBy { it.index }
                                     }
@@ -669,9 +714,9 @@ fun ReaderScreen(
                                     pageTranslateErrors[pageIdx] = err.message ?: "翻译失败"
                                 },
                             )
-                        } else if (ocrReport == null) {
-                            AppLog.w("LocalOcr", "本地 OCR 分析未返回结果，自动回退云端视觉翻译")
                         }
+                    } else {
+                        AppLog.w("LocalOcr", "本地 OCR 分析未返回结果，自动回退云端视觉翻译")
                     }
                 }
                 if (!ocrHandled) {
@@ -683,6 +728,9 @@ fun ReaderScreen(
                             jpegQuality = if (cfg.isFreeMode) 76 else 82,
                         )
                     }
+                    waitBeforeLlm?.await()
+                    if (waitBeforeLlm != null) delay(25L)
+                    signalEnteredLlm?.complete(Unit)
                     val res = AiTranslateClient.translateImageStream(
                         settings = cfg,
                         jpegBytes = jpegBytes,
@@ -691,11 +739,9 @@ fun ReaderScreen(
                         cropRect = cropRect,
                         isPrefetch = isPrefetch,
                         onProgress = { liveThink, liveRaw ->
-                            if (!translateMinimized) {
-                                scope.launch {
-                                    pageStreamingThinking[pageIdx] = liveThink
-                                    pageStreamingRaw[pageIdx] = liveRaw
-                                }
+                            scope.launch {
+                                pageStreamingThinking[pageIdx] = liveThink
+                                pageStreamingRaw[pageIdx] = liveRaw
                             }
                         },
                     )
@@ -720,12 +766,18 @@ fun ReaderScreen(
             } catch (e: Throwable) {
                 pageTranslateErrors[pageIdx] = e.message ?: "翻译失败"
             } finally {
+                signalEnteredLlm?.complete(Unit)
                 slowWatcher.cancel()
-                pageTranslateTimedOut.remove(pageIdx)
-                translatingPages.remove(pageIdx)
-                translateJobs.remove(pageIdx)
+                if (translateJobs[pageIdx] === selfJob) {
+                    pageTranslateTimedOut.remove(pageIdx)
+                    translatingPages.remove(pageIdx)
+                    translateJobs.remove(pageIdx)
+                }
             }
         }
+        // CONSTRAINT: 无论协程在启动前还是运行中被取消，必须保证释放后继页的 LLM 进入门闩，防止双页/持续翻译死锁。
+        selfJob.invokeOnCompletion { signalEnteredLlm?.complete(Unit) }
+        translateJobs[pageIdx] = selfJob
     }
 
     fun runAiTranslate(
@@ -754,13 +806,35 @@ fun ReaderScreen(
         if (cfg.continuousTranslate) {
             continuousSessionActive = true
         }
-        visible.forEach { pIdx ->
-            launchSinglePageTranslate(pIdx, AiTranslateMode.FULL_PAGE, null, bypassCache, isPrefetch = false)
+        val orderedVisible = app.gamanga.desktop.ui.reader.orderTranslatePagesByPriority(visible, currentPage)
+        var prevLlmGate: kotlinx.coroutines.CompletableDeferred<Unit>? = null
+        orderedVisible.forEach { pIdx ->
+            val nextGate = kotlinx.coroutines.CompletableDeferred<Unit>()
+            launchSinglePageTranslate(
+                pageIdx = pIdx,
+                mode = AiTranslateMode.FULL_PAGE,
+                cropRect = null,
+                bypassCache = bypassCache,
+                isPrefetch = false,
+                waitBeforeLlm = prevLlmGate,
+                signalEnteredLlm = nextGate,
+            )
+            prevLlmGate = nextGate
         }
         if (cfg.continuousTranslate) {
-            nextPrefetchPagesNow(visible).forEach { nextIdx ->
+            nextPrefetchPagesNow(orderedVisible).forEach { nextIdx ->
                 if (chapterTranslations[nextIdx] == null && translatingPages[nextIdx] != true) {
-                    launchSinglePageTranslate(nextIdx, AiTranslateMode.FULL_PAGE, null, bypassCache = false, isPrefetch = true)
+                    val nextGate = kotlinx.coroutines.CompletableDeferred<Unit>()
+                    launchSinglePageTranslate(
+                        pageIdx = nextIdx,
+                        mode = AiTranslateMode.FULL_PAGE,
+                        cropRect = null,
+                        bypassCache = false,
+                        isPrefetch = true,
+                        waitBeforeLlm = prevLlmGate,
+                        signalEnteredLlm = nextGate,
+                    )
+                    prevLlmGate = nextGate
                 }
             }
         }
@@ -828,14 +902,36 @@ fun ReaderScreen(
             else -> CONTINUOUS_TRANSLATE_DELAY_MS
         }
         delay(delayMs)
-        needCurrent.forEach { pIdx ->
+        val orderedNeedCurrent = app.gamanga.desktop.ui.reader.orderTranslatePagesByPriority(needCurrent, currentPage)
+        var prevLlmGate: kotlinx.coroutines.CompletableDeferred<Unit>? = null
+        orderedNeedCurrent.forEach { pIdx ->
             if (chapterTranslations[pIdx] == null && translatingPages[pIdx] != true && pageTranslateErrors[pIdx] == null) {
-                launchSinglePageTranslate(pIdx, AiTranslateMode.FULL_PAGE, null, bypassCache = false, isPrefetch = false)
+                val nextGate = kotlinx.coroutines.CompletableDeferred<Unit>()
+                launchSinglePageTranslate(
+                    pageIdx = pIdx,
+                    mode = AiTranslateMode.FULL_PAGE,
+                    cropRect = null,
+                    bypassCache = false,
+                    isPrefetch = false,
+                    waitBeforeLlm = prevLlmGate,
+                    signalEnteredLlm = nextGate,
+                )
+                prevLlmGate = nextGate
             }
         }
         needPrefetch.forEach { nextIdx ->
             if (chapterTranslations[nextIdx] == null && translatingPages[nextIdx] != true && pageTranslateErrors[nextIdx] == null) {
-                launchSinglePageTranslate(nextIdx, AiTranslateMode.FULL_PAGE, null, bypassCache = false, isPrefetch = true)
+                val nextGate = kotlinx.coroutines.CompletableDeferred<Unit>()
+                launchSinglePageTranslate(
+                    pageIdx = nextIdx,
+                    mode = AiTranslateMode.FULL_PAGE,
+                    cropRect = null,
+                    bypassCache = false,
+                    isPrefetch = true,
+                    waitBeforeLlm = prevLlmGate,
+                    signalEnteredLlm = nextGate,
+                )
+                prevLlmGate = nextGate
             }
         }
     }
@@ -845,7 +941,8 @@ fun ReaderScreen(
         upscaleSettings.gpuAcceleration,
         upscaleRevision,
         settings.mode,
-        pages.size,
+        chapter?.id,
+        pages,
     ) {
         val model = activeUpscaleModel ?: run {
             MangaUpscaleService.cancelPrefetchJobs()
@@ -855,10 +952,10 @@ fun ReaderScreen(
         val allowTiling = settings.mode == ReaderMode.VERTICAL
         val lookahead = if (settings.mode == ReaderMode.DOUBLE) 4 else 2
         delay(if (allowTiling) 120L else 60L)
-        val visibleUrls = visibleTranslatePages.mapNotNull { pages.getOrNull(it)?.url }.toSet()
         // CONSTRAINT: 监听 ImageCache.decodeVersion，原图一就绪即自动补齐后 2~4 页预超分，
         // 且仅取消滑出窗口的旧任务，避免滚动时把算到一半的下一页预超分误杀重算。
         ImageCache.decodeVersion.collect {
+            val visibleUrls = visibleTranslatePages.mapNotNull { pages.getOrNull(it)?.url }.toSet()
             val cachedAhead = buildSet {
                 val anchor = visibleTranslatePages.max()
                 for (p in (anchor + 1) until (anchor + 1 + lookahead).coerceAtMost(pages.size)) {
@@ -900,7 +997,6 @@ fun ReaderScreen(
                 allowVerticalTiling = allowTiling,
                 maxSide = READER_DISPLAY_MAX_SIDE,
                 maxPixels = READER_DISPLAY_MAX_PIXELS,
-                forceUpscale = false,
             )
         }
     }
@@ -1203,6 +1299,9 @@ fun ReaderScreen(
                     emptyList()
                 }
                 val list = local.ifEmpty {
+                    if (reloadKey > 0 && !chId.isNullOrBlank()) {
+                        app.gamanga.desktop.source.PageCache.invalidate(target.type, chId)
+                    }
                     withContext(Dispatchers.IO) { adapter?.pages(chId.orEmpty()) ?: emptyList() }
                 }
                 if (list.isNotEmpty()) {
@@ -1464,17 +1563,30 @@ fun ReaderScreen(
     val imageLoadDelay = if (visibleOnly) VISIBLE_IMAGE_SETTLE_MILLIS else 0L
     var lastPageTurnAtMs by remember { mutableStateOf(0L) }
     var rapidPageTurn by remember { mutableStateOf(false) }
+    val isLocalSource = target.type == SourceType.LOCAL
     ReaderPrefetch(
         pages = if (streamActive && streamPages.isNotEmpty()) streamPages else pages,
         mode = settings.mode,
         listState = listState,
         visibleOnly = visibleOnly,
-        isLocal = target.type == SourceType.LOCAL,
+        isLocal = isLocalSource,
         isSelfHosted = target.type in setOf(SourceType.KOMGA, SourceType.KAVITA, SourceType.OPDS),
         isQuotaLimited = target.type == SourceType.KOMIIC,
         maxDecodeSide = READER_DISPLAY_MAX_SIDE,
         maxDecodePixels = READER_DISPLAY_MAX_PIXELS,
         pageKeys = if (streamActive && streamPageKeys.isNotEmpty()) streamPageKeys else null,
+        onPageRatioKnown = if (!streamActive && settings.mode != ReaderMode.VERTICAL) {
+            { pIdx, realRatio ->
+                if (pages.getOrNull(pIdx) != null && realRatio in 0.1f..6.0f) {
+                    val prev = pageRatios[pIdx]
+                    if (prev == null || abs(prev - realRatio) > 0.005f) {
+                        pageRatios[pIdx] = realRatio
+                    }
+                }
+            }
+        } else {
+            null
+        },
     ) { pageIndex }
 
     LaunchedEffect(streamSessionKey, reloadKey, settings.mode, autoNextChapter, listState) {
@@ -1721,7 +1833,8 @@ fun ReaderScreen(
                 ShortcutAction.BOSS_KEY -> return false
                 ShortcutAction.NEXT_PAGE -> {
                     if (stroke.keyCode == "LEFT" || stroke.keyCode == "RIGHT") {
-                        if (rtl) goPrev() else goNext()
+                        val horizontalRtl = rtl || (settings.mode == ReaderMode.VERTICAL && rotation.degrees == 90)
+                        if (horizontalRtl) goPrev() else goNext()
                     } else {
                         goNext()
                     }
@@ -1729,7 +1842,8 @@ fun ReaderScreen(
                 }
                 ShortcutAction.PREV_PAGE -> {
                     if (stroke.keyCode == "LEFT" || stroke.keyCode == "RIGHT") {
-                        if (rtl) goNext() else goPrev()
+                        val horizontalRtl = rtl || (settings.mode == ReaderMode.VERTICAL && rotation.degrees == 90)
+                        if (horizontalRtl) goNext() else goPrev()
                     } else {
                         goPrev()
                     }
@@ -1881,6 +1995,8 @@ fun ReaderScreen(
                     controller = scrollController,
                     mode = currentSettings.mode,
                     pagesCount = if (streamActive && stripRows.isNotEmpty()) stripRows.size else pages.size,
+                    horizontalAxis = rotation.degrees == 90 || rotation.degrees == 270,
+                    reverseHorizontal = rotation.degrees == 90,
                     onZoomStep = { zoomDeltas.trySend(it) },
                     onPageWheel = ::wheelPageTurn,
                 ),
@@ -1988,10 +2104,15 @@ fun ReaderScreen(
                     )
 
                     settings.mode == ReaderMode.VERTICAL -> BoxWithConstraints(Modifier.fillMaxSize()) {
-                        val viewportHeightPx = with(LocalDensity.current) { maxHeight.toPx() }
-                        val tapScrollStepPx = (viewportHeightPx * 0.85f).coerceAtLeast(WHEEL_SCROLL_PX_PER_LINE * 1.5f)
+                        val quarterTurn = rotation.degrees == 90 || rotation.degrees == 270
+                        val reverseHorizontal = rotation.degrees == 90
+                        val viewportExtentPx = with(LocalDensity.current) {
+                            (if (quarterTurn) maxWidth else maxHeight).toPx()
+                        }
+                        val tapScrollStepPx = (viewportExtentPx * 0.85f).coerceAtLeast(WHEEL_SCROLL_PX_PER_LINE * 1.5f)
                         verticalStepPx = tapScrollStepPx
-                        // CONSTRAINT: 列宽与 item 占位高度必须共用同一比例（含 learnedRatio），避免布局重测跳动。
+                        // CONSTRAINT: 列宽与 item 占位高度必须共用同一比例（含 learnedRatio）；
+                        // 旋转 90°/270° 时改为横向 LazyRow 铺满视口高度（如同显示器物理横转 90°），鼠标可左右拖拽/滚轮滑览。
                         val ratio = pages.firstOrNull()
                             ?.takeIf { it.width > 0 && it.height > 0 }
                             ?.let { it.width.toFloat() / it.height }
@@ -1999,47 +2120,40 @@ fun ReaderScreen(
                             ?: 0.7f
                         val fitWidth = fitHeightColumnWidth(maxWidth.value, maxHeight.value, ratio)
                         val targetWidth = (fitWidth * settings.zoom).dp
-                        val hScroll = rememberScrollState()
-                        val needsHScroll = targetWidth > maxWidth
-                        Box(
-                            Modifier
-                                .fillMaxSize()
-                                .then(if (needsHScroll) Modifier.horizontalScroll(hScroll) else Modifier)
-                                .then(if (needsHScroll) Modifier.pointerHoverIcon(PointerIcon.Hand) else Modifier)
-                                .readerVerticalDragAndTap(
-                                    controller = scrollController,
-                                    hScroll = hScroll,
-                                    needsHScroll = needsHScroll,
-                                    onTapPrev = { scrollController.enqueueWheel(-tapScrollStepPx) },
-                                    onTapNext = { scrollController.enqueueWheel(tapScrollStepPx) },
-                                    onTapCenter = ::handleCenterTap,
-                                    onDragStartLog = { downY ->
-                                        sLog(
-                                            "drag START y=%.0f pos=%d/%d off=%d canBack=%b canFwd=%b ratio=%.3f".format(
-                                                downY,
-                                                listState.firstVisibleItemIndex,
-                                                pages.size,
-                                                listState.firstVisibleItemScrollOffset,
-                                                listState.canScrollBackward,
-                                                listState.canScrollForward,
-                                                learnedRatio,
-                                            )
-                                        )
-                                    },
-                                ),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            LazyColumn(
-                                state = listState,
-                                modifier = Modifier
-                                    .width(targetWidth)
-                                    .fillMaxHeight(),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                            ) {
-                                if (streamActive && stripRows.isNotEmpty()) {
-                                    itemsIndexed(stripRows, key = { _, row -> row.key }) { _, row ->
-                                        when (row) {
-                                            is StripFeedRow.Divider -> Column(
+                        val targetHeight = (maxHeight.value * settings.zoom).dp
+                        val crossScroll = rememberScrollState()
+                        LaunchedEffect(quarterTurn) {
+                            scrollController.interruptMotion()
+                            crossScroll.scrollTo(0)
+                        }
+                        val needsCrossScroll = if (quarterTurn) targetHeight > maxHeight else targetWidth > maxWidth
+                        val stripContent: LazyListScope.() -> Unit = {
+                            val pageModifier = if (quarterTurn) Modifier.fillMaxHeight() else Modifier.fillMaxWidth()
+                            if (streamActive && stripRows.isNotEmpty()) {
+                                itemsIndexed(stripRows, key = { _, row -> row.key }) { _, row ->
+                                    when (row) {
+                                        is StripFeedRow.Divider -> if (quarterTurn) {
+                                            Row(
+                                                Modifier
+                                                    .fillMaxHeight()
+                                                    .width(180.dp)
+                                                    .padding(horizontal = 20.dp, vertical = 24.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                            ) {
+                                                VerticalDivider(color = dividerColor)
+                                                Text(
+                                                    text = "${row.prevChapterName ?: "上一话"} 已读完\n接下来：${row.chapterName}",
+                                                    color = primaryInk,
+                                                    fontSize = 13.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    textAlign = TextAlign.Center,
+                                                    modifier = Modifier.weight(1f),
+                                                )
+                                                VerticalDivider(color = dividerColor)
+                                            }
+                                        } else {
+                                            Column(
                                                 Modifier
                                                     .fillMaxWidth()
                                                     .padding(horizontal = 24.dp, vertical = 22.dp),
@@ -2056,182 +2170,251 @@ fun ReaderScreen(
                                                 )
                                                 HorizontalDivider(color = dividerColor)
                                             }
-                                            is StripFeedRow.Page -> {
-                                                val itemRatio = when {
-                                                    row.page.width > 0 && row.page.height > 0 -> row.page.width.toFloat() / row.page.height
-                                                    learnedRatio > 0f -> learnedRatio
-                                                    else -> 0.7f
-                                                }
-                                                // CONSTRAINT: Windows Skiko Direct3D 下 mipmap (Medium) 在连续平移时易闪烁彩色块，而 2×2 双线性 (Low)
-                                                // 在非整数缩放漫画网点与细线滚动时易出现空间混叠闪烁；采用 FilterQuality.High (Mitchell 双三次) 兼顾无闪烁与平滑清晰。
-                                                Box(Modifier.fillMaxWidth()) {
-                                                    RemoteImage(
-                                                        url = row.page.url,
-                                                        contentDescription = "第 ${row.pageIndex + 1} 页",
-                                                        modifier = Modifier
-                                                            .fillMaxWidth()
-                                                            .onGloballyPositioned { coords ->
-                                                                if (row.chapterIndex == index) {
-                                                                    pageBoundsInRoot[row.pageIndex] = coords.boundsInRoot()
-                                                                }
-                                                            },
-                                                        contentScale = ContentScale.FillWidth,
-                                                        filterQuality = FilterQuality.High,
-                                                        headers = row.page.requestHeaders(),
-                                                        dynamicRatio = true,
-                                                        fallbackRatio = itemRatio,
-                                                        allowVerticalTiling = true,
-                                                        maxDecodeSide = READER_DISPLAY_MAX_SIDE,
-                                                        maxDecodePixels = READER_DISPLAY_MAX_PIXELS,
-                                                        loadEnabled = readerPageVisible(listState, row.key),
-                                                        loadDelayMillis = imageLoadDelay,
-                                                        deferWhileFastScrolling = if (visibleOnly) null else { { scrollController.isFastScrolling } },
-                                                        colorFilter = activeColorFilter,
-                                                        cropSettings = crop,
-                                                        rotationDegrees = rotation.degrees,
-                                                        upscaleModel = activeUpscaleModel,
-                                                        upscaleGpu = upscaleSettings.gpuAcceleration,
-                                                        upscaleRevision = upscaleRevision,
-                                                        onRatioKnown = { real ->
-                                                            if (row.chapterIndex == index &&
-                                                                learnedRatio <= 0f &&
-                                                                row.pageIndex <= 2 &&
-                                                                real in 0.2f..3.0f
-                                                            ) {
-                                                                learnedRatio = real
-                                                                ratioPrefKey?.let { repository.setPrefAsync(it, real.toString()) }
+                                        }
+                                        is StripFeedRow.Page -> {
+                                            val itemRatio = when {
+                                                row.page.width > 0 && row.page.height > 0 -> row.page.width.toFloat() / row.page.height
+                                                learnedRatio > 0f -> learnedRatio
+                                                else -> 0.7f
+                                            }
+                                            // CONSTRAINT: Windows Skiko Direct3D 下 mipmap (Medium) 在连续平移时易闪烁彩色块，而 2×2 双线性 (Low)
+                                            // 在非整数缩放漫画网点与细线滚动时易出现空间混叠闪烁；采用 FilterQuality.High (Mitchell 双三次) 兼顾无闪烁与平滑清晰。
+                                            Box(pageModifier) {
+                                                RemoteImage(
+                                                    url = row.page.url,
+                                                    contentDescription = "第 ${row.pageIndex + 1} 页",
+                                                    modifier = pageModifier
+                                                        .onGloballyPositioned { coords ->
+                                                            if (row.chapterIndex == index) {
+                                                                pageBoundsInRoot[row.pageIndex] = coords.boundsInRoot()
                                                             }
                                                         },
+                                                    contentScale = ContentScale.FillWidth,
+                                                    filterQuality = FilterQuality.High,
+                                                    headers = row.page.requestHeaders(),
+                                                    dynamicRatio = true,
+                                                    fallbackRatio = itemRatio,
+                                                    allowVerticalTiling = true,
+                                                    maxDecodeSide = READER_DISPLAY_MAX_SIDE,
+                                                    maxDecodePixels = READER_DISPLAY_MAX_PIXELS,
+                                                    loadEnabled = readerPageVisible(listState, row.key),
+                                                    loadDelayMillis = imageLoadDelay,
+                                                    deferWhileFastScrolling = if (visibleOnly || isLocalSource) null else { { scrollController.isFastScrolling } },
+                                                    colorFilter = activeColorFilter,
+                                                    cropSettings = crop,
+                                                    rotationDegrees = rotation.degrees,
+                                                    upscaleModel = activeUpscaleModel,
+                                                    upscaleGpu = upscaleSettings.gpuAcceleration,
+                                                    upscaleRevision = upscaleRevision,
+                                                    onRatioKnown = { real ->
+                                                        if (row.chapterIndex == index &&
+                                                            learnedRatio <= 0f &&
+                                                            row.pageIndex <= 2 &&
+                                                            real in 0.2f..3.0f
+                                                        ) {
+                                                            learnedRatio = real
+                                                            ratioPrefKey?.let { repository.setPrefAsync(it, real.toString()) }
+                                                        }
+                                                    },
+                                                )
+                                                val stripItems = if (row.chapterIndex == index) chapterTranslations[row.pageIndex]?.items else null
+                                                if (translateOverlayOnPage && !stripItems.isNullOrEmpty()) {
+                                                    PageBubbleOverlay(
+                                                        items = stripItems,
+                                                        textDirection = aiSettings.textDirection,
+                                                        targetLang = aiSettings.targetLang,
+                                                        modifier = Modifier.matchParentSize(),
                                                     )
-                                                    val stripItems = if (row.chapterIndex == index) chapterTranslations[row.pageIndex]?.items else null
-                                                    if (translateOverlayOnPage && !stripItems.isNullOrEmpty()) {
-                                                        PageBubbleOverlay(
-                                                            items = stripItems,
-                                                            modifier = Modifier.matchParentSize(),
-                                                        )
-                                                    }
                                                 }
                                             }
                                         }
                                     }
-                                } else {
-                                    itemsIndexed(pages, key = { i, page -> "$i:${page.url}" }) { i, page ->
-                                        val itemRatio = when {
-                                            page.width > 0 && page.height > 0 -> page.width.toFloat() / page.height
-                                            learnedRatio > 0f -> learnedRatio
-                                            else -> 0.7f
-                                        }
-                                        // CONSTRAINT: 同上，使用 FilterQuality.High (Mitchell 双三次) 消除 Direct3D mipmap 伪影与双线性网点闪烁。
-                                        Box(Modifier.fillMaxWidth()) {
-                                            RemoteImage(
-                                                url = page.url,
-                                                contentDescription = "第 ${i + 1} 页",
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .onGloballyPositioned { coords ->
-                                                        pageBoundsInRoot[i] = coords.boundsInRoot()
-                                                    },
-                                                contentScale = ContentScale.FillWidth,
-                                                filterQuality = FilterQuality.High,
-                                                headers = page.requestHeaders(),
-                                                dynamicRatio = true,
-                                                fallbackRatio = itemRatio,
-                                                allowVerticalTiling = true,
-                                                maxDecodeSide = READER_DISPLAY_MAX_SIDE,
-                                                maxDecodePixels = READER_DISPLAY_MAX_PIXELS,
-                                                loadEnabled = readerPageVisible(listState, i, page.url),
-                                                loadDelayMillis = imageLoadDelay,
-                                                deferWhileFastScrolling = if (visibleOnly) null else { { scrollController.isFastScrolling } },
-                                                colorFilter = activeColorFilter,
-                                                cropSettings = crop,
-                                                rotationDegrees = rotation.degrees,
-                                                upscaleModel = activeUpscaleModel,
-                                                upscaleGpu = upscaleSettings.gpuAcceleration,
-                                                upscaleRevision = upscaleRevision,
-                                                onRatioKnown = { real ->
-                                                    // CONSTRAINT: 仅在顶部区域学习占位比例，滑到中后段再改会导致整列高度变化引发跳页。
-                                                    if (learnedRatio <= 0f &&
-                                                        listState.firstVisibleItemIndex <= 2 &&
-                                                        real in 0.2f..3.0f
-                                                    ) {
-                                                        learnedRatio = real
-                                                        ratioPrefKey?.let { repository.setPrefAsync(it, real.toString()) }
-                                                    }
+                                }
+                            } else {
+                                itemsIndexed(pages, key = { i, page -> "$i:${page.url}" }) { i, page ->
+                                    val itemRatio = when {
+                                        page.width > 0 && page.height > 0 -> page.width.toFloat() / page.height
+                                        learnedRatio > 0f -> learnedRatio
+                                        else -> 0.7f
+                                    }
+                                    // CONSTRAINT: 同上，使用 FilterQuality.High (Mitchell 双三次) 消除 Direct3D mipmap 伪影与双线性网点闪烁。
+                                    Box(pageModifier) {
+                                        RemoteImage(
+                                            url = page.url,
+                                            contentDescription = "第 ${i + 1} 页",
+                                            modifier = pageModifier
+                                                .onGloballyPositioned { coords ->
+                                                    pageBoundsInRoot[i] = coords.boundsInRoot()
                                                 },
+                                            contentScale = ContentScale.FillWidth,
+                                            filterQuality = FilterQuality.High,
+                                            headers = page.requestHeaders(),
+                                            dynamicRatio = true,
+                                            fallbackRatio = itemRatio,
+                                            allowVerticalTiling = true,
+                                            maxDecodeSide = READER_DISPLAY_MAX_SIDE,
+                                            maxDecodePixels = READER_DISPLAY_MAX_PIXELS,
+                                            loadEnabled = readerPageVisible(listState, i, page.url),
+                                            loadDelayMillis = imageLoadDelay,
+                                            deferWhileFastScrolling = if (visibleOnly || isLocalSource) null else { { scrollController.isFastScrolling } },
+                                            colorFilter = activeColorFilter,
+                                            cropSettings = crop,
+                                            rotationDegrees = rotation.degrees,
+                                            upscaleModel = activeUpscaleModel,
+                                            upscaleGpu = upscaleSettings.gpuAcceleration,
+                                            upscaleRevision = upscaleRevision,
+                                            onRatioKnown = { real ->
+                                                // CONSTRAINT: 仅在顶部区域学习占位比例，滑到中后段再改会导致整列高度变化引发跳页。
+                                                if (learnedRatio <= 0f &&
+                                                    listState.firstVisibleItemIndex <= 2 &&
+                                                    real in 0.2f..3.0f
+                                                ) {
+                                                    learnedRatio = real
+                                                    ratioPrefKey?.let { repository.setPrefAsync(it, real.toString()) }
+                                                }
+                                            },
+                                        )
+                                        val vertItems = chapterTranslations[i]?.items
+                                        if (translateOverlayOnPage && !vertItems.isNullOrEmpty()) {
+                                            PageBubbleOverlay(
+                                                items = vertItems,
+                                                textDirection = aiSettings.textDirection,
+                                                targetLang = aiSettings.targetLang,
+                                                modifier = Modifier.matchParentSize(),
                                             )
-                                            val vertItems = chapterTranslations[i]?.items
-                                            if (translateOverlayOnPage && !vertItems.isNullOrEmpty()) {
-                                                PageBubbleOverlay(
-                                                    items = vertItems,
-                                                    modifier = Modifier.matchParentSize(),
-                                                )
-                                            }
                                         }
                                     }
                                 }
-                                val tailChapterIdx = stripChunks.lastOrNull()?.chapterIndex ?: index
-                                val tailNextCh = target.chapters.getOrNull(tailChapterIdx + 1)
-                                if (pages.isNotEmpty() && (!streamActive || appendingNext || tailNextCh == null || appendBlockedChId == tailNextCh.id)) {
-                                    item(key = "chapter-footer") {
-                                        Column(
-                                            Modifier
-                                                .fillMaxWidth()
-                                                .padding(horizontal = 24.dp, vertical = 28.dp),
-                                            horizontalAlignment = Alignment.CenterHorizontally,
-                                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                                        ) {
+                            }
+                            val tailChapterIdx = stripChunks.lastOrNull()?.chapterIndex ?: index
+                            val tailNextCh = target.chapters.getOrNull(tailChapterIdx + 1)
+                            if (pages.isNotEmpty() && (!streamActive || appendingNext || tailNextCh == null || appendBlockedChId == tailNextCh.id)) {
+                                item(key = "chapter-footer") {
+                                    Column(
+                                        (if (quarterTurn) Modifier.fillMaxHeight().width(240.dp) else Modifier.fillMaxWidth())
+                                            .padding(horizontal = 24.dp, vertical = 28.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterVertically),
+                                    ) {
+                                        if (!quarterTurn) {
                                             HorizontalDivider(color = dividerColor)
                                             Spacer(Modifier.height(6.dp))
-                                            when {
-                                                tailNextCh != null && streamActive && appendingNext -> {
-                                                    Text(
-                                                        text = "正在加载下一话：${tailNextCh.name}…",
-                                                        color = secondaryInk,
-                                                        fontSize = 13.sp,
-                                                        textAlign = TextAlign.Center,
-                                                    )
+                                        }
+                                        when {
+                                            tailNextCh != null && streamActive && appendingNext -> {
+                                                Text(
+                                                    text = "正在加载下一话：${tailNextCh.name}…",
+                                                    color = secondaryInk,
+                                                    fontSize = 13.sp,
+                                                    textAlign = TextAlign.Center,
+                                                )
+                                            }
+                                            tailNextCh != null -> {
+                                                Text(
+                                                    text = "本话已读完 · 下一话：${tailNextCh.name}",
+                                                    color = primaryInk,
+                                                    fontSize = 14.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    textAlign = TextAlign.Center,
+                                                )
+                                                val statusText = if (streamActive) {
+                                                    "下一话加载未完成，可点击下方按钮手动切换"
+                                                } else {
+                                                    "已关闭自动衔接，点击按钮或继续滚动进入"
                                                 }
-                                                tailNextCh != null -> {
-                                                    Text(
-                                                        text = "本话已读完 · 下一话：${tailNextCh.name}",
-                                                        color = primaryInk,
-                                                        fontSize = 14.sp,
-                                                        fontWeight = FontWeight.Medium,
-                                                        textAlign = TextAlign.Center,
-                                                    )
-                                                    val statusText = if (streamActive) {
-                                                        "下一话加载未完成，可点击下方按钮手动切换"
-                                                    } else {
-                                                        "已关闭自动衔接，点击按钮或继续下滚进入"
-                                                    }
-                                                    Text(
-                                                        text = statusText,
-                                                        color = secondaryInk,
-                                                        fontSize = 12.sp,
-                                                        textAlign = TextAlign.Center,
-                                                    )
-                                                    Spacer(Modifier.height(2.dp))
-                                                    Button(onClick = { jumpChapter(+1, ChapterEdge.NEXT) }) {
-                                                        Text("进入下一话")
-                                                    }
+                                                Text(
+                                                    text = statusText,
+                                                    color = secondaryInk,
+                                                    fontSize = 12.sp,
+                                                    textAlign = TextAlign.Center,
+                                                )
+                                                Spacer(Modifier.height(2.dp))
+                                                Button(onClick = { jumpChapter(+1, ChapterEdge.NEXT) }) {
+                                                    Text("进入下一话")
                                                 }
-                                                else -> {
-                                                    Text(
-                                                        text = "已读完 · 已是最后一话",
-                                                        color = primaryInk,
-                                                        fontSize = 14.sp,
-                                                        fontWeight = FontWeight.Medium,
-                                                        textAlign = TextAlign.Center,
-                                                    )
-                                                    Spacer(Modifier.height(2.dp))
-                                                    Button(onClick = onReturnToShelf) {
-                                                        Text("返回书架")
-                                                    }
+                                            }
+                                            else -> {
+                                                Text(
+                                                    text = "已读完 · 已是最后一话",
+                                                    color = primaryInk,
+                                                    fontSize = 14.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    textAlign = TextAlign.Center,
+                                                )
+                                                Spacer(Modifier.height(2.dp))
+                                                Button(onClick = onReturnToShelf) {
+                                                    Text("返回书架")
                                                 }
                                             }
                                         }
                                     }
                                 }
+                            }
+                        }
+                        // CONSTRAINT: 手势监听必须挂在 crossScroll 外层的静止视口坐标系上，且禁用内置滚动识别器；
+                        // 否则 crossScroll 滚动会反向偏移手势节点局部坐标，造成放大后拖动闪烁与回弹。
+                        Box(
+                            Modifier
+                                .fillMaxSize()
+                                .then(if (needsCrossScroll || quarterTurn) Modifier.pointerHoverIcon(PointerIcon.Hand) else Modifier)
+                                .readerVerticalDragAndTap(
+                                    controller = scrollController,
+                                    hScroll = crossScroll,
+                                    needsHScroll = needsCrossScroll,
+                                    horizontalAxis = quarterTurn,
+                                    reverseHorizontal = reverseHorizontal,
+                                    onTapPrev = {
+                                        scrollController.enqueueWheel(if (quarterTurn && reverseHorizontal) tapScrollStepPx else -tapScrollStepPx)
+                                    },
+                                    onTapNext = {
+                                        scrollController.enqueueWheel(if (quarterTurn && reverseHorizontal) -tapScrollStepPx else tapScrollStepPx)
+                                    },
+                                    onTapCenter = ::handleCenterTap,
+                                    onDragStartLog = { downPos ->
+                                        sLog(
+                                            "drag START pos0=%.0f horiz=%b rev=%b idx=%d/%d off=%d canBack=%b canFwd=%b ratio=%.3f".format(
+                                                downPos,
+                                                quarterTurn,
+                                                reverseHorizontal,
+                                                listState.firstVisibleItemIndex,
+                                                pages.size,
+                                                listState.firstVisibleItemScrollOffset,
+                                                listState.canScrollBackward,
+                                                listState.canScrollForward,
+                                                learnedRatio,
+                                            )
+                                        )
+                                    },
+                                )
+                                .then(
+                                    if (needsCrossScroll) {
+                                        if (quarterTurn) Modifier.verticalScroll(crossScroll, enabled = false)
+                                        else Modifier.horizontalScroll(crossScroll, enabled = false)
+                                    } else {
+                                        Modifier
+                                    }
+                                ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (quarterTurn) {
+                                LazyRow(
+                                    state = listState,
+                                    reverseLayout = reverseHorizontal,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(targetHeight),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    content = stripContent,
+                                )
+                            } else {
+                                LazyColumn(
+                                    state = listState,
+                                    modifier = Modifier
+                                        .width(targetWidth)
+                                        .fillMaxHeight(),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    content = stripContent,
+                                )
                             }
                         }
                     }
@@ -2257,6 +2440,8 @@ fun ReaderScreen(
                             },
                             pageTranslations = chapterTranslations.mapValues { it.value.items },
                             showTranslationOverlay = translateOverlayOnPage,
+                            translateTextDirection = aiSettings.textDirection,
+                            translateTargetLang = aiSettings.targetLang,
                             onPageRatioKnown = { pIdx, realRatio ->
                                 if (pages.getOrNull(pIdx) != null && realRatio in 0.1f..6.0f) {
                                     val prev = pageRatios[pIdx]
@@ -2476,6 +2661,10 @@ fun ReaderScreen(
                                         repository.deleteBookmark(bmId)
                                         bookmarks = repository.bookmarksOf(mangaPrefKey)
                                     },
+                                    onRestoreBookmark = { bm ->
+                                        repository.restoreBookmark(bm)
+                                        bookmarks = repository.bookmarksOf(mangaPrefKey)
+                                    },
                                 )
                             },
                             settings = {
@@ -2670,6 +2859,7 @@ fun ReaderScreen(
                 pageSlots = pageSlots,
                 backgroundTranslating = translatingPages.values.any { it },
                 pageCount = pages.size,
+                readerMode = settings.mode,
                 isDoublePage = isDoubleMode,
                 readingOrderRtl = readingRtl,
                 minimized = translateMinimized,
@@ -2720,20 +2910,20 @@ fun ReaderScreen(
                     AiTranslateCache.clear()
                     pageTranslateErrors.clear()
                 },
-                onToggleThinking = {
-                    val nextEnabled = !aiSettings.thinkingEnabled
-                    val nextEffort = if (nextEnabled && aiSettings.reasoningEffort == AiReasoningEffort.OFF) {
-                        AiReasoningEffort.LOW
-                    } else {
-                        aiSettings.reasoningEffort
-                    }
+                onChangeReasoningEffort = { effort ->
                     AiTranslateStore.save(
-                        aiSettings.copy(thinkingEnabled = nextEnabled, reasoningEffort = nextEffort),
+                        aiSettings.copy(
+                            thinkingEnabled = effort != AiReasoningEffort.OFF,
+                            reasoningEffort = effort,
+                        ),
                         repository,
                     )
                 },
                 onChangeTargetLang = { lang ->
                     AiTranslateStore.save(aiSettings.copy(targetLang = lang), repository)
+                },
+                onChangeTextDirection = { dir ->
+                    AiTranslateStore.save(aiSettings.copy(textDirection = dir), repository)
                 },
                 onToggleContinuous = {
                     val next = !aiSettings.continuousTranslate

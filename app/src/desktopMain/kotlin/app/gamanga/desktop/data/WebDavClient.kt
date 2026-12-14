@@ -4,15 +4,16 @@ import app.gamanga.desktop.core.AppVersion
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.net.URI
+import java.net.URLEncoder
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
-import java.nio.charset.Charset
 import java.time.Duration
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Base64
+import javax.xml.XMLConstants
 import javax.xml.parsers.DocumentBuilderFactory
 import org.w3c.dom.Element
 
@@ -43,13 +44,8 @@ class WebDavClient(
         else "Basic " + Base64.getEncoder()
             .encodeToString("$user:$pass".toByteArray(Charsets.UTF_8))
 
-    private val http: HttpClient = HttpClient.newBuilder()
-        .version(HttpClient.Version.HTTP_1_1)
-        .connectTimeout(Duration.ofSeconds(15))
-        // 301/302 很常见（http→https、少写结尾斜杠、坚果云换域名）。
-        // 不跟随就只能看到一个裸 301，用户完全不知道真实地址是什么（实测）。
-        .followRedirects(HttpClient.Redirect.NORMAL)
-        .build()
+    // CONSTRAINT: 复用全局共享 HttpClient，避免 UI 表单每次击键重建 WebDavClient 时泄漏 SelectorManager 线程。
+    private val http: HttpClient get() = sharedHttp
 
     private suspend fun send(
         method: String,
@@ -159,6 +155,14 @@ class WebDavClient(
     }
 
     companion object {
+        private val sharedHttp: HttpClient by lazy {
+            HttpClient.newBuilder()
+                .version(HttpClient.Version.HTTP_1_1)
+                .connectTimeout(Duration.ofSeconds(15))
+                .followRedirects(HttpClient.Redirect.NORMAL)
+                .build()
+        }
+
         /** appPrefs 里的 WebDAV 配置 key。 */
         const val PREF_URL = "webdav.url"
         const val PREF_USER = "webdav.user"
@@ -185,7 +189,19 @@ class WebDavClient(
          * localName 都是 `response`/`href`/`getcontentlength`。纯函数，测试直接喂 XML。
          */
         fun parsePropfind(xml: String): List<WebDavEntry> {
-            val factory = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
+            // CONSTRAINT: PROPFIND 响应来自远端服务器，必须禁用 DTD 与外部实体防止 XXE 与实体膨胀 DoS。
+            val factory = DocumentBuilderFactory.newInstance().apply {
+                isNamespaceAware = true
+                isXIncludeAware = false
+                isExpandEntityReferences = false
+                setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true)
+                setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
+                setFeature("http://xml.org/sax/features/external-general-entities", false)
+                setFeature("http://xml.org/sax/features/external-parameter-entities", false)
+                setFeature("http://xml.org/sax/features/nonvalidating/load-external-dtd", false)
+                setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "")
+                setAttribute(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "")
+            }
             val doc = factory.newDocumentBuilder().parse(xml.byteInputStream(Charsets.UTF_8))
             val out = ArrayList<WebDavEntry>()
             val all = doc.getElementsByTagName("*")
@@ -200,15 +216,16 @@ class WebDavClient(
                 val modified = descendants.firstOrNull { it.localName() == "getlastmodified" }
                     ?.textContent?.trim() ?: ""
                 // **目录要跳过**：Depth 1 会把目录自身也返回，其 href 以 "/" 结尾。
-                // 旧实现 trimEnd('/') 后把目录名当成文件 → 列表里多出一条 0KB 的 `Gamanga`，
-                // 点「删除」还会变成 `DELETE /Gamanga/Gamanga` 报 301（实测）。
                 if (href.endsWith("/")) continue
-                // href 是 URL 编码过的路径，取最后一段并解码
                 val raw = href.substringAfterLast('/')
                 val name = try {
                     java.net.URLDecoder.decode(raw, "UTF-8")
-                } catch (e: Exception) {
+                } catch (_: Exception) {
                     raw
+                }
+                // 拒绝路径穿越名或带路径分隔符的异常条目
+                if (name.isBlank() || name == "." || name == ".." || name.contains('/') || name.contains('\\')) {
+                    continue
                 }
                 out += WebDavEntry(name = name, sizeBytes = size, lastModified = modified)
             }
@@ -244,7 +261,14 @@ class WebDavClient(
  */
 fun joinUrl(base: String, vararg parts: String): String {
     val b = base.trim().trimEnd('/')
-    val p = parts.filter { it.isNotBlank() }.joinToString("/") { it.trim('/') }
+    val encodedSegments = parts
+        .filter { it.isNotBlank() }
+        .flatMap { it.trim('/').split('/') }
+        .filter { it.isNotBlank() && it != "." && it != ".." }
+        .map { seg ->
+            URLEncoder.encode(seg, Charsets.UTF_8).replace("+", "%20")
+        }
+    val p = encodedSegments.joinToString("/")
     return if (p.isEmpty()) b else "$b/$p"
 }
 

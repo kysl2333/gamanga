@@ -131,6 +131,7 @@ object SettingsConfigCodec {
         add(AiTranslateSettings.KEY_BASE_URL)
         add(AiTranslateSettings.KEY_MODEL)
         add(AiTranslateSettings.KEY_TARGET_LANG)
+        add(AiTranslateSettings.KEY_TEXT_DIRECTION)
         add(AiTranslateSettings.KEY_THINKING_ENABLED)
         add(AiTranslateSettings.KEY_REASONING_EFFORT)
         add(AiTranslateSettings.KEY_CONTINUOUS_TRANSLATE)

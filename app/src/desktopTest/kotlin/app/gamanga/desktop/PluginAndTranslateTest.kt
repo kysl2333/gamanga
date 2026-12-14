@@ -243,6 +243,90 @@ class PluginAndTranslateTest {
     }
 
     @Test
+    fun translatePayloadRespectsThinkingToggleProviderAndFreeMode() {
+        val offPayload = AiTranslateClient.buildTranslatePayload(
+            settings = AiTranslateSettings(
+                provider = AiProviderPreset.OPENAI,
+                model = "gpt-4o-mini",
+                thinkingEnabled = false,
+                reasoningEffort = AiReasoningEffort.OFF,
+            ),
+            dataUrl = "data:image/jpeg;base64,AA==",
+            systemPrompt = "sys",
+            userPrompt = "usr",
+            stream = true,
+            includeReasoningEffort = true,
+            includeMaxTokens = true,
+            includeEnableThinking = true,
+        )
+        assertTrue(offPayload.contains("\"reasoning_effort\":\"none\""))
+        assertTrue(offPayload.contains("\"temperature\":0.2"))
+        assertFalse(offPayload.contains("\"enable_thinking\""))
+
+        val qwenHighPayload = AiTranslateClient.buildTranslatePayload(
+            settings = AiTranslateSettings(
+                provider = AiProviderPreset.QWEN,
+                model = "qwen3-vl-plus",
+                thinkingEnabled = true,
+                reasoningEffort = AiReasoningEffort.HIGH,
+            ),
+            dataUrl = "data:image/jpeg;base64,AA==",
+            systemPrompt = "sys",
+            userPrompt = "usr",
+            stream = true,
+            includeReasoningEffort = true,
+            includeMaxTokens = true,
+            includeEnableThinking = true,
+        )
+        assertTrue(qwenHighPayload.contains("\"reasoning_effort\":\"high\""))
+        assertTrue(qwenHighPayload.contains("\"enable_thinking\":true"))
+        assertFalse(qwenHighPayload.contains("\"temperature\""))
+
+        val freePayload = AiTranslateClient.buildTranslatePayload(
+            settings = AiTranslateSettings(
+                provider = AiProviderPreset.BILIBILI_INDEX_TRANSLATE,
+                model = "index-translate",
+                thinkingEnabled = true,
+                reasoningEffort = AiReasoningEffort.HIGH,
+            ),
+            dataUrl = "data:image/jpeg;base64,AA==",
+            systemPrompt = "sys",
+            userPrompt = "usr",
+            stream = true,
+            includeReasoningEffort = true,
+            includeMaxTokens = true,
+            includeEnableThinking = true,
+        )
+        assertFalse(freePayload.contains("\"reasoning_effort\""))
+        assertFalse(freePayload.contains("\"enable_thinking\""))
+        assertTrue(freePayload.contains("\"temperature\":0.2"))
+    }
+
+    @Test
+    fun splitThinkTagsAndSseDeltaHandleEdgeCasesSafely() {
+        val (orphanThink, orphanClean) = AiTranslateClient.splitThinkTags("先分析上下文</think>{\"items\":[]}")
+        assertEquals("先分析上下文", orphanThink)
+        assertEquals("{\"items\":[]}", orphanClean)
+
+        val (unclosedThink, unclosedClean) = AiTranslateClient.splitThinkTags("<think>正在推理中…")
+        assertEquals("正在推理中…", unclosedThink)
+        assertEquals("", unclosedClean)
+
+        val nonPrimitiveReasoning = AiTranslateClient.parseSseDelta(
+            """{"choices":[{"delta":{"reasoning":{"steps":["a"]},"content":"ok"},"finish_reason":null}]}"""
+        )
+        assertNotNull(nonPrimitiveReasoning)
+        assertEquals("", nonPrimitiveReasoning.reasoning)
+        assertEquals("ok", nonPrimitiveReasoning.content)
+
+        val fallbackReasoning = AiTranslateClient.parseSseDelta(
+            """{"choices":[{"delta":{"reasoning_content":"","reasoning":"fallback思考"},"finish_reason":null}]}"""
+        )
+        assertNotNull(fallbackReasoning)
+        assertEquals("fallback思考", fallbackReasoning.reasoning)
+    }
+
+    @Test
     fun prefetchRequiresContinuousAndPromptEnforcesTargetLanguage() {
         assertFalse(AiTranslateSettings(continuousTranslate = false, translateTwoPages = true).effectivePrefetchNext)
         assertTrue(AiTranslateSettings(continuousTranslate = true, translateTwoPages = true).effectivePrefetchNext)

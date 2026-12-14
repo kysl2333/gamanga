@@ -321,7 +321,7 @@ private fun MirrorRow(
     val slide by animateFloatAsState(if (shown) 0f else 8f, tween(if (reduce) 0 else 260))
     val fade by animateFloatAsState(if (shown) 1f else 0f, tween(if (reduce) 0 else 260))
     // 选中态只用浅灰底 + 一个勾，不再上粉色描边。
-    val bg by animateColorAsState(if (selected) Color(0xFFF6F6F8) else if (hover) Color(0xFFFAFAFC) else Color.White, tween(if (reduce) 0 else 160))
+    val bg by animateColorAsState(if (selected) Tokens.Color.BgSunken else if (hover) Color(0xFFFAFAFC) else Color.White, tween(if (reduce) 0 else 160))
     val border by animateColorAsState(Tokens.Color.BorderHairline, tween(if (reduce) 0 else 160))
     Row(
         Modifier.fillMaxWidth().graphicsLayer { translationY = slide; alpha = fade }

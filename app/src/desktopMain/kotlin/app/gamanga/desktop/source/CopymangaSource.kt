@@ -473,7 +473,13 @@ class CopymangaSource(
             AppLog.w("Copy", "pages via DOM failed (${cost}ms) $chapterId")
             return emptyList()
         }
-        val urls = parseCopymangaPagesDom(json)
+        val domResult = parseCopymangaPagesDomResult(json)
+        val urls = domResult.urls
+        val expectedTotal = domResult.expectedTotal
+        if (isCopyDomPagesTruncated(urls.size, expectedTotal)) {
+            AppLog.w("Copy", "pages via DOM truncated (${cost}ms) $chapterId got=${urls.size} expected=$expectedTotal")
+            throw IllegalStateException("页面加载不完整（仅获取到 ${urls.size}/$expectedTotal 页），请检查网络后重试")
+        }
         AppLog.i("Copy", "pages via DOM ok (${cost}ms) $chapterId pages=${urls.size}")
         // 短篇可以少于5页；不为诊断再次导航，失败形态由同页解密结果记录。
         // 图片域也要 Referer（拷贝漫画的 CDN 同样防盗链）
@@ -804,6 +810,15 @@ $COPY_DOM_BLOCK_HELPER_JS
     var m = /url\(['"]?([^'")]+)['"]?\)/.exec(bg[k].getAttribute('style') || '');
     if (m) add(out, m[1]);
   }
+  // 提取章节页 DOM 标注的总页数（如 span.comicCount），用于识别网络卡顿导致的半截懒加载
+  var expectedTotal = 0;
+  try {
+    var countEl = document.querySelector('.comicCount, span[class*="comicCount"]');
+    if (countEl) {
+      var parsed = parseInt((countEl.textContent || '').replace(/[^0-9]/g, ''), 10);
+      if (parsed > 0 && parsed < 5000) expectedTotal = parsed;
+    }
+  } catch (e) {}
   // **滚动位置必须「按当前 scrollY 推进」，不能按已抓图片数算**（修）：
   // 上一版写的是 `y = out.length * vh`——图片数卡在 3 时每次都滚到同一位置（3 屏），
   // 页面再也不动，图片自然永远是 3 张（用户实测「还是只能抓 3 张，但在内嵌浏览器里
@@ -816,8 +831,8 @@ $COPY_DOM_BLOCK_HELPER_JS
       document.body ? document.body.scrollHeight : 0,
       document.documentElement ? document.documentElement.scrollHeight : 0
     ) - vh;
-    // 每轮推进两屏：16 页的章节约 6~8 轮到底，配合 5 轮稳定期约 8~10 秒
-    var y = cur + vh * 2;
+    var stepScreens = expectedTotal > 40 ? 3 : 2;
+    var y = cur + vh * stepScreens;
     if (y > max) y = max;
     window.scrollTo(0, y);
     // 有些模板用内部容器滚动，一并推一下（无害）
@@ -825,17 +840,17 @@ $COPY_DOM_BLOCK_HELPER_JS
     for (var bi = 0; bi < boxes.length && bi < 200; bi++) {
       var el = boxes[bi];
       if (el.scrollHeight > el.clientHeight + 100 && el.scrollTop + el.clientHeight < el.scrollHeight - 4) {
-        el.scrollTop = el.scrollTop + vh * 2;
+        el.scrollTop = el.scrollTop + vh * stepScreens;
       }
     }
   } catch (e) {}
-  // 同理：0 张也照实返回空数组，让上层显示「没有图片 / 去浏览器看」，
+  // 同理：0 张也照实返回空结果，让上层显示「没有图片 / 去浏览器看」，
   // 不要靠 null 死等（40 秒超时对用户毫无意义）。
   if (out.length === 0) {
     var b = gaCopyBlocked();
     if (b) return {blocked: b};
   }
-  return out;
+  return {urls: out, expectedTotal: expectedTotal};
 })()
 """
 
@@ -951,13 +966,49 @@ internal fun parseCopymangaDecryptedPages(json: String): List<String> = runCatch
     out
 }.getOrDefault(emptyList())
 
+internal data class CopyDomPagesResult(
+    val urls: List<String>,
+    val expectedTotal: Int = 0,
+)
+
+/** 判断 DOM 懒加载抓到的图片列表是否明显被网络中断截断。 */
+internal fun isCopyDomPagesTruncated(fetchedCount: Int, expectedTotal: Int): Boolean {
+    if (expectedTotal <= 0 || fetchedCount <= 0) return false
+    if (fetchedCount >= expectedTotal) return false
+    val minAcceptable = if (expectedTotal >= 10) {
+        (expectedTotal * 0.85).toInt().coerceAtLeast(1)
+    } else {
+        expectedTotal
+    }
+    return fetchedCount < minAcceptable
+}
+
+/** 章节页 DOM 结果 → 图片地址数组与页面标注总页数（兼容旧纯数组与新对象结构）。 */
+internal fun parseCopymangaPagesDomResult(json: String): CopyDomPagesResult = runCatching {
+    val root = Json.parseToJsonElement(json)
+    when (root) {
+        is JsonObject -> {
+            val urls = root.arr("urls")
+                .orEmpty()
+                .mapNotNull { it.jsonPrimitive.contentOrNull }
+                .filter { it.isNotBlank() }
+                .distinct()
+            val expected = root.int("expectedTotal") ?: 0
+            CopyDomPagesResult(urls = urls, expectedTotal = expected.coerceAtLeast(0))
+        }
+        else -> {
+            val urls = root.jsonArray
+                .mapNotNull { it.jsonPrimitive.contentOrNull }
+                .filter { it.isNotBlank() }
+                .distinct()
+            CopyDomPagesResult(urls = urls, expectedTotal = 0)
+        }
+    }
+}.getOrDefault(CopyDomPagesResult(emptyList(), 0))
+
 /** 章节页 DOM 结果 → 图片地址数组（保持 DOM 顺序 = 页序）。 */
-internal fun parseCopymangaPagesDom(json: String): List<String> = runCatching {
-    Json.parseToJsonElement(json).jsonArray
-        .mapNotNull { it.jsonPrimitive.contentOrNull }
-        .filter { it.isNotBlank() }
-        .distinct()
-}.getOrDefault(emptyList())
+internal fun parseCopymangaPagesDom(json: String): List<String> =
+    parseCopymangaPagesDomResult(json).urls
 
 /** DOM 抓取结果 → [SourceManga]（结构：`[{sourceId,title,coverUrl}]`）。 */
 internal fun parseCopymangaSearchDom(json: String): List<SourceManga> = runCatching {

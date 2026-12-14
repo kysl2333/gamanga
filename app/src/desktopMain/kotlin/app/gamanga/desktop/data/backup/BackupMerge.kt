@@ -118,12 +118,36 @@ private val DEVICE_LOCAL_PREF_KEYS = setOf(
     "webdav.user",
     "webdav.pass",
     "webdav.dir",
+    "plugin.aiTranslate.credential",
+    "custom.covers",
+    "plugins.rootDir",
+    "copy.guard.state",
+)
+
+private val SENSITIVE_PREF_KEYWORDS = listOf(
+    "password",
+    "passwd",
+    "secret",
+    "credential",
+    "apikey",
+    "api_key",
+    "token",
+    "cookie",
 )
 
 internal fun isDeviceLocalPrefKey(key: String): Boolean {
     if (key in DEVICE_LOCAL_PREF_KEYS) return true
     if (key.startsWith("proxy.source.")) return true
     if (key.startsWith("cookies.")) return true
+    if (key.startsWith("webdav.")) return true
+    val lower = key.lowercase()
+    if (SENSITIVE_PREF_KEYWORDS.any { lower.contains(it) }) return true
+    return false
+}
+
+internal fun isSensitiveOrDeviceLocalPref(key: String, value: String): Boolean {
+    if (isDeviceLocalPrefKey(key)) return true
+    if (value.startsWith("dpapi:v1:", ignoreCase = true)) return true
     return false
 }
 
@@ -335,10 +359,10 @@ internal fun mergeBackupSnapshots(
     // 6. 跨设备安全偏好合并（本地已有优先于空白，云端补充本地缺失的安全项）
     val mergedPrefs = linkedMapOf<String, String>()
     remote.prefs.forEach { (k, v) ->
-        if (!isDeviceLocalPrefKey(k)) mergedPrefs[k] = v
+        if (!isSensitiveOrDeviceLocalPref(k, v)) mergedPrefs[k] = v
     }
     local.prefs.forEach { (k, v) ->
-        if (!isDeviceLocalPrefKey(k)) mergedPrefs[k] = v
+        if (!isSensitiveOrDeviceLocalPref(k, v)) mergedPrefs[k] = v
     }
 
     val needsLocalApply = addedLocalManga > 0 ||
@@ -347,7 +371,7 @@ internal fun mergeBackupSnapshots(
         addedLocalCategories > 0 ||
         (remoteCatLinks - localCatLinks).isNotEmpty() ||
         addedLocalBookmarks > 0 ||
-        remote.prefs.any { (k, _) -> !isDeviceLocalPrefKey(k) && !local.prefs.containsKey(k) }
+        remote.prefs.any { (k, v) -> !isSensitiveOrDeviceLocalPref(k, v) && !local.prefs.containsKey(k) }
 
     val needsRemotePush = addedRemoteManga > 0 ||
         updatedRemoteProgress > 0 ||
@@ -355,7 +379,7 @@ internal fun mergeBackupSnapshots(
         addedRemoteCategories > 0 ||
         (localCatLinks - remoteCatLinks).isNotEmpty() ||
         addedRemoteBookmarks > 0 ||
-        local.prefs.any { (k, v) -> !isDeviceLocalPrefKey(k) && remote.prefs[k] != v }
+        local.prefs.any { (k, v) -> !isSensitiveOrDeviceLocalPref(k, v) && remote.prefs[k] != v }
 
     return BackupMergeResult(
         merged = BackupSnapshot(

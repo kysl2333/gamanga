@@ -45,7 +45,7 @@ data class MigrationPlan(
 )
 
 /**
- * 手动换源（roadmap 第 5 节）。
+ * 手动换源服务。
  *
  * ## 为什么是「手动确认」而不是自动
  *
@@ -127,7 +127,7 @@ object SourceMigration {
     /**
      * 算出「迁到 [candidate] 之后进度落在哪一话哪一页」。
      *
-     * 对齐规则（roadmap 第 5 节）：
+     * 对齐规则：
      * 1. 两边话数相同 → 按序号一一对应（最可靠，不引入比例误差）；
      * 2. 话数不同 → 按 `oldPos / (oldCount - 1)` 的比例映射到目标区间；
      * 3. 目标源章节拉取失败 / 旧书没有进度 → `-1`（UI 显示「从头开始」）。
@@ -178,7 +178,7 @@ object SourceMigration {
      *
      * 步骤：
      * 1. 读旧状态快照（已读 / 点过 / 进度 / 置顶）；
-     * 2. 删旧书（硬删，含章节与进度）；
+     * 2. 处理旧书（若有离线下载则仅移出书架并清进度以保留下载记录与目录，否则硬删含章节与进度）；
      * 3. 从新源导入（`importFromSource` 一次事务写 manga + chapter）；
      * 4. 按对齐关系把 `isRead` / `lastOpenedAt` 写回新章节；
      * 5. 写进度；
@@ -191,9 +191,8 @@ object SourceMigration {
      *
      * ## 不搬的东西
      *
-     * - **下载缓存**：`downloadChapter` 行不在 `removeFromLibrary` 里删（同样没有真实级联），
-     *   但 `DownloadManager` 监听 `libraryItems` 会自动收尾——旧 mangaId 不在书架后，
-     *   `cleanupOrphans` 删掉 DB 行与磁盘目录。迁移期间下载任务会被一并取消。
+     * - **已下载章节**：若旧源存在离线下载记录，仅将旧书移出书架并清空旧进度，完整保留
+     *   旧源 `manga`/`chapter`/`downloadChapter` 与磁盘目录；新源下载独立按新 `mangaId` 建目录。
      * - **自定义封面**：按 mangaId 存（`coverCache` 目录），迁移后 id 变了就失效——
      *   新书用新源的封面；以后要做「跨源保留自定义封面」再单独处理。
      * - **加入书架时间**：新行取当前时间，书架顺序会按新加入的排（用户能感知，但这是
@@ -221,8 +220,15 @@ object SourceMigration {
             ?.map { it.trim() }
             ?.contains(oldId) == true
 
-        // 第 2 步：硬删旧书（progress → chapter → manga，Repository 内部按序）
-        repository.removeFromLibrary(oldId)
+        // 第 2 步：若旧源仍有离线下载，仅移出书架并清掉旧进度（保留 manga/chapter/downloadChapter 与磁盘目录）；
+        // 无下载时照旧硬删旧书，避免累积孤儿行。
+        val keepOldForDownloads = repository.hasDownloads(oldId)
+        if (keepOldForDownloads) {
+            repository.hideFromLibrary(listOf(oldId))
+            repository.deleteProgress(oldId)
+        } else {
+            repository.removeFromLibrary(oldId)
+        }
 
         // 第 3 步：导入新源（新 source + sourceMangaId → 新本地 id）
         val newId = repository.importFromSource(candidate.source, candidate.manga, candidate.chapters)
@@ -257,60 +263,82 @@ object SourceMigration {
             )
         }
 
-        // 第 6 步：置顶。removeFromLibrary 已经把旧 id 从 prefs 里清掉了，这里重新加回。
-        if (pinnedBefore) repository.togglePin(newId)
+        // 第 6 步：置顶。若目标书尚未置顶则继承置顶状态，避免目标已置顶时误取消。
+        val alreadyPinned = repository.getPref(LibraryRepository.PREF_PINNED)
+            ?.split(',')
+            ?.any { it.trim() == newId } == true
+        if (pinnedBefore && !alreadyPinned) repository.togglePin(newId)
 
         return newId
     }
 
     // ---- 内部实现 ----
 
-    /** 单个源的候选：搜索 → 打分 → 对 score≥2 的补章节（拷贝源最多只拉 1 本避免连续导航）。 */
+    /** 单个源的候选：搜索 → 打分 → 额外补充最多 2 条相近候选供选择 → 预拉章节（拷贝源最多预拉 1 本）。 */
     internal suspend fun candidatesFrom(
         adapter: SourceAdapter,
         entry: MangaEntry,
         keyword: String,
     ): List<MigrateCandidate> = withContext(Dispatchers.IO) {
         val found = adapter.search(keyword, page = 0, pageSize = 20).take(TAKE_PER_SOURCE)
-        val scored = found.mapNotNull { manga ->
+        val matched = mutableListOf<MigrateCandidate>()
+        val fallback = mutableListOf<MigrateCandidate>()
+        for (manga in found) {
             val score = scoreOf(entry.title, entry.author, manga)
-            if (score <= 0) null else MigrateCandidate(adapter.type, manga, emptyList(), score, labelOf(score))
+            if (score > 0) {
+                matched += MigrateCandidate(adapter.type, manga, emptyList(), score, labelOf(score))
+            } else {
+                fallback += MigrateCandidate(adapter.type, manga, emptyList(), 0, "相近结果")
+            }
         }
+        // CONSTRAINT: 每个源除直接命中项外，额外补充最多 2 条搜索靠前的相近候选供用户核对选择。
+        val extraCap = (TAKE_PER_SOURCE - matched.size).coerceIn(0, 2)
+        val scored = matched + fallback.take(extraCap)
+        if (scored.isEmpty()) return@withContext emptyList()
+
         // CONSTRAINT: 拷贝源换源候选最多只为匹配度最高的 1 本预拉章节，避免一次打开弹窗触发多轮连续浏览器导航。
         if (adapter.type == SourceType.COPYMANGA) {
             val bestIdx = scored.indices
                 .filter { scored[it].score >= 2 }
                 .maxByOrNull { scored[it].score }
+                ?: 0
             return@withContext scored.mapIndexed { idx, cand ->
                 if (idx != bestIdx) return@mapIndexed cand
-                val chapters = try {
-                    adapter.chapters(cand.manga.sourceId)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Throwable) {
-                    AppLog.w(TAG, "拉章节失败 ${adapter.type}/${cand.manga.sourceId}：${e.message}")
-                    emptyList()
-                }
-                cand.copy(chapters = chapters.sortedBy { it.index })
+                fetchChaptersForCandidate(adapter, cand)
             }
         }
-        // 仅作者匹配（1）不拉章节：多半是不同作品，拉章节只是白烧配额（Komiic 取图有配额）
+        // 非拷贝源：所有 score >= 2 以及前 3 条候选并发预拉章节，其余点击选中时按需加载。
         coroutineScope {
-            scored.map { cand ->
+            scored.mapIndexed { idx, cand ->
                 async {
-                    if (cand.score < 2) return@async cand
-                    val chapters = try {
-                        adapter.chapters(cand.manga.sourceId)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Throwable) {
-                        AppLog.w(TAG, "拉章节失败 ${adapter.type}/${cand.manga.sourceId}：${e.message}")
-                        emptyList()
-                    }
-                    cand.copy(chapters = chapters.sortedBy { it.index })
+                    if (cand.score < 2 && idx >= 3) return@async cand
+                    fetchChaptersForCandidate(adapter, cand)
                 }
             }.awaitAll()
         }
+    }
+
+    /** 按需补拉单个候选的章节列表（用于用户点选未预拉章节的候选，例如拷贝源的第 2/3 条候选）。 */
+    suspend fun fetchChaptersForCandidate(candidate: MigrateCandidate): MigrateCandidate =
+        withContext(Dispatchers.IO) {
+            if (candidate.chapters.isNotEmpty()) return@withContext candidate
+            val adapter = Sources.of(candidate.source) ?: return@withContext candidate
+            fetchChaptersForCandidate(adapter, candidate)
+        }
+
+    private suspend fun fetchChaptersForCandidate(
+        adapter: SourceAdapter,
+        cand: MigrateCandidate,
+    ): MigrateCandidate {
+        val chapters = try {
+            adapter.chapters(cand.manga.sourceId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            AppLog.w(TAG, "拉章节失败 ${adapter.type}/${cand.manga.sourceId}：${e.message}")
+            emptyList()
+        }
+        return cand.copy(chapters = chapters.sortedBy { it.index })
     }
 
     /**

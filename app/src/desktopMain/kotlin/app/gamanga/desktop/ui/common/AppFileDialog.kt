@@ -1728,7 +1728,13 @@ private fun loadLocalUriBitmap(uri: String, maxSide: Int): ImageBitmap? {
         uri.startsWith("file:", ignoreCase = true) -> File(java.net.URI(uri)).readBytes()
         else -> return null
     }
-    if (bytes.isEmpty() || bytes.size > 24 * 1024 * 1024) return null
+    val isGrgb = bytes.size >= 4 &&
+        bytes[0] == 'G'.code.toByte() &&
+        bytes[1] == 'R'.code.toByte() &&
+        bytes[2] == 'G'.code.toByte() &&
+        bytes[3] == 'B'.code.toByte()
+    val maxBytes = if (isGrgb) 64 * 1024 * 1024 else 24 * 1024 * 1024
+    if (bytes.isEmpty() || bytes.size > maxBytes) return null
     return ImageCache.decodeDownscaled(bytes, maxSide = maxSide)
 }
 

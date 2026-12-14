@@ -4,6 +4,7 @@ compose = "1.12.2"
 composeMaterial3 = "1.9.0"
 sqldelight = "2.4.1"
 kotlinxSerialization = "1.12.0"
+kotlinxCoroutines = "1.10.2"
 
 [plugins]
 kotlinMultiplatform = { id = "org.jetbrains.kotlin.multiplatform", version.ref = "kotlin" }
@@ -18,6 +19,9 @@ sqldelight-coroutines-extensions = { module = "app.cash.sqldelight:coroutines-ex
 jcefmaven = { module = "me.friwi:jcefmaven", version = "152.0.6" }
 # 只用 JsonElement 树 API（不写 @Serializable），因此无需 kotlin-serialization 编译器插件
 kotlinx-serialization-json = { module = "org.jetbrains.kotlinx:kotlinx-serialization-json", version.ref = "kotlinxSerialization" }
+kotlinx-coroutines-core = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-core", version.ref = "kotlinxCoroutines" }
+kotlinx-coroutines-swing = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-swing", version.ref = "kotlinxCoroutines" }
+kotlinx-coroutines-test = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-test", version.ref = "kotlinxCoroutines" }
 junrar = { module = "com.github.junrar:junrar", version = "8.1.2" }
 commons-compress = { module = "org.apache.commons:commons-compress", version = "1.27.1" }
 tukaani-xz = { module = "org.tukaani:xz", version = "1.10" }

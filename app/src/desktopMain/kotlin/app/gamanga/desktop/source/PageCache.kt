@@ -34,6 +34,10 @@ object PageCache {
         synchronized(cache) { cache[key(type, chapterId)] = pages }
     }
 
+    fun invalidate(type: SourceType, chapterId: String) {
+        synchronized(cache) { cache.remove(key(type, chapterId)) }
+    }
+
     fun clear() = synchronized(cache) { cache.clear() }
 
     private fun key(type: SourceType, chapterId: String) = "$type:$chapterId"

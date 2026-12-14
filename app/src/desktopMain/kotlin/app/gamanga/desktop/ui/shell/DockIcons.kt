@@ -82,6 +82,13 @@ internal object DockIcons {
         "M7 5l12 7-12 7z",
     )
 
+    /** 暂停：双竖杠。 */
+    val Pause: ImageVector = strokeIcon(
+        "Pause",
+        "M8 5v14",
+        "M16 5v14",
+    )
+
     /** 目录：三行列表。 */
     val Toc: ImageVector = strokeIcon(
         "Toc",

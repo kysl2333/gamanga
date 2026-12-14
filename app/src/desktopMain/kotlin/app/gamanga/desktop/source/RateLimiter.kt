@@ -82,6 +82,11 @@ class SourceTokenBucket(
         waitMs
     }
 
+    /** 取消等待时归还已预扣的令牌，避免批量取消预加载留下负令牌债务阻塞后续正常请求。 */
+    private fun refundReservedToken() = synchronized(lock) {
+        tokens = min(policy.capacity, tokens + 1.0)
+    }
+
     /** 获取一个请求许可；开启抖动时会叠加随机延迟以打散规则性请求特征。[skipJitterOnBurst] 为 true 且桶内有余量令牌时免去首包抖动。 */
     suspend fun acquire(applyJitter: Boolean = true, skipJitterOnBurst: Boolean = false): Long {
         val baseWaitMs = reserveWaitMs()
@@ -92,10 +97,11 @@ class SourceTokenBucket(
         }
         val totalWaitMs = baseWaitMs + jitterMs
         if (totalWaitMs > 0L) {
-            // CONSTRAINT: 必须响应协程取消，页面切换或任务取消时立即终止等待，禁止吞掉 CancellationException。
+            // CONSTRAINT: 必须响应协程取消并归还预扣令牌，禁止吞掉 CancellationException 或遗留负令牌债务。
             try {
                 sleepMs(totalWaitMs)
             } catch (e: CancellationException) {
+                refundReservedToken()
                 throw e
             }
         }

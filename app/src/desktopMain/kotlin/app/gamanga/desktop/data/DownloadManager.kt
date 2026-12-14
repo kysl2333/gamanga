@@ -11,6 +11,7 @@ import app.gamanga.desktop.source.CopyGuard
 import app.gamanga.desktop.source.CopyRestrictedException
 import app.gamanga.desktop.source.Http
 import app.gamanga.desktop.source.HttpException
+import app.gamanga.desktop.source.PageCache
 import app.gamanga.desktop.source.PageImage
 import app.gamanga.desktop.source.SourceChapter
 import app.gamanga.desktop.source.Sources
@@ -145,6 +146,7 @@ class DownloadManager(
     private val copyDirectory: (Path, Path) -> Unit = { source, target ->
         check(source.toFile().copyRecursively(target.toFile(), overwrite = false)) { "复制失败：$source" }
     },
+    private val copymangaPageDelayMs: () -> Long = { kotlin.random.Random.nextLong(450L, 950L) },
 ) {
 
     private val queries get() = db.downloadQueries
@@ -161,9 +163,15 @@ class DownloadManager(
      */
     private val dbLock = Any()
 
+    private inline fun <T> withDb(block: () -> T): T = synchronized(dbLock, block)
+
     /** 任务镜像：chapterLocalId → task。UI collectAsState 它。 */
     private val _tasks = MutableStateFlow<Map<String, DownloadTask>>(emptyMap())
     val tasks: StateFlow<Map<String, DownloadTask>> = _tasks.asStateFlow()
+
+    /** 单话暂停集合：位于集合内的 chapterLocalId 不会被 [pump] 启动，UI 据此展示单话暂停/开始状态。 */
+    private val _pausedTasks = MutableStateFlow<Set<String>>(emptySet())
+    val pausedTasks: StateFlow<Set<String>> = _pausedTasks.asStateFlow()
 
     /** 在飞的章节协程（取消/删除用）。 */
     private val jobs = ConcurrentHashMap<String, Job>()
@@ -251,7 +259,7 @@ class DownloadManager(
      * 未完成、缺页或空文件返回空列表，阅读器沿既有分支回源，避免压缩页序。
      */
     fun localPages(chapterLocalId: String): List<PageImage> {
-        val row = queries.selectDownloadById(chapterLocalId).executeAsOneOrNull() ?: return emptyList()
+        val row = withDb { queries.selectDownloadById(chapterLocalId).executeAsOneOrNull() } ?: return emptyList()
         if (row.status != DownloadStatus.COMPLETED.name) return emptyList()
         if (row.pageCount <= 0 || row.pageCount > Int.MAX_VALUE) return emptyList()
         val files = chapterDir(row.mangaId, row.chapterId).toFile().listFiles()
@@ -274,7 +282,7 @@ class DownloadManager(
      */
     fun enqueue(mangaId: String, chapters: List<SourceChapter>, mangaTitle: String = "") {
         if (mangaId.startsWith("copymanga:", ignoreCase = true) &&
-            db.mangaQueries.selectPref(LibraryRepository.PREF_ALLOW_COPYMANGA_DOWNLOAD).executeAsOneOrNull() != "1"
+            withDb { db.mangaQueries.selectPref(LibraryRepository.PREF_ALLOW_COPYMANGA_DOWNLOAD).executeAsOneOrNull() } != "1"
         ) {
             AppLog.w("Download", "blocked copymanga enqueue without opt-in: $mangaId")
             return
@@ -284,14 +292,17 @@ class DownloadManager(
         // 会并列，并列行顺序不定，列表又会抖（要的是"永不稳定"）。
         var seq = maxOf(
             System.currentTimeMillis(),
-            queries.selectAllDownloads().executeAsList().maxOfOrNull { it.createdAt } ?: 0L
+            withDb { queries.selectAllDownloads().executeAsList().maxOfOrNull { it.createdAt } } ?: 0L
         )
         val added = mutableListOf<String>()
         val resolvedTitle = resolveMangaTitle(mangaId, preferred = mangaTitle)
         chapters.forEach { ch ->
             val id = chapterLocalId(mangaId, ch.id)
-            val existing = queries.selectDownloadById(id).executeAsOneOrNull()
+            val existing = withDb { queries.selectDownloadById(id).executeAsOneOrNull() }
             if (existing != null && existing.status != DownloadStatus.FAILED.name) return@forEach
+            if (existing != null) {
+                sourceTypeOf(mangaId)?.let { PageCache.invalidate(it, ch.id) }
+            }
             val task = DownloadTask(
                 id = id,
                 mangaId = mangaId,
@@ -312,6 +323,7 @@ class DownloadManager(
             added += id
         }
         if (added.isEmpty()) return
+        _pausedTasks.update { it - added.toSet() }
         synchronized(queue) { added.forEach { queue.addLast(it) } }
         AppLog.i("Download", "enqueue ${added.size} chapter(s) for $mangaId (${mangaTitle.ifBlank { "?" }})")
         pump()
@@ -325,18 +337,31 @@ class DownloadManager(
      * 用户刚删掉的任务（僵尸复活）。
      */
     fun delete(chapterLocalId: String) {
-        val row = queries.selectDownloadById(chapterLocalId).executeAsOneOrNull()
+        val row = withDb { queries.selectDownloadById(chapterLocalId).executeAsOneOrNull() }
         jobs.remove(chapterLocalId)?.cancel()
         synchronized(queue) { queue.remove(chapterLocalId) }
-        queries.deleteDownload(chapterLocalId)
-        row?.let { chapterDir(it.mangaId, it.chapterId).toFile().deleteRecursively() }
+        withDb { queries.deleteDownload(chapterLocalId) }
+        row?.let {
+            sourceTypeOf(it.mangaId)?.let { type -> PageCache.invalidate(type, it.chapterId) }
+            chapterDir(it.mangaId, it.chapterId).toFile().deleteRecursively()
+        }
         _tasks.update { it - chapterLocalId }
+        _pausedTasks.update { it - chapterLocalId }
         AppLog.i("Download", "delete $chapterLocalId")
     }
 
-    /** 失败任务重试：清错误与进度，重新入队。 */
+    /** 失败任务重试：清错误与进度，并作废该章页面列表缓存后重新入队。 */
     fun retry(chapterLocalId: String) {
-        val row = queries.selectDownloadById(chapterLocalId).executeAsOneOrNull() ?: return
+        val row = withDb { queries.selectDownloadById(chapterLocalId).executeAsOneOrNull() } ?: return
+        if (paused) {
+            val otherUnfinished = withDb { queries.selectUnfinishedDownloads().executeAsList() }
+                .map { it.id }
+                .filter { it != chapterLocalId }
+            _pausedTasks.update { it + otherUnfinished }
+            paused = false
+        }
+        _pausedTasks.update { it - chapterLocalId }
+        sourceTypeOf(row.mangaId)?.let { PageCache.invalidate(it, row.chapterId) }
         val task = row.toTask(resolveMangaTitle(row.mangaId, row.id)).copy(
             status = DownloadStatus.QUEUED,
             downloadedPages = 0,
@@ -350,9 +375,11 @@ class DownloadManager(
 
     /** 整本书的下载一起删（移出书架时由孤儿清理间接走到，也可直接调）。 */
     fun deleteMangaDownloads(mangaId: String) {
-        val ids = queries.selectAllDownloads().executeAsList()
-            .filter { it.mangaId == mangaId }
-            .map { it.id }
+        val ids = withDb {
+            queries.selectAllDownloads().executeAsList()
+                .filter { it.mangaId == mangaId }
+                .map { it.id }
+        }
         ids.forEach { delete(it) }
     }
 
@@ -363,7 +390,7 @@ class DownloadManager(
      * 只恢复未完成的任务；已完成的图片字节本来就在磁盘上，无需处理。
      */
     fun resumeInterrupted(onlyLocalOrSelfHosted: Boolean = false) {
-        val unfinished = queries.selectUnfinishedDownloads().executeAsList().filter { row ->
+        val unfinished = withDb { queries.selectUnfinishedDownloads().executeAsList() }.filter { row ->
             !onlyLocalOrSelfHosted ||
                 sourceTypeOf(row.mangaId)?.let(::isLocalOrSelfHostedSource) == true
         }
@@ -404,7 +431,7 @@ class DownloadManager(
      * 失败/中断留下的残页也在盘上，清理要以实际占用为准）。
      */
     fun cacheUsage(): List<CacheUsage> =
-        queries.selectDownloadsWithTitle().executeAsList()
+        withDb { queries.selectDownloadsWithTitle().executeAsList() }
             .groupBy { it.mangaId }
             .map { (mangaId, list) ->
                 val bytes = list.sumOf { row -> dirSize(chapterDir(row.mangaId, row.chapterId)) }
@@ -434,8 +461,11 @@ class DownloadManager(
         jobs.values.forEach { it.cancel() }
         jobs.clear()
         synchronized(queue) { queue.clear() }
-        val rows = queries.selectAllDownloads().executeAsList()
-        rows.forEach { queries.deleteDownload(it.id) }
+        val rows = withDb {
+            queries.selectAllDownloads().executeAsList().also { list ->
+                list.forEach { queries.deleteDownload(it.id) }
+            }
+        }
         // 白名单删除：只删 DB 登记过的漫画目录（sanitize 规则与建目录时一致）。
         // 并发删（一部一协程）：几千个小文件在 Windows 上串行删很慢——
         // 用户实测「全部清理转圈挺久」。
@@ -446,6 +476,8 @@ class DownloadManager(
             }.awaitAll()
         }
         _tasks.value = emptyMap()
+        _pausedTasks.value = emptySet()
+        paused = false
         AppLog.i("Download", "clearAllCache: ${rows.size} row(s), dirs=${rows.map { it.mangaId }.distinct()}")
         return true
     }
@@ -471,12 +503,12 @@ class DownloadManager(
         if (newPath.startsWith(oldPath) || oldPath.startsWith(newPath)) {
             return "更改失败：新旧缓存目录不能互相包含"
         }
-        if (newRoot.isDangerousDownloadRoot()) {
+        if (newRoot.isDangerousUserOrSystemRoot()) {
             val msg = "已拒绝：${newRoot.toAbsolutePath()} 是系统/个人目录，不能作为下载缓存位置"
             AppLog.w("Download", "relocate rejected: ${newRoot.toAbsolutePath()}")
             return msg
         }
-        val whitelist = queries.selectAllDownloads().executeAsList()
+        val whitelist = withDb { queries.selectAllDownloads().executeAsList() }
             .map { sanitizePathSegment(it.mangaId) }.toSet()
         if (whitelist.any { Files.exists(newRoot.resolve(it)) }) {
             return "更改失败：目标存在同名文件或漫画目录，请选择空目录"
@@ -535,31 +567,6 @@ class DownloadManager(
         return null
     }
 
-    /**
-     * 是否「不适合作为下载缓存根目录」。
-     *
-     * 判据：系统盘根 / Windows / Program Files / 用户主目录本身 / 常见 shell
-     * 文件夹 / Gamanga 自己的数据根（DB 与下载缓存是父子关系，混住后
-     * 「清理缓存」的白名单逻辑离数据库只差一层，拒绝）。
-     */
-    private fun Path.isDangerousDownloadRoot(): Boolean {
-        val p = toAbsolutePath().normalize()
-        val home = runCatching { Paths.get(System.getProperty("user.home")).toAbsolutePath().normalize() }
-            .getOrNull() ?: return false
-        val shell = listOf("Desktop", "Documents", "Downloads", "Pictures", "Videos", "Music", "OneDrive")
-        val bad = buildList {
-            add(Paths.get("C:\\"))
-            add(Paths.get("C:\\Windows"))
-            add(Paths.get("C:\\Program Files"))
-            add(Paths.get("C:\\Program Files (x86)"))
-            add(home)
-            shell.forEach { add(home.resolve(it)) }
-            System.getenv("LOCALAPPDATA")?.let { add(Paths.get(it, "Gamanga")) }
-            System.getenv("APPDATA")?.let { add(Paths.get(it, "Gamanga")) }
-        }
-        return bad.any { p == it.toAbsolutePath().normalize() }
-    }
-
     /** 当前下载缓存根目录。 */
     fun rootDir(): Path = rootDir
 
@@ -583,12 +590,13 @@ class DownloadManager(
         if (paused) return // 全部暂停：不启动新章节，排队任务原地等待
         val pureLocal = AppModeStore.isPureLocalMode()
         synchronized(queue) {
+            val pausedSet = _pausedTasks.value
             while (jobs.values.count { it.isActive } < maxParallelChapters) {
                 val copymangaInFlight = jobs.any { (jobId, job) -> job.isActive && isCopymangaTask(jobId) }
                 val copymangaRestricted = CopyGuard.shared.current() != null
                 val idx = queue.indexOfFirst { cand ->
                     val modeOk = !pureLocal || isLocalOrSelfHostedTask(cand)
-                    modeOk && ((!copymangaInFlight && !copymangaRestricted) || !isCopymangaTask(cand))
+                    cand !in pausedSet && modeOk && ((!copymangaInFlight && !copymangaRestricted) || !isCopymangaTask(cand))
                 }
                 if (idx < 0) break
                 val next = queue.removeAt(idx)
@@ -599,22 +607,68 @@ class DownloadManager(
     }
 
     /**
-     * 全部暂停（改为「真停」）。
-     *
-     * **旧实现只停「启动新章节」**：在飞任务跑完当前章——用户实测「点全部暂停
-     * 还在继续下载」（日志铁证：19:41:40 pauseAll → 19:41:48 completed）。
-     *
-     * 现在：取消在飞协程（取消不删行不删文件——CancellationException 原样抛出，
-     * finally 只清 jobs/queue，半章文件留给下次续跑重下）+ 把 DOWNLOADING 状态的
-     * 任务置回 QUEUED（DB/UI 一致）+ 清空排队（[paused] 期间不启动）。
+     * 暂停单个章节下载：保留已落盘半章页，若正在下载则取消协程并写回磁盘页数，
+     * 随后触发 [pump] 让出并发槽给其他未暂停章节。
+     */
+    fun pauseTask(chapterLocalId: String) {
+        val row = withDb { queries.selectDownloadById(chapterLocalId).executeAsOneOrNull() } ?: return
+        if (row.status == DownloadStatus.COMPLETED.name) return
+        _pausedTasks.update { it + chapterLocalId }
+        jobs.remove(chapterLocalId)?.cancel()
+        synchronized(queue) { queue.remove(chapterLocalId) }
+        if (row.status == DownloadStatus.DOWNLOADING.name) {
+            val onDisk = chapterDir(row.mangaId, row.chapterId).toFile()
+                .listFiles()?.count { it.isFile && it.length() > 0 } ?: 0
+            update(
+                row.toTask(resolveMangaTitle(row.mangaId, row.id)).copy(
+                    status = DownloadStatus.QUEUED,
+                    downloadedPages = onDisk,
+                    error = null,
+                )
+            )
+        }
+        AppLog.i("Download", "pauseTask $chapterLocalId")
+        pump()
+    }
+
+    /**
+     * 开始/继续单个章节下载。
+     * 若当前处于全局「全部暂停」状态，仅解除该话暂停并保留其余未完成任务的暂停状态。
+     */
+    fun resumeTask(chapterLocalId: String) {
+        val row = withDb { queries.selectDownloadById(chapterLocalId).executeAsOneOrNull() } ?: return
+        if (row.status == DownloadStatus.COMPLETED.name) return
+        if (row.status == DownloadStatus.FAILED.name) {
+            retry(chapterLocalId)
+            return
+        }
+        if (paused) {
+            val otherUnfinished = withDb { queries.selectUnfinishedDownloads().executeAsList() }
+                .map { it.id }
+                .filter { it != chapterLocalId }
+            _pausedTasks.update { it + otherUnfinished }
+            paused = false
+        }
+        _pausedTasks.update { it - chapterLocalId }
+        synchronized(queue) {
+            if (chapterLocalId !in queue) queue.addLast(chapterLocalId)
+        }
+        AppLog.i("Download", "resumeTask $chapterLocalId")
+        pump()
+    }
+
+    /**
+     * 全部暂停：取消在飞协程（保留已落盘半章文件供下次续跑），
+     * 并将 DOWNLOADING 任务置回 QUEUED（写回磁盘已下页数）同时清空排队队列。
      */
     fun pauseAll() {
-        if (paused) return
         paused = true
         jobs.values.forEach { it.cancel() }
         jobs.clear()
         synchronized(queue) { queue.clear() }
-        queries.selectUnfinishedDownloads().executeAsList().forEach { row ->
+        val unfinished = withDb { queries.selectUnfinishedDownloads().executeAsList() }
+        _pausedTasks.update { it + unfinished.map { row -> row.id } }
+        unfinished.forEach { row ->
             if (row.status == DownloadStatus.DOWNLOADING.name) {
                 // 保留已下载进度：磁盘页数写回 DB——下载页显示
                 // 「已暂停 N/M 页」+ 停住的进度条，而不是归零显示「等待中」。
@@ -643,7 +697,7 @@ class DownloadManager(
         synchronized(queue) {
             queue.removeAll { !isLocalOrSelfHostedTask(it) }
         }
-        queries.selectUnfinishedDownloads().executeAsList().forEach { row ->
+        withDb { queries.selectUnfinishedDownloads().executeAsList() }.forEach { row ->
             val isLocalOrLan = sourceTypeOf(row.mangaId)?.let(::isLocalOrSelfHostedSource) == true
             if (!isLocalOrLan && row.status == DownloadStatus.DOWNLOADING.name) {
                 val onDisk = chapterDir(row.mangaId, row.chapterId).toFile()
@@ -662,15 +716,16 @@ class DownloadManager(
         }
     }
 
-    /** 全部下载：解除暂停，所有未完成任务重新排队并补位启动。 */
+    /** 全部开始：解除全局与单话暂停，所有未完成任务重新排队并补位启动。 */
     fun resumeAll(onlyLocalOrSelfHosted: Boolean = false) {
         paused = false
-        val unfinished = queries.selectUnfinishedDownloads().executeAsList()
+        val unfinished = withDb { queries.selectUnfinishedDownloads().executeAsList() }
             .filter { row ->
                 !onlyLocalOrSelfHosted ||
                     sourceTypeOf(row.mangaId)?.let(::isLocalOrSelfHostedSource) == true
             }
             .map { it.id }
+        _pausedTasks.update { it - unfinished.toSet() }
         synchronized(queue) {
             unfinished.forEach { id -> if (id !in queue) queue.addLast(id) }
         }
@@ -697,75 +752,89 @@ class DownloadManager(
                 throw DownloadException("取图片列表失败：${e.message ?: e::class.simpleName}", e)
             }
             if (pages.isEmpty()) throw DownloadException("该话没有图片（源站返回空列表）")
+            val dir = chapterDir(task.mangaId, task.chapterId)
+            val diskValidFileCount = dir.toFile().listFiles()
+                ?.count { f -> f.isFile && f.length() > 0 && f.nameWithoutExtension.toIntOrNull() != null }
+                ?: 0
+            val knownPageCount = maxOf(task.pageCount, diskValidFileCount)
+            if (isSuspiciouslyTruncatedPageList(fetchedCount = pages.size, knownPageCount = knownPageCount)) {
+                PageCache.invalidate(type, task.chapterId)
+                throw DownloadException(
+                    "获取到的页数异常偏少（仅 ${pages.size}/$knownPageCount 页），疑似网络中断导致加载不完整，请重试",
+                )
+            }
             update(task.copy(status = DownloadStatus.DOWNLOADING, pageCount = pages.size))
             // 2) 断点续传（用户实测「暂停后继续从 0 重新下载」）：
             // **不清空目录**——扫已有完整页文件（页序零填充名），跳过已下的页，
             // 只补缺失的。暂停/失败/重试/重启后续跑都只补剩余页。
             // 旧实现 deleteRecursively 清空重下，半章进度全废。
-            val dir = chapterDir(task.mangaId, task.chapterId)
             Files.createDirectories(dir)
-            val existing = dir.toFile().listFiles()
-                ?.filter { it.isFile && it.length() > 0 }
-                ?.map { it.name }
-                ?.toSet() ?: emptySet()
-            // 3) 页间并发下载（章节间并发由队列控制，拷贝源限制并发为 2）
-            val pageParallel = if (type == SourceType.COPYMANGA) maxParallelPages.coerceAtMost(2) else maxParallelPages
-            val gate = Semaphore(pageParallel)
-            // 单调计数器：并发页完成顺序不固定，直接写 i+1 会让进度条回退；
-            // 按「写完一页文件才 +1」计数既真实（= 磁盘页数）又只增不减。
-            // 续传时从已有页数起算——进度条起点就是已下的部分。
-            val done = java.util.concurrent.atomic.AtomicInteger(existing.size)
-            val bytes = java.util.concurrent.atomic.AtomicLong(0)
-            coroutineScope {
-                pages.mapIndexed { i, page ->
-                    async {
-                        gate.withPermit {
-                            // 任务可能已被 delete() 删掉：行没了就停手，
-                            // 不再写文件/写状态（finally 会负责自清目录）。
-                            if (!taskExists(id)) {
-                                return@withPermit
-                            }
-                            val fileName = pageFileName(i, page.url)
-                            // 断点续传：已完整下过的页直接跳过（源站页序稳定，
-                            // 文件名即页序；0 字节的半页文件不算，会重下）
-                            if (fileName in existing) return@withPermit
-                            val data = fetchPageWithRetry(page, i + 1, pages.size, type)
-                            Files.write(
-                                dir.resolve(fileName),
-                                data,
-                                StandardOpenOption.CREATE,
-                                StandardOpenOption.TRUNCATE_EXISTING
+            val existingFiles = dir.toFile().listFiles()
+                ?.filter { f ->
+                    f.isFile && f.length() > 0 &&
+                        f.nameWithoutExtension.toIntOrNull()?.let { it in 0 until pages.size } == true
+                } ?: emptyList()
+            val existing = existingFiles.mapTo(HashSet(existingFiles.size)) { it.name }
+            // 3) 下载正文图片：
+            // CONSTRAINT: 拷贝漫画风控极严，开启强制下载后必须模拟真人看漫滑屏——严格按页序单张串行下载并附加人类阅读节奏间隔。
+            val done = java.util.concurrent.atomic.AtomicInteger(existingFiles.size)
+            val bytes = java.util.concurrent.atomic.AtomicLong(existingFiles.sumOf { it.length() })
+            suspend fun downloadOnePage(i: Int, page: PageImage): Boolean {
+                if (!taskExists(id)) return false
+                val fileName = pageFileName(i, page.url)
+                if (fileName in existing) return false
+                val data = fetchPageWithRetry(page, i + 1, pages.size, type)
+                Files.write(
+                    dir.resolve(fileName),
+                    data,
+                    StandardOpenOption.CREATE,
+                    StandardOpenOption.TRUNCATE_EXISTING
+                )
+                bytes.addAndGet(data.size.toLong())
+                recordRate(data.size.toLong())
+                val n = done.incrementAndGet()
+                synchronized(dbLock) {
+                    if (taskExists(id)) {
+                        val cur = _tasks.value[id]
+                        if (cur != null && n > cur.downloadedPages) {
+                            update(
+                                cur.copy(
+                                    status = DownloadStatus.DOWNLOADING,
+                                    pageCount = pages.size,
+                                    downloadedPages = n,
+                                    totalBytes = bytes.get(),
+                                )
                             )
-                            bytes.addAndGet(data.size.toLong())
-                            recordRate(data.size.toLong())
-                            val n = done.incrementAndGet()
-                            // 每页都落库：进程随时可能被杀，重启后续传从 downloadedPages 接着算。
-                            //
-                            // **并发写入必须保证单调（实测抓到的真 bug）**：
-                            // `update()` 是「整行覆盖」，而这里是 maxParallelPages 个协程并发调用——
-                            // n=3 先落库、n=2 后落库，进度条就会**往回退**。
-                            // 实测证据：任务停在 downloadedPages=2 而 totalBytes=30（3 页 × 10 字节），
-                            // 也就是三页都下完了，进度却显示 2。测试 `progress is monotonic`
-                            // 本来就是为这个行为写的，只是一直偶发失败、被当成"测试不可靠"。
-                            // 现在把「读当前值 → 只有更大才写」放进同一把锁，原子且单调。
-                            synchronized(dbLock) {
-                                if (taskExists(id)) {
-                                    val cur = _tasks.value[id]
-                                    if (cur != null && n > cur.downloadedPages) {
-                                        update(
-                                            cur.copy(
-                                                status = DownloadStatus.DOWNLOADING,
-                                                pageCount = pages.size,
-                                                downloadedPages = n,
-                                                totalBytes = bytes.get(),
-                                            )
-                                        )
-                                    }
-                                }
-                            }
                         }
                     }
-                }.awaitAll()
+                }
+                return true
+            }
+            if (type == SourceType.COPYMANGA) {
+                var downloadedInRun = 0
+                for ((i, page) in pages.withIndex()) {
+                    if (!taskExists(id)) break
+                    val fileName = pageFileName(i, page.url)
+                    if (fileName in existing) continue
+                    if (downloadedInRun > 0) {
+                        val paceMs = copymangaPageDelayMs().coerceAtLeast(0L)
+                        if (paceMs > 0L) delay(paceMs)
+                    }
+                    if (downloadOnePage(i, page)) {
+                        downloadedInRun++
+                    }
+                }
+            } else {
+                val gate = Semaphore(maxParallelPages)
+                coroutineScope {
+                    pages.mapIndexed { i, page ->
+                        async {
+                            gate.withPermit {
+                                downloadOnePage(i, page)
+                            }
+                        }
+                    }.awaitAll()
+                }
             }
             // 4) 完成前最后确认任务还在（delete 可能刚删了行）
             if (!taskExists(id)) return
@@ -775,7 +844,7 @@ class DownloadManager(
                 if (f.isFile && (f.nameWithoutExtension.toIntOrNull() ?: 0) >= pages.size) f.delete()
             }
             // 顺带回填章节页数（与阅读器同源，G社 唯一的页数来源）
-            db.mangaQueries.updateChapterPageCount(pages.size.toLong(), id)
+            withDb { db.mangaQueries.updateChapterPageCount(pages.size.toLong(), id) }
             update(
                 task.copy(
                     status = DownloadStatus.COMPLETED,
@@ -797,7 +866,7 @@ class DownloadManager(
         } catch (e: Throwable) {
             // 删除竞态：delete() 删行后协程才抛（如目录已删导致写文件失败），
             // 此时行已经没了——绝不能把 FAILED 写回去"复活"用户刚删掉的任务。
-            if (queries.selectDownloadById(id).executeAsOneOrNull() == null) return
+            if (!taskExists(id)) return
             update(
                 task.copy(
                     status = DownloadStatus.FAILED,
@@ -810,7 +879,7 @@ class DownloadManager(
             jobs.remove(id)
             // 自清：任务行没了（被 delete 删掉）就把自己写的目录删掉。
             // delete() 也删，但协程可能比它晚一步刚建好目录——两边都删才收敛。
-            if (queries.selectDownloadById(id).executeAsOneOrNull() == null) {
+            if (!taskExists(id)) {
                 chapterDir(task.mangaId, task.chapterId).toFile().deleteRecursively()
             }
             pump() // 这一章让出槽位，队列里下一章补上
@@ -884,10 +953,12 @@ class DownloadManager(
         // DB 行：**真删**（`removeFromLibrary` / 多选删除）时 manga 行没了，
         // ON DELETE CASCADE 已经把下载行带走；这里兜底「行还在」的形态
         // （如手动改库、FK 未生效的连接）。软移出（`hideFromLibrary`）行还在 → 不会被清。
-        val orphanIds = queries.selectAllDownloads().executeAsList()
-            .filter { it.mangaId !in liveMangaIds }
-            .map { it.id }
-        orphanIds.forEach { queries.deleteDownload(it) }
+        withDb {
+            val orphanIds = queries.selectAllDownloads().executeAsList()
+                .filter { it.mangaId !in liveMangaIds }
+                .map { it.id }
+            orphanIds.forEach { queries.deleteDownload(it) }
+        }
         // 镜像：不能靠查库行来定孤儿——外键级联先删行的路径下，
         // selectAllDownloads 早已查不到它们，但内存镜像不会自己消失，
         // UI 会挂着幽灵任务。镜像按 mangaId 直接收。
@@ -896,13 +967,14 @@ class DownloadManager(
             .map { it.id }
         if (staleMirrorIds.isNotEmpty()) {
             _tasks.update { map -> map - staleMirrorIds.toSet() }
+            _pausedTasks.update { set -> set - staleMirrorIds.toSet() }
         }
     }
 
     // ---- 状态读写 ----
 
     private fun taskOf(id: String): DownloadTask? =
-        queries.selectDownloadById(id).executeAsOneOrNull()?.let { row ->
+        withDb { queries.selectDownloadById(id).executeAsOneOrNull() }?.let { row ->
             row.toTask(resolveMangaTitle(row.mangaId, row.id))
         }
 
@@ -954,8 +1026,9 @@ class DownloadManager(
     }
 
     private fun reloadFromDb() {
-        _tasks.value = queries.selectDownloadsWithTitle().executeAsList()
-            .associate { it.id to it.toTask() }
+        _tasks.value = withDb {
+            queries.selectDownloadsWithTitle().executeAsList()
+        }.associate { it.id to it.toTask() }
     }
 
     // ---- 路径与命名 ----
@@ -970,8 +1043,20 @@ class DownloadManager(
         return if (hasImage) dir else null
     }
 
-    private fun chapterDir(mangaId: String, chapterId: String): Path =
-        rootDir.resolve(sanitizePathSegment(mangaId)).resolve(sanitizePathSegment(chapterId))
+    private fun chapterDir(mangaId: String, chapterId: String): Path {
+        val base = rootDir.toAbsolutePath().normalize()
+        val safeManga = sanitizePathSegment(mangaId).ifEmpty { hashSegmentFallback(mangaId) }
+        val safeChapter = sanitizePathSegment(chapterId).ifEmpty { hashSegmentFallback(chapterId) }
+        val resolved = base
+            .resolve(safeManga)
+            .resolve(safeChapter)
+            .normalize()
+        // CONSTRAINT: 防止恶意/异常源站 ID 触发路径穿越，删除或写入绝不能越出下载根目录。
+        require(resolved != base && resolved.startsWith(base)) {
+            "下载目录越界：$resolved (root=$base)"
+        }
+        return resolved
+    }
 
     private fun pageFileName(index: Int, url: String): String =
         "%04d.%s".format(index, extensionOf(url))
@@ -981,17 +1066,35 @@ class DownloadManager(
         /** 本地章节 id：与 chapter 表同构（"<mangaId>#<sourceChapterId>"）。 */
         fun chapterLocalId(mangaId: String, sourceChapterId: String) = "$mangaId#$sourceChapterId"
 
+        private val WINDOWS_RESERVED_NAMES = setOf(
+            "CON", "PRN", "AUX", "NUL",
+            "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+            "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        )
+
+        private fun hashSegmentFallback(raw: String): String {
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(raw.toByteArray(Charsets.UTF_8))
+            val hex = digest.take(8).joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+            return "_seg_$hex"
+        }
+
         /**
          * 路径段净化：只保留 ASCII 字母数字与 `._-`，其余折叠成 `_`。
-         *
-         * 本地 id 含 `:`（`komiic:228`）和 `#`（章节 id）——Windows 文件名
-         * 都不允许，必须替换。零填充页序 + 净化后的 id 组合保证排序稳定。
+         * 强制拦截 `.`、`..`、纯点号及 Windows 保留设备名，防止路径穿越或设备句柄异常；空串保持为空，由 chapterDir 兜底。
          */
-        internal fun sanitizePathSegment(segment: String): String =
-            segment.map { c ->
+        internal fun sanitizePathSegment(segment: String): String {
+            if (segment.isEmpty()) return ""
+            val cleaned = segment.map { c ->
                 val ok = c.code in 48..57 || c.code in 65..90 || c.code in 97..122 || c in "._-"
                 if (ok) c else '_'
-            }.joinToString("")
+            }.joinToString("").trim { it == '.' || it == ' ' }
+            val stem = cleaned.substringBefore('.').uppercase()
+            if (cleaned.isEmpty() || cleaned == "." || cleaned == ".." || stem in WINDOWS_RESERVED_NAMES) {
+                return hashSegmentFallback(segment)
+            }
+            return cleaned
+        }
 
         /** 从 URL 猜图片扩展名（Skia 按魔术数字解码，猜错也只是文件名难看）。 */
         internal fun extensionOf(url: String): String {
@@ -1045,4 +1148,14 @@ class DownloadManager(
             createdAt = createdAt,
         )
     }
+}
+
+/**
+ * 判断本轮拉取到的页数相对已知章节页数是否疑似被网络中断截断，
+ * 防止把半截页面列表覆盖写为 COMPLETED 并误删已有断点页。
+ */
+internal fun isSuspiciouslyTruncatedPageList(fetchedCount: Int, knownPageCount: Int): Boolean {
+    if (knownPageCount < 10 || fetchedCount <= 0) return false
+    val minAcceptable = (knownPageCount * 0.85).toInt().coerceAtLeast(1)
+    return fetchedCount < minAcceptable
 }

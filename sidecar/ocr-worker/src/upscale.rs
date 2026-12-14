@@ -1,0 +1,868 @@
+use anyhow::{anyhow, Result};
+use fast_image_resize::images::Image as FirImage;
+use fast_image_resize::{FilterType as FirFilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
+use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
+use image::{ImageEncoder, RgbImage};
+use ort::environment::Environment;
+use ort::session::Session;
+use ort::value::TensorRef;
+use std::fs::File;
+use std::io::{BufWriter, Cursor, Write};
+use std::path::Path;
+
+use crate::onnx_dml_fix::rewrite_negative_pads_to_slice;
+use crate::pipeline::{
+    init_ort_runtime, load_session_from_bytes_with_fallback, load_session_with_fallback,
+    ActiveProvider,
+};
+
+pub struct UpscalePipeline {
+    env: Environment,
+    pub provider_label: String,
+    active_ep: ActiveProvider,
+    model_path: Option<String>,
+    gpu: bool,
+    gpu_fallback_model: Option<String>,
+    gpu_max_tile: Option<u32>,
+    session: Option<Session>,
+}
+
+impl UpscalePipeline {
+    pub fn new() -> Result<Self> {
+        let env = init_ort_runtime()?;
+        Ok(Self {
+            env,
+            provider_label: "cpu".to_string(),
+            active_ep: ActiveProvider::Cpu,
+            model_path: None,
+            gpu: false,
+            gpu_fallback_model: None,
+            gpu_max_tile: None,
+            session: None,
+        })
+    }
+
+    fn ensure_model(&mut self, model_path: &str, gpu: bool) -> Result<()> {
+        if self.gpu_fallback_model.as_deref() != Some(model_path) {
+            self.gpu_fallback_model = None;
+        }
+        if self.model_path.as_deref() != Some(model_path) {
+            self.gpu_max_tile = None;
+        }
+        let effective_gpu = gpu && self.gpu_fallback_model.as_deref() != Some(model_path);
+        let need_reload = self.session.is_none()
+            || self.model_path.as_deref() != Some(model_path)
+            || self.gpu != effective_gpu;
+        if !need_reload {
+            return Ok(());
+        }
+        let path = Path::new(model_path);
+        if !path.is_file() {
+            return Err(anyhow!("Upscale ONNX model not found: {}", model_path));
+        }
+        // CONSTRAINT: Drop old session and reset provider before loading a new model so GPU VRAM
+        // is freed immediately and a failed reload never leaves a stale GPU provider label.
+        self.session = None;
+        self.model_path = None;
+        self.active_ep = ActiveProvider::Cpu;
+        self.provider_label = "cpu".to_string();
+        let (sess, ep) = if effective_gpu && cfg!(target_os = "windows") {
+            match rewrite_negative_pads_to_slice(path) {
+                Ok(Some(patched)) => {
+                    match load_session_from_bytes_with_fallback(&self.env, &patched, true) {
+                        Ok(res) => res,
+                        Err(_) => load_session_with_fallback(&self.env, path, true)?,
+                    }
+                }
+                _ => load_session_with_fallback(&self.env, path, true)?,
+            }
+        } else {
+            load_session_with_fallback(&self.env, path, effective_gpu)?
+        };
+        self.active_ep = ep;
+        self.provider_label = ep.as_str().to_string();
+        self.session = Some(sess);
+        self.model_path = Some(model_path.to_string());
+        self.gpu = effective_gpu;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upscale_page(
+        &mut self,
+        image_path: &str,
+        output_path: &str,
+        model_path: &str,
+        range_255: bool,
+        tile_size: u32,
+        tile_pad: u32,
+        gpu: bool,
+    ) -> Result<(u32, u32)> {
+        let img = decode_input_image(image_path)?;
+        let (final_img, lut) =
+            self.run_inference_with_lut(&img, model_path, range_255, tile_size, tile_pad, gpu)?;
+        drop(img);
+        write_upscaled_output_with_lut(&final_img, output_path, lut.as_ref())
+    }
+
+    fn session_has_fixed_hw(&self) -> bool {
+        self.session
+            .as_ref()
+            .and_then(|s| s.inputs().first())
+            .and_then(|i| i.dtype().tensor_shape())
+            .is_some_and(|dims| dims.len() == 4 && dims[2] > 0 && dims[3] > 0)
+    }
+
+    pub fn run_inference_with_lut(
+        &mut self,
+        img: &RgbImage,
+        model_path: &str,
+        range_255: bool,
+        tile_size: u32,
+        tile_pad: u32,
+        gpu: bool,
+    ) -> Result<(RgbImage, Option<[u8; 256]>)> {
+        self.ensure_model(model_path, gpu)?;
+        let mut tile = tile_size.clamp(64, 768);
+        if self.active_ep.is_gpu() {
+            if let Some(cap) = self.gpu_max_tile {
+                tile = tile.min(cap);
+            }
+        }
+        let pad = tile_pad.clamp(4, 32);
+        let dynamic_tile = !self.session_has_fixed_hw();
+
+        let out = match self.run_tiled(img, range_255, tile, pad) {
+            Ok(out) => out,
+            Err(TiledError::Fatal(e)) => return Err(e),
+            Err(TiledError::Retryable(_)) if self.active_ep.is_gpu() && dynamic_tile && tile > 256 => {
+                // CONSTRAINT: On GPU OOM/TDR, drop and reload the session before stepping down
+                // tile size so DirectML releases the failed larger-tile VRAM pool first, and
+                // remember the working cap so subsequent pages do not repeat allocation failures.
+                let mut fallback_out = None;
+                for &cand in &[512u32, 384u32, 256u32] {
+                    if cand < tile {
+                        self.session = None;
+                        if self.ensure_model(model_path, true).is_err() || !self.active_ep.is_gpu() {
+                            break;
+                        }
+                        match self.run_tiled(img, range_255, cand, pad) {
+                            Ok(o) => {
+                                self.gpu_max_tile = Some(cand);
+                                fallback_out = Some(o);
+                                break;
+                            }
+                            Err(TiledError::Fatal(e)) => return Err(e),
+                            Err(TiledError::Retryable(_)) => {}
+                        }
+                    }
+                }
+                match fallback_out {
+                    Some(o) => o,
+                    None => {
+                        self.gpu_fallback_model = Some(model_path.to_string());
+                        self.ensure_model(model_path, false)?;
+                        self.run_tiled(img, range_255, 256, pad)
+                            .map_err(TiledError::into_anyhow)?
+                    }
+                }
+            }
+            Err(TiledError::Retryable(_)) if self.active_ep.is_gpu() => {
+                self.gpu_fallback_model = Some(model_path.to_string());
+                self.ensure_model(model_path, false)?;
+                self.run_tiled(img, range_255, tile.min(256), pad)
+                    .map_err(TiledError::into_anyhow)?
+            }
+            Err(TiledError::Retryable(e)) => return Err(e),
+        };
+        let lut = compute_tonal_lut(img, &out);
+        Ok((out, lut))
+    }
+
+    fn run_tiled(
+        &mut self,
+        img: &RgbImage,
+        range_255: bool,
+        tile: u32,
+        pad: u32,
+    ) -> std::result::Result<RgbImage, TiledError> {
+        let (w, h) = img.dimensions();
+        let is_gpu = self.active_ep.is_gpu();
+        let sess = self
+            .session
+            .as_mut()
+            .ok_or_else(|| TiledError::Fatal(anyhow!("Upscale session not initialized")))?;
+        let input_name = sess
+            .inputs()
+            .first()
+            .map(|i| i.name().to_string())
+            .unwrap_or_else(|| "input".to_string());
+        // CONSTRAINT: Static-shape ONNX models require exact spatial input dimensions; on GPU EPs
+        // (especially DirectML), dynamic-shape models must also be padded to one uniform tile shape
+        // so DirectML compiles and caches a single operator/buffer layout instead of leaking VRAM
+        // on every distinct edge-tile dimension across manga pages.
+        let model_fixed_hw: Option<(usize, usize)> = sess
+            .inputs()
+            .first()
+            .and_then(|i| i.dtype().tensor_shape())
+            .and_then(|dims| {
+                if dims.len() == 4 && dims[2] > 0 && dims[3] > 0 {
+                    Some((dims[2] as usize, dims[3] as usize))
+                } else {
+                    None
+                }
+            });
+        let eff_pad = if let Some((fh, fw)) = model_fixed_hw {
+            pad.min((fh.min(fw) as u32) / 4)
+        } else {
+            pad
+        };
+        let (tile_h, tile_w) = if let Some((fh, fw)) = model_fixed_hw {
+            let th = (fh as u32).saturating_sub(eff_pad * 2).max(1).min(fh as u32);
+            let tw = (fw as u32).saturating_sub(eff_pad * 2).max(1).min(fw as u32);
+            (th, tw)
+        } else {
+            (tile, tile)
+        };
+        let fixed_hw: Option<(usize, usize)> = model_fixed_hw.or_else(|| {
+            if is_gpu {
+                Some(((tile_h + eff_pad * 2) as usize, (tile_w + eff_pad * 2) as usize))
+            } else {
+                None
+            }
+        });
+
+        let mut scale: Option<u32> = None;
+        let mut out_img: Option<RgbImage> = None;
+        let max_h = fixed_hw
+            .map(|(fh, _)| fh)
+            .unwrap_or((tile_h + eff_pad * 2) as usize);
+        let max_w = fixed_hw
+            .map(|(_, fw)| fw)
+            .unwrap_or((tile_w + eff_pad * 2) as usize);
+        let mut input_scratch = Vec::<f32>::with_capacity(3 * max_h * max_w);
+        let img_raw = img.as_raw();
+        let img_stride = (w as usize) * 3;
+
+        let mut y0 = 0u32;
+        while y0 < h {
+            let y1 = (y0 + tile_h).min(h);
+            let mut py0 = y0.saturating_sub(eff_pad);
+            let mut py1 = (y1 + eff_pad).min(h);
+            let in_h = fixed_hw.map(|(fh, _)| fh).unwrap_or((py1 - py0) as usize);
+            // CONSTRAINT: When padding to a uniform GPU tile shape, expand top/left windows and
+            // slide bottom/right windows inward so 100% of the tile holds real image pixels
+            // instead of mirror-reflected seams that distort global-pooling/SEBlock models.
+            if fixed_hw.is_some() {
+                if (h as usize) >= in_h && (py0 as usize) + in_h > (h as usize) {
+                    py0 = h - in_h as u32;
+                    py1 = h;
+                } else {
+                    py1 = (py0 + in_h as u32).min(h);
+                }
+            }
+            let ph = (py1 - py0) as usize;
+
+            let mut x0 = 0u32;
+            while x0 < w {
+                let x1 = (x0 + tile_w).min(w);
+                let mut px0 = x0.saturating_sub(eff_pad);
+                let mut px1 = (x1 + eff_pad).min(w);
+                let in_w = fixed_hw.map(|(_, fw)| fw).unwrap_or((px1 - px0) as usize);
+                if fixed_hw.is_some() {
+                    if (w as usize) >= in_w && (px0 as usize) + in_w > (w as usize) {
+                        px0 = w - in_w as u32;
+                        px1 = w;
+                    } else {
+                        px1 = (px0 + in_w as u32).min(w);
+                    }
+                }
+                let pw = (px1 - px0) as usize;
+
+                let plane = in_w * in_h;
+                input_scratch.resize(3 * plane, 0f32);
+                let norm = if range_255 { 1.0f32 } else { 1.0f32 / 255.0f32 };
+                let (r_plane, gb_planes) = input_scratch.split_at_mut(plane);
+                let (g_plane, b_plane) = gb_planes.split_at_mut(plane);
+                let px0_usize = px0 as usize;
+                let py0_usize = py0 as usize;
+                for ty in 0..in_h {
+                    let sy = py0_usize + reflect_tile_index(ty, ph);
+                    let src_row = &img_raw[sy * img_stride..(sy + 1) * img_stride];
+                    let row_base = ty * in_w;
+                    if pw == in_w {
+                        let start = px0_usize * 3;
+                        let row_slice = &src_row[start..start + in_w * 3];
+                        let (src_px, _) = row_slice.as_chunks::<3>();
+                        for (tx, px) in src_px.iter().enumerate() {
+                            let i = row_base + tx;
+                            r_plane[i] = px[0] as f32 * norm;
+                            g_plane[i] = px[1] as f32 * norm;
+                            b_plane[i] = px[2] as f32 * norm;
+                        }
+                    } else {
+                        for tx in 0..in_w {
+                            let sx = (px0_usize + reflect_tile_index(tx, pw)) * 3;
+                            let i = row_base + tx;
+                            r_plane[i] = src_row[sx] as f32 * norm;
+                            g_plane[i] = src_row[sx + 1] as f32 * norm;
+                            b_plane[i] = src_row[sx + 2] as f32 * norm;
+                        }
+                    }
+                }
+
+                let tensor = TensorRef::from_array_view(([1usize, 3, in_h, in_w], input_scratch.as_slice()))
+                    .map_err(|e| TiledError::Fatal(e.into()))?;
+                let outputs = sess
+                    .run(ort::inputs![input_name.as_str() => tensor])
+                    .map_err(|e| TiledError::Retryable(e.into()))?;
+                let (shape, out_slice) = outputs[0]
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| TiledError::Retryable(e.into()))?;
+                if shape.len() != 4 || shape[1] < 3 {
+                    return Err(TiledError::Fatal(anyhow!("Unexpected upscale output shape: {:?}", shape)));
+                }
+                if shape[2] <= 0 || shape[3] <= 0 {
+                    return Err(TiledError::Fatal(anyhow!("Invalid negative/zero upscale output shape: {:?}", shape)));
+                }
+                let out_h = shape[2] as usize;
+                let out_w = shape[3] as usize;
+                if out_h < in_h
+                    || out_w < in_w
+                    || !out_h.is_multiple_of(in_h)
+                    || !out_w.is_multiple_of(in_w)
+                    || (out_h / in_h) != (out_w / in_w)
+                {
+                    return Err(TiledError::Fatal(anyhow!(
+                        "Non-integer or asymmetric upscale factor: in={}x{} out={}x{}",
+                        in_w,
+                        in_h,
+                        out_w,
+                        out_h
+                    )));
+                }
+                let tile_scale = u32::try_from(out_w / in_w)
+                    .map_err(|_| TiledError::Fatal(anyhow!("Upscale factor overflow")))?;
+                let s = *scale.get_or_insert(tile_scale);
+                if s != tile_scale || s == 0 {
+                    return Err(TiledError::Fatal(anyhow!("Inconsistent upscale factor across tiles")));
+                }
+                let out_total_w = w
+                    .checked_mul(s)
+                    .ok_or_else(|| TiledError::Fatal(anyhow!("Upscaled width overflow")))?;
+                let out_total_h = h
+                    .checked_mul(s)
+                    .ok_or_else(|| TiledError::Fatal(anyhow!("Upscaled height overflow")))?;
+                const MAX_UPSCALE_RGBA_BYTES: usize = 256 * 1024 * 1024;
+                let est_rgba = (out_total_w as usize)
+                    .checked_mul(out_total_h as usize)
+                    .and_then(|px| px.checked_mul(4));
+                if !matches!(est_rgba, Some(b) if b <= MAX_UPSCALE_RGBA_BYTES) {
+                    return Err(TiledError::Fatal(anyhow!(
+                        "Upscaled image {}x{} exceeds safety buffer limit",
+                        out_total_w,
+                        out_total_h
+                    )));
+                }
+                let dst = out_img.get_or_insert_with(|| RgbImage::new(out_total_w, out_total_h));
+
+                let out_plane = out_w * out_h;
+                if out_slice.len() < 3 * out_plane {
+                    return Err(TiledError::Fatal(anyhow!("Truncated upscale output tensor")));
+                }
+
+                let crop_x0 = ((x0 - px0) * s) as usize;
+                let crop_y0 = ((y0 - py0) * s) as usize;
+                let copy_w = ((x1 - x0) * s) as usize;
+                let copy_h = ((y1 - y0) * s) as usize;
+                let dst_x0 = (x0 * s) as usize;
+                let dst_y0 = (y0 * s) as usize;
+                let dst_stride = (out_total_w as usize) * 3;
+                let dst_raw = dst.as_mut();
+                let denorm = if range_255 { 1.0f32 } else { 255.0f32 };
+                let out_r = &out_slice[..out_plane];
+                let out_g = &out_slice[out_plane..2 * out_plane];
+                let out_b = &out_slice[2 * out_plane..3 * out_plane];
+
+                for cy in 0..copy_h {
+                    let oy = crop_y0 + cy;
+                    let dy = dst_y0 + cy;
+                    let src_start = oy * out_w + crop_x0;
+                    let dst_start = dy * dst_stride + dst_x0 * 3;
+                    let (dst_px, _) = dst_raw[dst_start..dst_start + copy_w * 3].as_chunks_mut::<3>();
+                    for (cx, d) in dst_px.iter_mut().enumerate() {
+                        let i = src_start + cx;
+                        d[0] = (out_r[i] * denorm).round().clamp(0.0, 255.0) as u8;
+                        d[1] = (out_g[i] * denorm).round().clamp(0.0, 255.0) as u8;
+                        d[2] = (out_b[i] * denorm).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+
+                x0 = x1;
+            }
+            y0 = y1;
+        }
+
+        out_img.ok_or_else(|| TiledError::Fatal(anyhow!("Upscale produced no output")))
+    }
+}
+
+enum TiledError {
+    Retryable(anyhow::Error),
+    Fatal(anyhow::Error),
+}
+
+impl TiledError {
+    fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::Retryable(e) | Self::Fatal(e) => e,
+        }
+    }
+}
+
+pub const GRGB_MAGIC: &[u8; 4] = b"GRGB";
+pub const GRGB_FORMAT_RGBA8888: u32 = 1;
+
+/// Mirror-reflect out-of-range coordinates for images smaller than a fixed GPU tile so
+/// frequency and luminance statistics stay continuous instead of stretching a single border pixel.
+fn reflect_tile_index(idx: usize, len: usize) -> usize {
+    if len <= 1 || idx < len {
+        return idx.min(len.saturating_sub(1));
+    }
+    let period = 2 * (len - 1);
+    let m = idx % period;
+    if m < len {
+        m
+    } else {
+        period - m
+    }
+}
+
+pub fn decode_input_image(image_path: &str) -> Result<RgbImage> {
+    let img = image::ImageReader::open(image_path)?
+        .with_guessed_format()?
+        .decode()?
+        .to_rgb8();
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return Err(anyhow!("Empty input image"));
+    }
+    Ok(img)
+}
+
+pub fn decode_input_bytes(bytes: &[u8]) -> Result<RgbImage> {
+    if bytes.is_empty() {
+        return Err(anyhow!("Empty input image bytes"));
+    }
+    let img = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()?
+        .decode()?
+        .to_rgb8();
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return Err(anyhow!("Empty input image"));
+    }
+    Ok(img)
+}
+
+pub fn compute_downscale_target(
+    width: u32,
+    height: u32,
+    max_long_side: u32,
+    max_pixels: u64,
+) -> Option<(u32, u32)> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let long_side = width.max(height);
+    let pixels = (width as u64).saturating_mul(height as u64);
+    let side_exceeded = max_long_side > 0 && long_side > max_long_side;
+    let pixels_exceeded = max_pixels > 0 && pixels > max_pixels;
+    if !side_exceeded && !pixels_exceeded {
+        return None;
+    }
+    let scale_by_side = if side_exceeded {
+        max_long_side as f64 / long_side as f64
+    } else {
+        1.0
+    };
+    let scale_by_pixels = if pixels_exceeded {
+        (max_pixels as f64 / pixels as f64).sqrt()
+    } else {
+        1.0
+    };
+    let scale = scale_by_side.min(scale_by_pixels).clamp(0.01, 1.0);
+    // CONSTRAINT: Use rounding instead of floor so downscaled high-res pages preserve the exact
+    // source aspect ratio and avoid visible micro-zoom jitter on page turns.
+    let mut tw = ((width as f64) * scale).round().max(64.0) as u32;
+    let mut th = ((height as f64) * scale).round().max(64.0) as u32;
+    if max_long_side > 0 {
+        tw = tw.min(max_long_side);
+        th = th.min(max_long_side);
+    }
+    if max_pixels > 0 && (tw as u64).saturating_mul(th as u64) > max_pixels {
+        tw = ((width as f64) * scale).floor().max(64.0) as u32;
+        th = ((height as f64) * scale).floor().max(64.0) as u32;
+        if max_long_side > 0 {
+            tw = tw.min(max_long_side);
+            th = th.min(max_long_side);
+        }
+    }
+    Some((tw, th))
+}
+
+/// Compute an optional 256-entry tonal-range LUT when an upscale model (such as LUDVAE-trained
+/// SPAN) lifts dark blacks or compresses paper whites, creating a washed-out haze on manga pages.
+pub(crate) fn compute_tonal_lut(input: &RgbImage, output: &RgbImage) -> Option<[u8; 256]> {
+    let (in_w, in_h) = input.dimensions();
+    let (out_w, out_h) = output.dimensions();
+    let in_total = (in_w as u64).saturating_mul(in_h as u64);
+    if in_total == 0 || out_w == 0 || out_h == 0 {
+        return None;
+    }
+    let mut in_hist = [0u64; 256];
+    for px in input.as_raw().as_chunks::<3>().0 {
+        let luma = ((77u32 * px[0] as u32 + 150u32 * px[1] as u32 + 29u32 * px[2] as u32) >> 8) as usize;
+        in_hist[luma] += 1;
+    }
+    // CONSTRAINT: When output is an integer 2x upscale of input, aggregate 2x2 output blocks
+    // before building out_hist so 2x2 PixelShuffle sub-pixel phase bias (e.g. [5, 2, 0, 3] on
+    // pure black) cannot mask lifted shadows even on pages with large pure-black areas.
+    let mut out_hist = [0u64; 256];
+    let out_total = if out_w == in_w.saturating_mul(2) && out_h == in_h.saturating_mul(2) {
+        let raw = output.as_raw();
+        let stride = (out_w as usize) * 3;
+        for y in 0..(in_h as usize) {
+            let row0 = (y * 2) * stride;
+            let row1 = row0 + stride;
+            for x in 0..(in_w as usize) {
+                let c0 = x * 6;
+                let c1 = c0 + 3;
+                let l00 = (77u32 * raw[row0 + c0] as u32 + 150u32 * raw[row0 + c0 + 1] as u32 + 29u32 * raw[row0 + c0 + 2] as u32) >> 8;
+                let l01 = (77u32 * raw[row0 + c1] as u32 + 150u32 * raw[row0 + c1 + 1] as u32 + 29u32 * raw[row0 + c1 + 2] as u32) >> 8;
+                let l10 = (77u32 * raw[row1 + c0] as u32 + 150u32 * raw[row1 + c0 + 1] as u32 + 29u32 * raw[row1 + c0 + 2] as u32) >> 8;
+                let l11 = (77u32 * raw[row1 + c1] as u32 + 150u32 * raw[row1 + c1 + 1] as u32 + 29u32 * raw[row1 + c1 + 2] as u32) >> 8;
+                let avg = ((l00 + l01 + l10 + l11 + 2) >> 2) as usize;
+                out_hist[avg.min(255)] += 1;
+            }
+        }
+        in_total
+    } else {
+        for px in output.as_raw().as_chunks::<3>().0 {
+            let luma = ((77u32 * px[0] as u32 + 150u32 * px[1] as u32 + 29u32 * px[2] as u32) >> 8) as usize;
+            out_hist[luma] += 1;
+        }
+        (out_w as u64).saturating_mul(out_h as u64)
+    };
+    fn tail_mean<'a>(iter: impl Iterator<Item = (usize, &'a u64)>, total: u64, pct: u64) -> f32 {
+        let mut remaining = (total.saturating_mul(pct) / 100).max(1);
+        let target = remaining;
+        let mut weighted = 0u64;
+        for (v, &cnt) in iter {
+            if cnt == 0 {
+                continue;
+            }
+            let take = cnt.min(remaining);
+            weighted = weighted.saturating_add(take.saturating_mul(v as u64));
+            remaining -= take;
+            if remaining == 0 {
+                break;
+            }
+        }
+        weighted as f32 / target as f32
+    }
+    let in_lo = tail_mean(in_hist.iter().enumerate(), in_total, 5);
+    let in_hi = tail_mean(in_hist.iter().enumerate().rev(), in_total, 5);
+    let out_lo = tail_mean(out_hist.iter().enumerate(), out_total, 5);
+    let out_hi = tail_mean(out_hist.iter().enumerate().rev(), out_total, 5);
+    let in_span = in_hi - in_lo;
+    let out_span = out_hi - out_lo;
+    if in_span < 32.0 || out_span < 32.0 {
+        return None;
+    }
+    let lo_lifted = out_lo > in_lo + 1.5;
+    let hi_compressed = out_hi < in_hi - 1.5;
+    if !lo_lifted && !hi_compressed {
+        return None;
+    }
+    let target_lo = if lo_lifted { in_lo } else { out_lo };
+    let target_hi = if hi_compressed { in_hi } else { out_hi };
+    let raw_gain = (target_hi - target_lo) / out_span;
+    let gain = raw_gain.clamp(1.0, 1.15);
+    let effective_target_lo = if raw_gain > 1.15 && !hi_compressed {
+        target_hi - out_span * gain
+    } else {
+        target_lo
+    };
+    let mut lut = [0u8; 256];
+    for (v, slot) in lut.iter_mut().enumerate() {
+        let mapped = effective_target_lo + (v as f32 - out_lo) * gain;
+        *slot = mapped.round().clamp(0.0, 255.0) as u8;
+    }
+    Some(lut)
+}
+
+#[cfg(test)]
+pub(crate) fn restore_tonal_range(input: &RgbImage, output: &mut RgbImage) {
+    if let Some(lut) = compute_tonal_lut(input, output) {
+        for byte in output.as_mut().iter_mut() {
+            *byte = lut[*byte as usize];
+        }
+    }
+}
+
+pub fn resize_rgb_simd(img: &RgbImage, target_w: u32, target_h: u32) -> Result<RgbImage> {
+    resize_rgb_simd_filter(img, target_w, target_h, FirFilterType::CatmullRom)
+}
+
+pub(crate) fn resize_rgb_bilinear(img: &RgbImage, target_w: u32, target_h: u32) -> Result<RgbImage> {
+    resize_rgb_simd_filter(img, target_w, target_h, FirFilterType::Bilinear)
+}
+
+fn resize_rgb_simd_filter(
+    img: &RgbImage,
+    target_w: u32,
+    target_h: u32,
+    filter: FirFilterType,
+) -> Result<RgbImage> {
+    let (src_w, src_h) = img.dimensions();
+    if src_w == target_w && src_h == target_h {
+        return Ok(img.clone());
+    }
+    let src_image = fast_image_resize::images::ImageRef::new(src_w, src_h, img.as_raw(), PixelType::U8x3)
+        .map_err(|e| anyhow!("Failed to create source SIMD image: {}", e))?;
+    let mut dst_image = FirImage::new(target_w, target_h, PixelType::U8x3);
+    let mut resizer = Resizer::new();
+    let options = ResizeOptions::new()
+        .resize_alg(ResizeAlg::Convolution(filter));
+    resizer
+        .resize(&src_image, &mut dst_image, Some(&options))
+        .map_err(|e| anyhow!("SIMD resize failed: {}", e))?;
+    RgbImage::from_raw(target_w, target_h, dst_image.into_vec())
+        .ok_or_else(|| anyhow!("Invalid resized RGB buffer length"))
+}
+
+#[cfg(test)]
+pub fn pack_rgb_to_rgba(img: &RgbImage) -> Vec<u8> {
+    pack_rgb_to_rgba_with_lut(img, None)
+}
+
+pub fn pack_rgb_to_rgba_with_lut(img: &RgbImage, lut: Option<&[u8; 256]>) -> Vec<u8> {
+    let (w, h) = img.dimensions();
+    let pixel_count = (w as usize).saturating_mul(h as usize);
+    let mut rgba = vec![255u8; pixel_count.saturating_mul(4)];
+    let (src_px, _) = img.as_raw().as_chunks::<3>();
+    let (dst_px, _) = rgba.as_chunks_mut::<4>();
+    if let Some(table) = lut {
+        for (src, dst) in src_px.iter().zip(dst_px.iter_mut()) {
+            dst[0] = table[src[0] as usize];
+            dst[1] = table[src[1] as usize];
+            dst[2] = table[src[2] as usize];
+        }
+    } else {
+        for (src, dst) in src_px.iter().zip(dst_px.iter_mut()) {
+            dst[0] = src[0];
+            dst[1] = src[1];
+            dst[2] = src[2];
+        }
+    }
+    rgba
+}
+
+#[cfg(test)]
+pub fn write_upscaled_output(final_img: &RgbImage, output_path: &str) -> Result<(u32, u32)> {
+    write_upscaled_output_with_lut(final_img, output_path, None)
+}
+
+pub fn write_upscaled_output_with_lut(
+    final_img: &RgbImage,
+    output_path: &str,
+    lut: Option<&[u8; 256]>,
+) -> Result<(u32, u32)> {
+    let (fw, fh) = final_img.dimensions();
+    if let Some(parent) = Path::new(output_path).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let is_raw_rgba = Path::new(output_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("grgba"))
+        .unwrap_or(false);
+    if is_raw_rgba {
+        let file = File::create(output_path)?;
+        let mut writer = BufWriter::with_capacity(256 * 1024, file);
+        writer.write_all(GRGB_MAGIC)?;
+        writer.write_all(&fw.to_le_bytes())?;
+        writer.write_all(&fh.to_le_bytes())?;
+        writer.write_all(&GRGB_FORMAT_RGBA8888.to_le_bytes())?;
+        let raw = final_img.as_raw();
+        let row_rgb_len = (fw as usize) * 3;
+        let mut row_rgba = vec![255u8; (fw as usize) * 4];
+        for row in raw.chunks_exact(row_rgb_len) {
+            let (src_px, _) = row.as_chunks::<3>();
+            let (dst_px, _) = row_rgba.as_chunks_mut::<4>();
+            if let Some(table) = lut {
+                for (src, dst) in src_px.iter().zip(dst_px.iter_mut()) {
+                    dst[0] = table[src[0] as usize];
+                    dst[1] = table[src[1] as usize];
+                    dst[2] = table[src[2] as usize];
+                }
+            } else {
+                for (src, dst) in src_px.iter().zip(dst_px.iter_mut()) {
+                    dst[0] = src[0];
+                    dst[1] = src[1];
+                    dst[2] = src[2];
+                }
+            }
+            writer.write_all(&row_rgba)?;
+        }
+        writer.flush()?;
+    } else {
+        let file = File::create(output_path)?;
+        let encoder = PngEncoder::new_with_quality(
+            BufWriter::new(file),
+            CompressionType::Fast,
+            PngFilterType::Sub,
+        );
+        if let Some(table) = lut {
+            let mapped: Vec<u8> = final_img.as_raw().iter().map(|&b| table[b as usize]).collect();
+            encoder.write_image(&mapped, fw, fh, image::ExtendedColorType::Rgb8)?;
+        } else {
+            encoder.write_image(
+                final_img.as_raw(),
+                fw,
+                fh,
+                image::ExtendedColorType::Rgb8,
+            )?;
+        }
+    }
+    Ok((fw, fh))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::Rgb;
+
+    #[test]
+    fn write_upscaled_output_supports_zero_decode_grgba_and_png() {
+        let mut img = RgbImage::new(3, 2);
+        img.put_pixel(0, 0, Rgb([10, 20, 30]));
+        img.put_pixel(2, 1, Rgb([200, 150, 100]));
+
+        let tmp = std::env::temp_dir().join("gamanga_grgba_test");
+        let _ = std::fs::create_dir_all(&tmp);
+        let raw_path = tmp.join("sample.grgba");
+        let png_path = tmp.join("sample.png");
+
+        let (rw, rh) = write_upscaled_output(&img, raw_path.to_str().unwrap()).unwrap();
+        assert_eq!((rw, rh), (3, 2));
+        let bytes = std::fs::read(&raw_path).unwrap();
+        assert_eq!(bytes.len(), 16 + 3 * 2 * 4);
+        assert_eq!(&bytes[0..4], GRGB_MAGIC);
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 3);
+        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), GRGB_FORMAT_RGBA8888);
+        assert_eq!(&bytes[16..20], &[10, 20, 30, 255]);
+        let last_off = 16 + (3 * 2 - 1) * 4;
+        assert_eq!(&bytes[last_off..last_off + 4], &[200, 150, 100, 255]);
+
+        let (pw, ph) = write_upscaled_output(&img, png_path.to_str().unwrap()).unwrap();
+        assert_eq!((pw, ph), (3, 2));
+        let png_bytes = std::fs::read(&png_path).unwrap();
+        assert_eq!(&png_bytes[0..4], &[0x89, b'P', b'N', b'G']);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn decode_input_bytes_and_pack_rgba_roundtrip() {
+        let mut img = RgbImage::new(4, 3);
+        img.put_pixel(0, 0, Rgb([12, 34, 56]));
+        img.put_pixel(3, 2, Rgb([210, 180, 90]));
+
+        let mut png_bytes = Vec::new();
+        let encoder = PngEncoder::new(&mut png_bytes);
+        encoder
+            .write_image(img.as_raw(), 4, 3, image::ExtendedColorType::Rgb8)
+            .unwrap();
+
+        let decoded = decode_input_bytes(&png_bytes).unwrap();
+        assert_eq!(decoded.dimensions(), (4, 3));
+        assert_eq!(*decoded.get_pixel(0, 0), Rgb([12, 34, 56]));
+        assert_eq!(*decoded.get_pixel(3, 2), Rgb([210, 180, 90]));
+
+        let rgba = pack_rgb_to_rgba(&decoded);
+        assert_eq!(rgba.len(), 4 * 3 * 4);
+        assert_eq!(&rgba[0..4], &[12, 34, 56, 255]);
+        let last = (4 * 3 - 1) * 4;
+        assert_eq!(&rgba[last..last + 4], &[210, 180, 90, 255]);
+    }
+
+    #[test]
+    fn simd_downscale_respects_bounds_and_preserves_color() {
+        assert_eq!(compute_downscale_target(1200, 1600, 1920, 2_600_000), None);
+        let target = compute_downscale_target(4096, 3200, 1920, 2_600_000).unwrap();
+        assert!(target.0.max(target.1) <= 1920);
+        assert!((target.0 as u64) * (target.1 as u64) <= 2_600_000);
+
+        // Tall webtoon (> 10x max_long_side) must not clamp scale at 0.1 and stretch horizontally.
+        let tall = compute_downscale_target(800, 25000, 1920, 4_000_000).unwrap();
+        assert_eq!(tall, (64, 1920));
+
+        let solid = RgbImage::from_pixel(256, 128, Rgb([100, 150, 200]));
+        let resized = resize_rgb_simd(&solid, 128, 64).unwrap();
+        assert_eq!(resized.dimensions(), (128, 64));
+        let p = resized.get_pixel(64, 32);
+        assert!((p[0] as i32 - 100).abs() <= 2);
+        assert!((p[1] as i32 - 150).abs() <= 2);
+        assert!((p[2] as i32 - 200).abs() <= 2);
+    }
+
+    #[test]
+    fn restore_tonal_range_eliminates_lifted_blacks_and_preserves_accurate_output() {
+        let mut input = RgbImage::new(100, 10);
+        let mut lifted = RgbImage::new(100, 10);
+        let mut accurate = RgbImage::new(100, 10);
+        for y in 0..10 {
+            for x in 0..100 {
+                let v = if x < 50 { 0u8 } else { 255u8 };
+                let lv = if x < 50 { 6u8 } else { 252u8 };
+                let av = if x < 50 { 1u8 } else { 255u8 };
+                input.put_pixel(x, y, Rgb([v, v, v]));
+                lifted.put_pixel(x, y, Rgb([lv, lv, lv]));
+                accurate.put_pixel(x, y, Rgb([av, av, av]));
+            }
+        }
+        restore_tonal_range(&input, &mut lifted);
+        assert_eq!(lifted.get_pixel(10, 5)[0], 0);
+        assert_eq!(lifted.get_pixel(80, 5)[0], 255);
+
+        restore_tonal_range(&input, &mut accurate);
+        assert_eq!(accurate.get_pixel(10, 5)[0], 1);
+        assert_eq!(accurate.get_pixel(80, 5)[0], 255);
+
+        // 2x2 PixelShuffle phase bias [5, 2, 0, 3] on a 30% pure-black 2x upscaled image
+        let mut in2 = RgbImage::new(100, 10);
+        let mut out2 = RgbImage::new(200, 20);
+        for y in 0..10 {
+            for x in 0..100 {
+                let v = if x < 30 { 0u8 } else { 255u8 };
+                in2.put_pixel(x, y, Rgb([v, v, v]));
+                let block = if x < 30 { [5u8, 2, 0, 3] } else { [254u8, 255, 255, 255] };
+                out2.put_pixel(x * 2, y * 2, Rgb([block[0], block[0], block[0]]));
+                out2.put_pixel(x * 2 + 1, y * 2, Rgb([block[1], block[1], block[1]]));
+                out2.put_pixel(x * 2, y * 2 + 1, Rgb([block[2], block[2], block[2]]));
+                out2.put_pixel(x * 2 + 1, y * 2 + 1, Rgb([block[3], block[3], block[3]]));
+            }
+        }
+        restore_tonal_range(&in2, &mut out2);
+        let p00 = out2.get_pixel(10, 4)[0] as u32;
+        let p01 = out2.get_pixel(11, 4)[0] as u32;
+        let p10 = out2.get_pixel(10, 5)[0] as u32;
+        let p11 = out2.get_pixel(11, 5)[0] as u32;
+        assert!(p00 + p01 + p10 + p11 <= 4, "2x2 black block mean should drop from 2.5 to <= 1.0");
+        assert!(out2.get_pixel(160, 4)[0] >= 254);
+        assert_eq!(out2.get_pixel(161, 4)[0], 255);
+    }
+}

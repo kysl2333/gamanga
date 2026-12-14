@@ -111,7 +111,12 @@ class LibraryRepository(private val db: GamangaDatabase) {
     /** 下载封面与详情元数据，包括已移出书架但仍保留下载的漫画。 */
     val mangaMetadata: StateFlow<Map<String, MangaEntry>> = queries.selectMangaMetadata()
         .asFlow().mapToList(Dispatchers.IO)
-        .map { rows -> rows.associate { row -> row.id to MangaEntry(row.id, row.title, SourceType.valueOf(row.source), row.sourceMangaId, row.coverUrl, row.author) } }
+        .map { rows ->
+            rows.mapNotNull { row ->
+                val src = runCatching { SourceType.valueOf(row.source) }.getOrNull() ?: return@mapNotNull null
+                row.id to MangaEntry(row.id, row.title, src, row.sourceMangaId, row.coverUrl, row.author)
+            }.toMap()
+        }
         .stateIn(scope, SharingStarted.Eagerly, emptyMap())
 
     /** 书架条目（置顶在前，其次按加入时间倒序——来自 SQL 的原序）。 */
@@ -123,12 +128,13 @@ class LibraryRepository(private val db: GamangaDatabase) {
             pinnedIds
         ) { rows, pinned -> rows to pinned }
             .map { (rows, pinned) ->
-                sortByPinned(rows, pinned) { it.id }.map { row ->
+                sortByPinned(rows, pinned) { it.id }.mapNotNull { row ->
+                    val src = runCatching { SourceType.valueOf(row.source) }.getOrNull() ?: return@mapNotNull null
                     LibraryItem(
                         entry = MangaEntry(
                             id = row.id,
                             title = row.title,
-                            source = SourceType.valueOf(row.source),
+                            source = src,
                             sourceMangaId = row.sourceMangaId,
                             coverUrl = row.coverUrl,
                             author = row.author
@@ -497,6 +503,15 @@ class LibraryRepository(private val db: GamangaDatabase) {
         pinnedIds.value = next
     }
 
+    /** 备份恢复或同步落库后刷新内存镜像（置顶顺序、更新流与进度版本号）。 */
+    fun reloadAfterRestore() {
+        pinnedIds.value = readPinnedIds()
+        synchronized(_updateFeed) {
+            _updateFeed.value = decodeUpdateFeedJson(getPref(PREF_UPDATE_FEED))
+        }
+        _progressVersion.value += 1
+    }
+
     private fun readPinnedIds(): List<String> =
         getPref(PREF_PINNED)
             ?.split(',')
@@ -517,7 +532,7 @@ class LibraryRepository(private val db: GamangaDatabase) {
     }
 
     /**
-     * 把源站漫画连同章节一起收进书架（M3）。
+     * 把源站漫画连同章节一起收进书架。
      *
      * 本地主键约定：漫画 `"<source>:<sourceMangaId>"`，章节 `"<mangaId>#<sourceChapterId>"`，
      * 都能反解回源站 id（见 [sourceChapterIdOf]），阅读器据此回源取图。
@@ -1057,8 +1072,9 @@ class LibraryRepository(private val db: GamangaDatabase) {
     ): Boolean {
         val row = queries.selectChapterById(chapterId).executeAsOneOrNull()
         if (row == null) {
-            // chapter.mangaId 是外键：漫画行不存在（书架外试读）时插不进去，只能放弃
-            val mangaId = chapterId.substringBeforeLast('#', chapterId)
+            // CONSTRAINT: chapterId 格式为 "<mangaId>#<sourceChapterId>"，部分源（如拷贝漫画）的 sourceChapterId
+            // 自身包含 '#'，因此必须按第一个 '#' 提取 mangaId，不可用 substringBeforeLast('#')。
+            val mangaId = chapterId.substringBefore('#', chapterId)
             if (name == null || mangaId == chapterId) return false
             if (queries.selectMangaById(mangaId).executeAsOneOrNull() == null) return false
             queries.insertGhostChapter(chapterId, mangaId, name, chapterIndex.toLong())
@@ -1086,7 +1102,7 @@ class LibraryRepository(private val db: GamangaDatabase) {
         writeScope.launch { addReadingSeconds(seconds, day) }
     }
 
-    /** 统计快照（数据层；UI 在阶段 4 做）。 */
+    /** 阅读统计快照。 */
     fun readingStats(today: String = java.time.LocalDate.now().toString()): ReadingStats =
         ReadingStats(
             libraryCount = queries.selectLibraryCount().executeAsOne(),
@@ -1399,6 +1415,24 @@ class LibraryRepository(private val db: GamangaDatabase) {
     fun coverUrlOf(mangaId: String): String? =
         runCatching { queries.selectMangaById(mangaId).executeAsOneOrNull()?.coverUrl }.getOrNull()
 
+    /** 按本地 id 查单本漫画元数据（含已退回幽灵行的下载/历史作品）。 */
+    fun entryById(mangaId: String): MangaEntry? = runCatching {
+        queries.selectMangaById(mangaId).executeAsOneOrNull()?.let { row ->
+            MangaEntry(
+                id = row.id,
+                title = row.title,
+                source = SourceType.valueOf(row.source),
+                sourceMangaId = row.sourceMangaId,
+                coverUrl = row.coverUrl,
+                author = row.author,
+            )
+        }
+    }.getOrNull()
+
+    /** 检查该漫画是否仍有任意离线下载记录（换源时用于决定是否保留旧源下载目录）。 */
+    fun hasDownloads(mangaId: String): Boolean =
+        db.downloadQueries.hasDownloadsForManga(mangaId).executeAsOneOrNull() != null
+
     /** 某本书的阅读进度（打开阅读器时定位到上次那一话）。 */
     fun progressOf(mangaId: String): ReadingProgress? =
         queries.selectProgressByManga(mangaId).executeAsOneOrNull()?.let {
@@ -1542,6 +1576,19 @@ class LibraryRepository(private val db: GamangaDatabase) {
 
     fun deleteBookmark(id: String) {
         queries.deleteBookmarkById(id)
+    }
+
+    /** 恢复被删除的书签（阅读器书签面板撤回用）。 */
+    fun restoreBookmark(bookmark: BookmarkEntry) {
+        queries.upsertBookmark(
+            id = bookmark.id,
+            mangaId = bookmark.mangaId,
+            chapterId = bookmark.chapterId,
+            chapterName = bookmark.chapterName,
+            page = bookmark.page.toLong(),
+            note = bookmark.note,
+            createdAt = bookmark.createdAt,
+        )
     }
 
     /**

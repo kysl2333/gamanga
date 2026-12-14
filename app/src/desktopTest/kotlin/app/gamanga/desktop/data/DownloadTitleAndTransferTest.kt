@@ -137,4 +137,82 @@ class DownloadTitleAndTransferTest {
             targetRoot.toFile().deleteRecursively()
         }
     }
+
+    @Test
+    fun `same title from different sources stays isolated in cache and disambiguates on transfer`() = runBlocking {
+        val root = Files.createTempDirectory("gamanga-dl-same-title")
+        val targetRoot = Files.createTempDirectory("gamanga-local-same-title")
+        try {
+            repository.setPref(LibraryRepository.PREF_ALLOW_COPYMANGA_DOWNLOAD, "1")
+            val komiicId = repository.importFromSource(
+                SourceType.KOMIIC,
+                SourceManga("101", "同名测试漫画", null, "作者A"),
+                listOf(SourceChapter("k-ch1", "01", 0, 1)),
+            )
+            val copyId = repository.importFromSource(
+                SourceType.COPYMANGA,
+                SourceManga("same-slug", "同名测试漫画", null, "作者A"),
+                listOf(SourceChapter("c-ch1", "01", 0, 1)),
+            )
+            val dm = DownloadManager(
+                db = db,
+                rootDir = root,
+                libraryRepository = repository,
+                pagesOf = { _, _ -> listOf(PageImage("https://img/1.jpg")) },
+                fetchPage = { _, _ -> byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 1, 2, 3) },
+            )
+            dm.enqueue(komiicId, listOf(SourceChapter("k-ch1", "01", 0, 1)), "同名测试漫画")
+            dm.enqueue(copyId, listOf(SourceChapter("c-ch1", "01", 0, 1)), "同名测试漫画")
+            withTimeout(5_000) {
+                while (
+                    dm.tasks.value["$komiicId#k-ch1"]?.status != DownloadStatus.COMPLETED ||
+                    dm.tasks.value["$copyId#c-ch1"]?.status != DownloadStatus.COMPLETED
+                ) {
+                    kotlinx.coroutines.delay(25)
+                }
+            }
+            val komiicDir = dm.completedChapterDir("$komiicId#k-ch1")!!
+            val copyDir = dm.completedChapterDir("$copyId#c-ch1")!!
+            assertTrue(komiicDir.parent != copyDir.parent)
+
+            val res1 = LocalLibraryTransfer.transferDownloadedToLocalLibrary(
+                repository = repository,
+                downloadManager = dm,
+                mangaId = komiicId,
+                mangaTitle = "同名测试漫画",
+                author = "作者A",
+                coverUrl = null,
+                removeOriginalDownloads = false,
+                targetRoot = targetRoot,
+            ).getOrThrow()
+            val res2 = LocalLibraryTransfer.transferDownloadedToLocalLibrary(
+                repository = repository,
+                downloadManager = dm,
+                mangaId = copyId,
+                mangaTitle = "同名测试漫画",
+                author = "作者A",
+                coverUrl = null,
+                removeOriginalDownloads = false,
+                targetRoot = targetRoot,
+            ).getOrThrow()
+            val res1Repeat = LocalLibraryTransfer.transferDownloadedToLocalLibrary(
+                repository = repository,
+                downloadManager = dm,
+                mangaId = komiicId,
+                mangaTitle = "同名测试漫画",
+                author = "作者A",
+                coverUrl = null,
+                removeOriginalDownloads = false,
+                targetRoot = targetRoot,
+            ).getOrThrow()
+
+            assertEquals("同名测试漫画", res1.outputDir.fileName.toString())
+            assertEquals("同名测试漫画 [拷贝漫画]", res2.outputDir.fileName.toString())
+            assertEquals(res1.outputDir, res1Repeat.outputDir)
+            assertTrue(res1.localMangaId != res2.localMangaId)
+        } finally {
+            root.toFile().deleteRecursively()
+            targetRoot.toFile().deleteRecursively()
+        }
+    }
 }

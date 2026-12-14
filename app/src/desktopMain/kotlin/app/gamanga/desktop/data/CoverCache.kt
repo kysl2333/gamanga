@@ -1,99 +1,298 @@
 package app.gamanga.desktop.data
 
 import app.gamanga.desktop.core.AppLog
+import app.gamanga.desktop.model.DECODE_MAX_PIXELS
 import app.gamanga.desktop.model.SourceType
+import app.gamanga.desktop.model.decodeTargetSize
 import app.gamanga.desktop.source.Http
+import app.gamanga.desktop.source.LocalArchiveImageReader
+import app.gamanga.desktop.source.NativeArchiveBridge
 import app.gamanga.desktop.source.fetchKomgaFallbackCoverBytes
+import app.gamanga.desktop.ui.ImageCache
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.withContext
-import org.jetbrains.skia.Image as SkiaImage
 import java.io.File
+import java.net.URI
+import java.nio.file.Files
+import java.nio.file.Paths
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 /**
- * 书架封面的**磁盘缓存**（/ 用户需求「书架封面缓存到本地」）。
+ * 书架封面的**磁盘缓存**。
  *
- * 为什么不能只靠 [app.gamanga.desktop.ui.ImageCache]：那是**进程内** LRU，重启即空；
- * 而封面的价值恰恰是「断网时书架别变成一片灰块」。所以落盘到
+ * 与进程内 LRU [app.gamanga.desktop.ui.ImageCache] 互补：进程重启或离线时仍可直接读取落盘缩略图
  * `%LOCALAPPDATA%\Gamanga\covers\<sha1(url)>.img`。
  *
- * 扩展名统一 `.img`：Skia 按魔术数字识别真实格式，扩展名不影响解码
- * （和 下载页面的做法一致）。
+ * 扩展名统一 `.img`：Skia 按魔术数字识别真实格式，扩展名不影响解码。
  */
 object CoverCache {
 
-    private val dir: File by lazy {
+    /** 单张封面已足够小且尺寸不超限时直接原样落盘，免去重编码开销。 */
+    private const val PASS_THROUGH_MAX_BYTES = 96 * 1024
+
+    /** 本地 `file:` 封面单文件读取上限，防止异常超大文件触发 OOM。 */
+    private const val MAX_LOCAL_COVER_BYTES = 32L * 1024 * 1024
+
+    /** 缓存失效代际号：防止在途 resolve 落盘后将已被 invalidate/clearAll 删除的 URI 回写进内存缓存。 */
+    private val cacheGeneration = AtomicLong(0L)
+
+    /** 仅单测注入隔离目录，生产环境恒为 null。 */
+    @Volatile
+    internal var overrideDirForTest: File? = null
+
+    private val defaultDir: File by lazy {
         File(
             System.getenv("LOCALAPPDATA") ?: System.getProperty("user.home"),
             "Gamanga/covers"
         ).apply { mkdirs() }
     }
 
+    private fun activeDir(): File =
+        (overrideDirForTest ?: defaultDir).apply { mkdirs() }
+
+    private fun isInsideCacheDir(url: String): Boolean {
+        if (!url.startsWith("file:", ignoreCase = true)) return false
+        return runCatching {
+            val target = Paths.get(URI(url)).toAbsolutePath().normalize()
+            val cacheRoot = activeDir().toPath().toAbsolutePath().normalize()
+            target.startsWith(cacheRoot)
+        }.getOrDefault(false)
+    }
+
+    private val cacheScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val inFlight = ConcurrentHashMap<String, Deferred<String?>>()
+    private val verifiedLocalUriCache = ConcurrentHashMap<String, String>()
+
+    private fun memoryKey(url: String): String = "${activeDir().absolutePath}|$url"
+
     private fun fileFor(url: String): File {
         val sha1 = MessageDigest.getInstance("SHA-1")
             .digest(url.toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02x".format(it) }
-        return File(dir, "$sha1.img")
-    }
-
-    /** **同步**查本地缓存（校验文件存在且魔术字节为有效图片，避免历史损坏缓存锁死重试）。 */
-    fun localUri(url: String?): String? {
-        if (url.isNullOrBlank()) return null
-        if (url.startsWith("file:") || url.startsWith("cbz:")) return url
-        val f = fileFor(url)
-        return if (f.isFile && f.length() > 0 && hasValidImageHeader(f)) f.toPath().toUri().toString() else null
+        return File(activeDir(), "$sha1.img")
     }
 
     /**
-     * 取封面地址：本地有就直接给本地；没有就下载落盘再给本地；失败退回远端地址。
+     * 零磁盘 I/O 内存查询已校验的本地封面 URI（供 UI 组合首帧同步读取，不阻塞 EDT）。
+     */
+    fun peekLocalUri(url: String?): String? {
+        if (url.isNullOrBlank()) return null
+        if (isInsideCacheDir(url)) return url
+        return verifiedLocalUriCache[memoryKey(url)]
+    }
+
+    /**
+     * **同步**查本地 SSD 缩略图缓存（仅做本地单次 stat + 12 字节头校验，不碰 SMB/归档/网络）。
      *
-     * 返回 `file:` URI 时 [app.gamanga.desktop.ui.RemoteImage] 会走本地读取，**不再联网**——
-     * 这就是断网时书架仍有图的机制。
+     * 对 `file:` 与 `cbz:` 本地/局域网封面同样命中 SSD 缩略图缓存，重启后历史页与书架秒出图不转圈。
+     */
+    fun localUri(url: String?): String? {
+        if (url.isNullOrBlank()) return null
+        if (isInsideCacheDir(url)) return url
+        val f = fileFor(url)
+        val uri = if (f.isFile && f.length() > 0 && hasValidImageHeader(f)) f.toPath().toUri().toString() else null
+        val key = memoryKey(url)
+        if (uri != null) {
+            verifiedLocalUriCache[key] = uri
+        } else {
+            verifiedLocalUriCache.remove(key)
+        }
+        return uri
+    }
+
+    /**
+     * 取封面地址：本地 SSD 缓存有就直接返回；没有则按来源（HTTP / 本地文件 / 归档与 PDF）
+     * 拉取并生成紧凑缩略图原子落盘；失败退回原始地址。
+     *
+     * 同一 URL 并发调用走单飞去重，且挂在独立 IO 作用域上，单个调用方取消不会连带取消其他等待者。
      */
     suspend fun resolve(url: String?, sourceType: SourceType? = null): String? = withContext(Dispatchers.IO) {
         if (url.isNullOrBlank()) return@withContext url
-        if (url.startsWith("file:") || url.startsWith("cbz:")) return@withContext url
+        if (isInsideCacheDir(url)) return@withContext url
         val existing = fileFor(url)
         if (existing.isFile && existing.length() > 0) {
-            val valid = hasValidImageHeader(existing) &&
-                runCatching { isDecodableImage(existing.readBytes()) }.getOrDefault(false)
-            if (valid) {
-                return@withContext existing.toPath().toUri().toString()
+            if (hasValidImageHeader(existing)) {
+                val uri = existing.toPath().toUri().toString()
+                verifiedLocalUriCache[memoryKey(url)] = uri
+                return@withContext uri
             }
             // 旧版本可能把非图片错误响应落盘成了 .img，删掉后重新拉取或走 Komga 封面回退
+            verifiedLocalUriCache.remove(memoryKey(url))
             runCatching { existing.delete() }
         }
-        runCatching {
-            val headers = if (sourceType == SourceType.COPYMANGA) {
-                mapOf("Referer" to "${SourceConfig.baseUrl(SourceType.COPYMANGA).trimEnd('/')}/")
+
+        val flightKey = memoryKey(url)
+        var created: Deferred<String?>? = null
+        val active = inFlight.computeIfAbsent(flightKey) {
+            cacheScope.async(start = CoroutineStart.LAZY) {
+                try {
+                    resolveAndCacheUncached(url, sourceType)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    AppLog.w("Cover", "cache failed url=${url.take(80)}", t)
+                    null
+                }
+            }.also { job ->
+                created = job
+                job.invokeOnCompletion { inFlight.remove(flightKey, job) }
+            }
+        }
+        if (created === active) {
+            active.start()
+        }
+        active.await() ?: url
+    }
+
+    private suspend fun resolveAndCacheUncached(url: String, sourceType: SourceType?): String? {
+        val gen = cacheGeneration.get()
+        val rawBytes: ByteArray? = when {
+            url.startsWith("file:", ignoreCase = true) -> {
+                // CONSTRAINT: 仅 LOCAL 源（或历史无源标且指向已知缓存/本地图时需谨慎：此处拒绝明确非本地源读取本机任意路径）。
+                if (sourceType != null && sourceType != SourceType.LOCAL) {
+                    null
+                } else {
+                    runCatching {
+                        val path = Paths.get(URI(url))
+                        if (Files.isRegularFile(path) && Files.size(path) in 1..MAX_LOCAL_COVER_BYTES) {
+                            Files.readAllBytes(path)
+                        } else {
+                            null
+                        }
+                    }.getOrNull()
+                }
+            }
+
+            LocalArchiveImageReader.isLocalArchiveUri(url) -> {
+                if (sourceType != null && sourceType != SourceType.LOCAL) {
+                    null
+                } else {
+                    runCatching { LocalArchiveImageReader.readBytes(url) }.getOrNull()
+                }
+            }
+
+            else -> {
+                val headers = if (sourceType == SourceType.COPYMANGA) {
+                    mapOf("Referer" to "${SourceConfig.baseUrl(SourceType.COPYMANGA).trimEnd('/')}/")
+                } else {
+                    emptyMap()
+                }
+                val primaryBytes = try {
+                    Http.getImageBytes(url, headers, sourceType = sourceType, isCover = true)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    null
+                }
+                when {
+                    primaryBytes != null && primaryBytes.isNotEmpty() && isDecodableImage(primaryBytes) -> primaryBytes
+                    sourceType == SourceType.KOMGA ->
+                        fetchKomgaFallbackCoverBytes(url, headers)
+                    else -> null
+                }
+            }
+        }
+        if (rawBytes == null || rawBytes.isEmpty()) return null
+        val bytesToStore = compactCoverBytes(rawBytes) ?: return null
+        if (cacheGeneration.get() != gen) return null
+        val f = fileFor(url)
+        val tmp = File(f.parentFile, f.name + ".${Thread.currentThread().threadId()}.part")
+        return try {
+            tmp.writeBytes(bytesToStore)
+            if (cacheGeneration.get() != gen) {
+                runCatching { tmp.delete() }
+                return null
+            }
+            Files.move(tmp.toPath(), f.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            if (cacheGeneration.get() != gen) {
+                runCatching { f.delete() }
+                return null
+            }
+            val uri = f.toPath().toUri().toString()
+            if (f.isFile) {
+                verifiedLocalUriCache[memoryKey(url)] = uri
+            }
+            uri
+        } catch (t: Throwable) {
+            runCatching { tmp.delete() }
+            AppLog.w("Cover", "cache write failed url=${url.take(80)}", t)
+            null
+        }
+    }
+
+    /**
+     * 将超大原图、PDF 渲染出的原始 GRGB 帧或 JXL 封面压成紧凑 JPEG 缩略图（长边 <= 512px），
+     * 既保证落盘体积仅数十 KB，又让重启后毫秒级解码不闪烁。
+     */
+    private fun compactCoverBytes(rawBytes: ByteArray): ByteArray? = runCatching {
+        val isRawGrgb = rawBytes.size >= 16 &&
+            rawBytes[0] == 'G'.code.toByte() &&
+            rawBytes[1] == 'R'.code.toByte() &&
+            rawBytes[2] == 'G'.code.toByte() &&
+            rawBytes[3] == 'B'.code.toByte()
+        val isJxl = NativeArchiveBridge.isJxlBytes(rawBytes)
+        ImageCache.decodeSkiaImage(rawBytes).use { img ->
+            if (img.width <= 0 || img.height <= 0) return@runCatching null
+            val target = decodeTargetSize(
+                img.width,
+                img.height,
+                maxSide = ImageCache.COVER_MAX_SIDE,
+                maxPixels = DECODE_MAX_PIXELS,
+            )
+            if (!isRawGrgb && !isJxl &&
+                rawBytes.size <= PASS_THROUGH_MAX_BYTES &&
+                target.width == img.width && target.height == img.height
+            ) {
+                return@runCatching rawBytes
+            }
+            val encoded: ByteArray? = if (target.width == img.width && target.height == img.height) {
+                img.encodeToData(org.jetbrains.skia.EncodedImageFormat.JPEG, 85)?.use { it.bytes }
             } else {
-                emptyMap()
+                val sampling = org.jetbrains.skia.FilterMipmap(
+                    org.jetbrains.skia.FilterMode.LINEAR,
+                    org.jetbrains.skia.MipmapMode.LINEAR,
+                )
+                org.jetbrains.skia.Surface.makeRasterN32Premul(target.width, target.height).use { surface ->
+                    surface.canvas.drawImageRect(
+                        img,
+                        org.jetbrains.skia.Rect.makeWH(img.width.toFloat(), img.height.toFloat()),
+                        org.jetbrains.skia.Rect.makeWH(target.width.toFloat(), target.height.toFloat()),
+                        sampling,
+                        null,
+                        true,
+                    )
+                    surface.makeImageSnapshot().use { snap ->
+                        snap.encodeToData(org.jetbrains.skia.EncodedImageFormat.JPEG, 85)?.use { it.bytes }
+                    }
+                }
             }
-            val primaryBytes = runCatching { Http.getBytes(url, headers, sourceType = sourceType) }.getOrNull()
-            val bytes = when {
-                primaryBytes != null && primaryBytes.isNotEmpty() && isDecodableImage(primaryBytes) -> primaryBytes
-                sourceType == SourceType.KOMGA || url.contains("/api/v1/series/") ->
-                    fetchKomgaFallbackCoverBytes(url, headers)
-                else -> null
-            }
-            if (bytes == null || bytes.isEmpty()) return@runCatching null
-            val f = fileFor(url)
-            // 先写临时文件再原子改名：避免半截文件被下次当成"已缓存"
-            val tmp = File(f.parentFile, f.name + ".part")
-            tmp.writeBytes(bytes)
-            if (!tmp.renameTo(f)) {
-                tmp.delete()
-                return@runCatching null
-            }
-            f.toPath().toUri().toString()
-        }.onFailure {
-            AppLog.w("Cover", "cache failed url=${url.take(80)}", it)
-        }.getOrNull() ?: url
+            encoded?.takeIf { it.isNotEmpty() } ?: rawBytes.takeIf { !isRawGrgb }
+        }
+    }.getOrNull()
+
+    /** 手动刷新详情时使该封面的磁盘缩略图缓存失效（绝不删除任何原始本地文件）。 */
+    fun invalidate(url: String?) {
+        if (url.isNullOrBlank() || isInsideCacheDir(url)) return
+        cacheGeneration.incrementAndGet()
+        verifiedLocalUriCache.remove(memoryKey(url))
+        runCatching { fileFor(url).delete() }
     }
 
     private fun hasValidImageHeader(file: File): Boolean = runCatching {
         val header = ByteArray(12)
         val n = file.inputStream().use { it.read(header) }
+        if (n < 2) return@runCatching false
+        if (app.gamanga.desktop.source.NativeArchiveBridge.isJxlBytes(header.copyOf(n))) {
+            return@runCatching true
+        }
         if (n < 4) return@runCatching false
         val b0 = header[0].toInt() and 0xFF
         val b1 = header[1].toInt() and 0xFF
@@ -114,22 +313,24 @@ object CoverCache {
     }.getOrDefault(false)
 
     private fun isDecodableImage(bytes: ByteArray): Boolean = runCatching {
-        SkiaImage.makeFromEncoded(bytes).use { it.width > 0 && it.height > 0 }
+        app.gamanga.desktop.ui.ImageCache.decodeSkiaImage(bytes).use { it.width > 0 && it.height > 0 }
     }.getOrDefault(false)
 
     /**
-     * 按引用集合清理不再使用的本地封面缓存文件。
-     * 仅删除不在 [activeUrls] 里的远端封面缓存，不影响 `file:` / `cbz:` 本地源与书架/历史仍在引用的封面。
+     * 按引用集合清理不再使用的封面缩略图缓存文件。
+     * 仅删除 `CoverCache` 目录内不在 [activeUrls] 中的派生 `.img` 文件，绝不触碰任何原始本地漫画文件。
      */
     fun evictIfUnreferenced(candidateUrls: Collection<String?>, activeUrls: Set<String>): Int {
         var removed = 0
         candidateUrls.asSequence()
             .filterNotNull()
             .map { it.trim() }
-            .filter { it.isNotEmpty() && !it.startsWith("file:") && !it.startsWith("cbz:") }
+            .filter { it.isNotEmpty() && !isInsideCacheDir(it) }
             .distinct()
             .filterNot { it in activeUrls }
             .forEach { url ->
+                cacheGeneration.incrementAndGet()
+                verifiedLocalUriCache.remove(memoryKey(url))
                 val f = fileFor(url)
                 if (f.isFile && f.delete()) removed++
             }
@@ -154,7 +355,7 @@ object CoverCache {
 
     /** 当前占用：张数 + 总字节（设置页展示用）。 */
     fun usage(): Pair<Int, Long> {
-        val files = dir.listFiles() ?: return 0 to 0L
+        val files = activeDir().listFiles() ?: return 0 to 0L
         var n = 0
         var bytes = 0L
         files.forEach { if (it.isFile) { n++; bytes += it.length() } }
@@ -163,7 +364,9 @@ object CoverCache {
 
     /** 清掉本地封面（设置页「清理封面缓存」）。返回删掉的张数。 */
     fun clearAll(): Int {
-        val files = dir.listFiles() ?: return 0
+        cacheGeneration.incrementAndGet()
+        verifiedLocalUriCache.clear()
+        val files = activeDir().listFiles() ?: return 0
         var n = 0
         files.forEach { if (it.delete()) n++ }
         return n

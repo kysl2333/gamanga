@@ -2243,7 +2243,7 @@ private fun ToolbarPillButton(
     val scale by animateFloatAsState(if (hovered && enabled) 1.02f else 1f, tween(120), label = "pillScale")
     val bg by animateColorAsState(
         when {
-            !enabled -> Color(0xFFF3F4F6)
+            !enabled -> Tokens.Color.BgSunken
             primary && hovered -> Tokens.Color.AccentHover
             primary -> Tokens.Color.Accent
             hovered -> Tokens.Color.HoverNeutral
@@ -2306,10 +2306,10 @@ private fun LocalMultiActionPill(
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val bg = when {
-        !enabled -> Color(0xFFF4F4F6)
+        !enabled -> Tokens.Color.BgSunken
         tone == LocalMultiPillTone.PRIMARY -> if (hovered) Tokens.Color.AccentHover else Tokens.Color.Accent
         tone == LocalMultiPillTone.DANGER -> if (hovered) Tokens.Color.DangerHover else Tokens.Color.Danger
-        else -> if (hovered) Tokens.Color.HoverNeutral else Color(0xFFF5F5F7)
+        else -> if (hovered) Tokens.Color.HoverNeutral else Tokens.Color.BgElevatedSolid
     }
     val contentColor = when {
         !enabled -> Tokens.Color.TextTertiary
@@ -2431,7 +2431,8 @@ private fun SmbImportDialog(
                     Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(8.dp))
-                        .background(Color(0xFFF4F6F9))
+                        .background(Tokens.Color.BgSunken)
+                        .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(8.dp))
                         .padding(4.dp),
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
@@ -2738,7 +2739,7 @@ private fun SmbFieldBox(
                 .fillMaxWidth()
                 .height(34.dp)
                 .clip(RoundedCornerShape(8.dp))
-                .background(Color(0xFFF6F7FA))
+                .background(Tokens.Color.BgSunken)
                 .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(8.dp))
                 .padding(horizontal = 10.dp),
             verticalAlignment = Alignment.CenterVertically,

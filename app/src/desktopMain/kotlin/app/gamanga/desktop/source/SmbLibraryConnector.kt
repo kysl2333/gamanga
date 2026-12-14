@@ -1,6 +1,11 @@
 package app.gamanga.desktop.source
 
 import app.gamanga.desktop.core.AppLog
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.net.UnknownHostException
 import java.nio.ByteBuffer
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
@@ -103,19 +108,30 @@ internal object SmbLibraryConnector {
         password: String? = null,
     ): Result<List<SmbShareEntry>> = runCatching {
         val cleanHost = normalizeSmbHostOnly(host) ?: error("主机地址无效：$host")
+        // CONSTRAINT: Win32 NetShareEnum/WNetAddConnection2W are non-interruptible blocking calls;
+        // fail fast on unreachable SMB hosts via a 3s TCP 445 probe.
+        if (!probeSmbPortReachable(cleanHost)) {
+            error("连接主机 \\\\$cleanHost 超时，请检查局域网连接与 445 端口")
+        }
         authenticateShareIfNeeded("\\\\$cleanHost\\IPC$", username, password)
 
-        val proc = ProcessBuilder("net", "view", "\\\\$cleanHost", "/all")
-            .redirectErrorStream(true)
-            .start()
-        val finished = proc.waitFor(15, TimeUnit.SECONDS)
-        if (!finished) {
-            proc.destroyForcibly()
-            error("扫描主机 \\\\$cleanHost 共享超时，请检查局域网连接与 445 端口")
+        when (val native = NativeArchiveBridge.smbListShares(cleanHost)) {
+            is NativeSmbSharesResult.Shares -> {
+                if (native.shares.isEmpty()) {
+                    error("主机 \\\\$cleanHost 下未发现可访问的文件夹共享（可尝试直接输入 \\\\$cleanHost\\共享文件夹名）")
+                }
+                return@runCatching native.shares
+            }
+            is NativeSmbSharesResult.Failed -> {
+                AppLog.w("SmbConnector", "native NetShareEnum failed host=$cleanHost win32=${native.win32Error}")
+                error("无法读取主机 \\\\$cleanHost 共享列表（Win32 错误 ${native.win32Error ?: "未知"}）：请核对网络或输入凭据，也可以直接填写 \\\\$cleanHost\\共享名")
+            }
+            is NativeSmbSharesResult.Unavailable -> Unit
         }
-        val rawBytes = proc.inputStream.use { it.readBytes() }
+
+        val (code, rawBytes) = runProcessWithDrain(listOf("net", "view", "\\\\$cleanHost", "/all"), 15L)
+            ?: error("扫描主机 \\\\$cleanHost 共享超时，请检查局域网连接与 445 端口")
         val text = decodeWindowsCommandOutput(rawBytes)
-        val code = proc.exitValue()
         if (code != 0) {
             val firstLine = text.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }
             AppLog.w("SmbConnector", "net view failed host=$cleanHost exit=$code")
@@ -155,16 +171,47 @@ internal object SmbLibraryConnector {
     }
 
     fun discoverMappedNetworkEntries(): List<MappedNetworkEntry> = runCatching {
-        val proc = ProcessBuilder("net", "use")
-            .redirectErrorStream(true)
-            .start()
-        if (!proc.waitFor(6, TimeUnit.SECONDS)) {
-            proc.destroyForcibly()
-            return emptyList()
-        }
-        val text = decodeWindowsCommandOutput(proc.inputStream.use { it.readBytes() })
+        NativeArchiveBridge.smbListMapped()?.let { return@runCatching it }
+        val (_, rawBytes) = runProcessWithDrain(listOf("net", "use"), 6L) ?: return emptyList()
+        val text = decodeWindowsCommandOutput(rawBytes)
         parseNetUseOutput(text)
     }.getOrDefault(emptyList())
+
+    /**
+     * 启动只读子进程并并发排空输出流（上限 1 MiB），防止 Windows 4 KiB 匿名管道写满导致 waitFor 死锁。
+     */
+    private fun runProcessWithDrain(cmd: List<String>, timeoutSec: Long): Pair<Int, ByteArray>? {
+        val proc = ProcessBuilder(cmd)
+            .redirectErrorStream(true)
+            .start()
+        val outBuf = java.io.ByteArrayOutputStream()
+        val drainThread = Thread({
+            runCatching {
+                proc.inputStream.use { input ->
+                    val chunk = ByteArray(4096)
+                    var total = 0
+                    val maxBytes = 1024 * 1024
+                    while (true) {
+                        val n = input.read(chunk)
+                        if (n < 0) break
+                        val keep = (maxBytes - total).coerceAtMost(n)
+                        if (keep > 0) {
+                            outBuf.write(chunk, 0, keep)
+                            total += keep
+                        }
+                    }
+                }
+            }
+        }, "smb-proc-drain").apply { isDaemon = true; start() }
+        val finished = proc.waitFor(timeoutSec, TimeUnit.SECONDS)
+        if (!finished) {
+            proc.destroyForcibly()
+            drainThread.join(500)
+            return null
+        }
+        drainThread.join(1_000)
+        return proc.exitValue() to outBuf.toByteArray()
+    }
 
     fun connectAndVerifySmb(
         rawAddress: String,
@@ -187,35 +234,68 @@ internal object SmbLibraryConnector {
         target
     }
 
+    private fun probeSmbPortReachable(host: String, timeoutMs: Int = 3_000): Boolean {
+        val addrs = try {
+            InetAddress.getAllByName(host)
+        } catch (_: UnknownHostException) {
+            // CONSTRAINT: Defer NetBIOS/LLMNR short-name resolution to Windows native SMB.
+            return true
+        } catch (_: Throwable) {
+            return false
+        }
+        val ordered = addrs.sortedBy { if (it is Inet4Address) 0 else 1 }
+        val deadlineNs = System.nanoTime() + timeoutMs.toLong() * 1_000_000L
+        for (addr in ordered) {
+            val remainingMs = ((deadlineNs - System.nanoTime()) / 1_000_000L).toInt()
+            if (remainingMs <= 0) break
+            val connected = runCatching {
+                Socket().use { sock ->
+                    sock.connect(InetSocketAddress(addr, 445), remainingMs.coerceAtLeast(200))
+                    true
+                }
+            }.getOrDefault(false)
+            if (connected) return true
+        }
+        return false
+    }
+
+    private fun extractHostFromShareRoot(shareRoot: String): String? {
+        val trimmed = shareRoot.trim().removePrefix("\\\\")
+        val sep = trimmed.indexOf('\\')
+        return (if (sep > 0) trimmed.substring(0, sep) else trimmed).takeIf { it.isNotBlank() }
+    }
+
     private fun authenticateShareIfNeeded(shareRoot: String, username: String?, password: String?) {
         val cleanUser = username?.trim()?.takeIf { it.isNotEmpty() }
         val rawPass = password.orEmpty()
         if (cleanUser == null && rawPass.isEmpty()) return
 
-        val cmd = buildList {
-            add("net")
-            add("use")
-            add(shareRoot)
-            add(rawPass)
-            if (cleanUser != null) add("/user:$cleanUser")
-            add("/persistent:no")
+        val host = extractHostFromShareRoot(shareRoot)
+        if (host != null && !probeSmbPortReachable(host)) {
+            error("SMB 连接超时：无法访问主机 \\\\$host 的 445 端口")
         }
-        val proc = ProcessBuilder(cmd)
-            .redirectErrorStream(true)
-            .start()
-        val finished = proc.waitFor(15, TimeUnit.SECONDS)
-        if (!finished) {
-            proc.destroyForcibly()
-            error("连接 SMB 共享超时，请检查局域网可达性与端口 445")
+
+        when (val native = NativeArchiveBridge.smbConnectShare(shareRoot, cleanUser, rawPass)) {
+            is NativeSmbConnectResult.Connected -> return
+            is NativeSmbConnectResult.Failed -> {
+                AppLog.w("SmbConnector", "native WNetAddConnection2W failed host=$shareRoot win32=${native.win32Error}")
+                if (native.win32Error == 1219) {
+                    error("该主机已存在其他 SMB 会话（Win32 错误 1219），请先在系统中断开旧连接后重试")
+                }
+                error("SMB 认证失败（Win32 错误 ${native.win32Error ?: "未知"}）：请核对用户名与密码")
+            }
+            is NativeSmbConnectResult.Unavailable -> Unit
         }
-        val code = proc.exitValue()
-        if (code != 0) {
-            val msg = decodeWindowsCommandOutput(proc.inputStream.use { it.readBytes() })
-                .lineSequence()
-                .map { it.trim() }
-                .firstOrNull { it.isNotEmpty() }
-            AppLog.w("SmbConnector", "net use failed host=$shareRoot exit=$code")
-            error("SMB 认证失败（退出码 $code）：${msg ?: "请核对用户名与密码"}")
+
+        // CONSTRAINT: 当原生归档引擎不可用时走 Panama FFM 直接调用 System32 mpr.dll!WNetAddConnection2W，
+        // 严禁把用户明文密码拼接进 `net use` 命令行（防命令行明文泄露与 `/` / `*` 开关注入）。
+        val win32Err = app.gamanga.desktop.core.Win32FfmInterop.wnetConnectShare(shareRoot, cleanUser, rawPass)
+        if (win32Err != 0) {
+            AppLog.w("SmbConnector", "ffm WNetAddConnection2W failed host=$shareRoot win32=$win32Err")
+            if (win32Err == 1219) {
+                error("该主机已存在其他 SMB 会话（Win32 错误 1219），请先在系统中断开旧连接后重试")
+            }
+            error("SMB 认证失败（Win32 错误 $win32Err）：请核对用户名与密码")
         }
     }
 

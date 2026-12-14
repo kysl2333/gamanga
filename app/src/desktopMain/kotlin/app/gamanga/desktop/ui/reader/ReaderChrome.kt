@@ -7,7 +7,12 @@ package app.gamanga.desktop.ui.reader
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.TooltipArea
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -472,6 +477,7 @@ internal fun ReaderChapterPanel(
     bookmarks: List<LibraryRepository.BookmarkEntry> = emptyList(),
     onSelectBookmark: (LibraryRepository.BookmarkEntry) -> Unit = {},
     onDeleteBookmark: (String) -> Unit = {},
+    onRestoreBookmark: (LibraryRepository.BookmarkEntry) -> Unit = {},
     formatName: (SourceChapter) -> String = { it.name },
 ) {
     val list = rememberLazyListState(initialFirstVisibleItemIndex = currentIndex.coerceIn(0, chapters.lastIndex.coerceAtLeast(0)))
@@ -517,6 +523,13 @@ internal fun ReaderChapterPanel(
             }
         } else {
             val bmList = rememberLazyListState()
+            var removedBookmark by remember { mutableStateOf<LibraryRepository.BookmarkEntry?>(null) }
+            LaunchedEffect(removedBookmark) {
+                if (removedBookmark != null) {
+                    kotlinx.coroutines.delay(6_000L)
+                    removedBookmark = null
+                }
+            }
             Box(Modifier.fillMaxWidth().heightIn(max = Tokens.ReaderChrome.ChapterHeight)) {
                 if (bookmarks.isEmpty()) {
                     Box(Modifier.fillMaxWidth().height(120.dp), contentAlignment = Alignment.Center) {
@@ -554,12 +567,55 @@ internal fun ReaderChapterPanel(
                                     tint = Tokens.Color.ReaderInkSecondary,
                                     modifier = Modifier
                                         .size(16.dp)
-                                        .primaryPress { onDeleteBookmark(bm.id) },
+                                        .primaryPress {
+                                            removedBookmark = bm
+                                            onDeleteBookmark(bm.id)
+                                        },
                                 )
                             }
                         }
                     }
                     VerticalScrollbar(rememberScrollbarAdapter(bmList), Modifier.align(Alignment.CenterEnd).fillMaxHeight())
+                }
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = removedBookmark != null,
+                    enter = fadeIn(tween(150)) + slideInVertically(tween(150)) { it / 2 },
+                    exit = fadeOut(tween(140)) + slideOutVertically(tween(140)) { it / 2 },
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 8.dp),
+                ) {
+                    removedBookmark?.let { undoBm ->
+                        Row(
+                            Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(Tokens.Color.ReaderScrim)
+                                .border(1.dp, Tokens.Color.ReaderSurfaceBorder, RoundedCornerShape(999.dp))
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text(
+                                text = "已删除书签 · 第 ${undoBm.page + 1} 页",
+                                color = Tokens.Color.ReaderText,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                            )
+                            Text(
+                                text = "撤销",
+                                color = Tokens.Color.Accent,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .primaryPress {
+                                        onRestoreBookmark(undoBm)
+                                        removedBookmark = null
+                                    }
+                                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
                 }
             }
         }

@@ -1,5 +1,6 @@
 package app.gamanga.desktop.source
 
+import app.gamanga.desktop.core.suspendRunCatching
 import app.gamanga.desktop.model.SourceType
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -50,7 +51,9 @@ class KavitaSource(
         return try {
             fetcher(url, currentHeaders())
         } catch (e: HttpException) {
-            if (e.status == 401 && cleanKey.isNotEmpty() && cachedJwt == null) {
+            if (e.status == 401 && cleanKey.isNotEmpty()) {
+                // CONSTRAINT: 短期 JWT 过期返回 401 时必须清空旧缓存并重新换取一次令牌，避免 cachedJwt != null 导致永久 401 死锁。
+                cachedJwt = null
                 val token = exchangeJwt()
                 if (!token.isNullOrBlank()) {
                     cachedJwt = token
@@ -64,7 +67,7 @@ class KavitaSource(
     private suspend fun exchangeJwt(): String? {
         val encKey = URLEncoder.encode(cleanKey, Charsets.UTF_8)
         val url = "$cleanBase/api/Plugin/authenticate?apiKey=$encKey&pluginName=Gamanga"
-        val resp = runCatching { postFetcher(url, "", mapOf("Accept" to "application/json")) }.getOrNull()
+        val resp = suspendRunCatching { postFetcher(url, "", mapOf("Accept" to "application/json")) }.getOrNull()
             ?: return null
         return runCatching {
             kavitaJson.parseToJsonElement(resp).jsonObject["token"]?.jsonPrimitive?.contentOrNull?.trim()
@@ -75,7 +78,8 @@ class KavitaSource(
         return try {
             postFetcher(url, body, currentHeaders())
         } catch (e: HttpException) {
-            if (e.status == 401 && cleanKey.isNotEmpty() && cachedJwt == null) {
+            if (e.status == 401 && cleanKey.isNotEmpty()) {
+                cachedJwt = null
                 val token = exchangeJwt()
                 if (!token.isNullOrBlank()) {
                     cachedJwt = token

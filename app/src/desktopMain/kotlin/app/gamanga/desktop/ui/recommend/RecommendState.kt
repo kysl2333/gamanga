@@ -112,7 +112,7 @@ class RecommendState(
     fun notifySynced(text: String) { syncNotice = text; syncNoticeVersion++ }
     val stack = mutableStateListOf<Detail>()
     val records = mutableStateMapOf<Int, Record>() // Persistent remote account snapshot; no reading progress.
-    private val excludedSubjects = mutableSetOf<Int>()
+    private val excludedSubjects = java.util.Collections.synchronizedSet(mutableSetOf<Int>())
     private val accountPersistGate = Mutex()
     private val accountSnapshotGeneration = java.util.concurrent.atomic.AtomicInteger()
     var mirror by mutableStateOf(BangumiMirrors.Official)
@@ -177,7 +177,7 @@ class RecommendState(
     private var initialized = false
     private var searchGeneration = 0
     private val credentialGate = Mutex()
-    private var accountGeneration = 0
+    private val accountGeneration = java.util.concurrent.atomic.AtomicInteger(0)
     private var randomTotal = 0
     private var randomEffectivePages = Int.MAX_VALUE
     private val randomOffsets = linkedSetOf<Int>()
@@ -193,12 +193,14 @@ class RecommendState(
         BangumiMirrors.restore(prefs); mirror = BangumiMirrors.current
         if (mirror.id != BangumiMirrors.OFFICIAL_ID && mirrors.none { it.id == mirror.id }) mirrors = mirrors + mirror
         search()
-        val generation = accountGeneration
+        val generation = accountGeneration.get()
         scope.launch {
             try {
                 val value = withContext(Dispatchers.IO) { credentialGate.withLock { BangumiCredential.read(prefs) } }
-                if (generation == accountGeneration && !value.isNullOrBlank()) connect(value, persistCredential = false, silent = true)
-            } catch (_: Exception) { message = "已保存的账号无法解锁，请重新连接" }
+                if (generation == accountGeneration.get() && !value.isNullOrBlank()) connect(value, persistCredential = false, silent = true)
+            } catch (_: Exception) {
+                if (generation == accountGeneration.get()) message = "已保存的账号无法解锁，请重新连接"
+            }
         }
     }
     private fun persist() {
@@ -252,7 +254,9 @@ class RecommendState(
     internal fun persistAccountSnapshot() {
         val data = buildJsonObject {
             put("username", username); put("avatar", avatar.orEmpty())
-            putJsonArray("excluded") { excludedSubjects.forEach { add(it) } }
+            putJsonArray("excluded") {
+                synchronized(excludedSubjects) { excludedSubjects.toList() }.forEach { add(it) }
+            }
             putJsonArray("items") { accountItems.values.forEach { item -> add(buildJsonObject {
                 put("id", item.id); put("name_cn", item.title); put("name", item.original); put("platform", item.platform)
                 putJsonObject("images") { put("large", item.coverUrl.orEmpty()) }
@@ -476,7 +480,7 @@ class RecommendState(
         }
     }
     fun disconnect() {
-        accountGeneration++
+        accountGeneration.incrementAndGet()
         accountJob?.cancel(); token = ""; username = ""; avatar = null; records.clear(); accountItems.clear(); syncing = false
         excludedSubjects.clear(); persistAccountSnapshot()
         scope.launch(Dispatchers.IO) {
@@ -490,21 +494,34 @@ class RecommendState(
         if (syncing || saving) return
         silentSync = silent
         syncing = true; syncProgress = 0; syncNotice = null; message = null
-        val generation = ++accountGeneration
+        val generation = accountGeneration.incrementAndGet()
         accountJob = scope.launch {
             try {
                 val credential = value.trim()
                 val me = BangumiClient.account(credential)
-                if (persistCredential) withContext(Dispatchers.IO) { credentialGate.withLock { BangumiCredential.save(credential, prefs) } }
+                if (persistCredential) {
+                    withContext(Dispatchers.IO) {
+                        credentialGate.withLock {
+                            // CONSTRAINT: 锁内二次校验世代号与协程存活态，防止 disconnect() 清除凭据后旧连接协程将令牌写回复活。
+                            if (generation != accountGeneration.get()) return@withLock
+                            coroutineContext.ensureActive()
+                            BangumiCredential.save(credential, prefs)
+                        }
+                    }
+                }
                 ensureActive()
+                if (generation != accountGeneration.get()) return@launch
                 if (username != me.username) { records.clear(); accountItems.clear(); excludedSubjects.clear() }
                 token = credential; username = me.username; avatar = me.avatar
                 persistAccountSnapshot()
                 val incoming = mutableListOf<BangumiClient.Collection>()
                 var start = 0
                 do {
-                    val (list, count) = BangumiClient.collections(me.username, credential, start, accountItems.toMap(), excludedSubjects)
+                    val excludedSnapshot = synchronized(excludedSubjects) { excludedSubjects.toMutableSet() }
+                    val (list, count) = BangumiClient.collections(me.username, credential, start, accountItems.toMap(), excludedSnapshot)
                     ensureActive()
+                    if (generation != accountGeneration.get()) return@launch
+                    excludedSubjects.addAll(excludedSnapshot)
                     list.forEach { accountItems[it.item.id] = it.item.copy(summary = "", info = emptyList(), votes = emptyMap(), collections = emptyMap()); records[it.item.id] = Record(it.type, it.rate) }
                     incoming.addAll(list); syncProgress = incoming.size; start += 50
                     persistAccountSnapshot()
@@ -514,8 +531,8 @@ class RecommendState(
                 persistAccountSnapshot()
                 if (!silent) notifySynced("同步完成，共 ${incoming.size} 本漫画")
             } catch (e: CancellationException) { throw e }
-            catch (_: Exception) { if (!silent) message = "账号同步失败，请检查令牌与网络后重试" }
-            finally { if (generation == accountGeneration) syncing = false }
+            catch (_: Exception) { if (!silent && generation == accountGeneration.get()) message = "账号同步失败，请检查令牌与网络后重试" }
+            finally { if (generation == accountGeneration.get()) syncing = false }
         }
     }
 }

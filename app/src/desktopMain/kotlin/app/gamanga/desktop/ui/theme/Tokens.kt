@@ -16,43 +16,32 @@ import androidx.compose.ui.unit.sp
  *
  * CONSTRAINT: 壳层（书架/浏览/历史/下载/设置）使用亮色语义令牌，阅读器保持独立深色值；
  * 统一在令牌中维护样式，避免将字面色值散落到各组件。
- *
- * 为什么要有这个文件：阶段 4 要换苹果风 + 毛玻璃，如果颜色还散在 39 个 `Color(0x…)` 里，
- * 换皮就得逐文件改、且必然漏。收进令牌后，换皮 = 改本文件的值。
- *
- * **取值口径**：
- * - 壳子（书架/浏览/历史/下载/设置）→ 用 UI-SPEC 4.1 的值。规格自认还不完善，
- *   后续细化只改这里。
- * - 阅读器 → **保持现有深色值**。规格里还没定阅读器底色（第 6 节暗色也是「后补」），
- *   所以这一组标了 `TODO(阶段4)`，等原型定稿再换。
  */
 object Tokens {
 
-    /** 颜色。命名对齐 UI-SPEC 的语义名（`bg/base` → [BgBase]）。 */
+    /** 颜色语义令牌。 */
     object Color {
-        // ---- 壳子：UI-SPEC 4.1 亮色（主） ----
+        // ---- 壳层亮色语义令牌 ----
 
         /** `bg/base` #F6F6F8 —— 窗口底。 */
         val BgBase = Color(0xFFF6F6F8)
 
-        /** `bg/elevated` 白 72% —— 卡片、抽屉。毛玻璃的**不透明近似值**，
-         *  阶段 4 换成 `copy(alpha=.72f)` + `Modifier.blur(24.dp)` + 内高光边框。 */
+        /** `bg/elevated` 白 72% —— 卡片、抽屉半透明底色。 */
         val BgElevated = Color(0xB8FFFFFF)
 
         /** 卡片/弹层需要实心时的底（毛玻璃失效时的兜底，如 DropdownMenu 弹层）。 */
         val BgElevatedSolid = Color(0xFFFFFFFF)
 
-        /** `bg/sunken` #EFEFF3 —— 搜索框内底、图片占位。 */
-        val BgSunken = Color(0xFFEFEFF3)
+        /** `bg/sunken` #F9F9FB —— 卡片内嵌灰框、搜索框内底、图片占位（严格淡于设置页窗口底色 #F6F6F8）。 */
+        val BgSunken = Color(0xFFF9F9FB)
 
-        /** 统一标准中性悬停灰 #EFEFF3（普通按钮、文字操作、图标按钮与列表行通用 hover 底色）。
+        /** 统一标准中性悬停灰 #F9F9FB（普通按钮、文字操作、图标按钮与列表行通用 hover 底色，严格淡于窗口底色 #F6F6F8）。
          * CONSTRAINT: 颜色动画从透明渐变到浅灰/浅红时，零透明端必须使用 `color.copy(alpha = 0f)`，
          * 禁止用 `Color.Transparent`（RGB 为纯黑），否则中途帧会闪现浓重暗灰。 */
         val HoverNeutral = BgSunken
 
-        /** 可折叠卡片/折叠条页眉通用悬停灰 #E7E7EE：明显深于窗口底色 #F6F6F8 与浅灰底 #EFEFF3，
-         * 确保在亮色背景下触碰折叠页眉时视觉边界清晰可辨。 */
-        val HoverCollapsible = Color(0xFFE7E7EE)
+        /** 可折叠卡片/折叠条页眉通用悬停灰 #F9F9FB：严格淡于设置页背景 #F6F6F8，在纯白卡片上呈现轻盈清晰的层次。 */
+        val HoverCollapsible = Color(0xFFF9F9FB)
 
         /** `border/hairline` 黑 6% —— 1px 极细分隔。 */
         val BorderHairline = Color(0x0F000000)
@@ -90,51 +79,48 @@ object Tokens {
         /** 危险主按钮悬停深色调。 */
         val DangerHover = Color(0xFFE03930)
 
-        /** `danger/soft` 红 10% —— 危险按钮的 hover 底（关窗键、删除键）。
-         * 新增：原型 `--danger-soft` 已用，规格 4.1 补登。 */
+        /** `danger/soft` 红 10% —— 危险按钮的 hover 底（关窗键、删除键）。 */
         val DangerSoft = Color(0x1AFF453A)
 
         /** 亮色底上的「白字」（强调色/危险色按钮的前景）。 */
         val OnAccent = Color(0xFFFFFFFF)
 
-        // ---- 阅读器：现有深色值（UI-SPEC 未定稿，阶段 4 再换） ----
-        // 「阅读器底色也没有决定好」——先原样保留，
-        // 只做「给字面量起名字」，一个像素都不动。
+        // ---- 阅读器深色语义令牌 ----
 
-        /** TODO(阶段4) 阅读器整页底 —— 现 #111111。 */
+        /** 阅读器整页底 —— #111111。 */
         val ReaderBg = Color(0xFF111111)
 
-        /** TODO(阶段4) 顶栏底 —— 现 #1B1B1B。 */
+        /** 顶栏底 —— #1B1B1B。 */
         val ReaderBarBg = Color(0xFF1B1B1B)
 
-        /** TODO(阶段4) 底部控件栏底 —— 现 #151515。 */
+        /** 底部控件栏底 —— #151515。 */
         val ReaderControlsBg = Color(0xFF151515)
 
-        /** TODO(阶段4) 阅读器主文字 —— 现 #EEEEEE。 */
+        /** 阅读器主文字 —— #EEEEEE。 */
         val ReaderText = Color(0xFFEEEEEE)
 
-        /** TODO(阶段4) 控件符号/次级主文字 —— 现 #DDDDDD。 */
+        /** 控件符号/次级主文字 —— #DDDDDD。 */
         val ReaderTextStrong = Color(0xFFDDDDDD)
 
-        /** TODO(阶段4) 次级文字（章节名、页码） —— 现 #9E9E9E。 */
+        /** 次级文字（章节名、页码） —— #9E9E9E。 */
         val ReaderTextSecondary = Color(0xFF9E9E9E)
 
-        /** TODO(阶段4) 未选中档位文字 —— 现 #8A8A8A。 */
+        /** 未选中档位文字 —— #8A8A8A。 */
         val ReaderTextMuted = Color(0xFF8A8A8A)
 
-        /** TODO(阶段4) 最弱文字（滚轮提示） —— 现 #6E6E6E。 */
+        /** 最弱文字（滚轮提示） —— #6E6E6E。 */
         val ReaderTextDim = Color(0xFF6E6E6E)
 
-        /** TODO(阶段4) 空态文字 —— 现 #BDBDBD。 */
+        /** 空态文字 —— #BDBDBD。 */
         val ReaderTextSoft = Color(0xFFBDBDBD)
 
-        /** TODO(阶段4) 深底上的错误色（亮红在深底才看得清） —— 现 #FF8A80。 */
+        /** 深底上的错误色（亮红在深底才看得清） —— #FF8A80。 */
         val ReaderError = Color(0xFFFF8A80)
 
-        /** TODO(阶段4) 页码输入框高亮 —— 现 #FFD54F。 */
+        /** 页码输入框高亮 —— #FFD54F。 */
         val ReaderInputText = Color(0xFFFFD54F)
 
-        /** TODO(阶段4) 页码输入框底 —— 现 #2A2A2A。 */
+        /** 页码输入框底 —— #2A2A2A。 */
         val ReaderInputBg = Color(0xFF2A2A2A)
 
         /** 深底上的浮层底（提示气泡/结束面板） —— 现 #CC000000 / #E6111111。 */
@@ -188,19 +174,13 @@ object Tokens {
         // ---- 兼容：仍被个别屏幕直接用到的中性色 ----
 
         /** 图片占位底（与 [BgSunken] 同值，语义是「图还没到」）。 */
-        val ImagePlaceholder = Color(0xFFEFEFEF)
+        val ImagePlaceholder = BgSunken
 
         /** 无封面时的兜底图标色。 */
         val CoverFallbackTint = Color(0xFF7C6BD6)
     }
 
-    /**
-     * 圆角。**值来自 UI-SPEC 4.2**（卡片 16 / 抽屉 20 / 按钮·输入框·封面 10 / 胶囊 999）。
-     *
-     * 阶段 3 只建令牌、**不迁移现有 18 处 `RoundedCornerShape(4/6/8/10/12.dp)`**：
-     * 现值与规格不同（8 → 16 是肉眼可见的变化），迁移必须和阶段 4 的原型一起做，
-     * 否则「结构准备」这轮就没法用「视觉零变化」验收。
-     */
+    /** 圆角令牌（卡片 16 / 抽屉 20 / 按钮·输入框·封面 10 / 胶囊 999）。 */
     object Radius {
         /** 卡片。 */
         val Card = 16.dp
@@ -215,7 +195,7 @@ object Tokens {
         val Capsule = 999.dp
     }
 
-    /** 间距基数 **4**（UI-SPEC 4.2）。同理：阶段 3 只建令牌，不批量替换 257 处 `.dp`。 */
+    /** 间距基数 **4**。 */
     object Space {
         val Xs = 4.dp
         val Sm = 8.dp
@@ -227,17 +207,13 @@ object Tokens {
     }
 
     /**
-     * 字号（UI-SPEC 4.3 的「角色表」）。
+     * 字号角色表。
      *
-     * 一个角色 = 尺寸 + 行高 + 字重 + 字距，调用点只选角色、不再逐项写 `fontSize`。
-     * 硬约束来自 `jakubkrehel/better-typography`（查证）：
-     * - 18px 以下字重必须 ≥400（本项目只用 400/500/600，天然合规）；
+     * 一个角色 = 尺寸 + 行高 + 字重 + 字距，调用点只选角色、不再逐项写 `fontSize`：
+     * - 18px 以下字重 ≥400（本项目只用 400/500/600）；
      * - 正文行高 1.5~1.6，会折行的文字 ≥1.4；
-     * - 说明文字 13px 起、**尽量不低于 12px** → [Micro] 只给角标/单位，不承载正文；
+     * - 说明文字 13px 起、尽量不低于 12px → [Micro] 只给角标/单位，不承载正文；
      * - 变动的数字一律 `tabular-nums`（页码/百分比/进度）。
-     *
-     * 现有代码的取值分布（13sp ×88、12sp ×63、11sp ×24…）与这张表基本吻合，
-     * 所以阶段 3 **不批量替换**——替换 200+ 处只是噪音，阶段 4 会重写这些屏。
      */
     object Type {
         /** 页面标题、书名。20 / 26 / 600 / -0.2（20px 标题取 -0.01em）。 */
@@ -256,7 +232,7 @@ object Tokens {
         val Micro = TypeRole(11.sp, 15.sp, FontWeight.Normal, 0.sp)
     }
 
-    /** 阴影（UI-SPEC 4.4：`0 8 24 rgba(0,0,0,.08)`）。阶段 4 毛玻璃卡片用。 */
+    /** 阴影（`0 8 24 rgba(0,0,0,.08)`），用于浮层与毛玻璃卡片。 */
     object Elevation {
         /** 卡片浮起高度。 */
         val Card = 8.dp
@@ -268,7 +244,7 @@ object Tokens {
         const val ShadowAlpha = 0.08f
     }
 
-    /** 动效（UI-SPEC 第 5 节）。阶段 4 的转场/抽屉/卡片抬升按这张表取值。 */
+    /** 阅读器顶/底栏与悬浮抽屉尺寸、动效令牌。 */
     object ReaderChrome {
         val LoadingHeight = 2.dp
         val SettingsRowHeight = 36.dp
@@ -365,7 +341,7 @@ object Tokens {
 data class TypeRole(
     /** 字号。 */
     val size: TextUnit,
-    /** 行高（建议值见 UI-SPEC 4.3：标题 1.2~1.3 / 正文 1.5~1.6）。 */
+    /** 行高（标题 1.2~1.3 / 正文 1.5~1.6）。 */
     val lineHeight: TextUnit,
     /** 字重。只用 400 / 500 / 600。 */
     val weight: FontWeight,

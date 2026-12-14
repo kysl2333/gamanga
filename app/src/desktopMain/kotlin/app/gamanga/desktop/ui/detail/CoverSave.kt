@@ -2,13 +2,21 @@ package app.gamanga.desktop.ui.detail
 
 import app.gamanga.desktop.core.suspendRunCatching
 import app.gamanga.desktop.data.CoverCache
+import app.gamanga.desktop.data.SourceConfig
 import app.gamanga.desktop.source.Http
+import app.gamanga.desktop.source.LocalArchiveImageReader
+import app.gamanga.desktop.source.NativeArchiveBridge
+import app.gamanga.desktop.source.fetchKomgaFallbackCoverBytes
+import app.gamanga.desktop.ui.ImageCache
 import app.gamanga.desktop.model.SourceType
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.jetbrains.skia.EncodedImageFormat
 import java.io.File
 import java.net.URI
 
 /**
- * 详情页封面「右键 → 保存到本地」（实测）。
+ * 详情页封面「右键 → 保存到本地」。
  *
  * ## 为什么先问路径、再决定字节从哪来
  *
@@ -79,17 +87,62 @@ internal suspend fun writeCoverTo(
     type: SourceType,
     target: File,
 ): Result<Unit> = suspendRunCatching {
-    val url = coverUrl?.takeIf { it.isNotBlank() } ?: error("这本书没有封面地址")
-    target.parentFile?.mkdirs()
-    val local = CoverCache.localUri(url)
-    if (local != null && local.startsWith("file:")) {
-        File(URI(local)).copyTo(target, overwrite = true)
-    } else {
-        val bytes = Http.getBytes(url, emptyMap(), type)
-        if (bytes.isEmpty()) error("源站返回了空图片")
-        target.writeBytes(bytes)
+    withContext(Dispatchers.IO) {
+        val url = coverUrl?.takeIf { it.isNotBlank() } ?: error("这本书没有封面地址")
+        target.parentFile?.mkdirs()
+        // CONSTRAINT: 仅 LOCAL 源允许读取 file: 或 cbz:// 本地路径，防止恶意远端源注入本地 URI 任意读取本机文件。
+        if (type == SourceType.LOCAL) {
+            if (url.startsWith("file:", ignoreCase = true)) {
+                val original = runCatching { File(URI(url)) }.getOrNull()
+                if (original != null && original.isFile) {
+                    original.copyTo(target, overwrite = true)
+                    return@withContext
+                }
+            } else if (LocalArchiveImageReader.isLocalArchiveUri(url)) {
+                val archiveBytes = runCatching { LocalArchiveImageReader.readBytes(url) }.getOrNull()
+                if (archiveBytes != null && archiveBytes.isNotEmpty()) {
+                    val outBytes = transcodeInternalCoverIfNeeded(archiveBytes, target)
+                    target.writeBytes(outBytes)
+                    return@withContext
+                }
+            }
+        } else {
+            val scheme = runCatching { URI(url).scheme?.lowercase() }.getOrNull()
+            require(scheme == "http" || scheme == "https") {
+                "非本地源封面仅允许 http/https 协议"
+            }
+        }
+        val local = CoverCache.localUri(url)
+        if (local != null && local.startsWith("file:", ignoreCase = true)) {
+            File(URI(local)).copyTo(target, overwrite = true)
+        } else {
+            val headers = if (type == SourceType.COPYMANGA) {
+                mapOf("Referer" to "${SourceConfig.baseUrl(SourceType.COPYMANGA).trimEnd('/')}/")
+            } else {
+                emptyMap()
+            }
+            val primary = try {
+                Http.getBytes(url, headers, type)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                if (type == SourceType.KOMGA) {
+                    fetchKomgaFallbackCoverBytes(url, headers) ?: throw t
+                } else {
+                    throw t
+                }
+            }
+            val bytes = if (primary.isNotEmpty()) {
+                primary
+            } else if (type == SourceType.KOMGA) {
+                fetchKomgaFallbackCoverBytes(url, headers) ?: ByteArray(0)
+            } else {
+                primary
+            }
+            if (bytes.isEmpty()) error("源站返回了空图片")
+            target.writeBytes(bytes)
+        }
     }
-    return@suspendRunCatching Unit
 }
 
 /**
@@ -102,4 +155,24 @@ internal fun defaultCoverFileName(title: String): String {
     val safe = title.replace(Regex("""[\\/:*?"<>|]"""), "_").trim().ifBlank { "封面" }
     // 过长书名在部分文件系统上会超 255 字节，截一段即可（后缀才是给系统认格式用的）
     return safe.take(80) + ".jpg"
+}
+
+/** 将内部 GRGB 原始像素帧或 JXL 转码为常见图片格式，避免写出无法被外部看图器打开的伪 JPG。 */
+private fun transcodeInternalCoverIfNeeded(archiveBytes: ByteArray, target: File): ByteArray {
+    val isRawGrgb = archiveBytes.size >= 16 &&
+        archiveBytes[0] == 'G'.code.toByte() &&
+        archiveBytes[1] == 'R'.code.toByte() &&
+        archiveBytes[2] == 'G'.code.toByte() &&
+        archiveBytes[3] == 'B'.code.toByte()
+    val isJxl = NativeArchiveBridge.isJxlBytes(archiveBytes)
+    if (!isRawGrgb && !isJxl) return archiveBytes
+    val format = if (target.extension.equals("png", ignoreCase = true)) {
+        EncodedImageFormat.PNG
+    } else {
+        EncodedImageFormat.JPEG
+    }
+    return ImageCache.decodeSkiaImage(archiveBytes).use { img ->
+        val encoded = img.encodeToData(format, 92) ?: error("封面转码失败")
+        encoded.use { it.bytes }
+    }
 }

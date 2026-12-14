@@ -5,6 +5,7 @@ import app.gamanga.desktop.db.GamangaDatabase
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
+import java.util.Properties
 
 /**
  * SQLDelight 驱动工厂（desktop）。
@@ -39,11 +40,18 @@ object GamangaDatabaseFactory {
     fun create(dbFile: Path): GamangaDatabase {
         Files.createDirectories(dbFile.parent)
 
-        val driver = JdbcSqliteDriver("jdbc:sqlite:${dbFile.toAbsolutePath()}")
+        // CONSTRAINT: SQLDelight 文件库底层使用 ThreadedConnectionManager，每条无事务 SQL 后即关闭连接，
+        // 必须经由 JDBC Properties 注入连接级 PRAGMA，否则仅在初始化连接执行的设置会在后续连接上静默失效。
+        val props = Properties().apply {
+            setProperty("journal_mode", "WAL")
+            setProperty("synchronous", "NORMAL")
+            setProperty("busy_timeout", "5000")
+            setProperty("temp_store", "MEMORY")
+            setProperty("foreign_keys", "true")
+        }
+        val driver = JdbcSqliteDriver("jdbc:sqlite:${dbFile.toAbsolutePath()}", props)
         configurePragmas(driver)
         ensureSchema(driver)
-        // JdbcSqliteDriver 复用同一连接，建连时打开外键级联（deleteManga → chapter/progress 级联删）
-        driver.execute(null, "PRAGMA foreign_keys = ON", 0)
         return GamangaDatabase(driver)
     }
 
@@ -73,8 +81,16 @@ object GamangaDatabaseFactory {
         if (!schemaComplete(driver)) {
             // 兜底：梯子走完还缺表——未知损坏 / 人工改坏了库文件。数据本就不可用，
             // 弃之重建，至少应用能启动（旧行为只在这种情况下保留）。
-            GamangaDatabase.allTableNames().forEach { table ->
-                driver.execute(null, "DROP TABLE IF EXISTS $table", 0)
+            // CONSTRAINT: 外键开启时必须先在同连接临时关闭外键再按表清空，否则父表 DROP 会因外键引用报错。
+            driver.getConnection().createStatement().use { st ->
+                st.execute("PRAGMA foreign_keys = OFF")
+                try {
+                    GamangaDatabase.allTableNames().forEach { table ->
+                        st.execute("DROP TABLE IF EXISTS $table")
+                    }
+                } finally {
+                    st.execute("PRAGMA foreign_keys = ON")
+                }
             }
             GamangaDatabase.Schema.create(driver)
             driver.execute(null, "PRAGMA user_version = ${STEPS.last().version}", 0)

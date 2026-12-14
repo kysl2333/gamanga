@@ -206,7 +206,7 @@ private fun ChapterRefreshCard(
         SettingsDivider()
         SettingsRow(
             title = "允许拷贝漫画离线下载",
-            help = "默认关闭；拷贝源对批量抓图风控极严。开启后同一时间只下载一个拷贝章节，触发限制会自动停下。",
+            help = "默认关闭；拷贝源对批量抓图风控极严。开启后将模拟正常阅读逐章、按页序单张慢速下载，触发限制会自动停下。",
         ) {
             SettingsSwitch(
                 checked = allowCopymangaDownload,

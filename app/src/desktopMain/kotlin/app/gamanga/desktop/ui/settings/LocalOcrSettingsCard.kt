@@ -135,7 +135,7 @@ internal fun LocalOcrSettingsCard(
             } else {
                 "高内存消耗：约额外占用 400–700 MB 内存（DirectML GPU 加速）"
             },
-            help = "默认关闭。纯白气泡保持 0ms 纯色填充；遇到网点底或彩漫压图字时调用矩阵版 LaMa FP16 在显卡上修复背景。注意：该模型较吃内存，低配或内存紧张设备建议关闭。",
+            help = "默认关闭。纯白气泡保持 0ms 纯色填充；遇到网点底或彩漫压图字时调用 LaMa FP16 模型在显卡上修复背景。注意：该模型较吃内存，低配或内存紧张设备建议关闭。",
         ) {
             SettingsSwitch(
                 checked = ocrSettings.inpaintEnabled && inpaintInstalled,

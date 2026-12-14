@@ -81,4 +81,32 @@ class CbzExporterTest {
             dir.toFile().deleteRecursively()
         }
     }
+
+    @Test
+    fun `resolveExportDirectory preserves source suffix when title exceeds 120 chars`() {
+        val dir = Files.createTempDirectory("gamanga-cbz-long-title")
+        try {
+            val longTitle = "超长漫画标题".repeat(30) // 180 chars > 120 char limit
+            val first = CbzExporter.resolveExportDirectory(
+                targetParentDir = dir,
+                mangaTitle = longTitle,
+                sourceLabel = "Komiic",
+                originId = "komiic:1001",
+            )
+            Files.createDirectories(first)
+            Files.writeString(first.resolve(".gamanga-origin"), "komiic:1001")
+
+            val second = CbzExporter.resolveExportDirectory(
+                targetParentDir = dir,
+                mangaTitle = longTitle,
+                sourceLabel = "CopyManga",
+                originId = "copymanga:2002",
+            )
+            assertTrue(second != first, "不同源超长标题不得撞名复用同一目录")
+            assertTrue(second.fileName.toString().endsWith("[CopyManga]"))
+            assertTrue(second.fileName.toString().length <= 120)
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
+    }
 }

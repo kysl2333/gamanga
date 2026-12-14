@@ -113,6 +113,25 @@ enum class AiTranslateMode(val label: String) {
 }
 
 /**
+ * 译文气泡排版方向：
+ * - [AUTO]：中日文按气泡宽高比自动切换竖排/横排，英文等拉丁语系保持横排；
+ * - [VERTICAL]：强制竖排（右到左列）；
+ * - [HORIZONTAL]：强制横排。
+ */
+enum class TranslateTextDirection(val id: String, val label: String) {
+    AUTO("auto", "自动"),
+    VERTICAL("vertical", "竖排"),
+    HORIZONTAL("horizontal", "横排");
+
+    companion object {
+        fun of(raw: String?): TranslateTextDirection =
+            entries.firstOrNull {
+                it.id.equals(raw, ignoreCase = true) || it.name.equals(raw, ignoreCase = true)
+            } ?: AUTO
+    }
+}
+
+/**
  * 思考强度（OpenAI 兼容 `reasoning_effort` 参数；默认关闭）。
  */
 enum class AiReasoningEffort(val apiValue: String, val label: String) {
@@ -135,6 +154,7 @@ data class AiTranslateSettings(
     val apiKey: String = "",
     val model: String = AiProviderPreset.OPENAI.defaultModel,
     val targetLang: TranslateTargetLang = TranslateTargetLang.ZH_CN,
+    val textDirection: TranslateTextDirection = TranslateTextDirection.AUTO,
     val thinkingEnabled: Boolean = false,
     val reasoningEffort: AiReasoningEffort = AiReasoningEffort.OFF,
     val continuousTranslate: Boolean = false,
@@ -211,6 +231,7 @@ data class AiTranslateSettings(
         const val PREF_CREDENTIAL = "plugin.aiTranslate.credential"
         const val KEY_MODEL = "plugin.aiTranslate.model"
         const val KEY_TARGET_LANG = "plugin.aiTranslate.targetLang"
+        const val KEY_TEXT_DIRECTION = "plugin.aiTranslate.textDirection"
         const val KEY_THINKING_ENABLED = "plugin.aiTranslate.thinkingEnabled"
         const val KEY_REASONING_EFFORT = "plugin.aiTranslate.reasoningEffort"
         const val KEY_CONTINUOUS_TRANSLATE = "plugin.aiTranslate.continuousTranslate"
@@ -368,6 +389,7 @@ object AiTranslateStore {
             apiKey = SourceConfig.unprotectSecret(rawKey),
             model = resolvedModel,
             targetLang = TranslateTargetLang.of(repository.getPref(AiTranslateSettings.KEY_TARGET_LANG)),
+            textDirection = TranslateTextDirection.of(repository.getPref(AiTranslateSettings.KEY_TEXT_DIRECTION)),
             thinkingEnabled = thinkingEnabled,
             reasoningEffort = effort,
             continuousTranslate = storedContinuous?.let { it == "1" } ?: true,
@@ -410,6 +432,7 @@ object AiTranslateStore {
         repository.setPrefAsync(AiTranslateSettings.PREF_CREDENTIAL, protectedKey)
         repository.setPrefAsync(AiTranslateSettings.KEY_MODEL, normalized.model)
         repository.setPrefAsync(AiTranslateSettings.KEY_TARGET_LANG, normalized.targetLang.code)
+        repository.setPrefAsync(AiTranslateSettings.KEY_TEXT_DIRECTION, normalized.textDirection.id)
         repository.setPrefAsync(AiTranslateSettings.KEY_THINKING_ENABLED, if (normalized.thinkingEnabled) "1" else "0")
         repository.setPrefAsync(AiTranslateSettings.KEY_REASONING_EFFORT, normalized.reasoningEffort.apiValue)
         repository.setPrefAsync(AiTranslateSettings.KEY_CONTINUOUS_TRANSLATE, if (normalized.continuousTranslate) "1" else "0")

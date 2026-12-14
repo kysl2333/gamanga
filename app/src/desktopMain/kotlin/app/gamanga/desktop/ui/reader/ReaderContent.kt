@@ -41,6 +41,8 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import app.gamanga.desktop.core.translate.AiTranslateItem
+import app.gamanga.desktop.core.translate.TranslateTargetLang
+import app.gamanga.desktop.core.translate.TranslateTextDirection
 import app.gamanga.desktop.core.upscale.UpscaleModelId
 import app.gamanga.desktop.model.CropMode
 import app.gamanga.desktop.model.READER_DISPLAY_MAX_PIXELS
@@ -83,10 +85,11 @@ internal fun PageSpread(
     upscaleModel: UpscaleModelId? = null,
     upscaleGpu: Boolean = true,
     upscaleRevision: Int = 0,
-    upscaleForce: Boolean = false,
     onPageBoundsChanged: (pageIndex: Int, boundsInRoot: Rect) -> Unit = { _, _ -> },
     pageTranslations: Map<Int, List<AiTranslateItem>> = emptyMap(),
     showTranslationOverlay: Boolean = false,
+    translateTextDirection: TranslateTextDirection = TranslateTextDirection.AUTO,
+    translateTargetLang: TranslateTargetLang = TranslateTargetLang.ZH_CN,
 ) {
     val indices = (0 until count).mapNotNull { offset ->
         val idx = startIndex + offset
@@ -119,8 +122,29 @@ internal fun PageSpread(
     val quarterTurn = ((rotationDegrees % 360) + 360) % 360 in setOf(90, 270)
     val ratios = orderedIndices.map { idx ->
         val p = pages[idx]
-        // CONSTRAINT: 优先采用实际解码比例 knownRatios，避免元数据宽高不准导致 ContentScale.Fit 产生黑边使气泡覆盖层错位。
+        // CONSTRAINT: 优先采用实际解码比例 knownRatios，未命中时同步嗅探内存/超分缓存比例，
+        // 避免首帧按 fallbackRatio 布局、次帧比例回填触发缩放大跳动或双页中缝短暂分离。
+        val peeked = if (knownRatios[idx] == null) {
+            val headers = p.requestHeaders()
+            val cachedPayload = app.gamanga.desktop.ui.ImageCache.peekPayload(
+                p.url,
+                headers,
+                READER_DISPLAY_MAX_SIDE,
+                READER_DISPLAY_MAX_PIXELS,
+            ) ?: upscaleModel?.let { model ->
+                app.gamanga.desktop.core.upscale.MangaUpscaleService.peek(
+                    p.url,
+                    model,
+                    allowVerticalTiling = false,
+                )
+            }
+            cachedPayload?.takeIf { it.totalWidth > 0 && it.totalHeight > 0 }
+                ?.let { it.totalWidth.toFloat() / it.totalHeight }
+        } else {
+            null
+        }
         val base = knownRatios[idx]
+            ?: peeked
             ?: if (p.width > 0 && p.height > 0) p.width.toFloat() / p.height else fallbackRatio
         val cropped = (base * manualCropScale).coerceIn(0.15f, 4.0f)
         if (quarterTurn) (1f / cropped).coerceIn(0.15f, 4.0f) else cropped
@@ -250,7 +274,12 @@ internal fun PageSpread(
                             contentDescription = "第 ${actualIdx + 1} 页",
                             modifier = Modifier.fillMaxSize(),
                             contentScale = ContentScale.Fit,
-                            filterQuality = FilterQuality.Medium,
+                            alignment = when {
+                                orderedIndices.size == 2 && i == 0 -> Alignment.CenterEnd
+                                orderedIndices.size == 2 && i == 1 -> Alignment.CenterStart
+                                else -> Alignment.Center
+                            },
+                            filterQuality = FilterQuality.High,
                             headers = page.requestHeaders(),
                             loadDelayMillis = loadDelayMillis,
                             maxDecodeSide = READER_DISPLAY_MAX_SIDE,
@@ -261,13 +290,14 @@ internal fun PageSpread(
                             upscaleModel = upscaleModel,
                             upscaleGpu = upscaleGpu,
                             upscaleRevision = upscaleRevision,
-                            upscaleForce = upscaleForce,
                             onRatioKnown = { r -> onPageRatioKnown(actualIdx, r) },
                         )
                         val overlayItems = pageTranslations[actualIdx]
                         if (showTranslationOverlay && !overlayItems.isNullOrEmpty()) {
                             PageBubbleOverlay(
                                 items = overlayItems,
+                                textDirection = translateTextDirection,
+                                targetLang = translateTargetLang,
                                 modifier = Modifier.fillMaxSize(),
                             )
                         }

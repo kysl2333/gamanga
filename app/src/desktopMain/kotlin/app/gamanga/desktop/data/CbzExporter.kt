@@ -21,13 +21,33 @@ internal data class CbzBatchExportResult(
     val outputDir: Path,
 )
 
-/** 导出文件与目录名安全净化（过滤 Windows 非法字符及首尾点/空白）。 */
-internal fun sanitizeExportName(name: String): String {
+private val WINDOWS_RESERVED_DEVICE_NAMES = setOf(
+    "CON", "PRN", "AUX", "NUL",
+    "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+    "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+)
+
+private const val MAX_EXPORT_NAME_LENGTH = 120
+
+/** 导出文件与目录名安全净化（过滤 Windows 非法字符、保留设备名、长度上限及首尾点/空白）。 */
+internal fun sanitizeExportName(name: String, maxLength: Int = MAX_EXPORT_NAME_LENGTH): String {
     val cleaned = name
         .replace(Regex("""[\\/:*?"<>|\r\n]+"""), "_")
         .trim()
         .trim('.', '_')
-    return cleaned.ifBlank { "untitled" }
+        .take(maxLength.coerceAtLeast(1))
+        .trimEnd('.', ' ', '_')
+    if (cleaned.isBlank()) return "untitled"
+    val base = cleaned.substringBefore('.').trimEnd().uppercase()
+    return if (base in WINDOWS_RESERVED_DEVICE_NAMES) "_$cleaned" else cleaned
+}
+
+/** 为超长标题预留后缀空间后再拼接，确保 `[源名]` / `(2)` / `_hash` 区分标识不被 120 字符上限截断。 */
+private fun sanitizeExportNameWithSuffix(base: String, suffix: String): String {
+    val cleanSuffix = suffix.replace(Regex("""[\\/:*?"<>|\r\n]+"""), "_").trimEnd('.', ' ')
+    val baseBudget = (MAX_EXPORT_NAME_LENGTH - cleanSuffix.length).coerceAtLeast(16)
+    val truncatedBase = sanitizeExportName(base, maxLength = baseBudget)
+    return sanitizeExportName("$truncatedBase$cleanSuffix")
 }
 
 private fun escapeXml(raw: String): String = buildString(raw.length) {
@@ -85,20 +105,60 @@ internal object CbzExporter {
         val parent = target.parent
         if (parent != null) Files.createDirectories(parent)
 
-        val tmp = target.resolveSibling("${target.name}.tmp")
+        val nativeEntries = buildList(images.size + if (meta != null) 1 else 0) {
+            images.forEach { imgPath ->
+                add(
+                    app.gamanga.desktop.source.NativeCbzPackEntry(
+                        name = imgPath.name,
+                        sourcePath = imgPath,
+                        deflate = false,
+                    ),
+                )
+            }
+            if (meta != null) {
+                add(
+                    app.gamanga.desktop.source.NativeCbzPackEntry(
+                        name = "ComicInfo.xml",
+                        inlineUtf8 = buildComicInfoXml(meta, images.size),
+                        deflate = true,
+                    ),
+                )
+            }
+        }
+        if (app.gamanga.desktop.source.NativeArchiveBridge.packCbz(target, nativeEntries)) {
+            return@runCatching target
+        }
+
+        val tmpDir = parent ?: target.toAbsolutePath().parent
+        val tmp = Files.createTempFile(tmpDir, "${target.name}.", ".tmp")
+        val ioBuf = ByteArray(64 * 1024)
         try {
             ZipOutputStream(Files.newOutputStream(tmp), StandardCharsets.UTF_8).use { zos ->
                 images.forEach { imgPath ->
-                    val bytes = Files.readAllBytes(imgPath)
-                    val crc = CRC32().apply { update(bytes) }.value
+                    val crc32 = CRC32()
+                    var totalBytes = 0L
+                    Files.newInputStream(imgPath).use { ins ->
+                        while (true) {
+                            val n = ins.read(ioBuf)
+                            if (n <= 0) break
+                            crc32.update(ioBuf, 0, n)
+                            totalBytes += n
+                        }
+                    }
                     val entry = ZipEntry(imgPath.name).apply {
                         method = ZipEntry.STORED
-                        size = bytes.size.toLong()
-                        compressedSize = bytes.size.toLong()
-                        this.crc = crc
+                        size = totalBytes
+                        compressedSize = totalBytes
+                        crc = crc32.value
                     }
                     zos.putNextEntry(entry)
-                    zos.write(bytes)
+                    Files.newInputStream(imgPath).use { ins ->
+                        while (true) {
+                            val n = ins.read(ioBuf)
+                            if (n <= 0) break
+                            zos.write(ioBuf, 0, n)
+                        }
+                    }
                     zos.closeEntry()
                 }
                 if (meta != null) {
@@ -116,15 +176,66 @@ internal object CbzExporter {
         }
     }
 
+    private const val ORIGIN_MARKER = ".gamanga-origin"
+
+    private fun canReuseExportDir(dir: Path, originId: String): Boolean {
+        if (!Files.exists(dir)) return true
+        if (!Files.isDirectory(dir)) return false
+        val marker = dir.resolve(ORIGIN_MARKER)
+        if (Files.isRegularFile(marker)) {
+            val recorded = runCatching { Files.readString(marker, StandardCharsets.UTF_8).trim() }.getOrNull()
+            return recorded == originId
+        }
+        return runCatching { Files.list(dir).use { s -> s.findAny().isEmpty } }.getOrDefault(false)
+    }
+
+    /**
+     * 解析整本导出目录：同源同本复用原目录；不同源或不同作品撞名时自动追加 `[源名]` 逻辑区分，
+     * 避免同名不同源的章节混写覆盖。
+     */
+    internal fun resolveExportDirectory(
+        targetParentDir: Path,
+        mangaTitle: String,
+        sourceLabel: String? = null,
+        originId: String? = null,
+    ): Path {
+        val baseName = sanitizeExportName(mangaTitle)
+        val baseDir = targetParentDir.resolve(baseName)
+        if (originId.isNullOrBlank()) return baseDir
+        if (canReuseExportDir(baseDir, originId)) return baseDir
+
+        val cleanSource = sourceLabel?.trim()?.takeIf { it.isNotEmpty() }
+        val labeledBase = if (cleanSource != null) {
+            sanitizeExportNameWithSuffix(mangaTitle, " [$cleanSource]")
+        } else {
+            baseName
+        }
+        val labeledDir = targetParentDir.resolve(labeledBase)
+        if (labeledBase != baseName && canReuseExportDir(labeledDir, originId)) return labeledDir
+
+        for (index in 2..99) {
+            val numbered = targetParentDir.resolve(sanitizeExportNameWithSuffix(labeledBase, " ($index)"))
+            if (canReuseExportDir(numbered, originId)) return numbered
+        }
+        val hashSuffix = "_${originId.hashCode().toUInt().toString(16)}"
+        return targetParentDir.resolve(sanitizeExportNameWithSuffix(labeledBase, hashSuffix))
+    }
+
     fun exportMangaToCbzDirectory(
         mangaTitle: String,
         author: String?,
         chapters: List<Pair<String, Path>>,
         targetParentDir: Path,
+        sourceLabel: String? = null,
+        originId: String? = null,
     ): Result<CbzBatchExportResult> = runCatching {
-        val dirName = sanitizeExportName(mangaTitle)
-        val outDir = targetParentDir.resolve(dirName)
+        val outDir = resolveExportDirectory(targetParentDir, mangaTitle, sourceLabel, originId)
         Files.createDirectories(outDir)
+        if (!originId.isNullOrBlank()) {
+            runCatching {
+                Files.writeString(outDir.resolve(ORIGIN_MARKER), originId.trim(), StandardCharsets.UTF_8)
+            }
+        }
         var exported = 0
         var skipped = 0
         chapters.forEachIndexed { idx, (chapterName, chapterDir) ->

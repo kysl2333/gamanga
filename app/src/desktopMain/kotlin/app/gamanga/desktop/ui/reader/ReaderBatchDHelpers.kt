@@ -138,7 +138,20 @@ internal suspend fun saveReaderScreenshot(
                 else -> PageDiskCache.get(page.url)
             }
             if (rawBytes != null && rawBytes.isNotEmpty()) {
-                rawBytes to detectImageExtension(rawBytes)
+                val isGrgb = rawBytes.size >= 4 &&
+                    rawBytes[0] == 'G'.code.toByte() &&
+                    rawBytes[1] == 'R'.code.toByte() &&
+                    rawBytes[2] == 'G'.code.toByte() &&
+                    rawBytes[3] == 'B'.code.toByte()
+                if (isGrgb) {
+                    val pngBytes = ImageCache.decodeSkiaImage(rawBytes).use { img ->
+                        img.encodeToData(org.jetbrains.skia.EncodedImageFormat.PNG)?.use { it.bytes }
+                            ?: error("PNG encode returned null")
+                    }
+                    pngBytes to "png"
+                } else {
+                    rawBytes to detectImageExtension(rawBytes)
+                }
             } else {
                 val headers = page.requestHeaders()
                 val payload = ImageCache.peekTiles(page.url, headers, allowVerticalTiling = allowVerticalTiling)

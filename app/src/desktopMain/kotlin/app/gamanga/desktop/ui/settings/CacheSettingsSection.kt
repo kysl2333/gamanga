@@ -760,6 +760,15 @@ internal fun CacheSettingsSection(
                                     AppGraph.browseHistory.clear()
                                     val p = CustomCoverStore.purgeFiles()
                                     PageDiskCache.clearAll()
+                                    // CONSTRAINT: 同步清理全部独立存储凭据（Bangumi 令牌、自建书库 API Key/密码）并重载内存 Store，
+                                    // 防止清空数据后旧凭据滞留磁盘或旧 AI 密钥在同会话内复活。
+                                    runCatching {
+                                        app.gamanga.desktop.ui.recommend.BangumiCredential.clear(
+                                            app.gamanga.desktop.core.MotionPrefs.defaultNode(),
+                                        )
+                                    }
+                                    runCatching { app.gamanga.desktop.data.SourceConfig.save(emptyMap()) }
+                                    runCatching { app.gamanga.desktop.core.translate.AiTranslateStore.loadFrom(repository) }
                                     CacheStatsSnapshot.pageCacheCount = 0
                                     CacheStatsSnapshot.pageCacheBytes = 0L
                                     r to p

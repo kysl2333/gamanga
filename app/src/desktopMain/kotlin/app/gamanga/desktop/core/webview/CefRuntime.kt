@@ -34,10 +34,11 @@ object CefRuntime {
     private val started = AtomicBoolean(false)
     private var pump: Timer? = null
 
-    // CONSTRAINT: 必须拆分为 starting/started 两态并用 readyLatch 同步；
-    // 若仅用单个 started 标志在 build() 返回前就置 true，并发调用方会提前调 CefApp.getInstance() 导致卡死或抛错。
+    // CONSTRAINT: 必须拆分为 starting/started 两态并用可重置 readyLatch 同步；
+    // 若仅用一次性 latch，首次启动失败后下次重试会被已归零的 latch 立刻放行导致并发假失败。
     private val starting = AtomicBoolean(false)
-    private val readyLatch = java.util.concurrent.CountDownLatch(1)
+    @Volatile
+    private var readyLatch = java.util.concurrent.CountDownLatch(1)
 
     // CONSTRAINT: ensureStarted 必须等待启动期内核搬迁结束，否则会用未搬完或非 ASCII 路径初始化原生库导致原生崩溃。
     private val migrationStarted = AtomicBoolean(false)
@@ -60,6 +61,8 @@ object CefRuntime {
             if (!started.get()) error("浏览器引擎启动失败：$startupStage")
             return
         }
+        val attemptLatch = java.util.concurrent.CountDownLatch(1)
+        readyLatch = attemptLatch
         try {
             startupStage = "启动中"
             val builder = CefAppBuilder()
@@ -123,7 +126,7 @@ object CefRuntime {
             throw t
         } finally {
             starting.set(false)
-            readyLatch.countDown()
+            attemptLatch.countDown()
         }
     }
 

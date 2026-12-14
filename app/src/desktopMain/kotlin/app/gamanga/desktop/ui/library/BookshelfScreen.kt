@@ -156,6 +156,9 @@ fun BookshelfScreen(
     pureLocalMode: Boolean = false,
     /** 打开书库浏览器（纯本地模式下切入内嵌本地书库页，正常模式开独立窗口）。 */
     onOpenLocalLibrary: () -> Unit = { LocalLibraryWindows.open() },
+    /** 跨页换源后切回主书架时自动打开的漫画本地 id。 */
+    pendingOpenDetailId: String? = null,
+    onPendingOpenDetailConsumed: () -> Unit = {},
 ) {
     val rawAll by repository.shelfItems.collectAsState()
     val all = remember(rawAll, pureLocalMode) {
@@ -230,6 +233,33 @@ fun BookshelfScreen(
      * 上一版是跳到浏览页再弹，等于把用户从书架拽走，回来还要重新找位置。
      */
     val detail = rememberDetailHostState(repository, downloadManager)
+
+    fun openDetailByLocalId(localId: String, showMigratedHint: Boolean = false) {
+        scope.launch {
+            val entry = withContext(Dispatchers.IO) { repository.entryById(localId) }
+            if (entry != null) {
+                if (showMigratedHint) {
+                    coverHint = "已迁移到 ${app.gamanga.desktop.source.sourceNameOf(entry.source)}"
+                }
+                detail.open(
+                    SourceManga(
+                        sourceId = entry.sourceMangaId,
+                        title = entry.title,
+                        coverUrl = entry.coverUrl,
+                        author = entry.author,
+                    ),
+                    entry.source,
+                )
+            }
+        }
+    }
+
+    LaunchedEffect(pendingOpenDetailId) {
+        val targetId = pendingOpenDetailId ?: return@LaunchedEffect
+        onPendingOpenDetailConsumed()
+        showUpdateFeed = false
+        openDetailByLocalId(targetId, showMigratedHint = true)
+    }
 
     val categoryScoped = remember(all, mangaCategoryMap, selectedCategoryFilter) {
         filterShelfByCategory(all, mangaCategoryMap, selectedCategoryFilter)
@@ -652,7 +682,7 @@ fun BookshelfScreen(
             )
         }
 
-        // 换源弹窗（整页最前）：迁移成功后书架流会自动刷新，这里只给一条轻提示
+        // 换源弹窗（整页最前）：迁移成功后弹出新换源作品详情页
         migrateTarget?.let { target ->
             SourceMigrateDialog(
                 entry = target,
@@ -660,7 +690,7 @@ fun BookshelfScreen(
                 onDismiss = { migrateTarget = null },
                 onMigrated = { newLocalId ->
                     migrateTarget = null
-                    coverHint = "已迁移到 ${newLocalId.substringBefore(':')}"
+                    openDetailByLocalId(newLocalId, showMigratedHint = true)
                 },
             )
         }

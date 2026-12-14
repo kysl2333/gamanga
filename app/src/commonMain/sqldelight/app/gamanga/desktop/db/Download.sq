@@ -44,6 +44,9 @@ SELECT * FROM downloadChapter WHERE id = ?;
 selectUnfinishedDownloads:
 SELECT * FROM downloadChapter WHERE status IN ('QUEUED', 'DOWNLOADING') ORDER BY createdAt;
 
+hasDownloadsForManga:
+SELECT 1 FROM downloadChapter WHERE mangaId = ? LIMIT 1;
+
 upsertDownload:
 INSERT OR REPLACE INTO downloadChapter
   (id, mangaId, chapterId, name, pageCount, downloadedPages, status, error, totalBytes, updatedAt, createdAt)

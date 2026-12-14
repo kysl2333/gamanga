@@ -224,7 +224,7 @@ object LocalOcrPluginCatalog {
             category = LocalOcrPackCategory.INPAINT,
             title = "智能背景擦除 · LaMa FP16 GPU",
             badge = "扩展包",
-            description = "纯白气泡保持 0ms 纯色填充；遇到网点底与彩漫压图文字时调用矩阵版 LaMa FP16（无 FFT 算子限制，全平台 DirectML GPU 加速）。",
+            description = "纯白气泡保持 0ms 纯色填充；遇到网点底与彩漫压图文字时调用 LaMa FP16 模型（无 FFT 算子限制，全平台 DirectML GPU 加速）。",
             approxSizeLabel = "约 107 MB",
             requiredForBase = false,
             files = listOf(

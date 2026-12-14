@@ -15,6 +15,10 @@ object PluginPaths {
 
     const val PREF_PLUGIN_ROOT = "plugins.rootDir"
 
+    // CONSTRAINT: SetDllDirectoryW mutates process-global DLL search state on Windows;
+    // all native bridges must serialize SetDllDirectoryW -> SymbolLookup.libraryLookup -> restore on this lock.
+    internal val nativeDllSearchLock = Any()
+
     @Volatile
     private var customRootOverride: String? = null
 
@@ -55,9 +59,9 @@ object PluginPaths {
         if (!isPureAsciiPath(trimmed)) {
             return "插件目录必须使用纯英文/ASCII 路径（含中文路径会导致浏览器内核与超分引擎崩溃）"
         }
-        val file = runCatching { File(trimmed).absoluteFile }.getOrNull()
+        val normalizedPath = runCatching { java.nio.file.Paths.get(trimmed).toAbsolutePath().normalize() }.getOrNull()
             ?: return "路径格式无效"
-        if (file.parentFile == null) {
+        if (normalizedPath.parent == null || normalizedPath.nameCount == 0) {
             return "不能直接选择磁盘根目录，请指定子文件夹（例如 D:\\GamangaPlugins）"
         }
         return null
@@ -80,8 +84,9 @@ object PluginPaths {
         canWrite: (File) -> Boolean = ::isWritableDirCandidate,
     ): File {
         customRoot?.trim()?.takeIf { it.isNotEmpty() && isPureAsciiPath(it) }?.let { raw ->
-            val f = File(raw).absoluteFile
-            if (f.parentFile != null && canWrite(f)) return f
+            val norm = runCatching { java.nio.file.Paths.get(raw).toAbsolutePath().normalize() }.getOrNull()
+            val f = norm?.toFile()
+            if (norm != null && norm.parent != null && norm.nameCount > 0 && f != null && canWrite(f)) return f
         }
         val asciiCandidates = envCandidates.filter { isPureAsciiPath(it.absolutePath) }
         asciiCandidates.firstOrNull { it.isDirectory && canWrite(it) }?.let { return it }
@@ -129,7 +134,10 @@ object PluginPaths {
             if (!src.isFile || src.length() <= 0L) return@forEach
             val rel = src.relativeTo(bundledCanon).path
             val dst = File(targetCanon, rel)
-            if (dst.isFile && dst.length() > 0L) return@forEach
+            val isNativeBinary = src.extension.lowercase() in setOf("dll", "exe", "so", "dylib")
+            if (dst.isFile && dst.length() > 0L) {
+                if (!isNativeBinary || dst.length() == src.length()) return@forEach
+            }
             dst.parentFile?.mkdirs()
             val part = File(dst.parentFile, "${dst.name}.seed.part")
             runCatching {

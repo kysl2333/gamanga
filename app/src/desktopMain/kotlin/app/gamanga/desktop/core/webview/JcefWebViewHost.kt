@@ -99,8 +99,8 @@ class JcefWebViewHost(
      * 拍频，是 G-Sync/VRR 显示器闪烁与高 CPU 占用的来源。事件驱动则只在真有
      * 新帧时呈现一次。
      */
-    private val _frame = kotlinx.coroutines.flow.MutableStateFlow<java.awt.image.BufferedImage?>(null)
-    val frameFlow: kotlinx.coroutines.flow.StateFlow<java.awt.image.BufferedImage?> = _frame
+    private val _frame = kotlinx.coroutines.flow.MutableStateFlow<androidx.compose.ui.graphics.ImageBitmap?>(null)
+    val frameFlow: kotlinx.coroutines.flow.StateFlow<androidx.compose.ui.graphics.ImageBitmap?> = _frame
 
     private val _uiState = kotlinx.coroutines.flow.MutableStateFlow(BrowserUiState())
     val uiState: kotlinx.coroutines.flow.StateFlow<BrowserUiState> = _uiState
@@ -330,7 +330,7 @@ class JcefWebViewHost(
         browser.renderHandler.setOnPaintListener { event ->
             if (!event.popup) {
                 // CEF 线程直接写 snapshot state，Compose 侧安全接收（无需切主线程）
-                _frame.value = OsrFrameConverter.convert(event.renderedFrame, event.width, event.height)
+                _frame.value = OsrFrameConverter.convertToImageBitmap(event.renderedFrame, event.width, event.height)
             }
         }
         // 帧率必须显式给：CEF 的 windowless 帧定时器是 rAF 的唯一驱动，
@@ -341,7 +341,7 @@ class JcefWebViewHost(
         glCanvas = browser.uiComponent?.let { GlCanvasHost(it, 1280, 720) }
     }
 
-    fun frame(): java.awt.image.BufferedImage? = _frame.value
+    fun frame(): androidx.compose.ui.graphics.ImageBitmap? = _frame.value
 
     /**
      * 导航到 [url]。创建未完成时先挂起，onAfterCreated 后补发
@@ -467,21 +467,17 @@ class JcefWebViewHost(
      * 导出 [domain] 下全部 cookie（含 HttpOnly）。无 cookie 时最多阻塞 3 秒返回空表。
      */
     override fun exportCookies(domain: String, timeoutMs: Long): Map<String, String> {
-        val result = LinkedHashMap<String, String>()
-        val latch = CountDownLatch(1)
+        val collector = CookieCollectState()
         val visitor = CefCookieVisitor { cookie, count, total, _ ->
-            result[cookie.name] = cookie.value
-            if (total <= 0 || count >= total) latch.countDown()
-            true
+            collector.onVisit(cookie.name, cookie.value, count, total)
         }
         val started = CefCookieManager.getGlobalManager()
             .visitUrlCookies("https://$domain", true, visitor)
         if (!started) return emptyMap()
-        latch.await(timeoutMs, TimeUnit.MILLISECONDS)
-        // 读完之后立刻落盘：不 flush 的话新登录的 cookie 只在内存，应用被直接杀掉
-        // （没走 ✕ 关闭流程）就丢，下次开浏览器又得重新登录。
+        val snapshot = collector.awaitSnapshot(timeoutMs)
+        // 读完之后立刻落盘：不 flush 的话新登录的 cookie 只在内存，应用被直接杀掉就丢。
         runCatching { CefCookieManager.getGlobalManager().flushStore { } }
-        return result
+        return snapshot
     }
 
     /**
@@ -567,5 +563,39 @@ class JcefWebViewHost(
               } catch (e) {}
             })();
         """.trimIndent()
+    }
+}
+
+/**
+ * 线程安全的 JCEF Cookie 收集器。
+ *
+ * CONSTRAINT: JCEF `CefCookieVisitor.visit` 的 `count` 为 0-based（0 .. total - 1），
+ * 最后一条回调满足 `count + 1 >= total`，且 CEF IO 线程可能在超时后继续回调，必须加锁并做快照隔离。
+ */
+internal class CookieCollectState {
+    private val lock = Any()
+    private val result = LinkedHashMap<String, String>()
+    private val latch = CountDownLatch(1)
+    private var closed = false
+
+    fun onVisit(name: String, value: String, count: Int, total: Int): Boolean {
+        var shouldDone = false
+        synchronized(lock) {
+            if (closed) return false
+            result[name] = value
+            if (total <= 0 || count + 1 >= total) {
+                shouldDone = true
+            }
+        }
+        if (shouldDone) latch.countDown()
+        return true
+    }
+
+    fun awaitSnapshot(timeoutMs: Long): Map<String, String> {
+        latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+        return synchronized(lock) {
+            closed = true
+            LinkedHashMap(result)
+        }
     }
 }

@@ -31,14 +31,39 @@ NOTICE — 第三方组件
   Skiko (Skia 绑定)                Apache License 2.0    https://github.com/JetBrains/skiko
   Skia                             BSD 3-Clause          https://skia.org
 
-## 数据与网络
+## 数据、网络与归档
 
   SQLDelight                       Apache License 2.0    https://github.com/sqldelight/sqldelight
   sqlite-jdbc                      Apache License 2.0    https://github.com/xerial/sqlite-jdbc
   SQLite                           Public Domain         https://www.sqlite.org
-  Gson                             Apache License 2.0    https://github.com/google/gson
-  Apache Commons (Codec/IO/Compress/Lang)
-                                   Apache License 2.0    https://commons.apache.org
+  Apache Commons Compress          Apache License 2.0    https://commons.apache.org/proper/commons-compress
+  XZ for Java                      Public Domain         https://tukaani.org/xz/java.html
+  Apache PDFBox                    Apache License 2.0    https://pdfbox.apache.org
+  junrar                           UnRAR License（仅限解压）https://github.com/junrar/junrar
+
+## 原生双核（Rust）与 AI 推理
+
+  ONNX Runtime                     MIT License           https://github.com/microsoft/onnxruntime
+  DirectML                         Microsoft DirectML Redistributable
+                                                         https://github.com/microsoft/DirectML
+  ort (Rust ONNX Runtime 绑定)     MIT / Apache 2.0      https://github.com/pykeio/ort
+  image / fast_image_resize        MIT / Apache 2.0      https://github.com/image-rs/image
+  serde / serde_json / anyhow      MIT / Apache 2.0      https://serde.rs
+  pdfium-render                    MIT / Apache 2.0      https://github.com/ajrcarey/pdfium-render
+  PDFium（按需加载）                Apache 2.0 / BSD 3-Clause
+                                                         https://pdfium.googlesource.com/pdfium
+  zip (zip-rs)                     MIT License           https://github.com/zip-rs/zip2
+  sevenz-rust                      Apache License 2.0    https://github.com/dyz1990/sevenz-rust
+  encoding_rs                      Apache 2.0 / MIT      https://github.com/hsivonen/encoding_rs
+  windows-sys                      MIT / Apache 2.0      https://github.com/microsoft/windows-rs
+
+## AI 预训练模型（完整版随包附带或按需下载）
+
+  RT-DETR v2 气泡检测模型          Apache License 2.0    https://github.com/lyuwenyu/RT-DETR
+  PaddleOCR (PP-OCRv6)             Apache License 2.0    https://github.com/PaddlePaddle/PaddleOCR
+  LaMa 背景修复模型（按需下载）     Apache License 2.0    https://github.com/advimman/lama
+  SPAN 2× 超分辨率模型             Apache License 2.0    https://github.com/hongyuanyu/SPAN
+  Real-CUGAN v3 2× 超分辨率模型    MIT License           https://github.com/bilibili/ailab
 
 ## 内嵌浏览器
 
@@ -49,11 +74,6 @@ NOTICE — 第三方组件
 
   Chromium 及其依赖的完整许可清单随内核一起分发，见 jcef-bundle/LICENSE.txt
   以及运行时的 runtime/legal/ 目录。
-
-## 系统调用
-
-  JNA / JNA Platform               Apache License 2.0 或 LGPL 2.1（双许可，本项目按 Apache 2.0 使用）
-                                                         https://github.com/java-native-access/jna
 
 ## 字体
 

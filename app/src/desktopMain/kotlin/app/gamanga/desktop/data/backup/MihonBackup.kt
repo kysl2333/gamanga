@@ -100,7 +100,21 @@ data class MihonBackupResult(
 
 private fun gunzip(bytes: ByteArray): ByteArray {
     val gz = java.util.zip.GZIPInputStream(bytes.inputStream())
-    return gz.use { it.readBytes() }
+    return gz.use { stream ->
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        var total = 0L
+        while (true) {
+            val n = stream.read(buf)
+            if (n < 0) break
+            total += n
+            if (total > 64L * 1024L * 1024L) {
+                throw IllegalArgumentException("Mihon 备份解压体积超过安全上限（64 MB）")
+            }
+            out.write(buf, 0, n)
+        }
+        out.toByteArray()
+    }
 }
 
 /**

@@ -503,6 +503,7 @@ internal fun CategoryManagerDialog(
     var editingId by remember { mutableStateOf<String?>(null) }
     var editingName by remember { mutableStateOf("") }
     var errorMsg by remember { mutableStateOf<String?>(null) }
+    var pendingDeleteCategory by remember { mutableStateOf<MangaCategory?>(null) }
 
     fun submitCreate() {
         if (draftName.isBlank()) return
@@ -715,8 +716,7 @@ internal fun CategoryManagerDialog(
                                         errorMsg = null
                                     })
                                     TextAction("删除", danger = true, onClick = {
-                                        if (editingId == cat.id) editingId = null
-                                        onDelete(cat.id)
+                                        pendingDeleteCategory = cat
                                     })
                                 }
                             }
@@ -741,6 +741,41 @@ internal fun CategoryManagerDialog(
                 }
             }
         }
+    }
+
+    pendingDeleteCategory?.let { target ->
+        val count = categoryCounts[target.id] ?: 0
+        AlertDialog(
+            onDismissRequest = { pendingDeleteCategory = null },
+            containerColor = Tokens.Color.BgElevatedSolid,
+            titleContentColor = Tokens.Color.TextPrimary,
+            textContentColor = Tokens.Color.TextSecondary,
+            title = {
+                MixText(
+                    "删除分类「${target.name}」？",
+                    style = Tokens.Type.Subtitle.toTextStyle().copy(fontWeight = FontWeight.SemiBold),
+                    color = Tokens.Color.TextPrimary,
+                )
+            },
+            text = {
+                MixText(
+                    if (count > 0) "该分类下有 $count 部漫画，删除分类后漫画仍保留在书架中，仅移出此分类。"
+                    else "删除后不可恢复，书架中的漫画不受影响。",
+                    style = Tokens.Type.Body.toTextStyle(),
+                    color = Tokens.Color.TextSecondary,
+                )
+            },
+            confirmButton = {
+                TextAction("删除分类", danger = true, onClick = {
+                    if (editingId == target.id) editingId = null
+                    pendingDeleteCategory = null
+                    onDelete(target.id)
+                })
+            },
+            dismissButton = {
+                TextAction("取消", onClick = { pendingDeleteCategory = null })
+            },
+        )
     }
 }
 
@@ -939,7 +974,7 @@ private fun CompactTextInput(
         modifier
             .height(34.dp)
             .clip(RoundedCornerShape(8.dp))
-            .background(Color(0xFFF6F7FA))
+            .background(Tokens.Color.BgSunken)
             .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(8.dp))
             .padding(horizontal = 10.dp),
         verticalAlignment = Alignment.CenterVertically,

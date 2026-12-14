@@ -17,7 +17,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up JDK 21
+      - name: Set up JDK 25 (Toolchain)
+        id: jdk25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Set up JDK 21 (Gradle Daemon)
         uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -28,11 +35,11 @@ jobs:
 
       - name: Compile Desktop (0-warning gate)
         shell: pwsh
-        run: .\gradlew.bat --no-daemon :app:compileKotlinDesktop "-Pgamanga.werror=1"
+        run: .\gradlew.bat --no-daemon :app:compileKotlinDesktop "-Pgamanga.werror=1" "-Porg.gradle.java.installations.paths=${{ steps.jdk25.outputs.path }}" "-Porg.gradle.java.installations.auto-download=false"
 
       - name: Run Desktop Tests (non-WebView, includes privacy & comment hygiene gates)
         shell: pwsh
-        run: .\gradlew.bat --no-daemon :app:desktopTest "-Dgamanga.excludeWebView=1"
+        run: .\gradlew.bat --no-daemon :app:desktopTest "-Dgamanga.excludeWebView=1" "-Porg.gradle.java.installations.paths=${{ steps.jdk25.outputs.path }}" "-Porg.gradle.java.installations.auto-download=false"
 
       - name: Upload Test Reports on Failure
         if: failure()

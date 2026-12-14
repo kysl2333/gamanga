@@ -45,8 +45,17 @@ internal class Proto {
     fun double(field: Int, value: Double): Proto {
         tag(field, 1)
         val bits = value.toRawBits()
-        for (k in 7 downTo 0) {
+        for (k in 0 until 8) {
             out.write((((bits ushr (k * 8)) and 0xFF).toInt()))
+        }
+        return this
+    }
+
+    fun float(field: Int, value: Float): Proto {
+        tag(field, 5)
+        val bits = value.toRawBits()
+        for (k in 0 until 4) {
+            out.write(((bits ushr (k * 8)) and 0xFF))
         }
         return this
     }

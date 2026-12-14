@@ -344,5 +344,9 @@ class AutoScrollDtSmoothingTest {
         assertFalse(app.gamanga.desktop.ui.reader.shouldDebouncePrefetch(previousStart = 5, nextStart = 6, elapsedMs = 400L))
         assertTrue(app.gamanga.desktop.ui.reader.shouldDebouncePrefetch(previousStart = 5, nextStart = 12, elapsedMs = 400L))
         assertTrue(app.gamanga.desktop.ui.reader.shouldDebouncePrefetch(previousStart = 5, nextStart = 6, elapsedMs = 50L))
+        assertFalse(app.gamanga.desktop.ui.reader.shouldDebouncePrefetch(previousStart = 5, nextStart = 6, elapsedMs = 10L, isLocal = true))
+        assertFalse(app.gamanga.desktop.ui.reader.shouldDebouncePrefetch(previousStart = 5, nextStart = 8, elapsedMs = 60L, isLocal = true))
+        assertTrue(app.gamanga.desktop.ui.reader.shouldDebouncePrefetch(previousStart = 5, nextStart = 7, elapsedMs = 10L, isLocal = true))
+        assertTrue(app.gamanga.desktop.ui.reader.shouldDebouncePrefetch(previousStart = 5, nextStart = 15, elapsedMs = 10L, isLocal = true))
     }
 }

@@ -117,7 +117,7 @@ internal fun PluginSettingsSection(
     val isFreeTranslateMode = !aiProvider.requiresApiKey
     var aiTargetLang by remember(storedAi) { mutableStateOf(storedAi.targetLang) }
     var aiThinkingEnabled by remember(storedAi) { mutableStateOf(storedAi.thinkingEnabled) }
-    var aiReasoningEffort by remember(storedAi) { mutableStateOf(storedAi.reasoningEffort) }
+    var aiReasoningEffort by remember(storedAi) { mutableStateOf(storedAi.effectiveReasoningEffort) }
     var aiContinuousTranslate by remember(storedAi) { mutableStateOf(storedAi.continuousTranslate) }
     var aiTranslateTwoPages by remember(storedAi) { mutableStateOf(storedAi.translateTwoPages) }
     var aiCustomRules by remember(storedAi) { mutableStateOf(storedAi.customRules) }
@@ -456,36 +456,38 @@ internal fun PluginSettingsSection(
                 }
             }
         }
-        SettingsDivider()
-        SettingsRow(
-            title = "思考强度",
-            help = "默认关闭。选择「低 / 中 / 高」将启用深度思考推理（内置 15,000 tokens 安全上限与复读熔断）；阅读器内也可随时快捷开关。",
-        ) {
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+        if (!isFreeTranslateMode) {
+            SettingsDivider()
+            SettingsRow(
+                title = "思考强度",
+                help = "默认关闭。选择「低 / 中 / 高」将启用深度思考推理（内置 15,000 tokens 安全上限与复读熔断）；阅读器内也可随时快捷开关。",
             ) {
-                AiReasoningEffort.entries.forEach { effort ->
-                    SettingsSegmented(
-                        label = effort.label,
-                        selected = aiReasoningEffort == effort,
-                        onClick = {
-                            aiReasoningEffort = effort
-                            val thinking = effort != AiReasoningEffort.OFF
-                            aiThinkingEnabled = thinking
-                            AiTranslateStore.save(
-                                currentDraft().copy(reasoningEffort = effort, thinkingEnabled = thinking),
-                                repository,
-                            )
-                        },
-                    )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    AiReasoningEffort.entries.forEach { effort ->
+                        SettingsSegmented(
+                            label = effort.label,
+                            selected = aiReasoningEffort == effort,
+                            onClick = {
+                                aiReasoningEffort = effort
+                                val thinking = effort != AiReasoningEffort.OFF
+                                aiThinkingEnabled = thinking
+                                AiTranslateStore.save(
+                                    currentDraft().copy(reasoningEffort = effort, thinkingEnabled = thinking),
+                                    repository,
+                                )
+                            },
+                        )
+                    }
                 }
             }
         }
         SettingsDivider()
         SettingsRow(
             title = "持续翻译",
-            help = "默认关闭。开启后点击一次「整页翻译」即进入持续翻译，翻到新页时自动翻译当前画面。",
+            help = "默认开启。点击一次「整页翻译」即进入持续翻译，翻到新页时自动翻译当前画面。",
         ) {
             SettingsSwitch(
                 checked = aiContinuousTranslate,
@@ -499,7 +501,7 @@ internal fun PluginSettingsSection(
         SettingsDivider()
         SettingsRow(
             title = "提前预译下一屏",
-            help = "默认关闭。需先开启「持续翻译」；单页时同步预译下一页，双页时同步预译下一跨页（后两页）。",
+            help = "默认开启。需配合「持续翻译」生效；单页时同步预译下一页，双页时同步预译下一跨页（后两页）。",
         ) {
             SettingsSwitch(
                 checked = aiContinuousTranslate && aiTranslateTwoPages,

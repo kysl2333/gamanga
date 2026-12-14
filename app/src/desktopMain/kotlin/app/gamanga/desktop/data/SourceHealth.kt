@@ -11,14 +11,14 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import java.time.LocalTime
+import java.time.format.DateTimeFormatter
 
 /**
  * 自检三态（起）。
@@ -65,7 +65,7 @@ object SourceHealth {
     /** 最近一次自检结果，设置页订阅它渲染状态灯。 */
     val reports: StateFlow<Map<SourceType, SourceHealthReport>> = _reports
 
-    private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+    private val timeFmt: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss")
 
     /**
      * 拷贝漫画搜索要走**隐藏浏览器**，实测 9.7s 才出结果（日志），
@@ -122,13 +122,14 @@ object SourceHealth {
                 report
             }
         }.awaitAll()
-        val preserved = _reports.value.filterKeys { it in skip }
-        val map = preserved + list.associateBy { it.type }
-        _reports.value = map
+        val updatedByType = list.associateBy { it.type }
+        val map = _reports.updateAndGet { prev ->
+            prev.filterKeys { it in skip } + updatedByType
+        }
         val skippedSummary = if (skip.isEmpty()) "" else "，跳过 ${skip.joinToString { it.name }}"
         AppLog.i(
             "SourceHealth",
-            "自检完成 " + timeFmt.format(Date()) + "：" +
+            "自检完成 " + LocalTime.now().format(timeFmt) + "：" +
                 list.joinToString { "${it.type}=${if (it.ok) "ok" else "FAIL"}(${it.latencyMs}ms)" } +
                 skippedSummary,
         )

@@ -16,7 +16,9 @@ import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertIs
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class LocalArchiveContainerTest {
@@ -140,9 +142,16 @@ class LocalArchiveContainerTest {
             assertNotNull(page2Bytes)
             assertTrue(page0Bytes.size > 100)
             assertTrue(page2Bytes.size > 100)
-            // JPEG SOI marker (0xFF 0xD8)
-            assertEquals(0xFF.toByte(), page0Bytes[0])
-            assertEquals(0xD8.toByte(), page0Bytes[1])
+            // Native PDFium returns zero-decode GRGB payload; PDFBox fallback returns JPEG (0xFF 0xD8).
+            val isJpeg = page0Bytes[0] == 0xFF.toByte() && page0Bytes[1] == 0xD8.toByte()
+            val isGrgb = page0Bytes[0] == 'G'.code.toByte() &&
+                page0Bytes[1] == 'R'.code.toByte() &&
+                page0Bytes[2] == 'G'.code.toByte() &&
+                page0Bytes[3] == 'B'.code.toByte()
+            assertTrue(isJpeg || isGrgb, "Expected JPEG or GRGB payload")
+            app.gamanga.desktop.ui.ImageCache.decodeSkiaImage(page0Bytes).use { img ->
+                assertTrue(img.width > 0 && img.height > 0)
+            }
         } finally {
             dir.toFile().deleteRecursively()
         }
@@ -237,5 +246,106 @@ class LocalArchiveContainerTest {
             LocalArchiveContainer.clearSolidCacheForTest()
             dir.toFile().deleteRecursively()
         }
+    }
+
+    @Test
+    fun `native archive bridge parses pdf json and roundtrips zero-decode grgb payload`() {
+        val inspectJson = """{"ok":true,"page_count":18,"title":"测试PDF","author":"作者A","subject":"漫画卷1"}"""
+        val inspected = NativeArchiveBridge.parsePdfInspectJson(inspectJson)
+        assertNotNull(inspected)
+        assertEquals(18, inspected.pageCount)
+        assertEquals("测试PDF", inspected.title)
+        assertEquals("作者A", inspected.author)
+        assertEquals("漫画卷1", inspected.subject)
+
+        val w = 4
+        val h = 3
+        val rgba = ByteArray(w * h * 4) { idx -> if (idx % 4 == 3) 255.toByte() else 180.toByte() }
+        val renderJson = """{"ok":true,"width":4,"height":3,"elapsed_ms":12}"""
+        val rendered = NativeArchiveBridge.parsePdfRenderJson(renderJson, rgba)
+        assertEquals(4, rendered.width)
+        assertEquals(3, rendered.height)
+        assertEquals(12L, rendered.elapsedMs)
+
+        val grgb = NativeArchiveBridge.encodeGrgbRawRgba(rendered.rgbaBytes, rendered.width, rendered.height)
+        assertEquals(16 + rgba.size, grgb.size)
+        val payload = app.gamanga.desktop.ui.ImageCache.decodePayload(
+            bytes = grgb,
+            maxSide = 2200,
+            maxPixels = 8_000_000L,
+            allowVerticalTiling = false,
+        )
+        assertEquals(4, payload.primary.width)
+        assertEquals(3, payload.primary.height)
+    }
+
+    @Test
+    fun `native archive bridge parses zip and 7z list and read json responses`() {
+        val list = NativeArchiveBridge.parseArchiveListJson(
+            """{"ok":true,"entries":["001.jpg","002.png","ComicInfo.xml"]}"""
+        )
+        assertEquals(listOf("001.jpg", "002.png", "ComicInfo.xml"), list)
+        assertNull(NativeArchiveBridge.parseArchiveListJson("""{"ok":false,"error":"corrupt"}"""))
+
+        val found = NativeArchiveBridge.parseArchiveReadJson(
+            """{"ok":true,"found":true,"byte_len":4}""",
+            byteArrayOf(1, 2, 3, 4),
+        )
+        val foundEntry = assertIs<NativeOptionalReadResult.Found>(found)
+        assertEquals(4, foundEntry.bytes.size)
+
+        val notFound = NativeArchiveBridge.parseArchiveReadJson(
+            """{"ok":true,"found":false}""",
+            null,
+        )
+        assertEquals(NativeOptionalReadResult.NotFound, notFound)
+
+        val rejected = NativeArchiveBridge.parseArchiveReadJson(
+            """{"ok":false,"found":false,"rejected_limit":true,"error":"exceeds limit"}""",
+            null,
+        )
+        assertEquals(NativeOptionalReadResult.RejectedLimit, rejected)
+
+        val missingLen = NativeArchiveBridge.parseArchiveReadJson(
+            """{"ok":true,"found":true}""",
+            byteArrayOf(1, 2),
+        )
+        assertEquals(NativeOptionalReadResult.Unavailable, missingLen)
+
+        val mismatch = NativeArchiveBridge.parseArchiveReadJson(
+            """{"ok":true,"found":true,"byte_len":10}""",
+            byteArrayOf(1, 2),
+        )
+        assertEquals(NativeOptionalReadResult.Unavailable, mismatch)
+    }
+
+    @Test
+    fun `native archive bridge detects jxl magic headers and parses image decode json`() {
+        assertEquals(true, isSupportedImageName("001.jxl"))
+        assertEquals(true, NativeArchiveBridge.isJxlBytes(byteArrayOf(0xFF.toByte(), 0x0A.toByte(), 0x00)))
+        assertEquals(
+            true,
+            NativeArchiveBridge.isJxlBytes(
+                byteArrayOf(
+                    0x00, 0x00, 0x00, 0x0C,
+                    0x4A, 0x58, 0x4C, 0x20,
+                    0x0D, 0x0A, 0x87.toByte(), 0x0A,
+                ),
+            ),
+        )
+        assertEquals(false, NativeArchiveBridge.isJxlBytes(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte())))
+        assertEquals(false, NativeArchiveBridge.isJxlBytes(ByteArray(0)))
+
+        val rgba = ByteArray(2 * 2 * 4) { 255.toByte() }
+        val parsed = NativeArchiveBridge.parseImageDecodeJson(
+            """{"ok":true,"width":2,"height":2,"elapsed_ms":3}""",
+            rgba,
+        )
+        assertNotNull(parsed)
+        assertEquals(2, parsed.width)
+        assertEquals(2, parsed.height)
+        assertEquals(3L, parsed.elapsedMs)
+        assertNull(NativeArchiveBridge.parseImageDecodeJson("""{"ok":false,"error":"bad"}""", rgba))
+        assertNull(NativeArchiveBridge.parseImageDecodeJson("""{"ok":true,"width":2,"height":2}""", ByteArray(4)))
     }
 }

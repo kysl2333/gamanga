@@ -1,0 +1,22 @@
+[package]
+name = "gamanga-ocr-worker"
+version = "0.1.0"
+edition = "2021"
+description = "Lightweight ONNX Runtime (DirectML/WebGPU/NVRTX/CPU) manga bubble detector, OCR, LaMa inpaint and super-resolution engine for Gamanga"
+license = "Apache-2.0"
+
+[lib]
+name = "gamanga_ai_core"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "gamanga-ocr-worker"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+fast_image_resize = "6"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "load-dynamic", "directml", "webgpu", "nvrtx"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

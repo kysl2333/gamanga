@@ -93,33 +93,10 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 /**
- * 历史页（排期第 4 项，重做）。
+ * 阅读历史页：2 列卡片网格布局，按 `readingProgress.updatedAt` 倒序展示阅读进度。
  *
- *
- * 「历史页的做这左右两排卡片往下滚动的界面，每个卡片是一个动漫的历史信息，
- *   一行 2 个卡片，还是符合现在的 ui 风格，动效是慢慢显示出来」。
- *
- * ## 这一版和上一版的差别
- *
- * | | 上一版 | 这一版 |
- * |---|---|---|
- * | 布局 | `LazyColumn` 单列细行（高 60dp 的封面） | `LazyVerticalGrid` **2 列卡片** |
- * | 配色 | `MaterialTheme.colorScheme`（与全站令牌体系脱节） | 全部走 [Tokens] |
- * | 卡片 | 无卡片，行与行之间只有留白 | 白卡 + 16 圆角 + 细边 + 阴影，hover 抬 3dp |
- * | 动效 | 无 | 进入时按序**淡入 + 上浮**（错峰 55ms，快起长尾曲线） |
- * | 删除 | 直接删 + snackbar | 删 + **6 秒回撤条**（`UndoBar`） |
- *
- * ## 为什么删掉那一列按钮
- *
- * 上一版每行右边挂「继续阅读 / 删除」两个 Material 按钮，一行 2 个按钮 × 20 行 = 40 个
- * 实心描边按钮，视觉噪音比信息还重。卡片化之后：**点卡片 = 继续阅读**（主操作），
- * 卡片底部留一个文字动作做显式提示，删除降级成右下角的垃圾桶图标 + 右键菜单。
- *
- * ## 数据
- *
- * 来自 `readingProgress` 表（进度一直在写，之前只是没有入口）：按 `updatedAt` 倒序，
- * 列出「哪本书 · 哪一话 · 第几页」。点一下回到上次的位置——但阅读器需要**完整章节数组**
- * 才能上一话/下一话，所以要异步取章节列表（见 [HistoryScreen] 里的 `resume`）。
+ * - 主键点击卡片进入二级详情，右下角文字动作触发继续阅读，删除提供 6 秒 `UndoBar` 回撤。
+ * - 首屏卡片按序淡入上浮（错峰 55ms），滚出首屏后新组合卡片直接以不透明态渲染。
  */
 
 /** 卡片固定高度：152 = 上下内边距 12×2 + 封面 128（3:4 → 宽 96）。 */
@@ -145,10 +122,7 @@ private const val RevealDurationMs = 460
 private const val MaxStagger = 10
 
 /**
- * 入场曲线 `cubic-bezier(.22,1,.36,1)`：**快起 + 长尾收**。
- *
- * 与启动闪屏（`Main.kt` 的 `SplashEasing`）同一根曲线——用户已经验收过那种「浮上来」的手感。
- * 不用线性：线性淡入像加载失败重试，没有「落定」的感觉。
+ * 入场曲线 `cubic-bezier(.22,1,.36,1)`：快起 + 长尾收敛，与启动闪屏 `SplashEasing` 保持一致。
  */
 private val RevealEasing: Easing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
 
@@ -163,8 +137,11 @@ fun HistoryScreen(
 ) {
     val entries by repository.history.collectAsState()
     var period by remember { mutableStateOf("全部记录") }
-    val now = remember { System.currentTimeMillis() }
-    val visibleEntries = remember(entries, period) { entries.filter { period == "全部记录" || now - it.updatedAt < if (period == "最近七天") 7L * 86_400_000 else 86_400_000L } }
+    val visibleEntries = remember(entries, period) {
+        val now = System.currentTimeMillis()
+        val windowMs = if (period == "最近七天") 7L * 86_400_000L else 86_400_000L
+        entries.filter { period == "全部记录" || now - it.updatedAt < windowMs }
+    }
     val scope = rememberCoroutineScope()
     /** 回撤条（共用件 `ui/shell/UndoBar.kt`）：删除历史可撤销，防误点。 */
     val undo = rememberUndoState()
@@ -175,14 +152,7 @@ fun HistoryScreen(
     /** 右键菜单的目标（条目 + 按下点的窗口坐标；null = 关）。 */
     var ctx by remember { mutableStateOf<HistoryCtx?>(null) }
 
-    /**
-     * 详情二级页宿主（第六批）。
-     *
-     * 找位置，等于「点一下丢一次上下文」。
-     *
-     * 与书架页共用同一个宿主（`DetailHost`），所以面板动画、换源、选章下载、
-     * 加/移书架这些行为三个页面完全一致，不会各飘一套（UI-SPEC 3.6 的教训）。
-     */
+    /** 详情二级页宿主，与书架/浏览页共享统一状态机与交互。 */
     val detail = rememberDetailHostState(repository, downloadManager)
 
     /** 打开某条历史的详情：标题/封面从这条记录直接带过去，面板第一帧就有内容。 */
@@ -221,10 +191,7 @@ fun HistoryScreen(
         error = null
         scope.launch {
             try {
-                // **本地优先（实测读要等很久」）**                // 旧实现先 `withContext(IO) { adapter.chapters(...) }` 等网络回来才开阅读器——
-                // 拷贝漫画要 8~10 秒（它得先起隐藏浏览器），用户看到的就是「点了没反应」。
-                // 而书架里的书**入架时章节就落库了**，本地那份足够撑起阅读器（上一话/下一话都在）。
-                // 所以顺序反过来：本地有 → 立刻开；本地空 → 才去网络要。
+                // CONSTRAINT: 本地章节优先，立即打开阅读器；仅本地无章节时再请求远端目录。
                 val local = repository.chaptersOf(entry.mangaId)
                     .map { c ->
                         app.gamanga.desktop.source.SourceChapter(
@@ -348,9 +315,7 @@ fun HistoryScreen(
                                 busy = resuming == entry.mangaId,
                                 enabled = resuming == null,
                                 onResume = { resume(entry) },
-                                // 第六批：卡片主键 = 进二级详情
-                                // （「点卡片跳转到二级详情，点阅读进入阅读器」）；
-                                // 「继续阅读」仍是卡片右下角那颗文字动作。
+                                // 卡片主键进入二级详情，「继续阅读」位于右下角文字动作。
                                 onOpenDetail = { openDetail(entry) },
                                 onDelete = { deleteEntry(entry) },
                                 onContextMenu = { pos -> ctx = HistoryCtx(entry, pos) },
@@ -428,7 +393,7 @@ private fun HistoryHeader(count: Int) {
                 text = if (count == 0) "还没有阅读记录" else "$count 条 · 按最近阅读排序",
                 color = Tokens.Color.TextSecondary,
                 fontSize = Tokens.Type.Caption.size,
-                // 条数会变，用等宽数字（UI-SPEC 4.3 硬约束）
+                // 计数会变化，使用等宽数字避免布局抖动
                 style = Tokens.Type.Caption.toTextStyle().copy(fontFeatureSettings = "tnum"),
                 modifier = Modifier.padding(bottom = 3.dp),
             )
@@ -467,16 +432,10 @@ private fun EmptyHistory(filtered: Boolean = false) {
 /**
  * 一张历史卡片：左封面（3:4）+ 右信息 + 底部动作行。
  *
- * ## 交互（三条都不能改，都是踩过坑的）
- *
- * 1. **主键点击 = 进二级详情**（第六批口径：点卡片跳详情，点「继续阅读」进阅读器）。
- *    不用 `Modifier.clickable`：桌面端它把右键也算点击，
- * 右键会既弹菜单又开详情（书架页 的教训）。这里显式只认 `isPrimaryPressed`。
- * 2. **右键 = 页面级唯一菜单**。卡片只上报「按下的窗口坐标」，菜单挂在页面层——
- *    每张卡各持一个 Popup 会在滚动时残留。
- * 3. **内层按钮先截胡**：卡片上的「继续阅读 / 垃圾桶」是真按钮（`clickable`），
- *    它们在 Main 阶段先 consume 掉按下事件；卡片自己那层 handler 看到 `isConsumed`
- *    就跳过，否则点垃圾桶会同时触发「继续阅读」。
+ * CONSTRAINT:
+ * 1. 主键点击进二级详情：桌面端 `Modifier.clickable` 会把右键也算点击，此处显式只认 `isPrimaryPressed`。
+ * 2. 右键菜单挂在页面层：卡片仅上报窗口坐标，避免每张卡持有独立 Popup 在滚动时残留。
+ * 3. 内层按钮优先消费事件：看到 `isConsumed` 即跳过卡片级响应。
  */
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
@@ -540,7 +499,7 @@ private fun HistoryCard(
                     )
                 } else if (event.buttons.isPrimaryPressed) {
                     event.changes.forEach { it.consume() }
-                    // 卡片主键 = 二级详情；「继续阅读」是右下角那颗文字动作（第六批口径）
+                    // 卡片主键进入二级详情，「继续阅读」为右下角文字动作
                     if (enabled) onOpenDetail()
                 }
             }
@@ -607,7 +566,7 @@ private fun HistoryCard(
                         text = "${entry.percent}%",
                         color = Tokens.Color.TextTertiary,
                         fontSize = Tokens.Type.Caption.size,
-                        // 百分比会变，等宽数字（UI-SPEC 4.3）
+                        // 百分比会变化，使用等宽数字避免抖动
                         style = Tokens.Type.Caption.toTextStyle()
                             .copy(fontFeatureSettings = "tnum"),
                     )
@@ -639,8 +598,7 @@ private fun Modifier.primaryPress(enabled: Boolean = true, onClick: () -> Unit):
 /**
  * 封面：3:4、圆角 10、底部一条白色进度。
  *
- * 点封面 = 进详情页（定的口径：封面是「这本书」，标题行是「这一话」）。
- * 封面走本地缓存（`CoverCache`）：源站删图/改域名之后历史页还能显示。
+ * 点封面进入二级详情，优先命中 `CoverCache` 本地缩略图缓存。
  */
 @Composable
 private fun HistoryCover(entry: HistoryEntry, busy: Boolean, onClick: () -> Unit) {
@@ -659,10 +617,10 @@ private fun HistoryCover(entry: HistoryEntry, busy: Boolean, onClick: () -> Unit
         }
         if (customCover != null || entry.coverUrl != null) {
             var coverUri by remember(entry.coverUrl) {
-                mutableStateOf(CoverCache.localUri(entry.coverUrl))
+                mutableStateOf(CoverCache.peekLocalUri(entry.coverUrl))
             }
             LaunchedEffect(entry.coverUrl, entry.source, customCover) {
-                if (customCover == null && !entry.coverUrl.isNullOrBlank()) {
+                if (customCover == null && coverUri == null && !entry.coverUrl.isNullOrBlank()) {
                     coverUri = CoverCache.resolve(entry.coverUrl, entry.source)
                 }
             }

@@ -306,12 +306,21 @@ private fun BottomDock(
     // 只要有 QUEUED / DOWNLOADING 的任务就算「下载中」——排队也是在进行，
     // 用户点完下载立刻能看到反馈，不用等第一页真的开始。
     val downloadTasks by app.gamanga.desktop.data.AppGraph.downloadManager.tasks.collectAsState()
-    val downloading = remember(downloadTasks, appMode.pureLocalMode) {
+    val filteredDownloadTasks = remember(downloadTasks, appMode.pureLocalMode) {
         app.gamanga.desktop.core.filterDownloadTasksForMode(downloadTasks, appMode.pureLocalMode)
-            .values.any {
-                it.status == app.gamanga.desktop.data.DownloadStatus.QUEUED ||
-                    it.status == app.gamanga.desktop.data.DownloadStatus.DOWNLOADING
-            }
+    }
+    val downloading = remember(filteredDownloadTasks) {
+        filteredDownloadTasks.values.any {
+            it.status == app.gamanga.desktop.data.DownloadStatus.QUEUED ||
+                it.status == app.gamanga.desktop.data.DownloadStatus.DOWNLOADING
+        }
+    }
+    val completedDownloadIds = remember(filteredDownloadTasks) {
+        filteredDownloadTasks.values
+            .asSequence()
+            .filter { it.status == app.gamanga.desktop.data.DownloadStatus.COMPLETED }
+            .map { it.id }
+            .toSet()
     }
 
     // 「正在搜索 / 刚搜完」：dock 的**浏览**按钮要跟着动
@@ -321,27 +330,33 @@ private fun BottomDock(
         if (searchPhase == app.gamanga.desktop.ui.search.SearchStatus.Phase.Done) {
             searchDone = true
             // 「打勾时图标背景颜色从 UI 蓝渐变成绿色然后再过 2 秒渐变回来」
-            // → 绿色**保持 2 秒**再退（上一版 1.6 秒，还没看清就没了）
             delay(2_000)
             searchDone = false
             app.gamanga.desktop.ui.search.SearchStatus.idle()
+        } else {
+            searchDone = false
         }
     }
 
-    // 「刚下载完」状态：全部任务结束的那一刻，下载图标变成绿色打勾并停 5 秒
-    // （「全部任务下载完成后会变成好看的纯绿色图标变成打勾的图标停 5 秒
-    // 然后正常恢复到最初按钮状态」）。
+    // 「刚下载完」状态：仅当本轮下载中确实有任务新进入 COMPLETED 且全部队列结束时，才触发 5 秒绿色打勾；
+    // 取消、删除、暂停或全部失败导致队列清空时不触发打勾。
     var showDone by remember { mutableStateOf(false) }
-    var everDownloaded by remember { mutableStateOf(false) }
-    LaunchedEffect(downloading) {
+    var doneSeq by remember { mutableIntStateOf(0) }
+    var doneTracker by remember { mutableStateOf(DockDownloadDoneState()) }
+    LaunchedEffect(downloading, completedDownloadIds) {
+        val next = reduceDockDownloadDoneState(doneTracker, downloading, completedDownloadIds)
+        doneTracker = next
         if (downloading) {
-            everDownloaded = true
             showDone = false
-        } else if (everDownloaded) {
+        } else if (next.shouldTriggerDone) {
+            doneSeq++
+        }
+    }
+    LaunchedEffect(doneSeq) {
+        if (doneSeq > 0) {
             showDone = true
             delay(5_000)
             showDone = false
-            everDownloaded = false
         }
     }
 
@@ -659,29 +674,36 @@ private fun DockButton(
         animationSpec = tween(520, easing = Tokens.Motion.DrawerEasing),
         label = "dockBusyLevel",
     )
-    val breath = rememberInfiniteTransition(label = "dockSearchBreath")
-    val breathPhase by breath.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(1500, easing = LinearEasing), RepeatMode.Restart),
-        label = "dockBreathPhase",
-    )
-    // 0~1 的正弦（-1..1 → 0..1），搜索时用它把水位在 0.30~0.72 之间推
-    // sin 只有 Double 重载 → 这里显式转 Float，避免整条表达式变成 Double
+    // CONSTRAINT: 仅在真正处于搜索/下载活动态时才挂接 rememberInfiniteTransition，
+    // 防止全部 5 颗 Dock 按钮在应用静止时以 60~240Hz 空转重组重绘。
+    val breathPhase: Float = if (searching && !done) {
+        val breath = rememberInfiniteTransition(label = "dockSearchBreath")
+        breath.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(tween(1500, easing = LinearEasing), RepeatMode.Restart),
+            label = "dockBreathPhase",
+        ).value
+    } else {
+        0f
+    }
     val breathWave = ((kotlin.math.sin(breathPhase * 2.0 * Math.PI) + 1.0) / 2.0).toFloat()
     val downloadLevel: Float = busyLevel * if (searching) {
         0.30f + 0.42f * breathWave
     } else {
         0.55f
     }
-    // 图标上下浮动：一个周期 1.1 秒，振幅 2.5dp——幅度再大就像在跳，不像在「下载」
-    val bounce = rememberInfiniteTransition(label = "dockDownloadBounce")
-    val bouncePhase by bounce.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(1100, easing = LinearEasing), RepeatMode.Restart),
-        label = "dockDownloadPhase",
-    )
+    val bouncePhase: Float = if (downloading && !done) {
+        val bounce = rememberInfiniteTransition(label = "dockDownloadBounce")
+        bounce.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(tween(1100, easing = LinearEasing), RepeatMode.Restart),
+            label = "dockDownloadPhase",
+        ).value
+    } else {
+        0f
+    }
     val iconDy = if (downloading && !done) {
         (kotlin.math.sin(bouncePhase * 2 * Math.PI) * 2.5).toFloat()
     } else {
@@ -816,4 +838,36 @@ private fun DockButton(
             }
         }
     }
+}
+
+internal data class DockDownloadDoneState(
+    val batchActive: Boolean = false,
+    val baselineCompletedIds: Set<String> = emptySet(),
+    val shouldTriggerDone: Boolean = false,
+)
+
+/**
+ * 归约 Dock 下载完成打勾状态：仅当活跃下载批次结束且存在相对批次起点新增的 COMPLETED 任务时才触发打勾，
+ * 避免取消、删除或全部失败导致队列归零时误报「已完成」。
+ */
+internal fun reduceDockDownloadDoneState(
+    prev: DockDownloadDoneState,
+    downloading: Boolean,
+    completedIds: Set<String>,
+): DockDownloadDoneState = when {
+    downloading && !prev.batchActive -> DockDownloadDoneState(
+        batchActive = true,
+        baselineCompletedIds = completedIds,
+        shouldTriggerDone = false,
+    )
+    downloading -> prev.copy(shouldTriggerDone = false)
+    prev.batchActive -> DockDownloadDoneState(
+        batchActive = false,
+        baselineCompletedIds = completedIds,
+        shouldTriggerDone = completedIds.any { it !in prev.baselineCompletedIds },
+    )
+    else -> prev.copy(
+        baselineCompletedIds = completedIds,
+        shouldTriggerDone = false,
+    )
 }

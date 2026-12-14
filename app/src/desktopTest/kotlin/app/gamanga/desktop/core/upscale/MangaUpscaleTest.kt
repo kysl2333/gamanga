@@ -191,7 +191,7 @@ class MangaUpscaleTest {
             // 4. Verified DirectML call clears inflight flag and skips disk I/O on subsequent calls
             val armed2 = s3.beginGpuCall(true)
             assertTrue(armed2)
-            s3.endGpuCall(armed = armed2, usedDirectMl = true)
+            s3.endGpuCall(armed = armed2, usedGpu = true)
             assertFalse(File(dir, "gpu_inflight.flag").isFile)
             assertFalse(s3.beginGpuCall(true))
         } finally {
@@ -225,9 +225,11 @@ class MangaUpscaleTest {
     }
 
     @Test
-    fun upscaleTileSizeSelects512ForGpuAnd256ForCpu() {
-        assertEquals(512, LocalOcrClient.resolveUpscaleTileSize(effectiveGpu = true, requestedTileSize = 0))
-        assertEquals(256, LocalOcrClient.resolveUpscaleTileSize(effectiveGpu = false, requestedTileSize = 0))
+    fun upscaleTileSizeSelectsVramSafeDefaultsPerModelAndDevice() {
+        assertEquals(512, LocalOcrClient.resolveUpscaleTileSize(effectiveGpu = true, requestedTileSize = 0, range255 = false))
+        assertEquals(384, LocalOcrClient.resolveUpscaleTileSize(effectiveGpu = true, requestedTileSize = 0, range255 = true))
+        assertEquals(256, LocalOcrClient.resolveUpscaleTileSize(effectiveGpu = false, requestedTileSize = 0, range255 = false))
+        assertEquals(256, LocalOcrClient.resolveUpscaleTileSize(effectiveGpu = false, requestedTileSize = 0, range255 = true))
         assertEquals(384, LocalOcrClient.resolveUpscaleTileSize(effectiveGpu = true, requestedTileSize = 384))
     }
 
@@ -287,12 +289,12 @@ class MangaUpscaleTest {
             assertTrue(a1 && a2)
             assertTrue(File(dir, "gpu_inflight.flag").isFile)
 
-            // 第 1 路以非 DirectML 结束时，第 2 路仍在飞，不能提前删掉 inflight 标记
-            sentinel.endGpuCall(armed = a1, usedDirectMl = false)
+            // 第 1 路以非 GPU 结束时，第 2 路仍在飞，不能提前删掉 inflight 标记
+            sentinel.endGpuCall(armed = a1, usedGpu = false)
             assertTrue(File(dir, "gpu_inflight.flag").isFile)
 
             // 第 2 路完成后再清除 inflight 标记
-            sentinel.endGpuCall(armed = a2, usedDirectMl = true)
+            sentinel.endGpuCall(armed = a2, usedGpu = true)
             assertFalse(File(dir, "gpu_inflight.flag").isFile)
         } finally {
             dir.deleteRecursively()
@@ -309,5 +311,92 @@ class MangaUpscaleTest {
 
         // 1600×1600 虽超 shortSide 阈值但像素在安全上限内，无需预降采样
         assertNull(MangaUpscaleService.computeForceDownscaleTarget(1600, 1600))
+    }
+
+    @Test
+    fun parseUpscaleMemResponseAndRawRgbaDecodeWorkZeroDisk() {
+        val w = 4
+        val h = 3
+        val rgba = ByteArray(w * h * 4) { idx -> if (idx % 4 == 3) 255.toByte() else 120.toByte() }
+        val json = """{"ok":true,"provider":"directml","elapsed_ms":88,"output_width":4,"output_height":3,"input_width":2,"input_height":2,"downscaled_from_width":4096,"downscaled_from_height":3200}"""
+        val report = LocalOcrClient.parseUpscaleMemResponse(json, rgba)
+        assertEquals("directml", report.providerUsed)
+        assertEquals(88L, report.elapsedMs)
+        assertEquals(4, report.width)
+        assertEquals(3, report.height)
+        assertEquals(2, report.inputWidth)
+        assertEquals(2, report.inputHeight)
+        assertEquals(4096 to 3200, report.downscaledFrom)
+
+        val payload = ImageCache.decodePayloadFromRawRgba(
+            rgbaBytes = report.rgbaBytes,
+            width = report.width,
+            height = report.height,
+            maxSide = 4096,
+            maxPixels = 16_000_000L,
+            allowVerticalTiling = false,
+        )
+        assertEquals(4, payload.primary.width)
+        assertEquals(3, payload.primary.height)
+
+        // 截断或空缓冲必须被拦截
+        assertFailsWith<IllegalStateException> {
+            LocalOcrClient.parseUpscaleMemResponse(json, ByteArray(4))
+        }
+    }
+
+    @Test
+    fun parseAnalyzeResponsePropagatesNativeInkColorArgb() {
+        val raw = """{"ok":true,"provider":"directml","elapsed_ms":42,"regions":[{"index":1,"kind":"dialogue","box":[0.1,0.2,0.5,0.4],"text":"テスト","confidence":0.98,"is_white_bubble":false,"ink_color_argb":-459780}]}"""
+        val report = LocalOcrClient.parseAnalyzeResponse(raw)
+        assertEquals(1, report.regions.size)
+        val region = report.regions.first()
+        assertEquals(-459780, region.inkColorArgb)
+
+        val merged = AiTranslateClient.mergeOcrTranslations(report.regions, """{"1":"测试"}""")
+        assertEquals(1, merged.size)
+        assertEquals(-459780, merged.first().inkColorArgb)
+        assertTrue(merged.first().inkColorFromNative)
+    }
+
+    @Test
+    fun osrFrameConverterZeroCopyBgraProducesMatchingBitmap() {
+        val w = 3
+        val h = 2
+        val bgra = ByteBuffer.allocate(w * h * 4)
+        // Pixel (0,0): B=10, G=20, R=30, A=255
+        bgra.put(10).put(20).put(30).put(255.toByte())
+        repeat(w * h - 1) {
+            bgra.put(200.toByte()).put(150.toByte()).put(100.toByte()).put(255.toByte())
+        }
+        bgra.flip()
+        val bmp = app.gamanga.desktop.core.webview.OsrFrameConverter.convertToImageBitmap(bgra, w, h)
+        assertEquals(w, bmp.width)
+        assertEquals(h, bmp.height)
+    }
+
+    @Test
+    fun isGpuProviderLabelRecognizesAllSupportedGpuBackends() {
+        assertTrue(LocalOcrClient.isGpuProviderLabel("directml"))
+        assertTrue(LocalOcrClient.isGpuProviderLabel("directml+cpu"))
+        assertTrue(LocalOcrClient.isGpuProviderLabel("WebGPU"))
+        assertTrue(LocalOcrClient.isGpuProviderLabel("webgpu+cpu"))
+        assertTrue(LocalOcrClient.isGpuProviderLabel("nvrtx"))
+        assertTrue(LocalOcrClient.isGpuProviderLabel("nvrtx+cpu"))
+        assertTrue(LocalOcrClient.isGpuProviderLabel("nvrtx+directml"))
+        assertTrue(LocalOcrClient.isGpuProviderLabel("nvrtx+directml+cpu"))
+        assertTrue(LocalOcrClient.isGpuProviderLabel("cpu+webgpu"))
+        assertFalse(LocalOcrClient.isGpuProviderLabel("webgpu_err"))
+        assertFalse(LocalOcrClient.isGpuProviderLabel("cpu"))
+        assertFalse(LocalOcrClient.isGpuProviderLabel(""))
+        assertFalse(LocalOcrClient.isGpuProviderLabel(null))
+    }
+
+    @Test
+    fun computeForceDownscaleTargetHandlesExtremeTallWebtoon() {
+        val target = MangaUpscaleService.computeForceDownscaleTarget(800, 25_000)
+        assertNotNull(target)
+        assertEquals(64, target.first)
+        assertTrue(target.second <= 1920, "超长条漫缩放后长边必须不超过 1920，实际=${target.second}")
     }
 }

@@ -6,6 +6,8 @@ import java.time.ZoneId
 import java.time.Instant
 import java.io.File
 import app.gamanga.desktop.core.AppLog
+import app.gamanga.desktop.core.suspendRunCatching
+import app.gamanga.desktop.core.suspendRunCatchingAllowTimeout
 import app.gamanga.desktop.data.CustomCoverStore
 import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.data.SearchAll
@@ -70,11 +72,13 @@ class BackupManager(
 
     internal fun captureLocalSnapshot(): BackupSnapshot {
         val mangaRows = queries.selectAllManga().executeAsList()
-        val progressRows = queries.selectAllProgress().executeAsList()
-        val chapterRows = queries.selectProgressAndReadChaptersForBackup().executeAsList()
+        val libraryIds = mangaRows.mapTo(HashSet(mangaRows.size)) { it.id }
+        val progressRows = queries.selectAllProgress().executeAsList().filter { it.mangaId in libraryIds }
+        val chapterRows = queries.selectProgressAndReadChaptersForBackup().executeAsList().filter { it.mangaId in libraryIds }
         val prefRows = queries.selectAllPrefs().executeAsList()
+            .filterNot { isSensitiveOrDeviceLocalPref(it.key, it.value_) }
         val categoryRows = queries.selectAllCategories().executeAsList()
-        val mangaCategoryRows = queries.selectAllMangaCategories().executeAsList()
+        val mangaCategoryRows = queries.selectAllMangaCategories().executeAsList().filter { it.mangaId in libraryIds }
         val bookmarkRows = queries.selectAllBookmarks().executeAsList()
 
         return BackupSnapshot(
@@ -176,15 +180,21 @@ class BackupManager(
                 )
                 mangaCount++
             }
+            val knownMangaIds = queries.selectAllMangaIds().executeAsList().toHashSet()
             for (c in snapshot.chapters) {
-                queries.insertChapter(
+                if (c.mangaId !in knownMangaIds) continue
+                // CONSTRAINT: 禁止使用 INSERT OR REPLACE 覆盖章节，否则会抹除本地已读标记与较新的 lastOpenedAt。
+                queries.insertGhostChapter(
                     id = c.id,
                     mangaId = c.mangaId,
                     name = c.name,
                     chapterIndex = c.chapterIndex,
-                    isRead = if (c.isRead) 1L else 0L,
+                )
+                queries.updateChapterMeta(
+                    name = c.name,
+                    chapterIndex = c.chapterIndex,
                     pageCount = c.pageCount,
-                    lastOpenedAt = c.lastOpenedAt,
+                    id = c.id,
                 )
                 if (c.isRead || c.lastOpenedAt > 0L || c.pageCount > 0L) {
                     queries.mergeChapterReadState(
@@ -197,6 +207,7 @@ class BackupManager(
                 chapterCount++
             }
             for (p in snapshot.progress) {
+                if (p.mangaId !in knownMangaIds) continue
                 val existing = queries.selectProgressByManga(p.mangaId).executeAsOneOrNull()
                 if (existing != null && existing.updatedAt >= p.updatedAt) continue
                 queries.upsertProgress(
@@ -220,6 +231,7 @@ class BackupManager(
                 }
             }
             for (mc in snapshot.mangaCategories) {
+                if (mc.mangaId !in knownMangaIds) continue
                 val resolvedCategoryId = categoryIdRemap[mc.categoryId] ?: mc.categoryId
                 queries.insertMangaCategory(mc.mangaId, resolvedCategoryId)
             }
@@ -237,11 +249,12 @@ class BackupManager(
                 )
             }
             for ((key, value) in snapshot.prefs) {
-                if (skipDeviceLocalPrefs && isDeviceLocalPrefKey(key)) continue
+                if (skipDeviceLocalPrefs && isSensitiveOrDeviceLocalPref(key, value)) continue
                 queries.upsertPref(key, value)
                 prefsCount++
             }
         }
+        repository.reloadAfterRestore()
         return RestoreReport(mangaCount, chapterCount, progressCount, prefsCount)
     }
 
@@ -270,7 +283,8 @@ class BackupManager(
     ): WebDavBackupReport {
         val bytes = exportBackup()
         client.ensureDir(client.dir)
-        val entries = runCatching { client.list() }.getOrDefault(emptyList())
+        // CONSTRAINT: PROPFIND 异常绝不能静默降级为空目录，否则会绕过防反向备份并覆盖销毁云端最新快照。
+        val entries = client.list()
         val remoteLatest = entries.firstOrNull { it.name == LATEST_BACKUP_NAME }
         val remoteAt = parseHttpDate(remoteLatest?.lastModified)
 
@@ -280,7 +294,7 @@ class BackupManager(
 
         // 覆盖前把上一版留成 prev：MOVE 不支持就跳过（宁可少一份历史，也别让备份失败）
         if (remoteLatest != null) {
-            val moved = runCatching {
+            val moved = suspendRunCatching {
                 client.move(
                     joinUrl(client.dir, LATEST_BACKUP_NAME),
                     joinUrl(client.dir, PREV_BACKUP_NAME),
@@ -298,7 +312,7 @@ class BackupManager(
         val deleted = ArrayList<String>()
         if (legacy.size > keep) {
             legacy.sortedDescending().drop(keep).forEach { old ->
-                val removed = runCatching { client.delete(joinUrl(client.dir, old)) }.getOrDefault(false)
+                val removed = suspendRunCatching { client.delete(joinUrl(client.dir, old)) }.getOrDefault(false)
                 if (removed) deleted += old
             }
         }
@@ -321,7 +335,8 @@ class BackupManager(
 
     internal suspend fun syncWithTransport(transport: WebDavSyncTransport): WebDavSyncReport = withContext(Dispatchers.IO) {
         transport.ensureBackupDir()
-        val entries = runCatching { transport.listBackups() }.getOrDefault(emptyList())
+        // CONSTRAINT: 列目录失败必须 fail-fast 中止同步，禁止误判云端为空而用本机数据覆盖云端。
+        val entries = transport.listBackups()
         val remoteEntry = entries.firstOrNull { it.name == LATEST_BACKUP_NAME }
         val localSnapshot = captureLocalSnapshot()
 
@@ -356,7 +371,7 @@ class BackupManager(
         }
 
         if (mergeResult.needsRemotePush) {
-            runCatching { transport.backupPrev(LATEST_BACKUP_NAME, PREV_BACKUP_NAME) }
+            suspendRunCatching { transport.backupPrev(LATEST_BACKUP_NAME, PREV_BACKUP_NAME) }
             val mergedZip = zipSingleEntry(ENTRY_NAME, encodeBackupSnapshotJson(mergeResult.merged))
             val ok = transport.uploadBackup(LATEST_BACKUP_NAME, mergedZip)
             if (!ok) throw BackupUploadException("同步回推上传被服务器拒绝（HTTP 非 2xx）")
@@ -430,7 +445,7 @@ class BackupManager(
         val out = ArrayList<MihonCandidate>()
         for (type in types) {
             val adapter = adapterResolver(type) ?: continue
-            val hits = runCatching { SearchAll.searchWithFallback(adapter, kw) }.getOrDefault(emptyList())
+            val hits = suspendRunCatching { SearchAll.searchWithFallback(adapter, kw) }.getOrDefault(emptyList())
             for (h in hits) {
                 out += MihonCandidate(
                     source = type,
@@ -473,9 +488,11 @@ class BackupManager(
         coroutineScope {
             targets.forEach { (type, adapter) ->
                 launch(Dispatchers.IO) {
-                    val hits = withTimeoutOrNull(perSourceTimeoutMs) {
-                        runCatching { SearchAll.searchWithFallback(adapter, kw) }.getOrDefault(emptyList())
-                    } ?: emptyList()
+                    val hits = suspendRunCatchingAllowTimeout {
+                        withTimeoutOrNull(perSourceTimeoutMs) {
+                            SearchAll.searchWithFallback(adapter, kw)
+                        }
+                    }.getOrNull() ?: emptyList()
                     for (h in hits) {
                         // 用**原始标题**打分（别称可能被改短，短词对长标题永远只是「包含」）
                         send(
@@ -554,7 +571,7 @@ class BackupManager(
             }
             var effective = choice
             if (type == null || sourceId == null) {
-                val best = runCatching { searchMihonCandidates(choice.alias, m.title) }
+                val best = suspendRunCatching { searchMihonCandidates(choice.alias, m.title) }
                     .getOrDefault(emptyList())
                     .firstOrNull()
                 if (best == null) {
@@ -706,13 +723,25 @@ class BackupManager(
         return baos.toByteArray()
     }
 
-    /** 取 ZIP 里第一个 `.json` 条目；没有返回 null（不抛——由调用方判"不是我们的备份"）。 */
+    /** 取 ZIP 里第一个 `.json` 条目（带解压上限防 Zip Bomb）；没有返回 null。 */
     private fun readSingleJson(zip: ByteArray): String? {
         ZipInputStream(zip.inputStream()).use { zis ->
             var entry = zis.nextEntry
             while (entry != null) {
                 if (!entry.isDirectory && entry.name.endsWith(".json")) {
-                    return zis.readBytes().toString(Charsets.UTF_8)
+                    val out = ByteArrayOutputStream()
+                    val buf = ByteArray(16 * 1024)
+                    var total = 0L
+                    while (true) {
+                        val n = zis.read(buf)
+                        if (n < 0) break
+                        total += n
+                        if (total > MAX_BACKUP_UNCOMPRESSED_BYTES) {
+                            throw BackupFormatException("备份文件解压体积超过安全上限（64 MB）")
+                        }
+                        out.write(buf, 0, n)
+                    }
+                    return out.toByteArray().toString(Charsets.UTF_8)
                 }
                 entry = zis.nextEntry
             }
@@ -747,6 +776,9 @@ class BackupManager(
 
         /** 覆盖前保留的上一版。 */
         const val PREV_BACKUP_NAME = "gamanga-prev.zip"
+
+        /** 单备份 JSON 解压上限（防 Zip Bomb OOM）。 */
+        const val MAX_BACKUP_UNCOMPRESSED_BYTES = 64L * 1024L * 1024L
     }
 }
 

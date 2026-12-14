@@ -436,8 +436,12 @@ class GamangaDatabaseFactoryTest {
         db.mangaQueries.selectLibraryWithUnread().executeAsList()
         // appPrefs / readingProgress 也要在（selectPref 直接读 appPrefs）
         assertEquals(null, db.mangaQueries.selectPref("probe").executeAsOneOrNull())
-        db.mangaQueries.upsertProgress("m", "c", 0, 1, 0L) // 写 readingProgress
+        // 先插入合法父行再验证 readingProgress 可写，避免受连接级外键约束拦截
+        db.mangaQueries.insertGhostManga("__probe__", "probe", "KOMIIC", "__probe__", null, null, null)
+        db.mangaQueries.upsertProgress("__probe__", "__probe__#c", 0, 1, 0L)
         val rows = db.mangaQueries.selectRecentProgress().executeAsList()
-        assertEquals(0, rows.size) // 进度行的 mangaId "m" 不存在，join 无结果但不抛错
+        assertTrue(rows.none { it.mangaId == "__probe__" && it.chapterName.isNotEmpty() })
+        db.mangaQueries.deleteProgressByManga("__probe__")
+        db.mangaQueries.deleteManga("__probe__")
     }
 }

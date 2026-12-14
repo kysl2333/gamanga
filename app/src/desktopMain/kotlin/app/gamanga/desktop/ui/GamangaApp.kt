@@ -98,6 +98,8 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
     val recommendState = remember { app.gamanga.desktop.ui.recommend.RecommendState(scope) }
     var recommendPreview by remember { mutableStateOf<Pair<String, String>?>(null) }
     var detailCoverPreview by remember { mutableStateOf<CoverPreviewRequest?>(null) }
+    /** 换源完成后切回主书架并自动弹出的新源漫画本地 id。 */
+    var pendingBookshelfDetailId by remember { mutableStateOf<String?>(null) }
     val topHistoryDetail = rememberDetailHostState(repository, AppGraph.downloadManager)
     LaunchedEffect(selected, recommendState.stack.size) {
         if (selected != NavItem.RECOMMEND || recommendState.stack.isEmpty()) recommendPreview = null
@@ -167,6 +169,10 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
     CompositionLocalProvider(
         LocalFileDialogState provides fileDialogState,
         LocalCoverPreview provides { detailCoverPreview = it },
+        app.gamanga.desktop.ui.detail.LocalOnMangaMigrated provides { newLocalId ->
+            selected = NavItem.LIBRARY
+            pendingBookshelfDetailId = newLocalId
+        },
         app.gamanga.desktop.ui.detail.LocalBangumiSearch provides if (appMode.showRecommend) {
             { title ->
                 recommendState.searchKeyword(title)
@@ -254,6 +260,8 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
                         repository = repository,
                         onRead = openReader,
                         onOpenBrowser = { url, domain -> browserTarget = url to domain },
+                        pendingOpenDetailId = pendingBookshelfDetailId,
+                        onPendingOpenDetailConsumed = { pendingBookshelfDetailId = null },
                         onSeeAllHistory = if (appMode.pureLocalMode) null else {
                             { selected = NavItem.HISTORY }
                         },

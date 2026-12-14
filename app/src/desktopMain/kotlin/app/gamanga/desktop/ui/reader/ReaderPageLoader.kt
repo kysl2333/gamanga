@@ -25,7 +25,7 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 
 /**
- * 阅读器「取图」层（阶段 3.2 从 ReaderScreen.kt 拆出）。
+ * 阅读器「取图」层。
  *
  * 只管**怎么把图拿到、拿哪些、什么时候让路**：章节页列表的 effect 主体 +
  * 预加载窗口。一个 UI 修饰都不放在这里。
@@ -197,11 +197,22 @@ private fun CompactReaderPrefetch(
  * @param currentPage 当前起始页。**必须传 lambda 而不是值**：它被 `snapshotFlow` 观察，
  *   传值会让 effect 每次翻页重启。
  */
-/** 快速滑过或跨多页跳跃时延迟启动后台预加载，避免把 Komga / SMB 塞满僵尸请求；常规逐页翻阅 0ms 即时预热。 */
-internal fun shouldDebouncePrefetch(previousStart: Int, nextStart: Int, elapsedMs: Long): Boolean =
-    previousStart >= 0 && (kotlin.math.abs(nextStart - previousStart) > 2 || elapsedMs < 160L)
+/** 快速滑过或跨多页跳跃时延迟启动后台预加载，避免把 Komga / SMB 塞满僵尸请求；
+ * 本地源顺序滚动（跨度 <= 4 页）不防抖，确保多页 PDF 条漫连续滚动时预加载持续跟进。 */
+internal fun shouldDebouncePrefetch(
+    previousStart: Int,
+    nextStart: Int,
+    elapsedMs: Long,
+    isLocal: Boolean = false,
+): Boolean {
+    if (previousStart < 0) return false
+    val delta = kotlin.math.abs(nextStart - previousStart)
+    if (isLocal) return delta > 4 || (delta >= 2 && elapsedMs < 40L)
+    return delta > 2 || elapsedMs < 160L
+}
 
 private const val PREFETCH_FAST_SCROLL_SETTLE_MS = 140L
+private const val PREFETCH_LOCAL_JUMP_SETTLE_MS = 60L
 
 /** 按源类型与阅读模式计算预加载窗口（前瞻页数、回看页数、后台并发度），供 Komiic 等限额源克制窗口。 */
 internal fun resolvePrefetchCounts(
@@ -216,7 +227,7 @@ internal fun resolvePrefetchCounts(
         isSelfHosted && isDenseStrip -> 20
         isSelfHosted && mode == ReaderMode.DOUBLE -> 14
         isSelfHosted -> 12
-        isLocal && isDenseStrip -> 14
+        isLocal && isDenseStrip -> 10
         isLocal && mode == ReaderMode.DOUBLE -> 6
         isLocal -> 6
         isQuotaLimited && mode == ReaderMode.DOUBLE -> 6
@@ -251,6 +262,7 @@ internal fun ReaderPrefetch(
     maxDecodeSide: Int = DECODE_MAX_SIDE,
     maxDecodePixels: Long = DECODE_MAX_PIXELS,
     pageKeys: List<Any>? = null,
+    onPageRatioKnown: ((pageIndex: Int, ratio: Float) -> Unit)? = null,
     currentPage: () -> Int,
 ) {
     // 只补足三页，不恢复前3后8/12的大窗口；退出窗口取消本等待者。
@@ -296,13 +308,25 @@ internal fun ReaderPrefetch(
                     if (i in jobs) return@forEach
                     val page = list[i]
                     val headers = page.requestHeaders()
-                    if (ImageCache.hasTiles(
+                    val cached = ImageCache.peekTiles(
+                        page.url,
+                        headers,
+                        maxSide = maxDecodeSide,
+                        maxPixels = maxDecodePixels,
+                        allowVerticalTiling = allowTiling,
+                    )
+                    if (cached != null) {
+                        if (cached.totalWidth > 0 && cached.totalHeight > 0) {
+                            onPageRatioKnown?.invoke(i, cached.totalWidth.toFloat() / cached.totalHeight)
+                        }
+                        return@forEach
+                    }
+                    if (!ImageCache.canPrefetch(
                             page.url,
                             headers,
                             maxSide = maxDecodeSide,
                             maxPixels = maxDecodePixels,
-                            allowVerticalTiling = allowTiling,
-                        ) || !ImageCache.canPrefetch(page.url, headers)
+                        )
                     ) {
                         return@forEach
                     }
@@ -312,21 +336,22 @@ internal fun ReaderPrefetch(
                             while (isActive && ImageCache.isForegroundBusy()) {
                                 delay(if (isSelfHosted || isLocal) 20L else 40L)
                             }
-                            if (!ImageCache.hasTiles(
-                                    page.url,
-                                    headers,
-                                    maxSide = maxDecodeSide,
-                                    maxPixels = maxDecodePixels,
-                                    allowVerticalTiling = allowTiling,
-                                )
-                            ) {
-                                ImageCache.loadTiles(
-                                    page.url,
-                                    headers,
-                                    maxSide = maxDecodeSide,
-                                    maxPixels = maxDecodePixels,
-                                    allowVerticalTiling = allowTiling,
-                                )
+                            val existing = ImageCache.peekTiles(
+                                page.url,
+                                headers,
+                                maxSide = maxDecodeSide,
+                                maxPixels = maxDecodePixels,
+                                allowVerticalTiling = allowTiling,
+                            )
+                            val payload = existing ?: ImageCache.loadTiles(
+                                page.url,
+                                headers,
+                                maxSide = maxDecodeSide,
+                                maxPixels = maxDecodePixels,
+                                allowVerticalTiling = allowTiling,
+                            )
+                            if (payload != null && payload.totalWidth > 0 && payload.totalHeight > 0) {
+                                onPageRatioKnown?.invoke(i, payload.totalWidth.toFloat() / payload.totalHeight)
                             }
                         }
                     }
@@ -339,7 +364,7 @@ internal fun ReaderPrefetch(
 
             prefetchStart.collect { start ->
                 val now = System.currentTimeMillis()
-                val fastMoving = shouldDebouncePrefetch(prevStart, start, now - lastEmitMs)
+                val fastMoving = shouldDebouncePrefetch(prevStart, start, now - lastEmitMs, isLocal = isLocal)
                 prevStart = start
                 lastEmitMs = now
                 settleJob?.cancel()
@@ -353,7 +378,7 @@ internal fun ReaderPrefetch(
                         jobs.remove(idx)?.cancel()
                     }
                     settleJob = launch {
-                        delay(PREFETCH_FAST_SCROLL_SETTLE_MS)
+                        delay(if (isLocal) PREFETCH_LOCAL_JUMP_SETTLE_MS else PREFETCH_FAST_SCROLL_SETTLE_MS)
                         scheduleWindow(start)
                     }
                 } else {

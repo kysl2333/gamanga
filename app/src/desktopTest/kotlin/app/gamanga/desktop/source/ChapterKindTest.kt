@@ -111,5 +111,52 @@ class ChapterKindTest {
         assertEquals(11.0, chapterNumberOrNull("第十一卷"))
         assertEquals(1.0, chapterNumberOrNull("第一卷"))
         assertEquals(123.0, chapterNumberOrNull("第一百二十三话"))
+        assertEquals(3.0, chapterNumberOrNull("卷三"))
+        assertEquals(12.0, chapterNumberOrNull("第十二回"))
+    }
+
+    @Test
+    fun `扩展卷话番外命名识别覆盖常见单行本与英文简写`() {
+        assertEquals(ChapterKind.VOLUME, chapterKindOf("单行本01"))
+        assertEquals(ChapterKind.VOLUME, chapterKindOf("完全版 第1卷"))
+        assertEquals(ChapterKind.VOLUME, chapterKindOf("Volume 3"))
+        assertEquals(ChapterKind.VOLUME, chapterKindOf("v02"))
+        assertEquals(ChapterKind.VOLUME, chapterKindOf("卷三"))
+        assertEquals(ChapterKind.VOLUME, chapterKindOf("上卷"))
+        assertEquals(ChapterKind.VOLUME, chapterKindOf("全一卷"))
+
+        assertEquals(ChapterKind.CHAPTER, chapterKindOf("第12回"))
+        assertEquals(ChapterKind.CHAPTER, chapterKindOf("Ch.5"))
+        assertEquals(ChapterKind.CHAPTER, chapterKindOf("Ep.2"))
+        assertEquals(ChapterKind.CHAPTER, chapterKindOf("第12话 v2"))
+        assertEquals(ChapterKind.CHAPTER, chapterKindOf("某作完全版 第01话"))
+
+        assertEquals(ChapterKind.EXTRA, chapterKindOf("特典小册子"))
+        assertEquals(ChapterKind.EXTRA, chapterKindOf("SP 01"))
+        assertEquals(ChapterKind.UNKNOWN, chapterKindOf("rev2"))
+    }
+
+    @Test
+    fun `3话配对与未配对纯数字36卷通过成对基线一并判卷`() {
+        val raw = mutableListOf<SourceChapter>()
+        for (n in 1..3) {
+            val serial = n.toString().padStart(2, '0')
+            raw += SourceChapter("ch-$n", serial, raw.size, 28)
+            raw += SourceChapter("vol-$n", serial, raw.size, 188)
+        }
+        for (n in 4..36) {
+            val serial = n.toString().padStart(2, '0')
+            raw += SourceChapter("vol-$n", serial, raw.size, 192)
+        }
+
+        val resolved = resolveChapterKinds(raw)
+        assertEquals(3, resolved.count { it.kind == ChapterKind.CHAPTER })
+        assertEquals(36, resolved.count { it.kind == ChapterKind.VOLUME })
+
+        val singleSystem = listOf(
+            SourceChapter("s1", "01", 0, 180),
+            SourceChapter("s2", "02", 1, 190),
+        )
+        assertTrue(resolveChapterKinds(singleSystem).none { it.kind == ChapterKind.VOLUME })
     }
 }

@@ -418,7 +418,7 @@ private fun ReadingShareBar(todaySeconds: Long, totalSeconds: Long) {
                     .fillMaxWidth(ratio)
                     .fillMaxHeight()
                     .clip(RoundedCornerShape(Tokens.Radius.Capsule))
-                    .background(Tokens.Color.Accent),
+                    .background(Tokens.Color.Indicator),
             )
         }
     }

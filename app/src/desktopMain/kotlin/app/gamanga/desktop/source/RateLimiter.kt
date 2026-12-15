@@ -177,10 +177,10 @@ object RateLimiterRegistry {
     /** 漫画正文图片独立令牌桶策略：与站方 API 令牌桶分离，提速出图同时保留随机抖动与突发封顶防风控。 */
     val IMAGE_POLICIES: Map<SourceType, TokenBucketPolicy> = mapOf(
         SourceType.COPYMANGA to TokenBucketPolicy(
-            capacity = 3.0,
-            refillPerSec = 2.0,
-            minJitterMs = 40L,
-            maxJitterMs = 120L,
+            capacity = 5.0,
+            refillPerSec = 3.3,
+            minJitterMs = 15L,
+            maxJitterMs = 60L,
         ),
         SourceType.MANGABZ to TokenBucketPolicy(
             capacity = 5.0,

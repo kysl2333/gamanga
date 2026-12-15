@@ -214,7 +214,7 @@ internal fun UpscaleSettingsCard(
                             ) {
                                 MixText(
                                     if (installed) "已安装" else spec.badge,
-                                    color = if (installed) Tokens.Color.Accent else Tokens.Color.TextSecondary,
+                                    color = if (installed) Tokens.Color.AccentText else Tokens.Color.TextSecondary,
                                     fontSize = 11.sp,
                                 )
                             }
@@ -294,13 +294,13 @@ internal fun UpscaleSettingsCard(
                             LinearProgressIndicator(
                                 progress = { p },
                                 modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(999.dp)),
-                                color = Tokens.Color.Accent,
+                                color = Tokens.Color.Indicator,
                                 trackColor = Tokens.Color.BgSunken,
                             )
                         } else {
                             LinearProgressIndicator(
                                 modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(999.dp)),
-                                color = Tokens.Color.Accent,
+                                color = Tokens.Color.Indicator,
                                 trackColor = Tokens.Color.BgSunken,
                             )
                         }

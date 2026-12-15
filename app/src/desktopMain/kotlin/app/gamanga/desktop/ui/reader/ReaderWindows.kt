@@ -82,6 +82,32 @@ object ReaderWindows {
 
     val open = mutableStateListOf<ReaderWindowEntry>()
 
+    private val activeChapterIdsByWindow = java.util.concurrent.ConcurrentHashMap<Long, String>()
+
+    fun updateActiveChapter(windowId: Long, chapterLocalId: String?) {
+        if (chapterLocalId.isNullOrBlank()) activeChapterIdsByWindow.remove(windowId)
+        else activeChapterIdsByWindow[windowId] = chapterLocalId
+    }
+
+    fun activeChapterLocalIds(): Set<String> = buildSet {
+        addAll(activeChapterIdsByWindow.values)
+        open.forEach { entry ->
+            val localId = entry.target.localMangaId ?: return@forEach
+            val ch = entry.target.chapters.getOrNull(entry.target.startIndex) ?: return@forEach
+            add("$localId#${ch.id}")
+        }
+    }
+
+    @Volatile
+    private var lastClosedAtNanos: Long = 0L
+
+    fun closedWithinMs(windowMs: Long): Boolean {
+        val t = lastClosedAtNanos
+        if (t == 0L) return false
+        val elapsed = System.nanoTime() - t
+        return elapsed in 0L until windowMs * 1_000_000L
+    }
+
     private var nextId = 1L
 
     fun launch(
@@ -95,6 +121,8 @@ object ReaderWindows {
     }
 
     fun close(id: Long) {
+        lastClosedAtNanos = System.nanoTime()
+        activeChapterIdsByWindow.remove(id)
         val idx = open.indexOfFirst { it.id == id }
         if (idx >= 0) open.removeAt(idx)
         if (open.isEmpty()) {
@@ -104,6 +132,8 @@ object ReaderWindows {
     }
 
     fun closeAll() {
+        lastClosedAtNanos = System.nanoTime()
+        activeChapterIdsByWindow.clear()
         open.clear()
         ImageCache.trimPagesForIdle()
         LocalArchiveContainer.trimForIdleAsync()
@@ -262,6 +292,9 @@ private fun ReaderWindowSurface(
             target = entry.target,
             repository = repository,
             onClose = { ReaderWindows.close(entry.id) },
+            onActiveChapterChanged = { chLocalId ->
+                ReaderWindows.updateActiveChapter(entry.id, chLocalId)
+            },
             onReturnToShelf = {
                 // CONSTRAINT: 先激活主窗口再关闭阅读器窗口，避免关窗瞬间系统把前台焦点转给其他应用。
                 entry.onReturnToShelf()

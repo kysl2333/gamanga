@@ -14,7 +14,7 @@ import app.gamanga.desktop.data.SearchAll
 import app.gamanga.desktop.data.WebDavClient
 import app.gamanga.desktop.data.WebDavEntry
 import app.gamanga.desktop.data.backupFilename
-import app.gamanga.desktop.data.joinUrl
+import app.gamanga.desktop.data.joinRelativePath
 import app.gamanga.desktop.db.GamangaDatabase
 import app.gamanga.desktop.model.SourceType
 import app.gamanga.desktop.source.SourceAdapter
@@ -68,6 +68,23 @@ class BackupManager(
 
     private val queries get() = db.mangaQueries
 
+    @Volatile
+    private var lastSyncedGeneration: Long = 0L
+
+    fun hasPendingChangesForAutoSync(): Boolean =
+        repository.currentSyncGeneration() != lastSyncedGeneration
+
+    fun createConfiguredWebDavClient(): WebDavClient? {
+        val url = repository.getPref(WebDavClient.PREF_URL)?.trim().orEmpty()
+        val user = repository.getPref(WebDavClient.PREF_USER)?.trim().orEmpty()
+        val pass = app.gamanga.desktop.data.SourceConfig.unprotectSecret(
+            repository.getPref(WebDavClient.PREF_PASS).orEmpty(),
+        )
+        val dir = repository.getPref(WebDavClient.PREF_DIR)?.trim().orEmpty().ifBlank { WebDavClient.BACKUP_DIR }
+        if (url.isBlank() || user.isBlank() || pass.isBlank()) return null
+        return WebDavClient(baseUrl = url, user = user, pass = pass, dir = dir)
+    }
+
     // ---- 我们自己的备份格式 ----
 
     internal fun captureLocalSnapshot(): BackupSnapshot {
@@ -79,7 +96,7 @@ class BackupManager(
             .filterNot { isSensitiveOrDeviceLocalPref(it.key, it.value_) }
         val categoryRows = queries.selectAllCategories().executeAsList()
         val mangaCategoryRows = queries.selectAllMangaCategories().executeAsList().filter { it.mangaId in libraryIds }
-        val bookmarkRows = queries.selectAllBookmarks().executeAsList()
+        val bookmarkRows = queries.selectAllBookmarks().executeAsList().filter { it.mangaId in libraryIds }
 
         return BackupSnapshot(
             format = FORMAT_NAME,
@@ -209,7 +226,11 @@ class BackupManager(
             for (p in snapshot.progress) {
                 if (p.mangaId !in knownMangaIds) continue
                 val existing = queries.selectProgressByManga(p.mangaId).executeAsOneOrNull()
-                if (existing != null && existing.updatedAt >= p.updatedAt) continue
+                if (existing != null && (
+                        existing.updatedAt > p.updatedAt ||
+                            (existing.updatedAt == p.updatedAt && (existing.chapterId != p.chapterId || existing.page >= p.page))
+                        )
+                ) continue
                 queries.upsertProgress(
                     mangaId = p.mangaId,
                     chapterId = p.chapterId,
@@ -221,21 +242,35 @@ class BackupManager(
             }
             val categoryIdRemap = hashMapOf<String, String>()
             for (cat in snapshot.categories) {
-                val existingByName = queries.selectCategoryByName(cat.name).executeAsOneOrNull()
+                val trimmedName = cat.name.trim()
+                if (trimmedName.isEmpty()) continue
+                val existingByName = queries.selectCategoryByName(trimmedName).executeAsOneOrNull()
                 if (existingByName != null) {
                     categoryIdRemap[cat.id] = existingByName.id
                 } else {
-                    queries.insertCategoryOrIgnore(cat.id, cat.name, cat.sortOrder, cat.createdAt)
-                    val inserted = queries.selectCategoryByName(cat.name).executeAsOneOrNull()
-                    categoryIdRemap[cat.id] = inserted?.id ?: cat.id
+                    queries.insertCategoryOrIgnore(cat.id, trimmedName, cat.sortOrder, cat.createdAt)
+                    val inserted = queries.selectCategoryByName(trimmedName).executeAsOneOrNull()
+                    if (inserted != null) {
+                        categoryIdRemap[cat.id] = inserted.id
+                    } else {
+                        // CONSTRAINT: 同 id 已被本地不同名分类占用时，分配新 UUID 插入并重映射，避免漫画错挂到其他分类。
+                        val newId = java.util.UUID.randomUUID().toString()
+                        queries.insertCategoryOrIgnore(newId, trimmedName, cat.sortOrder, cat.createdAt)
+                        val fallback = queries.selectCategoryByName(trimmedName).executeAsOneOrNull()
+                        categoryIdRemap[cat.id] = fallback?.id ?: newId
+                    }
                 }
             }
+            val validCategoryIds = queries.selectAllCategories().executeAsList().mapTo(HashSet()) { it.id }
             for (mc in snapshot.mangaCategories) {
                 if (mc.mangaId !in knownMangaIds) continue
                 val resolvedCategoryId = categoryIdRemap[mc.categoryId] ?: mc.categoryId
+                // CONSTRAINT: 坏备份或空名分类被跳过时可能产生无效 categoryId，必须在 PRAGMA foreign_keys = ON 下提前过滤以免事务回滚。
+                if (resolvedCategoryId !in validCategoryIds) continue
                 queries.insertMangaCategory(mc.mangaId, resolvedCategoryId)
             }
             for (bm in snapshot.bookmarks) {
+                if (bm.mangaId !in knownMangaIds) continue
                 val existing = queries.selectBookmarkAt(bm.mangaId, bm.chapterId, bm.page).executeAsOneOrNull()
                 if (existing != null && existing.createdAt >= bm.createdAt) continue
                 queries.upsertBookmark(
@@ -254,8 +289,9 @@ class BackupManager(
                 prefsCount++
             }
         }
+        val compatibility = BackupCompatibility.evaluateSnapshot(snapshot)
         repository.reloadAfterRestore()
-        return RestoreReport(mangaCount, chapterCount, progressCount, prefsCount)
+        return RestoreReport(mangaCount, chapterCount, progressCount, prefsCount, compatibility)
     }
 
     // ---- WebDAV ----
@@ -275,12 +311,24 @@ class BackupManager(
      * @param localModifiedAt 本地数据最后修改时间（毫秒）；默认取 DB 文件与 WAL 的较大者，
      *   测试可注入固定值
      */
+    internal fun resolveLocalModifiedAt(fileModifiedAt: Long = defaultLocalModifiedAt()): Long {
+        // CONSTRAINT: Windows NTFS 下 SQLite WAL 文件 mtime 可能滞后，需与库内最新业务时间戳取较大值。
+        val maxProgress = queries.selectAllProgress().executeAsList().maxOfOrNull { it.updatedAt } ?: 0L
+        val maxChapterOpened = queries.selectProgressAndReadChaptersForBackup().executeAsList()
+            .maxOfOrNull { it.lastOpenedAt } ?: 0L
+        val maxMangaAdded = queries.selectAllManga().executeAsList().maxOfOrNull { it.addedAt } ?: 0L
+        val maxBookmarkCreated = queries.selectAllBookmarks().executeAsList().maxOfOrNull { it.createdAt } ?: 0L
+        val dbLatest = maxOf(maxProgress, maxChapterOpened, maxMangaAdded, maxBookmarkCreated)
+        return maxOf(fileModifiedAt, dbLatest)
+    }
+
     suspend fun backupToWebDav(
         client: WebDavClient,
         keep: Int = DEFAULT_KEEP,
         force: Boolean = false,
-        localModifiedAt: Long = defaultLocalModifiedAt(),
+        localModifiedAt: Long = resolveLocalModifiedAt(),
     ): WebDavBackupReport {
+        val gen = repository.currentSyncGeneration()
         val bytes = exportBackup()
         client.ensureDir(client.dir)
         // CONSTRAINT: PROPFIND 异常绝不能静默降级为空目录，否则会绕过防反向备份并覆盖销毁云端最新快照。
@@ -296,14 +344,14 @@ class BackupManager(
         if (remoteLatest != null) {
             val moved = suspendRunCatching {
                 client.move(
-                    joinUrl(client.dir, LATEST_BACKUP_NAME),
-                    joinUrl(client.dir, PREV_BACKUP_NAME),
+                    joinRelativePath(client.dir, LATEST_BACKUP_NAME),
+                    joinRelativePath(client.dir, PREV_BACKUP_NAME),
                 )
             }.getOrDefault(false)
             if (!moved) AppLog.w("WebDav", "服务器不支持 MOVE，本次不保留 prev 版本")
         }
 
-        val ok = client.upload(joinUrl(client.dir, LATEST_BACKUP_NAME), bytes)
+        val ok = client.upload(joinRelativePath(client.dir, LATEST_BACKUP_NAME), bytes)
         if (!ok) throw BackupUploadException("上传被服务器拒绝（HTTP 非 2xx）")
 
         // 老版本的时间戳文件：仍按 keep 份保留，其余删掉（不碰 latest/prev）
@@ -312,7 +360,7 @@ class BackupManager(
         val deleted = ArrayList<String>()
         if (legacy.size > keep) {
             legacy.sortedDescending().drop(keep).forEach { old ->
-                val removed = suspendRunCatching { client.delete(joinUrl(client.dir, old)) }.getOrDefault(false)
+                val removed = suspendRunCatching { client.delete(joinRelativePath(client.dir, old)) }.getOrDefault(false)
                 if (removed) deleted += old
             }
         }
@@ -321,6 +369,7 @@ class BackupManager(
             "覆盖式备份完成：${bytes.size} 字节 · 本地 ${localModifiedAt} · 云端旧 ${remoteAt ?: "无"}" +
                 if (deleted.isEmpty()) "" else " · 清理旧备份 ${deleted.size} 份",
         )
+        lastSyncedGeneration = gen
         return WebDavBackupReport(LATEST_BACKUP_NAME, bytes.size.toLong(), deleted)
     }
 
@@ -330,8 +379,12 @@ class BackupManager(
      * 2. 纯函数合并（书架求并集、章节已读求并集、阅读进度按 updatedAt 较新胜、分类与书签去重合并，屏蔽本机路径/代理）；
      * 3. 先将互补更新落入本机数据库，若云端缺数据或进度落后则留存 `prev` 后上传合并后的新快照。
      */
-    suspend fun syncWithWebDav(client: WebDavClient): WebDavSyncReport =
-        syncWithTransport(client.asSyncTransport())
+    suspend fun syncWithWebDav(client: WebDavClient): WebDavSyncReport {
+        val gen = repository.currentSyncGeneration()
+        val report = syncWithTransport(client.asSyncTransport())
+        lastSyncedGeneration = gen
+        return report
+    }
 
     internal suspend fun syncWithTransport(transport: WebDavSyncTransport): WebDavSyncReport = withContext(Dispatchers.IO) {
         transport.ensureBackupDir()
@@ -364,6 +417,7 @@ class BackupManager(
         val remoteJson = readSingleJson(remoteZip)
             ?: throw BackupFormatException("云端备份损坏：缺少 $ENTRY_NAME")
         val remoteSnapshot = parseBackupSnapshotJson(remoteJson)
+        val compatibility = BackupCompatibility.evaluateSnapshot(remoteSnapshot)
         val mergeResult = mergeBackupSnapshots(localSnapshot, remoteSnapshot)
 
         if (mergeResult.needsLocalApply) {
@@ -388,6 +442,7 @@ class BackupManager(
             uploadedMerged = mergeResult.needsRemotePush,
             totalMangaCount = mergeResult.merged.manga.size,
             stats = mergeResult.stats,
+            compatibility = compatibility,
         )
     }
 
@@ -405,11 +460,11 @@ class BackupManager(
             override suspend fun ensureBackupDir(): Boolean = c.ensureDir(c.dir)
             override suspend fun listBackups(): List<WebDavEntry> = c.list()
             override suspend fun downloadBackup(fileName: String): ByteArray =
-                c.download(joinUrl(c.dir, fileName))
+                c.download(joinRelativePath(c.dir, fileName))
             override suspend fun backupPrev(latestName: String, prevName: String): Boolean =
-                c.move(joinUrl(c.dir, latestName), joinUrl(c.dir, prevName))
+                c.move(joinRelativePath(c.dir, latestName), joinRelativePath(c.dir, prevName))
             override suspend fun uploadBackup(fileName: String, bytes: ByteArray): Boolean =
-                c.upload(joinUrl(c.dir, fileName), bytes)
+                c.upload(joinRelativePath(c.dir, fileName), bytes)
         }
     }
 
@@ -533,7 +588,7 @@ class BackupManager(
     ): MihonImportReport = withContext(Dispatchers.IO) {
         val parsed = parseMihonBackup(bytes)
         val byUrl = parsed.manga.associateBy { it.url }
-        val existingIds = queries.selectAllManga().executeAsList().map { it.id }.toSet()
+        val existingIds = queries.selectAllManga().executeAsList().map { it.id }.toMutableSet()
         var mangaImported = 0
         var chaptersImported = 0
         var historyRestored = 0
@@ -591,6 +646,9 @@ class BackupManager(
             val result = importOneMihon(m, type, sourceId, existingIds, effective)
             when (result) {
                 is OneResult.Ok -> {
+                    if (result.newManga > 0) {
+                        existingIds += mangaIdOf(type, sourceId)
+                    }
                     mangaImported += result.newManga
                     chaptersImported += result.newChapters
                     historyRestored += result.history
@@ -598,6 +656,9 @@ class BackupManager(
                 }
                 is OneResult.Skip -> skipped += SkippedManga(m.title, result.reason)
             }
+        }
+        if (mangaImported > 0 || historyRestored > 0) {
+            repository.reloadAfterRestore()
         }
         MihonImportReport(
             mangaImported = mangaImported,
@@ -682,24 +743,39 @@ class BackupManager(
             val chapters = repository.chaptersOf(mangaId)
             val names = chapters.map { it.name }
             var history = 0
+            var bestChapterId: String? = null
+            var bestChapterIndex = Int.MIN_VALUE
+            var bestLastPageRead = 0L
+            var bestIsUnread = false
+            var bestAlreadyCounted = false
             for (mc in m.chapters) {
                 val idx = matchMihonChapterIndex(mc.chapterNumber, mc.name, names)
                 if (idx < 0) continue
                 val ch = chapters[idx]
-                var wrote = false
+                var markedReadNow = false
                 if (mc.read && !ch.read) {
-                    queries.markChapterRead(1L, ch.id)
-                    wrote = true
+                    queries.markChapterReadAt(System.currentTimeMillis(), ch.id)
+                    history++
+                    markedReadNow = true
                 }
-                // （用户最终口径）：「只选择书架的书恢复**同时恢复阅读记录**」。
-                // 两档范围都写进度——上一版「只恢复书架就不写进度」把书架里的书读到哪里全丢了。
-                // 范围只决定**列哪些书**（见 `MihonImportMode.includes`），不再影响写什么。
                 if (mc.lastPageRead > 0L) {
-                    // totalPages=0：mihon 不记总页数；阅读器只用 chapterId 定位，无副作用
-                    queries.upsertProgress(mangaId, ch.id, mc.lastPageRead, 0L, System.currentTimeMillis())
-                    wrote = true
+                    val candidateUnread = !mc.read
+                    val isBetter = bestChapterId == null ||
+                        (candidateUnread && !bestIsUnread) ||
+                        (candidateUnread == bestIsUnread && ch.index > bestChapterIndex)
+                    if (isBetter) {
+                        bestChapterId = ch.id
+                        bestChapterIndex = ch.index
+                        bestLastPageRead = mc.lastPageRead
+                        bestIsUnread = candidateUnread
+                        bestAlreadyCounted = markedReadNow
+                    }
                 }
-                if (wrote) history++
+            }
+            if (bestChapterId != null) {
+                // CONSTRAINT: readingProgress 按 mangaId 单行存储，必须在遍历完成后统一写入最优候选，避免倒序章节覆盖最新进度。
+                queries.upsertProgress(mangaId, bestChapterId, bestLastPageRead, 0L, System.currentTimeMillis())
+                if (!bestAlreadyCounted) history++
             }
             OneResult.Ok(newManga, newChapters, history, coverRestored)
         } catch (e: kotlinx.coroutines.CancellationException) {
@@ -779,6 +855,9 @@ class BackupManager(
 
         /** 单备份 JSON 解压上限（防 Zip Bomb OOM）。 */
         const val MAX_BACKUP_UNCOMPRESSED_BYTES = 64L * 1024L * 1024L
+
+        /** 退出时自动 WebDAV 同步开关（采用 backup. 前缀以允许纯配置 JSON 迁移开关本身）。 */
+        const val PREF_AUTO_SYNC_ON_EXIT = "backup.autoSyncWebDavOnExit"
     }
 }
 
@@ -786,7 +865,8 @@ data class RestoreReport(
     val mangaCount: Int,
     val chapterCount: Int,
     val progressCount: Int,
-    val prefsCount: Int
+    val prefsCount: Int,
+    val compatibility: BackupCompatibilityInfo = BackupCompatibility.exact(),
 )
 
 data class WebDavBackupReport(

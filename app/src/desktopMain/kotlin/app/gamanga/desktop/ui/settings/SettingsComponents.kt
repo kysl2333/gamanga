@@ -82,6 +82,7 @@ import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupProperties
 import app.gamanga.desktop.ui.search.SuccessCheckBadge
 import app.gamanga.desktop.ui.theme.AppFont
+import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
 import kotlinx.coroutines.delay
@@ -166,7 +167,7 @@ internal fun SettingsHelpTip(
                     .background(if (active) Tokens.Color.AccentSoft else Tokens.Color.BgSunken)
                     .border(
                         width = 1.dp,
-                        color = if (active) Tokens.Color.Accent.copy(alpha = 0.4f) else Tokens.Color.BorderHairline,
+                        color = if (active) Tokens.Color.Indicator.copy(alpha = 0.45f) else Tokens.Color.BorderHairline,
                         shape = CircleShape,
                     )
                     .hoverable(interaction)
@@ -175,7 +176,7 @@ internal fun SettingsHelpTip(
             ) {
                 MixText(
                     "?",
-                    color = if (active) Tokens.Color.Accent else Tokens.Color.TextTertiary,
+                    color = if (active) Tokens.Color.AccentText else Tokens.Color.TextTertiary,
                     fontSize = 10.sp,
                     style = Tokens.Type.Caption.toTextStyle().copy(fontWeight = FontWeight.SemiBold),
                 )
@@ -253,21 +254,22 @@ internal fun SettingsCollapsibleCard(
         }
     }
 
+    val reduced = LocalReduceMotion.current
     val borderColor by animateColorAsState(
-        targetValue = if (highlighted) Tokens.Color.Accent else Color.Transparent,
-        animationSpec = tween(220),
+        targetValue = if (highlighted) Tokens.Color.Indicator else Color.Transparent,
+        animationSpec = Tokens.Motion.tweenOrSnap(220, reduced),
         label = "collapsibleHighlightBorder",
     )
     val chevronRotation by animateFloatAsState(
         targetValue = if (expanded) 180f else 0f,
-        animationSpec = tween(180),
+        animationSpec = Tokens.Motion.tweenOrSnap(180, reduced),
         label = "collapsibleChevron",
     )
     val headerInteraction = remember { MutableInteractionSource() }
     val headerHovered by headerInteraction.collectIsHoveredAsState()
     val headerBg by animateColorAsState(
         targetValue = if (headerHovered) Tokens.Color.HoverCollapsible else Tokens.Color.HoverCollapsible.copy(alpha = 0f),
-        animationSpec = tween(120),
+        animationSpec = Tokens.Motion.tweenOrSnap(120, reduced),
         label = "collapsibleHeaderHover",
     )
 
@@ -334,6 +336,7 @@ internal fun SettingsCollapsibleCard(
                 )
             }
             Spacer(Modifier.width(10.dp))
+            val chevronInk = Tokens.Color.TextTertiary
             Canvas(Modifier.size(14.dp).rotate(chevronRotation)) {
                 val p = Path().apply {
                     moveTo(size.width * 0.22f, size.height * 0.36f)
@@ -342,15 +345,15 @@ internal fun SettingsCollapsibleCard(
                 }
                 drawPath(
                     p,
-                    color = Tokens.Color.TextTertiary,
+                    color = chevronInk,
                     style = Stroke(width = 1.6.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
                 )
             }
         }
         AnimatedVisibility(
             visible = expanded,
-            enter = expandVertically(tween(180)) + fadeIn(tween(140)),
-            exit = shrinkVertically(tween(160)) + fadeOut(tween(120)),
+            enter = Tokens.Motion.fadeOrExpandEnter(reduced, 180),
+            exit = Tokens.Motion.fadeOrShrinkExit(reduced, 160),
         ) {
             Column(Modifier.fillMaxWidth().padding(bottom = 2.dp)) {
                 SettingsDivider()
@@ -381,7 +384,7 @@ internal fun SettingsCard(
     }
 
     val borderColor by animateColorAsState(
-        targetValue = if (highlighted) Tokens.Color.Accent else Tokens.Color.Accent.copy(alpha = 0f),
+        targetValue = if (highlighted) Tokens.Color.Indicator else Tokens.Color.Indicator.copy(alpha = 0f),
         animationSpec = tween(220),
         label = "cardHighlightBorder",
     )
@@ -493,14 +496,14 @@ internal fun SettingsField(
         singleLine = true,
         textStyle = TextStyle(fontSize = 12.5.sp, color = Tokens.Color.TextPrimary, fontFamily = AppFont.Ui),
         visualTransformation = if (password && !revealed) PasswordVisualTransformation() else VisualTransformation.None,
-        cursorBrush = SolidColor(Tokens.Color.Accent),
+        cursorBrush = SolidColor(Tokens.Color.Indicator),
         interactionSource = interaction,
         modifier = modifier.fillMaxWidth().height(34.dp)
             .clip(shape)
             .background(Tokens.Color.BgBase)
             .border(
                 1.dp,
-                if (focused) Tokens.Color.Accent.copy(alpha = .5f) else Tokens.Color.BorderHairline,
+                if (focused) Tokens.Color.Indicator.copy(alpha = .5f) else Tokens.Color.BorderHairline,
                 shape,
             )
             .padding(start = 10.dp, end = if (password && passwordToggle) 6.dp else 10.dp),
@@ -579,6 +582,7 @@ internal fun SettingsButton(
     val hovered by interaction.collectIsHoveredAsState()
     val pressed by interaction.collectIsPressedAsState()
     val shape = RoundedCornerShape(9.dp)
+    val reduced = LocalReduceMotion.current
     val background by animateColorAsState(
         targetValue = when {
             danger -> if (hovered && enabled) Tokens.Color.HoverNeutral else Tokens.Color.HoverNeutral.copy(alpha = 0f)
@@ -586,14 +590,14 @@ internal fun SettingsButton(
             primary && hovered -> Tokens.Color.AccentHover
             primary -> Tokens.Color.Accent
             hovered -> Tokens.Color.HoverNeutral
-            else -> Color.White
+            else -> Tokens.Color.BgElevatedSolid
         },
-        animationSpec = tween(Tokens.Motion.HoverMs),
+        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
         label = "settingsButtonBg",
     )
     val lift by animateDpAsState(
-        targetValue = if (!danger && hovered && enabled) 5.dp else 0.dp,
-        animationSpec = tween(140),
+        targetValue = if (!danger && hovered && enabled && !reduced) 5.dp else 0.dp,
+        animationSpec = Tokens.Motion.tweenOrSnap(140, reduced),
         label = "settingsButtonLift",
     )
     Row(
@@ -698,11 +702,11 @@ internal fun SettingsSwitch(checked: Boolean, onCheckedChange: (Boolean) -> Unit
         enabled = enabled,
         modifier = Modifier.scale(.84f),
         colors = SwitchDefaults.colors(
-            checkedThumbColor = Color.White,
-            checkedTrackColor = Tokens.Color.Accent,
+            checkedThumbColor = Tokens.Color.SwitchThumbOn,
+            checkedTrackColor = Tokens.Color.Indicator,
             checkedBorderColor = Color.Transparent,
-            uncheckedThumbColor = Color.White,
-            uncheckedTrackColor = Color(0xFFD6D6DC),
+            uncheckedThumbColor = Tokens.Color.SwitchThumbOff,
+            uncheckedTrackColor = Tokens.Color.SwitchTrackOff,
             uncheckedBorderColor = Color.Transparent,
         ),
     )
@@ -714,7 +718,8 @@ internal fun SettingsToast(text: String, error: Boolean) {
         Modifier
             .shadow(12.dp, RoundedCornerShape(14.dp), clip = false, ambientColor = Color(0x14000000), spotColor = Color(0x1F000000))
             .clip(RoundedCornerShape(14.dp))
-            .background(Color.White)
+            .background(Tokens.Color.BgElevatedSolid)
+            .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(14.dp))
             .padding(horizontal = 16.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(9.dp),
@@ -749,7 +754,7 @@ internal fun SettingsConfirm(
     AlertDialog(
         onDismissRequest = onDismiss,
         shape = RoundedCornerShape(20.dp),
-        containerColor = Color.White,
+        containerColor = Tokens.Color.BgElevatedSolid,
         tonalElevation = 0.dp,
         title = {
             MixText(

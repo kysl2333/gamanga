@@ -18,6 +18,10 @@ import app.gamanga.desktop.core.translate.LocalOcrSettings
 import app.gamanga.desktop.core.translate.PluginDownloadMirror
 import app.gamanga.desktop.core.translate.TextBoxRect
 import app.gamanga.desktop.core.translate.TranslateTargetLang
+import app.gamanga.desktop.core.translate.TranslateTextDirection
+import app.gamanga.desktop.core.translate.computeContinuousPrefetchPages
+import app.gamanga.desktop.core.translate.computePrefetchBudget
+import app.gamanga.desktop.core.translate.shouldAutoRetranslateOnOptionChange
 import app.gamanga.desktop.model.CropRect
 import app.gamanga.desktop.model.ReaderRotation
 import org.jetbrains.skia.Bitmap
@@ -566,5 +570,217 @@ class PluginAndTranslateTest {
         assertFalse(redacted.contains(fakeTokenPlanKey))
         assertFalse(redacted.contains("AAAA=="))
         assertFalse(redacted.contains("alice"))
+    }
+
+    @Test
+    fun optionChangeAutoRetranslateRespectsPausedAndUntranslatedStates() {
+        val readyContinuous = AiTranslateSettings(
+            enabled = true,
+            provider = AiProviderPreset.BILIBILI_INDEX_TRANSLATE,
+            continuousTranslate = true,
+        )
+        val readySingle = readyContinuous.copy(continuousTranslate = false)
+        val unreadyApi = AiTranslateSettings(
+            enabled = true,
+            provider = AiProviderPreset.OPENAI,
+            apiKey = "",
+            continuousTranslate = true,
+        )
+
+        // 1. 持续翻译运行中：切换语言/排版/引擎应立即触发重译
+        assertTrue(
+            shouldAutoRetranslateOnOptionChange(
+                nextSettings = readyContinuous,
+                continuousSessionActive = true,
+                visiblePages = listOf(10, 11),
+                translatedPages = setOf(10, 11, 12),
+                translatingPages = emptySet(),
+            ),
+        )
+
+        // 2. 暂停持续翻译后：即使当前页仍有旧译文，切换语言也绝不能误触发翻译
+        assertFalse(
+            shouldAutoRetranslateOnOptionChange(
+                nextSettings = readyContinuous,
+                continuousSessionActive = false,
+                visiblePages = listOf(10, 11),
+                translatedPages = setOf(10, 11, 12),
+                translatingPages = emptySet(),
+            ),
+        )
+
+        // 3. 持续翻译未启动（无译文）：切换选项不触发翻译
+        assertFalse(
+            shouldAutoRetranslateOnOptionChange(
+                nextSettings = readyContinuous,
+                continuousSessionActive = false,
+                visiblePages = listOf(10),
+                translatedPages = emptySet(),
+                translatingPages = emptySet(),
+            ),
+        )
+
+        // 4. 非持续翻译模式 + 当前页已有译文或正在翻译：应重译
+        assertTrue(
+            shouldAutoRetranslateOnOptionChange(
+                nextSettings = readySingle,
+                continuousSessionActive = false,
+                visiblePages = listOf(10, 11),
+                translatedPages = setOf(10),
+                translatingPages = emptySet(),
+            ),
+        )
+        assertTrue(
+            shouldAutoRetranslateOnOptionChange(
+                nextSettings = readySingle,
+                continuousSessionActive = false,
+                visiblePages = listOf(10),
+                translatedPages = emptySet(),
+                translatingPages = setOf(10),
+            ),
+        )
+
+        // 5. 非持续翻译模式 + 当前页没有译文（即便别页有译文）：绝不触发翻译
+        assertFalse(
+            shouldAutoRetranslateOnOptionChange(
+                nextSettings = readySingle,
+                continuousSessionActive = false,
+                visiblePages = listOf(10),
+                translatedPages = setOf(5, 12),
+                translatingPages = emptySet(),
+            ),
+        )
+
+        // 6. 切换到未配置 Key 的 AI API：不触发翻译
+        assertFalse(
+            shouldAutoRetranslateOnOptionChange(
+                nextSettings = unreadyApi,
+                continuousSessionActive = true,
+                visiblePages = listOf(10),
+                translatedPages = setOf(10),
+                translatingPages = emptySet(),
+            ),
+        )
+    }
+
+    @Test
+    fun translateCacheRemoveByPageUrlsEvictsCurrentAndSubsequentOnly() {
+        AiTranslateCache.clear()
+        val kPrev = AiTranslateCache.key("https://img/p1.jpg", AiTranslateMode.FULL_PAGE, null, TranslateTargetLang.ZH_CN, "m1")
+        val kCurr = AiTranslateCache.key(
+            pageUrl = "https://img/p2.jpg?x=a|b",
+            mode = AiTranslateMode.FULL_PAGE,
+            crop = null,
+            targetLang = TranslateTargetLang.ZH_CN,
+            model = "m1",
+            provider = "bilibili_index",
+            textDirection = TranslateTextDirection.AUTO,
+        )
+        val kCurrVert = AiTranslateCache.key(
+            pageUrl = "https://img/p2.jpg?x=a|b",
+            mode = AiTranslateMode.FULL_PAGE,
+            crop = null,
+            targetLang = TranslateTargetLang.ZH_CN,
+            model = "m1",
+            provider = "bilibili_index",
+            textDirection = TranslateTextDirection.VERTICAL,
+        )
+        val kCurrOtherProvider = AiTranslateCache.key(
+            pageUrl = "https://img/p2.jpg?x=a|b",
+            mode = AiTranslateMode.FULL_PAGE,
+            crop = null,
+            targetLang = TranslateTargetLang.ZH_CN,
+            model = "m1",
+            provider = "openai",
+            textDirection = TranslateTextDirection.AUTO,
+        )
+        val kNext = AiTranslateCache.key("https://img/p3.jpg", AiTranslateMode.FULL_PAGE, null, TranslateTargetLang.EN, "m1")
+        val dummy = AiTranslateResult(
+            items = emptyList(),
+            rawText = "",
+            thinking = "",
+            model = "m1",
+            elapsedMs = 1L,
+        )
+        assertTrue(kCurr != kCurrVert)
+        assertTrue(kCurr != kCurrOtherProvider)
+        AiTranslateCache.put(kPrev, dummy)
+        AiTranslateCache.put(kCurr, dummy)
+        AiTranslateCache.put(kCurrVert, dummy)
+        AiTranslateCache.put(kNext, dummy)
+
+        AiTranslateCache.removeByPageUrls(setOf("https://img/p2.jpg?x=a|b", "https://img/p3.jpg"))
+
+        assertNotNull(AiTranslateCache.get(kPrev))
+        assertNull(AiTranslateCache.get(kCurr))
+        assertNull(AiTranslateCache.get(kCurrVert))
+        assertNull(AiTranslateCache.get(kNext))
+        AiTranslateCache.clear()
+    }
+
+    @Test
+    fun doublePageContinuousPrefetchCoversFullNextSpreadInFreeAndApiModes() {
+        // 免费模式 + 双页模式（无论是否开提前预译）：下一跨页的两页必须一起进入预译，不能只预译 1 页
+        val freeDoublePrefetchOn = computePrefetchBudget(
+            isDoubleMode = true,
+            isFreeMode = true,
+            prefetchNext = true,
+        )
+        assertEquals(listOf(103, 104), computeContinuousPrefetchPages(
+            visiblePages = listOf(101, 102),
+            totalPages = 188,
+            translatedPages = setOf(101, 102),
+            translatingPages = emptySet(),
+            failedPages = emptySet(),
+            minAheadBuffer = freeDoublePrefetchOn.minAheadBuffer,
+            replenishBatch = freeDoublePrefetchOn.replenishBatch,
+        ))
+
+        val freeDoublePrefetchOff = computePrefetchBudget(
+            isDoubleMode = true,
+            isFreeMode = true,
+            prefetchNext = false,
+        )
+        assertEquals(listOf(103, 104), computeContinuousPrefetchPages(
+            visiblePages = listOf(101, 102),
+            totalPages = 188,
+            translatedPages = setOf(101, 102),
+            translatingPages = emptySet(),
+            failedPages = emptySet(),
+            minAheadBuffer = freeDoublePrefetchOff.minAheadBuffer,
+            replenishBatch = freeDoublePrefetchOff.replenishBatch,
+        ))
+
+        // API 模式 + 双页模式：同样完整覆盖下一跨页
+        val apiDoublePrefetchOn = computePrefetchBudget(
+            isDoubleMode = true,
+            isFreeMode = false,
+            prefetchNext = true,
+        )
+        assertEquals(listOf(103, 104), computeContinuousPrefetchPages(
+            visiblePages = listOf(101, 102),
+            totalPages = 188,
+            translatedPages = setOf(101, 102),
+            translatingPages = emptySet(),
+            failedPages = emptySet(),
+            minAheadBuffer = apiDoublePrefetchOn.minAheadBuffer,
+            replenishBatch = apiDoublePrefetchOn.replenishBatch,
+        ))
+
+        // 单页免费模式未开提前预译保持 1 页轻量预译
+        val freeSinglePrefetchOff = computePrefetchBudget(
+            isDoubleMode = false,
+            isFreeMode = true,
+            prefetchNext = false,
+        )
+        assertEquals(listOf(11), computeContinuousPrefetchPages(
+            visiblePages = listOf(10),
+            totalPages = 50,
+            translatedPages = setOf(10),
+            translatingPages = emptySet(),
+            failedPages = emptySet(),
+            minAheadBuffer = freeSinglePrefetchOff.minAheadBuffer,
+            replenishBatch = freeSinglePrefetchOff.replenishBatch,
+        ))
     }
 }

@@ -11,9 +11,13 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -27,7 +31,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -64,10 +71,12 @@ import app.gamanga.desktop.ui.shell.DragStripHeight
 import app.gamanga.desktop.ui.theme.AppTheme
 import app.gamanga.desktop.ui.theme.Tokens
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.awt.Dimension
 import java.awt.MouseInfo
 import java.awt.Point
@@ -129,6 +138,10 @@ fun main() {
         })
         ShortcutStore.loadFrom(repository)
         app.gamanga.desktop.core.AppModeStore.loadFrom(repository)
+        app.gamanga.desktop.model.ReaderHudStore.loadFrom(repository)
+        app.gamanga.desktop.core.AppMotionStore.loadFrom(repository)
+        app.gamanga.desktop.ui.theme.AppThemeStore.loadFrom(repository)
+        app.gamanga.desktop.ui.theme.AppThemeStore.startSystemWatcher()
         Sources.installCookieProvider { domain ->
             repository.getPref(LibraryRepository.cookiePrefKey(domain))
         }
@@ -141,9 +154,7 @@ fun main() {
             load = { repository.getPref(app.gamanga.desktop.source.CopyGuard.PREF_STATE) },
             save = { raw -> repository.setPrefAsync(app.gamanga.desktop.source.CopyGuard.PREF_STATE, raw.orEmpty()) },
         )
-        AppGraph.downloadManager.resumeInterrupted(
-            onlyLocalOrSelfHosted = AppModeStore.isPureLocalMode(),
-        )
+        AppGraph.downloadManager.pauseUnfinishedOnStartup()
         Http.configureProxy(
             enabled = repository.getPref(LibraryRepository.PREF_PROXY_ENABLED) == "1",
             host = repository.getPref(LibraryRepository.PREF_PROXY_HOST),
@@ -202,8 +213,14 @@ fun main() {
         position = WindowPosition(Alignment.Center)
     )
 
-    /** 真正退出应用：卸载全局键监听、清托盘、存窗口尺寸并收起全部阅读器窗口。 */
-    fun exitApp() {
+    val exitScope = rememberCoroutineScope()
+    var exitingSyncJob by remember { mutableStateOf<Job?>(null) }
+    var exitingSyncOverlay by remember { mutableStateOf(false) }
+    val exited = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
+
+    /** 真正退出应用（卸载全局键监听、清托盘、存窗口尺寸并收起全部子窗口）。 */
+    fun finishExit() {
+        if (!exited.compareAndSet(false, true)) return
         AppKeyDispatcher.uninstall()
         BossKeyTray.dispose(keepHidden = true)
         runCatching {
@@ -218,6 +235,58 @@ fun main() {
         app.gamanga.desktop.ui.local.LocalLibraryWindows.close()
         singleInstanceGuard?.release()
         exitApplication()
+    }
+
+    fun skipAndFinishExit() {
+        exitingSyncJob?.cancel()
+        exitingSyncJob = null
+        exitingSyncOverlay = false
+        finishExit()
+    }
+
+    /** 退出入口：若开启自动同步且存在本地数据变更，先后台最多等 5 秒同步 WebDAV，不阻塞强退。 */
+    fun exitApp() {
+        if (exitingSyncJob != null) {
+            skipAndFinishExit()
+            return
+        }
+        val backupManager = AppGraph.backupManager
+        if (!backupManager.hasPendingChangesForAutoSync()) {
+            finishExit()
+            return
+        }
+        exitingSyncJob = exitScope.launch {
+            try {
+                val client = withContext(Dispatchers.IO) {
+                    val autoSync = repository.getPref(app.gamanga.desktop.data.backup.BackupManager.PREF_AUTO_SYNC_ON_EXIT) == "1"
+                    if (autoSync) backupManager.createConfiguredWebDavClient() else null
+                }
+                if (client != null) {
+                    app.gamanga.desktop.ui.reader.ReaderWindows.closeAll()
+                    app.gamanga.desktop.ui.local.LocalLibraryWindows.close()
+                    if (!BossKeyTray.hidden) {
+                        exitingSyncOverlay = true
+                    }
+                    val synced = withTimeoutOrNull(5_000L) {
+                        withContext(Dispatchers.IO) {
+                            runCatching {
+                                backupManager.syncWithWebDav(client)
+                                true
+                            }.onFailure { err ->
+                                AppLog.w("WebDav", "退出自动同步失败，已放行退出：${err.message}")
+                            }.getOrDefault(false)
+                        }
+                    }
+                    if (synced == null) {
+                        AppLog.w("WebDav", "退出自动同步超过 5 秒超时，已放行退出")
+                    }
+                }
+            } finally {
+                exitingSyncOverlay = false
+                exitingSyncJob = null
+                finishExit()
+            }
+        }
     }
 
     DisposableEffect(singleInstanceGuard) {
@@ -338,12 +407,62 @@ fun main() {
                     )
                     .clip(RoundedCornerShape(Chrome.CornerRadius))
                     .background(Tokens.Color.BgBase)
-                    .border(1.dp, Color(0x0F000000), RoundedCornerShape(Chrome.CornerRadius))
+                    .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(Chrome.CornerRadius))
             ) {
                 // 页面内容。**拖拽把手不再放在这里**——它现在属于壳层（`NormalShell`）和
                 // 阅读器顶栏各自的布局带里，见 `ui/shell/WindowDrag.kt` 的三轮方案说明。
                 // 放在这里（窗口层）会盖住阅读器顶栏按钮，且与滚动容器抢垂直拖拽。
                 LaunchGate { GamangaApp(repository, onClose = ::onWindowCloseRequest) }
+                if (exitingSyncOverlay) {
+                    Box(
+                        Modifier
+                            .fillMaxSize()
+                            .background(Color(0x52000000))
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = {},
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        val cardShape = RoundedCornerShape(14.dp)
+                        Row(
+                            Modifier
+                                .shadow(Tokens.Elevation.Overlay, cardShape, clip = false)
+                                .clip(cardShape)
+                                .background(Tokens.Color.BgElevatedSolid)
+                                .border(1.dp, Tokens.Color.BorderHairline, cardShape)
+                                .padding(horizontal = 18.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            androidx.compose.material3.CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = Tokens.Color.Indicator,
+                            )
+                            app.gamanga.desktop.ui.theme.MixText(
+                                "正在同步 WebDAV 进度…",
+                                color = Tokens.Color.TextPrimary,
+                                fontSize = 13.sp,
+                            )
+                            Box(
+                                Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(Tokens.Color.BgSunken)
+                                    .clickable { skipAndFinishExit() }
+                                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                            ) {
+                                app.gamanga.desktop.ui.theme.MixText(
+                                    "跳过并立即退出",
+                                    color = Tokens.Color.AccentText,
+                                    fontSize = 12.sp,
+                                    style = Tokens.Type.Caption.toTextStyle().copy(fontWeight = FontWeight.Medium),
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
         }
@@ -434,12 +553,20 @@ private val SplashLogoSize = 218.dp
 @Composable
 private fun LaunchGate(content: @Composable () -> Unit) {
     val badge = remember { brandBitmap("brand/logo-badge-512.png") }
+    val reduced = app.gamanga.desktop.ui.theme.LocalReduceMotion.current
     val appear = remember { Animatable(0f) }
     val wobble = remember { Animatable(0f) }
     val reveal = remember { Animatable(0f) }
     var splashDone by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
+        if (reduced) {
+            appear.snapTo(1f)
+            wobble.snapTo(1f)
+            reveal.animateTo(1f, tween(80))
+            splashDone = true
+            return@LaunchedEffect
+        }
         // 弹入与抖动**同时**开始、**都跑完**才往下走。
         // 旧实现是「弹入 → 横幅掉落 → 才开始抖」，用户要的就是把最后那一步并到第一步里。
         coroutineScope {

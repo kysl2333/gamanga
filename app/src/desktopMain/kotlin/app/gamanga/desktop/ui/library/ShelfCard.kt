@@ -142,7 +142,7 @@ internal fun ShelfCard(
                 .aspectRatio(3f / 4f)
                 // 选中态：3dp 强调色描边（原型 `.card.picked .cover{box-shadow:0 0 0 3px accent}`）
                 .then(
-                    if (picked) Modifier.border(3.dp, Tokens.Color.Accent, RoundedCornerShape(Tokens.Radius.Card))
+                    if (picked) Modifier.border(3.dp, Tokens.Color.Indicator, RoundedCornerShape(Tokens.Radius.Card))
                     else Modifier
                 )
                 .background(Color(item.coverColorArgb))
@@ -200,7 +200,7 @@ internal fun ShelfCard(
                     modifier = Modifier
                         .align(Alignment.TopStart)
                         .padding(8.dp)
-                        .background(Color(0xE6FFFFFF), RoundedCornerShape(6.dp))
+                        .background(Tokens.Color.BgElevatedSolid.copy(alpha = 0.90f), RoundedCornerShape(6.dp))
                         .padding(horizontal = 6.dp, vertical = 2.dp),
                 )
             }
@@ -213,10 +213,10 @@ internal fun ShelfCard(
                         .size(24.dp)
                         .shadow(2.dp, CircleShape)
                         .clip(CircleShape)
-                        .background(if (picked) Tokens.Color.Accent else Color(0xEBFFFFFF))
+                        .background(if (picked) Tokens.Color.Accent else Tokens.Color.BgElevatedSolid.copy(alpha = 0.92f))
                         .border(
                             width = 1.5.dp,
-                            color = if (picked) Tokens.Color.Accent else Color(0x2E000000),
+                            color = if (picked) Tokens.Color.Indicator else Tokens.Color.BorderHairline,
                             shape = CircleShape,
                         ),
                     contentAlignment = Alignment.Center,

@@ -49,6 +49,7 @@ import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.model.HistoryEntry
 import app.gamanga.desktop.model.SourceType
 import app.gamanga.desktop.source.sourceNameOf
+import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
 import kotlinx.coroutines.delay
@@ -85,22 +86,23 @@ internal fun TopHistoryDropdown(
 
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
+    val reduced = LocalReduceMotion.current
     val btnBg by animateColorAsState(
         targetValue = when {
             expanded -> Tokens.Color.HoverNeutral
             hovered -> Tokens.Color.HoverNeutral
             else -> Tokens.Color.HoverNeutral.copy(alpha = 0f)
         },
-        animationSpec = tween(Tokens.Motion.HoverMs),
+        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
         label = "topHistoryBg",
     )
     val iconTint by animateColorAsState(
         targetValue = when {
-            expanded -> Tokens.Color.Accent
+            expanded -> Tokens.Color.AccentText
             hovered -> Tokens.Color.TextPrimary
             else -> Tokens.Color.TextTertiary
         },
-        animationSpec = tween(Tokens.Motion.HoverMs),
+        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
         label = "topHistoryTint",
     )
 
@@ -138,7 +140,7 @@ internal fun TopHistoryDropdown(
                         .heightIn(max = 420.dp)
                         .shadow(14.dp, menuShape, clip = false)
                         .clip(menuShape)
-                        .background(Color.White)
+                        .background(Tokens.Color.BgElevatedSolid)
                         .border(1.dp, Tokens.Color.BorderHairline, menuShape),
                 ) {
                     Row(
@@ -248,7 +250,7 @@ internal fun TopHistoryDropdown(
                             MixText(
                                 text = "撤销",
                                 style = Tokens.Type.Caption.toTextStyle().copy(fontWeight = FontWeight.Medium),
-                                color = Tokens.Color.Accent,
+                                color = Tokens.Color.AccentText,
                                 modifier = Modifier.clickable {
                                     repository.restoreHistory(undoEntry)
                                     removedForUndo = null

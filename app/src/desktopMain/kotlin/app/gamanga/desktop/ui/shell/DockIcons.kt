@@ -303,6 +303,17 @@ internal object DockIcons {
         "M6.5 10.5L12 5l5.5 5.5",
     )
 
+    val ChevronDown: ImageVector = strokeIcon(
+        "ChevronDown",
+        "M6 9l6 6 6-6",
+    )
+
+    val Alert: ImageVector = strokeIcon(
+        "Alert",
+        "M12 7.5v5.5",
+        "M12 16.8h.01",
+    )
+
     val Archive: ImageVector = strokeIcon(
         "Archive",
         "M4.5 5h15v4h-15z",

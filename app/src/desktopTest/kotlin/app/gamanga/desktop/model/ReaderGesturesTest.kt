@@ -229,18 +229,18 @@ class ReaderGesturesTest {
 
     @Test
     fun `stepSmoothWheel converges cleanly to exact target`() {
-        var remaining = 300f
+        var remaining = WHEEL_SCROLL_PX_PER_LINE
         var moved = 0f
         var frames = 0
-        while (remaining != 0f && frames < 60) {
+        while (remaining != 0f && frames < 80) {
             val step = stepSmoothWheel(remaining, 1f / 60f)
             moved += step
             remaining -= step
             frames++
         }
         assertEquals(0f, remaining)
-        assertEquals(300f, moved, 0.01f)
-        assertTrue(frames in 6..25, "平滑滚轮应在合理帧数内收尾：frames=$frames")
+        assertEquals(WHEEL_SCROLL_PX_PER_LINE, moved, 0.01f)
+        assertTrue(frames in 10..45, "平滑滚轮应在合理帧数内收尾：frames=$frames")
     }
 
     @Test

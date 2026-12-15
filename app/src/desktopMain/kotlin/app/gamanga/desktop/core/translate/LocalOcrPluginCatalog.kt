@@ -41,7 +41,7 @@ enum class OcrRecognizerTier(
     val shortLabel: String,
     val packId: LocalOcrPackId,
 ) {
-    PPOCR_V6_SMALL("ppocr_v6_small", "PP-OCRv6 小型（中英日 · 开箱）", "PP-OCRv6 小型", LocalOcrPackId.PPOCR_V6_SMALL),
+    PPOCR_V6_SMALL("ppocr_v6_small", "PP-OCRv6 小型（中英日通用）", "PP-OCRv6 小型", LocalOcrPackId.PPOCR_V6_SMALL),
     HAYAI_V27_QUANT("hayai_v27_quant", "Hayai-OCR v2.7 量化（日英高精度）", "Hayai-OCR v2.7", LocalOcrPackId.OCR_HAYAI_V27_QUANT);
 
     companion object {

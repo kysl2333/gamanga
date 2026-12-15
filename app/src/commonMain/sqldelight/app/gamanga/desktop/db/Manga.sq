@@ -25,6 +25,7 @@ CREATE TABLE chapter (
   isRead INTEGER NOT NULL DEFAULT 0,   -- common 源码集不支持 AS Boolean（会生成无法解析的 import Boolean）；0/1 由 Repository 转换
   lastOpenedAt INTEGER NOT NULL DEFAULT 0, -- 「点过」的时间戳（0 = 没点过）。F-39：详情页灰显判据，与 isRead 无关
   pageCount INTEGER NOT NULL DEFAULT 0, -- 每章页数（#30）：Komiic 源接口直给；G社接口没有，阅读时按 pages.size 回填。加列必须同步 GamangaDatabaseFactory.STEPS 补迁移，否则老库缺列崩库
+  readAt INTEGER NOT NULL DEFAULT 0,
   FOREIGN KEY (mangaId) REFERENCES manga(id) ON DELETE CASCADE
 );
 CREATE INDEX chapter_mangaId ON chapter(mangaId);
@@ -161,10 +162,13 @@ ORDER BY m.addedAt DESC;
 markAllChaptersRead:
 UPDATE chapter SET isRead = 1 WHERE mangaId = ?;
 
+markAllChaptersReadAt:
+UPDATE chapter SET isRead = 1, readAt = ? WHERE mangaId = ?;
+
 -- 整本标记未读（右键菜单在「整本已读」时切换成这一项，2026-10-26 用户要求）。
 -- 与单章口径一致：**连 lastOpenedAt 一起清**，否则章节仍是灰的，用户会以为没生效（F-39）。
 markAllChaptersUnread:
-UPDATE chapter SET isRead = 0, lastOpenedAt = 0 WHERE mangaId = ?;
+UPDATE chapter SET isRead = 0, lastOpenedAt = 0, readAt = 0 WHERE mangaId = ?;
 
 -- 书架内/外切换（新书架页的「移出书架」= 置 0，2026-10-26）。
 -- 为什么不用硬删：新书架页的删除**可撤销**（原型要求 6 秒撤销条）。
@@ -256,8 +260,8 @@ SELECT * FROM chapter WHERE mangaId = ? ORDER BY chapterIndex ASC;
 -- 注意：lastOpenedAt 必须一起写，否则「同步章节」用 INSERT OR REPLACE 会把
 -- 「点过」状态冲成 0（用户刚点过的章节又变回正常色）。调用方从旧行取值传进来。
 insertChapter:
-INSERT OR REPLACE INTO chapter (id, mangaId, name, chapterIndex, isRead, pageCount, lastOpenedAt)
-VALUES (?, ?, ?, ?, ?, ?, ?);
+INSERT OR REPLACE INTO chapter (id, mangaId, name, chapterIndex, isRead, pageCount, lastOpenedAt, readAt)
+VALUES (?, ?, ?, ?, ?, ?, ?, 0);
 
 -- 同步章节时**只刷新元信息**，不动 isRead / lastOpenedAt（2026-10-29 R-159）。
 --
@@ -291,12 +295,12 @@ UPDATE chapter SET lastOpenedAt = ? WHERE id = ?;
 -- 用 OR IGNORE 而不是 insertChapter 的 OR REPLACE：已经在书架里的章节
 -- 绝不能被这里重置 isRead / lastOpenedAt。
 insertGhostChapter:
-INSERT OR IGNORE INTO chapter (id, mangaId, name, chapterIndex, isRead, pageCount, lastOpenedAt)
-VALUES (?, ?, ?, ?, 0, 0, 0);
+INSERT OR IGNORE INTO chapter (id, mangaId, name, chapterIndex, isRead, pageCount, lastOpenedAt, readAt)
+VALUES (?, ?, ?, ?, 0, 0, 0, 0);
 
 -- F-39「标记未读」：已读和点过一起清，章节恢复原色
 markChapterUnread:
-UPDATE chapter SET isRead = 0, lastOpenedAt = 0 WHERE id = ?;
+UPDATE chapter SET isRead = 0, lastOpenedAt = 0, readAt = 0 WHERE id = ?;
 
 -- 阅读器取到整章图片后回填页数（#30）。行不存在（没入书架就试读）时静默跳过，
 -- 所以用 UPDATE 而不是 INSERT——chapter 有 mangaId 外键，试读场景插不进去。
@@ -305,6 +309,9 @@ UPDATE chapter SET pageCount = ? WHERE id = ?;
 
 markChapterRead:
 UPDATE chapter SET isRead = ? WHERE id = ?;
+
+markChapterReadAt:
+UPDATE chapter SET isRead = 1, readAt = ? WHERE id = ?;
 
 selectRecentProgress:
 SELECT p.mangaId AS mangaId, p.chapterId AS chapterId, p.page AS page, p.totalPages AS totalPages,
@@ -502,3 +509,22 @@ DELETE FROM category;
 
 clearAllMangaCategories:
 DELETE FROM mangaCategory;
+
+selectCompletedDownloadsForAutoClean:
+SELECT d.id AS id,
+       d.mangaId AS mangaId,
+       d.chapterId AS chapterId,
+       d.totalBytes AS totalBytes,
+       d.updatedAt AS downloadUpdatedAt,
+       m.source AS source,
+       COALESCE(c.isRead, 0) AS isRead,
+       COALESCE(c.readAt, 0) AS readAt,
+       COALESCE(c.lastOpenedAt, 0) AS lastOpenedAt,
+       CASE WHEN EXISTS(
+           SELECT 1 FROM bookmark b
+           WHERE b.mangaId = d.mangaId AND (b.chapterId = d.chapterId OR b.chapterId = d.id)
+       ) THEN 1 ELSE 0 END AS hasBookmark
+FROM downloadChapter d
+JOIN manga m ON m.id = d.mangaId
+LEFT JOIN chapter c ON c.id = d.id
+WHERE d.status = 'COMPLETED';

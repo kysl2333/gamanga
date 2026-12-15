@@ -5,6 +5,7 @@ import app.cash.sqldelight.coroutines.mapToList
 import app.cash.sqldelight.coroutines.mapToOneOrNull
 import app.gamanga.desktop.core.AppLog
 import app.gamanga.desktop.core.db.GamangaDatabaseFactory
+import app.gamanga.desktop.data.backup.refreshRuntimeStores
 import app.gamanga.desktop.db.MangaQueries
 import app.gamanga.desktop.db.GamangaDatabase
 import app.gamanga.desktop.source.SourceChapter
@@ -59,6 +60,14 @@ class LibraryRepository(private val db: GamangaDatabase) {
     private val writeScope = CoroutineScope(
         writeExecutor.asCoroutineDispatcher() + SupervisorJob() + asyncErrorHandler
     )
+
+    private val syncDataGeneration = java.util.concurrent.atomic.AtomicLong(0L)
+
+    fun currentSyncGeneration(): Long = syncDataGeneration.get()
+
+    fun markSyncDataDirty() {
+        syncDataGeneration.incrementAndGet()
+    }
 
     /** 书架条目（封面占位色随行返回，M3 有真实封面后改用 coverUrl）。 */
     data class LibraryItem(
@@ -385,6 +394,7 @@ class LibraryRepository(private val db: GamangaDatabase) {
                 id = id
             )
         }
+        markSyncDataDirty()
     }
 
     fun removeFromLibrary(mangaId: String) {
@@ -403,6 +413,7 @@ class LibraryRepository(private val db: GamangaDatabase) {
             setPref(PREF_PINNED, next.joinToString(","))
             pinnedIds.value = next
         }
+        markSyncDataDirty()
     }
 
     internal fun migrateAtomically(block: () -> String): String {
@@ -437,6 +448,7 @@ class LibraryRepository(private val db: GamangaDatabase) {
             setPref(PREF_PINNED, next.joinToString(","))
             pinnedIds.value = next
         }
+        markSyncDataDirty()
     }
 
     /**
@@ -446,7 +458,8 @@ class LibraryRepository(private val db: GamangaDatabase) {
      * （与 「灰 ≠ 已读」的口径一致：变灰看 lastOpenedAt，打勾看 isRead）。
      */
     fun markAllRead(mangaId: String) {
-        queries.markAllChaptersRead(mangaId)
+        queries.markAllChaptersReadAt(System.currentTimeMillis(), mangaId)
+        markSyncDataDirty()
         // 推进版本号：详情页拿它当 key 重读章节状态，否则标记完颜色不变（/）
         _progressVersion.value += 1
     }
@@ -459,6 +472,7 @@ class LibraryRepository(private val db: GamangaDatabase) {
      */
     fun markAllUnread(mangaId: String) {
         queries.markAllChaptersUnread(mangaId)
+        markSyncDataDirty()
         _progressVersion.value += 1
     }
 
@@ -482,6 +496,7 @@ class LibraryRepository(private val db: GamangaDatabase) {
             setPref(PREF_PINNED, next.joinToString(","))
             pinnedIds.value = next
         }
+        markSyncDataDirty()
     }
 
     /** 撤销移出书架（[hideFromLibrary] 的逆操作）。 */
@@ -490,6 +505,7 @@ class LibraryRepository(private val db: GamangaDatabase) {
         db.transaction {
             mangaIds.forEach { queries.setLibraryFlag(1L, it) }
         }
+        markSyncDataDirty()
     }
 
     // ---- 置顶----
@@ -503,13 +519,14 @@ class LibraryRepository(private val db: GamangaDatabase) {
         pinnedIds.value = next
     }
 
-    /** 备份恢复或同步落库后刷新内存镜像（置顶顺序、更新流与进度版本号）。 */
+    /** 备份恢复或同步落库后刷新内存镜像（置顶顺序、更新流、进度版本号与运行期配置 Store）。 */
     fun reloadAfterRestore() {
         pinnedIds.value = readPinnedIds()
         synchronized(_updateFeed) {
             _updateFeed.value = decodeUpdateFeedJson(getPref(PREF_UPDATE_FEED))
         }
         _progressVersion.value += 1
+        refreshRuntimeStores(this)
     }
 
     private fun readPinnedIds(): List<String> =
@@ -590,6 +607,7 @@ class LibraryRepository(private val db: GamangaDatabase) {
                     id = chapterId,
                 )
             }
+            persistChapterKindsInTx(mangaId, chapters.filterNot { it.navigationOnly })
         }
         return mangaId
     }
@@ -636,6 +654,7 @@ class LibraryRepository(private val db: GamangaDatabase) {
                     id = chapterId,
                 )
             }
+            persistChapterKindsInTx(mangaId, chapters.filterNot { it.navigationOnly })
         }
         app.gamanga.desktop.source.LocalMangaSource.decodePathId(manga.sourceId)?.let {
             removeIgnoredLocalPath(it)
@@ -847,13 +866,14 @@ class LibraryRepository(private val db: GamangaDatabase) {
                     id = newChId,
                 )
                 if (ch.name in readByName || ch.index in readByIndex) {
-                    queries.markChapterRead(1L, newChId)
+                    queries.markChapterReadAt(System.currentTimeMillis(), newChId)
                 }
                 val openedAt = openedByName[ch.name] ?: openedByIndex[ch.index] ?: 0L
                 if (openedAt > 0L) {
                     queries.markChapterOpened(openedAt, newChId)
                 }
             }
+            persistChapterKindsInTx(newLocalId, newChapters.filterNot { it.navigationOnly })
 
             if (oldProgress != null) {
                 val oldProgCh = oldChapters.firstOrNull { it.id == oldProgress.chapterId }
@@ -940,8 +960,9 @@ class LibraryRepository(private val db: GamangaDatabase) {
         if (existing.isEmpty() && queries.selectMangaById(localMangaId).executeAsOneOrNull()?.inLibrary != 1L) {
             return
         }
+        val realChapters = chapters.filterNot { it.navigationOnly }
         db.transaction {
-            chapters.filterNot { it.navigationOnly }.forEach { ch ->
+            realChapters.forEach { ch ->
                 val chapterId = "$localMangaId#${ch.id}"
                 queries.insertGhostChapter(chapterId, localMangaId, ch.name, ch.index.toLong())
                 queries.updateChapterMeta(
@@ -951,7 +972,73 @@ class LibraryRepository(private val db: GamangaDatabase) {
                     id = chapterId,
                 )
             }
+            // 持久化完整已解析的章节类型（话 / 卷 / 番外），保证详情页离线首帧精准还原且不跳变
+            persistChapterKindsInTx(localMangaId, realChapters)
         }
+    }
+
+    private fun persistChapterKindsInTx(
+        mangaId: String,
+        realChapters: List<app.gamanga.desktop.source.SourceChapter>,
+    ) {
+        if (realChapters.isEmpty()) return
+        val resolved = app.gamanga.desktop.source.resolveChapterKinds(realChapters)
+        val kindLines = resolved
+            .filter { it.kind != app.gamanga.desktop.source.ChapterKind.UNKNOWN }
+            .joinToString("\n") { ch ->
+                val safeId = ch.id.replace("\t", " ").replace("\r", "").replace("\n", "")
+                "$safeId\t${ch.kind.name}"
+            }
+        queries.upsertPref("chapterKinds.$mangaId", kindLines)
+    }
+
+    /** 读取已缓存的章节类型映射（sourceChapterId -> ChapterKind），供详情页本地首帧还原「话 / 卷 / 番外」。 */
+    fun chapterKindsOf(mangaId: String): Map<String, app.gamanga.desktop.source.ChapterKind> {
+        val raw = runCatching { queries.selectPref("chapterKinds.$mangaId").executeAsOneOrNull() }
+            .getOrNull()
+            .orEmpty()
+        if (raw.isBlank()) return emptyMap()
+        return buildMap {
+            raw.lineSequence().forEach { line ->
+                val tab = line.lastIndexOf('\t')
+                if (tab > 0) {
+                    val chId = line.substring(0, tab)
+                    val kind = runCatching {
+                        app.gamanga.desktop.source.ChapterKind.valueOf(line.substring(tab + 1).trim())
+                    }.getOrNull()
+                    if (kind != null) put(chId, kind)
+                }
+            }
+        }
+    }
+
+    /** 统一读取本地缓存章节并恢复已保存与推断后的「话 / 卷 / 番外」类型。 */
+    fun sourceChaptersOf(mangaId: String): List<app.gamanga.desktop.source.SourceChapter> {
+        val savedKinds = chapterKindsOf(mangaId)
+        val raw = chaptersOf(mangaId).map { c ->
+            val srcId = c.id.removePrefix("$mangaId#")
+            app.gamanga.desktop.source.SourceChapter(
+                id = srcId,
+                name = c.name,
+                index = c.index,
+                pageCount = c.pageCount,
+                kind = savedKinds[srcId] ?: app.gamanga.desktop.source.ChapterKind.UNKNOWN,
+            )
+        }
+        return app.gamanga.desktop.source.resolveChapterKinds(raw)
+    }
+
+    /** 读取详情页上次选中的「话 / 卷」页签（null 表示尚未保存，首次按进度自动定位）。 */
+    fun detailChapterShowVolumes(mangaId: String): Boolean? =
+        when (getPref(PREF_DETAIL_CHAPTER_TAB_PREFIX + mangaId)?.trim()) {
+            "volume" -> true
+            "chapter" -> false
+            else -> null
+        }
+
+    /** 保存详情页当前「话 / 卷」页签偏好，避免刷新或重开详情丢失切换位置。 */
+    fun setDetailChapterShowVolumesAsync(mangaId: String, showVolumes: Boolean) {
+        setPrefAsync(PREF_DETAIL_CHAPTER_TAB_PREFIX + mangaId, if (showVolumes) "volume" else "chapter")
     }
 
     /**
@@ -1080,7 +1167,9 @@ class LibraryRepository(private val db: GamangaDatabase) {
             queries.insertGhostChapter(chapterId, mangaId, name, chapterIndex.toLong())
             AppLog.i("Library", "标记已读补行 $chapterId（$name）")
         }
-        if (read) queries.markChapterRead(1L, chapterId) else queries.markChapterUnread(chapterId)
+        if (read) queries.markChapterReadAt(System.currentTimeMillis(), chapterId)
+        else queries.markChapterUnread(chapterId)
+        markSyncDataDirty()
         // 推进版本号：详情页拿它当 key 重读章节状态，否则标记完颜色不变（/）
         _progressVersion.value += 1
         return true
@@ -1101,6 +1190,23 @@ class LibraryRepository(private val db: GamangaDatabase) {
         if (seconds <= 0) return
         writeScope.launch { addReadingSeconds(seconds, day) }
     }
+
+    /** 查询已完成下载章节的清理候选元数据。 */
+    fun completedDownloadsForAutoClean(): List<CompletedDownloadAutoCleanRow> =
+        queries.selectCompletedDownloadsForAutoClean().executeAsList().map { row ->
+            CompletedDownloadAutoCleanRow(
+                id = row.id,
+                mangaId = row.mangaId,
+                chapterId = row.chapterId,
+                source = row.source,
+                totalBytes = row.totalBytes,
+                downloadUpdatedAt = row.downloadUpdatedAt,
+                isRead = row.isRead != 0L,
+                readAt = row.readAt,
+                lastOpenedAt = row.lastOpenedAt,
+                hasBookmark = row.hasBookmark != 0L,
+            )
+        }
 
     /** 阅读统计快照。 */
     fun readingStats(today: String = java.time.LocalDate.now().toString()): ReadingStats =
@@ -1204,6 +1310,7 @@ class LibraryRepository(private val db: GamangaDatabase) {
         val now = System.currentTimeMillis()
         val id = java.util.UUID.randomUUID().toString()
         queries.insertCategory(id = id, name = name, sortOrder = nextOrder, createdAt = now)
+        markSyncDataDirty()
         MangaCategory(id = id, name = name, sortOrder = nextOrder.toInt(), createdAt = now)
     }
 
@@ -1212,6 +1319,7 @@ class LibraryRepository(private val db: GamangaDatabase) {
         val existing = queries.selectAllCategories().executeAsList()
         require(existing.none { it.id != id && it.name.equals(name, ignoreCase = true) }) { "分类「$name」已存在" }
         queries.renameCategory(name = name, id = id)
+        markSyncDataDirty()
     }
 
     fun deleteCategory(id: String) {
@@ -1219,6 +1327,7 @@ class LibraryRepository(private val db: GamangaDatabase) {
             queries.deleteMangaCategoryByCategory(id)
             queries.deleteCategory(id)
         }
+        markSyncDataDirty()
     }
 
     fun setMangaCategories(mangaId: String, categoryIds: Collection<String>) {
@@ -1228,6 +1337,7 @@ class LibraryRepository(private val db: GamangaDatabase) {
                 queries.insertMangaCategory(mangaId = mangaId, categoryId = catId)
             }
         }
+        markSyncDataDirty()
     }
 
     fun assignCategoryToManga(mangaIds: Collection<String>, categoryId: String) {
@@ -1237,6 +1347,7 @@ class LibraryRepository(private val db: GamangaDatabase) {
                 queries.insertMangaCategory(mangaId = mangaId, categoryId = categoryId)
             }
         }
+        markSyncDataDirty()
     }
 
     fun recordUpdateFeedEntries(entries: List<UpdateFeedEntry>) {
@@ -1559,6 +1670,7 @@ class LibraryRepository(private val db: GamangaDatabase) {
         val existing = queries.selectBookmarkAt(mangaId, chapterId, page.toLong()).executeAsOneOrNull()
         if (existing != null) {
             queries.deleteBookmarkById(existing.id)
+            markSyncDataDirty()
             return false
         }
         val id = "$mangaId|$chapterId|$page"
@@ -1571,11 +1683,13 @@ class LibraryRepository(private val db: GamangaDatabase) {
             note = note,
             createdAt = System.currentTimeMillis(),
         )
+        markSyncDataDirty()
         return true
     }
 
     fun deleteBookmark(id: String) {
         queries.deleteBookmarkById(id)
+        markSyncDataDirty()
     }
 
     /** 恢复被删除的书签（阅读器书签面板撤回用）。 */
@@ -1589,6 +1703,7 @@ class LibraryRepository(private val db: GamangaDatabase) {
             note = bookmark.note,
             createdAt = bookmark.createdAt,
         )
+        markSyncDataDirty()
     }
 
     /**
@@ -1604,7 +1719,8 @@ class LibraryRepository(private val db: GamangaDatabase) {
                 totalPages = progress.totalPages.toLong(),
                 updatedAt = System.currentTimeMillis()
             )
-            if (markChapterRead) queries.markChapterRead(1L, progress.chapterId)
+            if (markChapterRead) queries.markChapterReadAt(System.currentTimeMillis(), progress.chapterId)
+            markSyncDataDirty()
             // 在写线程里自增：详情页 collect 到这个值就重读进度（见 progressVersion 注释）
             _progressVersion.value += 1
         }
@@ -1724,6 +1840,9 @@ class LibraryRepository(private val db: GamangaDatabase) {
 
         /** 拷贝漫画下载开关（"1" 允许，其余禁止）。 */
         const val PREF_ALLOW_COPYMANGA_DOWNLOAD = "download.allowCopymanga"
+
+        /** 详情页章节「话 / 卷」默认视图记忆前缀。 */
+        const val PREF_DETAIL_CHAPTER_TAB_PREFIX = "detail.chapterTab."
 
         /** 源站导出的 cookie 持久化 key（M3/M4 原生适配器读取）。 */
         fun cookiePrefKey(domain: String) = "cookies.$domain"

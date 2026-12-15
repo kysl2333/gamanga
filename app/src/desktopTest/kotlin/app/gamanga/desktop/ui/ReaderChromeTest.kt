@@ -11,8 +11,11 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.unit.dp
 import app.gamanga.desktop.data.LibraryRepository
+import app.gamanga.desktop.model.ReaderHudSettings
 import app.gamanga.desktop.model.ReaderMode
 import app.gamanga.desktop.model.ReaderSettings
+import app.gamanga.desktop.model.ReaderToolbarButton
+import app.gamanga.desktop.source.ChapterKind
 import app.gamanga.desktop.source.PageImage
 import app.gamanga.desktop.ui.reader.*
 import app.gamanga.desktop.source.SourceChapter
@@ -95,6 +98,13 @@ class ReaderChromeTest {
             }
         }
         rule.waitForIdle()
+        val verticalHeight = rule.onNodeWithTag("reader-settings-panel").fetchSemanticsNode().boundsInRoot.height
+        val maxThreshold = with(rule.density) { 580.dp.toPx() }
+        assertTrue(verticalHeight < maxThreshold, "面板高度不应撑满空白上限：height=$verticalHeight max=$maxThreshold")
+
+        // 展开「画面与高级」折叠区后验证模式动态项
+        rule.onNodeWithTag("reader-section-advanced").performSemanticsAction(SemanticsActions.OnClick) { it() }
+        rule.waitForIdle()
         rule.onNodeWithText("条漫衔接").assertExists()
         rule.onNodeWithText("自动滚动").assertExists()
         rule.onNodeWithText("护眼灰").assertExists()
@@ -104,9 +114,6 @@ class ReaderChromeTest {
         rule.onAllNodesWithText("翻页方向").assertCountEquals(0)
         rule.onAllNodesWithText("首页单页").assertCountEquals(0)
         rule.onAllNodesWithText("深灰").assertCountEquals(0)
-        val verticalHeight = rule.onNodeWithTag("reader-settings-panel").fetchSemanticsNode().boundsInRoot.height
-        val maxThreshold = with(rule.density) { 580.dp.toPx() }
-        assertTrue(verticalHeight < maxThreshold, "面板高度不应撑满空白上限：height=$verticalHeight max=$maxThreshold")
 
         rule.runOnIdle { settings = settings.copy(mode = ReaderMode.SINGLE) }
         rule.waitForIdle()
@@ -199,5 +206,98 @@ class ReaderChromeTest {
         rule.waitForIdle()
         rule.onNodeWithTag("reader-seek-preview").assertExists()
         rule.onAllNodesWithText("未缓存").assertCountEquals(0)
+    }
+
+    @Test fun `local reader bar shows open folder action and bottom group respects hud order and hidden set`() {
+        var folderClicks = 0
+        val customHud = ReaderHudSettings(
+            showSeekThumbnail = false,
+            buttonOrder = listOf(
+                ReaderToolbarButton.SCREENSHOT,
+                ReaderToolbarButton.TOC,
+                ReaderToolbarButton.BOOKMARK,
+                ReaderToolbarButton.AI,
+                ReaderToolbarButton.AUTO_SCROLL,
+            ),
+            hiddenButtons = setOf(ReaderToolbarButton.BOOKMARK),
+        )
+        rule.setContent {
+            MaterialTheme {
+                Column(Modifier.width(960.dp)) {
+                    ReaderBar(
+                        title = "本地漫画",
+                        chapterName = "第 1 话",
+                        index = 0,
+                        total = 2,
+                        page = 0,
+                        pageCount = 5,
+                        onJumpPage = {},
+                        onBrowser = {},
+                        onClose = {},
+                        showBrowser = false,
+                        onOpenLocalFolder = { folderClicks++ },
+                    )
+                    ReaderBottomGroup(
+                        canPrev = false,
+                        canNext = true,
+                        settingsOpen = false,
+                        onPrev = {},
+                        onNext = {},
+                        onToggleSettings = {},
+                        showAutoScroll = true,
+                        showTranslate = true,
+                        hudSettings = customHud,
+                    )
+                }
+            }
+        }
+        rule.waitForIdle()
+        rule.onAllNodesWithContentDescription("在浏览器查看").assertCountEquals(0)
+        rule.onNodeWithContentDescription("打开本地文件夹").performSemanticsAction(SemanticsActions.OnClick) { it() }
+        rule.runOnIdle { assertEquals(1, folderClicks) }
+
+        // 书签已隐藏，其余按钮按定制顺序排列（截图在目录左侧）
+        rule.onAllNodesWithContentDescription("添加书签").assertCountEquals(0)
+        val shotBounds = rule.onNodeWithContentDescription("一键截图").fetchSemanticsNode().boundsInRoot
+        val tocBounds = rule.onNodeWithContentDescription("查看目录").fetchSemanticsNode().boundsInRoot
+        assertTrue(shotBounds.left < tocBounds.left, "一键截图应排在查看目录左侧：$shotBounds vs $tocBounds")
+    }
+
+    @Test fun `chapter panel covers both chapters and volumes with grouped adjacent navigation`() {
+        val mixed = listOf(
+            SourceChapter("v1", "第1卷", 0, 180, kind = ChapterKind.VOLUME),
+            SourceChapter("v2", "第2卷", 1, 185, kind = ChapterKind.VOLUME),
+            SourceChapter("c1", "第1话", 2, 24, kind = ChapterKind.CHAPTER),
+            SourceChapter("c2", "第2话", 3, 22, kind = ChapterKind.CHAPTER),
+        )
+        assertEquals(3, adjacentChapterIndex(mixed, 2, +1))
+        assertEquals(-1, adjacentChapterIndex(mixed, 3, +1), "话末不能直接串进卷")
+        assertEquals(0, adjacentChapterIndex(mixed, 1, -1))
+        assertEquals(-1, adjacentChapterIndex(mixed, 0, -1))
+        assertEquals(-1, adjacentChapterIndex(mixed, 2, -1), "话首往前不能串回第2卷")
+        assertEquals(0 to 2, groupedChapterPosition(mixed, 2), "第1话应在话分组第1/2位")
+        assertEquals(1 to 2, groupedChapterPosition(mixed, 1), "第2卷应在卷分组第2/2位")
+
+        var selectedIdx = -1
+        rule.setContent {
+            MaterialTheme {
+                ReaderChapterPanel(
+                    chapters = mixed,
+                    currentIndex = 2,
+                    onSelect = { selectedIdx = it },
+                )
+            }
+        }
+        rule.waitForIdle()
+        rule.onNodeWithTag("reader-toc-chapters").assertExists()
+        rule.onNodeWithTag("reader-toc-volumes").assertExists()
+        rule.onNodeWithText("第1话").assertExists()
+        rule.onAllNodesWithText("第1卷").assertCountEquals(0)
+
+        rule.onNodeWithTag("reader-toc-volumes").performMouseInput { click() }
+        rule.waitForIdle()
+        rule.onNodeWithText("第2卷").assertExists()
+        rule.onNodeWithTag("reader-chapter-1").performMouseInput { click() }
+        rule.runOnIdle { assertEquals(1, selectedIdx) }
     }
 }

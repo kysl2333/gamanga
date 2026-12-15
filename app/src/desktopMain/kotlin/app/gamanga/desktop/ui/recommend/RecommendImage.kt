@@ -12,8 +12,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.*
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
@@ -50,6 +52,8 @@ import androidx.compose.ui.layout.ContentScale
 import app.gamanga.desktop.source.BangumiMirror
 import app.gamanga.desktop.source.BangumiMirrors
 import app.gamanga.desktop.source.Http
+import app.gamanga.desktop.ui.theme.GamangaPalettes
+import app.gamanga.desktop.ui.theme.LocalGamangaColors
 import app.gamanga.desktop.ui.theme.Tokens
 import kotlinx.coroutines.*
 import kotlinx.coroutines.CompletableDeferred
@@ -337,138 +341,142 @@ internal fun RecommendImagePreview(url: String, title: String, onDismiss: () -> 
     val fileDialog = LocalFileDialogState.current
     LaunchedEffect(message) { if (message != null) { delay(3000); message = null } }
 
-    Box(
-        Modifier
-            .fillMaxSize()
-            .testTag("recommend-image-preview")
-            .background(Color(0xCC000000))
-            .focusRequester(focus)
-            .focusable()
-            .onPreviewKeyEvent { event ->
-                if (event.type == KeyEventType.KeyDown && event.key == Key.Escape) {
-                    if (menu != null) menu = null else onDismiss()
-                    true
-                } else {
-                    false
-                }
-            }
-            .primaryPress { onDismiss() },
-    ) {
-        Box(
-            Modifier
-                .align(Alignment.Center)
-                .padding(horizontal = 48.dp, vertical = 56.dp)
-                .onGloballyPositioned { origin = it.localToWindow(Offset.Zero) }
-                .onPointerEvent(PointerEventType.Press) { event ->
-                    when {
-                        event.buttons.isSecondaryPressed -> {
-                            menu = origin + event.changes.first().position
-                            event.changes.forEach { it.consume() }
-                        }
-                        event.buttons.isPrimaryPressed -> {
-                            event.changes.forEach { it.consume() }
+    CompositionLocalProvider(LocalGamangaColors provides GamangaPalettes.SkyBlueLight) {
+        MaterialTheme(colorScheme = lightColorScheme(primary = RecommendTokens.Pink, secondary = RecommendTokens.Bright, surface = Color.White)) {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .testTag("recommend-image-preview")
+                    .background(Color(0xCC000000))
+                    .focusRequester(focus)
+                    .focusable()
+                    .onPreviewKeyEvent { event ->
+                        if (event.type == KeyEventType.KeyDown && event.key == Key.Escape) {
+                            if (menu != null) menu = null else onDismiss()
+                            true
+                        } else {
+                            false
                         }
                     }
-                },
-            contentAlignment = Alignment.Center,
-        ) {
-            image?.let { bmp ->
-                Image(
-                    bmp,
-                    title,
+                    .primaryPress { onDismiss() },
+            ) {
+                Box(
                     Modifier
-                        .shadow(20.dp, RoundedCornerShape(12.dp))
-                        .clip(RoundedCornerShape(12.dp)),
-                    contentScale = ContentScale.Fit,
-                )
-            }
-            if (loading) {
-                Surface(
-                    shape = RoundedCornerShape(50),
-                    color = Color(0x99000000),
-                    modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp),
+                        .align(Alignment.Center)
+                        .padding(horizontal = 48.dp, vertical = 56.dp)
+                        .onGloballyPositioned { origin = it.localToWindow(Offset.Zero) }
+                        .onPointerEvent(PointerEventType.Press) { event ->
+                            when {
+                                event.buttons.isSecondaryPressed -> {
+                                    menu = origin + event.changes.first().position
+                                    event.changes.forEach { it.consume() }
+                                }
+                                event.buttons.isPrimaryPressed -> {
+                                    event.changes.forEach { it.consume() }
+                                }
+                            }
+                        },
+                    contentAlignment = Alignment.Center,
                 ) {
-                    CircularProgressIndicator(
-                        Modifier.padding(8.dp).size(18.dp),
-                        color = Color.White,
-                        strokeWidth = 2.dp,
-                    )
-                }
-            }
-            menu?.let { anchor ->
-                WindowMenu(anchor, onDismiss = { menu = null }) {
-                    MenuItemRow("复制图片链接", DockIcons.Picture, false) {
-                        menu = null
-                        runCatching {
-                            Toolkit.getDefaultToolkit().systemClipboard.setContents(StringSelection(origUrl), null)
-                        }
-                        message = "已复制图片链接"
+                    image?.let { bmp ->
+                        Image(
+                            bmp,
+                            title,
+                            Modifier
+                                .shadow(20.dp, RoundedCornerShape(12.dp))
+                                .clip(RoundedCornerShape(12.dp)),
+                            contentScale = ContentScale.Fit,
+                        )
                     }
-                    MenuItemRow("保存图片", DockIcons.Picture, false) {
-                        menu = null
-                        val defaultName = defaultCoverFileName(title.ifBlank { "图片" })
-                        fun saveTo(target: java.io.File) {
-                            scope.launch {
-                                try {
-                                    val data = Http.getThumbnailBytes(origUrl)
-                                    withContext(Dispatchers.IO) { target.writeBytes(data) }
-                                    message = "图片已保存"
-                                } catch (e: CancellationException) { throw e }
-                                catch (_: Exception) { message = "保存失败，请重试" }
+                    if (loading) {
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = Color(0x99000000),
+                            modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp),
+                        ) {
+                            CircularProgressIndicator(
+                                Modifier.padding(8.dp).size(18.dp),
+                                color = Color.White,
+                                strokeWidth = 2.dp,
+                            )
+                        }
+                    }
+                    menu?.let { anchor ->
+                        WindowMenu(anchor, onDismiss = { menu = null }) {
+                            MenuItemRow("复制图片链接", DockIcons.Picture, false) {
+                                menu = null
+                                runCatching {
+                                    Toolkit.getDefaultToolkit().systemClipboard.setContents(StringSelection(origUrl), null)
+                                }
+                                message = "已复制图片链接"
+                            }
+                            MenuItemRow("保存图片", DockIcons.Picture, false) {
+                                menu = null
+                                val defaultName = defaultCoverFileName(title.ifBlank { "图片" })
+                                fun saveTo(target: java.io.File) {
+                                    scope.launch {
+                                        try {
+                                            val data = Http.getThumbnailBytes(origUrl)
+                                            withContext(Dispatchers.IO) { target.writeBytes(data) }
+                                            message = "图片已保存"
+                                        } catch (e: CancellationException) { throw e }
+                                        catch (_: Exception) { message = "保存失败，请重试" }
+                                    }
+                                }
+                                if (fileDialog != null) {
+                                    fileDialog.open(
+                                        AppFileDialogRequest(
+                                            mode = AppFileDialogMode.SAVE_FILE,
+                                            title = "保存推荐图片",
+                                            confirmText = "保存图片",
+                                            extensions = setOf("jpg", "jpeg", "png", "webp"),
+                                            defaultFileName = defaultName,
+                                            scopeKey = "save-cover",
+                                            onPickFiles = { files -> files.firstOrNull()?.let(::saveTo) },
+                                        )
+                                    )
+                                } else {
+                                    chooseCoverSaveFile(defaultName)?.let(::saveTo)
+                                }
                             }
                         }
-                        if (fileDialog != null) {
-                            fileDialog.open(
-                                AppFileDialogRequest(
-                                    mode = AppFileDialogMode.SAVE_FILE,
-                                    title = "保存推荐图片",
-                                    confirmText = "保存图片",
-                                    extensions = setOf("jpg", "jpeg", "png", "webp"),
-                                    defaultFileName = defaultName,
-                                    scopeKey = "save-cover",
-                                    onPickFiles = { files -> files.firstOrNull()?.let(::saveTo) },
-                                )
-                            )
-                        } else {
-                            chooseCoverSaveFile(defaultName)?.let(::saveTo)
-                        }
                     }
                 }
-            }
-        }
-        Box(Modifier.align(Alignment.TopEnd).padding(20.dp)) {
-            RoundAction(CloseIcon, "关闭图片预览") { onDismiss() }
-        }
-        Surface(
-            shape = RecommendTokens.Button,
-            color = Color(0xAA000000),
-            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 20.dp),
-        ) {
-            Row(
-                Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (title.isNotBlank()) {
-                    Text(
-                        title,
-                        color = Color.White,
-                        fontSize = 13.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                Box(Modifier.align(Alignment.TopEnd).padding(20.dp)) {
+                    RoundAction(CloseIcon, "关闭图片预览") { onDismiss() }
                 }
-                Text("点击空白处或按 Esc 关闭", color = Color(0xCCFFFFFF), fontSize = 12.sp)
-            }
-        }
-        message?.let { text ->
-            Surface(
-                shape = RecommendTokens.Button,
-                color = Color.White,
-                shadowElevation = 4.dp,
-                modifier = Modifier.align(Alignment.TopCenter).padding(top = 20.dp),
-            ) {
-                Text(text, color = Tokens.Color.TextPrimary, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp))
+                Surface(
+                    shape = RecommendTokens.Button,
+                    color = Color(0xAA000000),
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 20.dp),
+                ) {
+                    Row(
+                        Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (title.isNotBlank()) {
+                            Text(
+                                title,
+                                color = Color.White,
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Text("点击空白处或按 Esc 关闭", color = Color(0xCCFFFFFF), fontSize = 12.sp)
+                    }
+                }
+                message?.let { text ->
+                    Surface(
+                        shape = RecommendTokens.Button,
+                        color = Color.White,
+                        shadowElevation = 4.dp,
+                        modifier = Modifier.align(Alignment.TopCenter).padding(top = 20.dp),
+                    ) {
+                        Text(text, color = RecommendTokens.Ink, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp))
+                    }
+                }
             }
         }
     }

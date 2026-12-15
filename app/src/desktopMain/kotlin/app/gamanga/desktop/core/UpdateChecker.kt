@@ -29,11 +29,21 @@ sealed interface UpdateCheckOutcome {
         val checkedAt: Long,
     ) : UpdateCheckOutcome
 
+    data class NotModified(
+        val checkedAt: Long,
+        val etag: String?,
+    ) : UpdateCheckOutcome
+
     data class Failed(
         val message: String,
         val releasesUrl: String = UpdateChecker.RELEASES_PAGE_URL,
     ) : UpdateCheckOutcome
 }
+
+data class ConditionalUpdateResult(
+    val outcome: UpdateCheckOutcome,
+    val etag: String? = null,
+)
 
 private data class ParsedSemVer(
     val nums: List<Int>,
@@ -143,6 +153,76 @@ object UpdateChecker {
 
     const val PREF_LAST_CHECK_AT = "update.lastCheckAt"
     const val PREF_LAST_LATEST_VERSION = "update.lastLatestVersion"
+    const val PREF_AUTO_CHECK = "update.autoCheck"
+    const val PREF_LAST_ETAG = "update.lastEtag"
+    const val PREF_IGNORED_VERSION = "update.ignoredVersion"
+    const val AUTO_CHECK_INTERVAL_MS = 24L * 3_600_000L
+
+    fun shouldAutoCheck(
+        autoCheckEnabled: Boolean,
+        pureLocalMode: Boolean,
+        lastCheckAtMs: Long,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean {
+        if (!autoCheckEnabled || pureLocalMode) return false
+        if (lastCheckAtMs <= 0L) return true
+        return (nowMs - lastCheckAtMs) >= AUTO_CHECK_INTERVAL_MS
+    }
+
+    fun shouldNotifyUpdate(
+        outcome: UpdateCheckOutcome?,
+        ignoredVersion: String?,
+    ): UpdateCheckOutcome.UpdateAvailable? {
+        val avail = outcome as? UpdateCheckOutcome.UpdateAvailable ?: return null
+        val ignored = ignoredVersion?.trim()?.removePrefix("v")?.removePrefix("V").orEmpty()
+        val latest = avail.latestVersion.trim().removePrefix("v").removePrefix("V")
+        if (ignored.isNotEmpty() && ignored.equals(latest, ignoreCase = true)) return null
+        return avail
+    }
+
+    suspend fun checkLatestConditional(
+        currentVersion: String = AppVersion.VERSION,
+        cachedEtag: String? = null,
+        nowMs: Long = System.currentTimeMillis(),
+        fetcher: suspend (url: String, etag: String?) -> Http.ConditionalTextResponse = { url, etag ->
+            Http.getTextConditional(
+                url = url,
+                headers = mapOf(
+                    "Accept" to "application/vnd.github+json",
+                    "User-Agent" to AppVersion.UA_PRODUCT,
+                ),
+                etag = etag,
+                sourceType = null,
+            )
+        },
+    ): ConditionalUpdateResult = try {
+        val res = fetcher(LATEST_RELEASE_API, cachedEtag)
+        if (res.status == 304) {
+            ConditionalUpdateResult(
+                outcome = UpdateCheckOutcome.NotModified(checkedAt = nowMs, etag = res.etag ?: cachedEtag),
+                etag = res.etag ?: cachedEtag,
+            )
+        } else {
+            val outcome = parseGitHubLatestRelease(res.body, currentVersion = currentVersion, nowMs = nowMs)
+            ConditionalUpdateResult(outcome = outcome, etag = res.etag ?: cachedEtag)
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: HttpException) {
+        val hint = when (e.status) {
+            403, 429 -> "GitHub API 访问受限或触发速率限制，请稍后重试或直接打开发布页"
+            404 -> "暂未找到已公开发布的版本，可直接打开发布页查看"
+            else -> "检查更新失败（HTTP ${e.status}）"
+        }
+        AppLog.w("Update", "check failed http=${e.status}", e)
+        ConditionalUpdateResult(UpdateCheckOutcome.Failed(hint), cachedEtag)
+    } catch (e: Throwable) {
+        AppLog.w("Update", "check failed", e)
+        ConditionalUpdateResult(
+            UpdateCheckOutcome.Failed("无法连接更新服务器（${e.message?.take(60) ?: "网络不可达"}）"),
+            cachedEtag,
+        )
+    }
 
     suspend fun checkLatest(
         currentVersion: String = AppVersion.VERSION,

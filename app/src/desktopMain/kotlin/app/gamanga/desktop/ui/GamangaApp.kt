@@ -1,11 +1,19 @@
 package app.gamanga.desktop.ui
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Icon
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
@@ -21,10 +29,16 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.gamanga.desktop.core.AppModeStore
+import app.gamanga.desktop.core.AppVersion
+import app.gamanga.desktop.core.UpdateCheckOutcome
+import app.gamanga.desktop.core.UpdateChecker
 import app.gamanga.desktop.core.sanitizeNavForMode
 import app.gamanga.desktop.core.shouldRunOnlineBackgroundTasks
 import app.gamanga.desktop.data.AppGraph
@@ -45,8 +59,12 @@ import app.gamanga.desktop.ui.local.LocalLibraryWindows
 import app.gamanga.desktop.ui.reader.ReaderWindows
 import app.gamanga.desktop.ui.recommend.RecommendScreen
 import app.gamanga.desktop.ui.shell.AppShell
+import app.gamanga.desktop.ui.shell.DockIcons
+import app.gamanga.desktop.ui.shell.DockMetrics
 import app.gamanga.desktop.ui.shell.NavItem
 import app.gamanga.desktop.ui.shell.TopHistoryDropdown
+import app.gamanga.desktop.ui.theme.MixText
+import app.gamanga.desktop.ui.theme.Tokens
 
 @Composable
 fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
@@ -138,6 +156,58 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
                 ReaderWindows.activateWindow(mainWindow)
             },
         )
+    }
+
+    var pendingUpdateBanner by remember { mutableStateOf<UpdateCheckOutcome.UpdateAvailable?>(null) }
+
+    // 启动延迟静默检查更新：24 小时冷却 + ETag 条件请求，纯本地看书模式跳过。
+    LaunchedEffect(Unit) {
+        kotlinx.coroutines.delay(3_500L)
+        val autoEnabled = repository.getPref(UpdateChecker.PREF_AUTO_CHECK) != "0"
+        val lastCheckAt = repository.getPref(UpdateChecker.PREF_LAST_CHECK_AT)?.toLongOrNull() ?: 0L
+        if (!UpdateChecker.shouldAutoCheck(autoEnabled, AppModeStore.current().pureLocalMode, lastCheckAt)) {
+            return@LaunchedEffect
+        }
+        val cachedEtag = repository.getPref(UpdateChecker.PREF_LAST_ETAG)
+        val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            UpdateChecker.checkLatestConditional(AppVersion.VERSION, cachedEtag = cachedEtag)
+        }
+        when (val outcome = result.outcome) {
+            is UpdateCheckOutcome.NotModified -> {
+                repository.setPrefAsync(UpdateChecker.PREF_LAST_CHECK_AT, outcome.checkedAt.toString())
+                result.etag?.let { repository.setPrefAsync(UpdateChecker.PREF_LAST_ETAG, it) }
+            }
+            is UpdateCheckOutcome.UpToDate -> {
+                repository.setPrefAsync(UpdateChecker.PREF_LAST_CHECK_AT, outcome.checkedAt.toString())
+                repository.setPrefAsync(UpdateChecker.PREF_LAST_LATEST_VERSION, outcome.latestVersion)
+                result.etag?.let { repository.setPrefAsync(UpdateChecker.PREF_LAST_ETAG, it) }
+            }
+            is UpdateCheckOutcome.UpdateAvailable -> {
+                repository.setPrefAsync(UpdateChecker.PREF_LAST_CHECK_AT, outcome.checkedAt.toString())
+                repository.setPrefAsync(UpdateChecker.PREF_LAST_LATEST_VERSION, outcome.latestVersion)
+                result.etag?.let { repository.setPrefAsync(UpdateChecker.PREF_LAST_ETAG, it) }
+                val ignored = repository.getPref(UpdateChecker.PREF_IGNORED_VERSION)
+                pendingUpdateBanner = UpdateChecker.shouldNotifyUpdate(outcome, ignored)
+            }
+            is UpdateCheckOutcome.Failed -> Unit
+        }
+    }
+
+    // 启动 5 秒后后台检查并清理超过 N 天的已读离线缓存（默认关闭，五重保护）。
+    LaunchedEffect(Unit) {
+        kotlinx.coroutines.delay(5_000L)
+        if (repository.getPref(app.gamanga.desktop.data.AutoCleanReadDownloads.PREF_ENABLED) == "1") {
+            val activeIds = ReaderWindows.activeChapterLocalIds()
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching {
+                    app.gamanga.desktop.data.AutoCleanReadDownloads.runCleanup(
+                        repository = repository,
+                        downloadManager = AppGraph.downloadManager,
+                        activeReaderChapterIds = activeIds,
+                    )
+                }
+            }
+        }
     }
 
     // **启动静默自检**：后台并发探一次各源，红灯写日志、设置页亮灯。
@@ -287,14 +357,7 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
                         },
                         onResume = { item ->
                             val localId = item.entry.id
-                            val chapters = repository.chaptersOf(localId).map { c ->
-                                SourceChapter(
-                                    id = LibraryRepository.sourceChapterIdOf(c.id),
-                                    name = c.name,
-                                    index = c.index,
-                                    pageCount = c.pageCount,
-                                )
-                            }
+                            val chapters = repository.sourceChaptersOf(localId)
                             if (chapters.isEmpty()) {
                                 val fallbackManga = SourceManga(
                                     sourceId = item.entry.sourceMangaId,
@@ -452,6 +515,82 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
             )
         }
         AppFileDialogHost(fileDialogState)
+        pendingUpdateBanner?.let { avail ->
+            val shape = RoundedCornerShape(Tokens.Radius.Capsule)
+            Row(
+                Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = DockMetrics.floatingBottom)
+                    .shadow(
+                        Tokens.Elevation.Overlay,
+                        shape,
+                        clip = false,
+                        ambientColor = androidx.compose.ui.graphics.Color(0x18000000),
+                        spotColor = androidx.compose.ui.graphics.Color(0x28000000),
+                    )
+                    .clip(shape)
+                    .background(Tokens.Color.BgElevatedSolid)
+                    .border(1.dp, Tokens.Color.BorderHairline, shape)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {},
+                    )
+                    .padding(start = 16.dp, end = 10.dp, top = 8.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                MixText(
+                    "发现新版本 v${avail.latestVersion}",
+                    color = Tokens.Color.TextPrimary,
+                    fontSize = 13.sp,
+                    style = Tokens.Type.Body.toTextStyle().copy(fontWeight = FontWeight.Medium),
+                )
+                Box(
+                    Modifier
+                        .clip(shape)
+                        .background(Tokens.Color.Accent)
+                        .clickable {
+                            UpdateChecker.openReleasesPage(avail.releaseUrl)
+                            pendingUpdateBanner = null
+                        }
+                        .padding(horizontal = 12.dp, vertical = 5.dp),
+                ) {
+                    MixText(
+                        "前往下载",
+                        color = Tokens.Color.OnAccent,
+                        fontSize = 12.sp,
+                        style = Tokens.Type.Caption.toTextStyle().copy(fontWeight = FontWeight.Medium),
+                    )
+                }
+                MixText(
+                    "忽略此版",
+                    color = Tokens.Color.TextSecondary,
+                    fontSize = 12.sp,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable {
+                            repository.setPrefAsync(UpdateChecker.PREF_IGNORED_VERSION, avail.latestVersion)
+                            pendingUpdateBanner = null
+                        }
+                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                )
+                Box(
+                    Modifier
+                        .size(24.dp)
+                        .clip(shape)
+                        .clickable { pendingUpdateBanner = null },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        DockIcons.Close,
+                        contentDescription = "关闭更新提醒",
+                        tint = Tokens.Color.TextTertiary,
+                        modifier = Modifier.size(13.dp),
+                    )
+                }
+            }
+        }
         SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).padding(16.dp))
     }
     }

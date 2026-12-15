@@ -275,6 +275,9 @@ object GamangaDatabaseFactory {
                 "CREATE INDEX IF NOT EXISTS mangaCategory_categoryId ON mangaCategory(categoryId)",
                 0
             )
+        },
+        Step(12) { driver ->
+            addColumnIfMissing(driver, "chapter", "readAt INTEGER NOT NULL DEFAULT 0")
         }
     )
 

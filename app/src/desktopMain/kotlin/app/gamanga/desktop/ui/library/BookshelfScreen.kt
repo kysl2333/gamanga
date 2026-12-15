@@ -96,7 +96,6 @@ import app.gamanga.desktop.ui.shell.UndoBar
 import app.gamanga.desktop.ui.shell.UndoRequest
 import app.gamanga.desktop.ui.shell.rememberUndoState
 import app.gamanga.desktop.ui.migrate.SourceMigrateDialog
-import app.gamanga.desktop.ui.theme.BaselineAtBottom
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
 import app.gamanga.desktop.core.suspendRunCatching
@@ -824,20 +823,20 @@ fun BookshelfScreen(
             Box(
                 Modifier
                     .fillMaxSize()
-                    .background(Color(0xDDF4F7FC)),
+                    .background(Tokens.Color.BgElevatedSolid.copy(alpha = 0.88f)),
                 contentAlignment = Alignment.Center,
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Icon(
                         imageVector = DockIcons.FolderPlus,
                         contentDescription = null,
-                        tint = Tokens.Color.Accent,
+                        tint = Tokens.Color.AccentText,
                         modifier = Modifier.size(34.dp),
                     )
                     Spacer(Modifier.height(10.dp))
                     MixText(
                         text = "松手将漫画添加到书库浏览器",
-                        color = Tokens.Color.Accent,
+                        color = Tokens.Color.AccentText,
                         fontSize = Tokens.Type.Subtitle.size,
                         style = Tokens.Type.Subtitle.toTextStyle(),
                     )
@@ -957,7 +956,7 @@ private fun EmptyShelfAction(text: String = "去推荐页看看", onClick: () ->
                 spotColor = Color(0x1A000000),
             )
             .clip(shape)
-            .background(Color.White)
+            .background(Tokens.Color.BgElevatedSolid)
             .border(1.dp, Tokens.Color.BorderHairline, shape)
             .hoverable(interaction)
             .onPointerEvent(PointerEventType.Press) { event ->
@@ -1095,19 +1094,10 @@ private fun SectionHeader(
 ) {
     Row(
         Modifier.fillMaxWidth().padding(top = 14.dp, bottom = 14.dp),
-        // 兜底：右侧「查看全部」这类没有基线的元素按底对齐。
-        // 左边三件（标题 / N 部 / 刷新图标）**不走底对齐**，走基线——见 的注释。
-        verticalAlignment = Alignment.Bottom,
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        // （用户）：「这三个都要底部对齐，对齐全部漫画」。
-        // 原来三个都用 `Alignment.Bottom`（对齐布局盒子底边），但文字盒子的底边是
-        // 「基线 + 降部」，16sp 的降部约 3~4dp、12sp 的更小，图标又是 24dp 方盒 →
-        // 三条底边各差几 dp，看上去就是没对齐。
-        // 现在统一按**基线**对齐：文字用 `alignByBaseline()`，图标用 [BaselineAtBottom]
-        // 把底边当基线，三者的视觉底边落在同一条线上。
         MixText(
             text = title,
-            modifier = Modifier.alignByBaseline(),
             color = Tokens.Color.TextPrimary,
             fontSize = Tokens.Type.Subtitle.size,
             style = Tokens.Type.Subtitle.copy(weight = FontWeight.SemiBold).toTextStyle(),
@@ -1116,25 +1106,20 @@ private fun SectionHeader(
             Spacer(Modifier.width(10.dp))
             MixText(
                 text = "$count 部",
-                modifier = Modifier.alignByBaseline(),
                 color = Tokens.Color.TextSecondary,
                 fontSize = Tokens.Type.Caption.size,
                 style = Tokens.Type.Caption.toTextStyle().copy(fontFeatureSettings = "tnum"),
             )
         }
         if (onRefresh != null) {
-            // （用户）：「刷新图标对齐 2 部文字的底对齐并间距靠近」。
-            // 起改成按基线对齐：图标的底边 = 「2 部」的字形底边，不用再补 padding 微调。
             Spacer(Modifier.width(4.dp))
-            BaselineAtBottom(Modifier.alignByBaseline()) {
-                ChapterRefreshButton(refreshing = refreshing, updates = updates, onClick = onRefresh)
-            }
+            ChapterRefreshButton(refreshing = refreshing, updates = updates, onClick = onRefresh)
         }
         if (action != null && onAction != null) {
             Spacer(Modifier.weight(1f))
             // 实测按键添加触碰和点击的自然动效」——
             // 与浏览历史「清除全部」共用同一个 TextAction（触碰变强调色 + 浮浅底，按下缩 0.94）
-            TextAction(text = action, onClick = onAction, idleColor = Tokens.Color.Accent)
+            TextAction(text = action, onClick = onAction, idleColor = Tokens.Color.AccentText)
         }
     }
 }
@@ -1160,7 +1145,7 @@ private fun ChapterRefreshButton(refreshing: Boolean, updates: Int, onClick: () 
     // （用户）：「刷新图标多了半点绿色的点」——绿点画在 24dp 方框的右上角，
     // 而那个方框自己 `clip(CircleShape)` → 角上的点被圆裁掉一半，看着像半个绿点。
     // 拆成两层：外层不裁（只做定位），内层才是圆形按钮本体，绿点挂在外层上。
-    Box(Modifier.size(24.dp).offset(y = 2.dp)) {
+    Box(Modifier.size(24.dp)) {
         Box(
             Modifier
                 .fillMaxSize()
@@ -1174,7 +1159,7 @@ private fun ChapterRefreshButton(refreshing: Boolean, updates: Int, onClick: () 
                 imageVector = DockIcons.Refresh,
                 contentDescription = if (refreshing) "正在刷新章节" else "刷新章节",
                 tint = when {
-                    refreshing -> Tokens.Color.Accent
+                    refreshing -> Tokens.Color.Indicator
                     hovered -> Tokens.Color.TextPrimary
                     else -> Tokens.Color.TextTertiary
                 },

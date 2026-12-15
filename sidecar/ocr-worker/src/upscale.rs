@@ -9,6 +9,7 @@ use ort::value::TensorRef;
 use std::fs::File;
 use std::io::{BufWriter, Cursor, Write};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use crate::onnx_dml_fix::rewrite_negative_pads_to_slice;
 use crate::pipeline::{
@@ -24,7 +25,216 @@ pub struct UpscalePipeline {
     gpu: bool,
     gpu_fallback_model: Option<String>,
     gpu_max_tile: Option<u32>,
+    gpu_cooldown_until: Option<Instant>,
     session: Option<Session>,
+}
+
+const MIB: u64 = 1024 * 1024;
+const REAL_CUGAN_MIN_VRAM_BYTES: u64 = 1024 * MIB;
+const SPAN_MIN_VRAM_BYTES: u64 = 640 * MIB;
+const GPU_FIRST_TILE_THRASH_MS: u128 = 5500;
+const GPU_SUBSEQUENT_TILE_THRASH_MS: u128 = 2500;
+const GPU_PAGE_CUMULATIVE_THRASH_MS: u128 = 9000;
+const GPU_VRAM_PRECHECK_COOLDOWN_SECS: u64 = 30;
+const GPU_THRASH_COOLDOWN_SECS: u64 = 60;
+
+pub(crate) fn vram_threshold_bytes(range_255: bool) -> u64 {
+    if range_255 {
+        REAL_CUGAN_MIN_VRAM_BYTES
+    } else {
+        SPAN_MIN_VRAM_BYTES
+    }
+}
+
+pub(crate) fn is_gpu_tile_thrashing(
+    tile_idx: usize,
+    tile_elapsed_ms: u128,
+    page_elapsed_ms: u128,
+    has_remaining_tiles: bool,
+) -> bool {
+    if tile_idx == 0 {
+        if tile_elapsed_ms > GPU_FIRST_TILE_THRASH_MS {
+            return true;
+        }
+    } else if tile_elapsed_ms > GPU_SUBSEQUENT_TILE_THRASH_MS {
+        return true;
+    }
+    has_remaining_tiles && page_elapsed_ms > GPU_PAGE_CUMULATIVE_THRASH_MS
+}
+
+#[cfg(all(target_os = "windows", target_pointer_width = "64"))]
+mod dxgi_vram {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    #[repr(C)]
+    struct DxgiAdapterDesc1 {
+        description: [u16; 128],
+        vendor_id: u32,
+        device_id: u32,
+        sub_sys_id: u32,
+        revision: u32,
+        dedicated_video_memory: usize,
+        dedicated_system_memory: usize,
+        shared_system_memory: usize,
+        adapter_luid_low: u32,
+        adapter_luid_high: i32,
+        flags: u32,
+    }
+
+    #[repr(C)]
+    struct DxgiQueryVideoMemoryInfo {
+        budget: u64,
+        current_usage: u64,
+        available_for_reservation: u64,
+        current_reservation: u64,
+    }
+
+    const IID_IDXGIFACTORY1: Guid = Guid {
+        data1: 0x770aae78,
+        data2: 0xf26f,
+        data3: 0x4dba,
+        data4: [0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87],
+    };
+    const IID_IDXGIADAPTER3: Guid = Guid {
+        data1: 0x645967a4,
+        data2: 0x1392,
+        data3: 0x4310,
+        data4: [0xa7, 0x98, 0x80, 0x53, 0xce, 0x3e, 0x93, 0xfd],
+    };
+    const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
+    const DXGI_MEMORY_SEGMENT_GROUP_LOCAL: u32 = 0;
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryExW(
+            lp_lib_file_name: *const u16,
+            h_file: *mut c_void,
+            dw_flags: u32,
+        ) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
+    }
+
+    type CreateDxgiFactory1Fn = unsafe extern "system" fn(*const Guid, *mut *mut c_void) -> i32;
+    type QueryInterfaceFn = unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32;
+    type ReleaseFn = unsafe extern "system" fn(*mut c_void) -> u32;
+    type EnumAdapters1Fn = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
+    type GetDesc1Fn = unsafe extern "system" fn(*mut c_void, *mut DxgiAdapterDesc1) -> i32;
+    type QueryVideoMemoryInfoFn =
+        unsafe extern "system" fn(*mut c_void, u32, u32, *mut DxgiQueryVideoMemoryInfo) -> i32;
+
+    static CREATE_DXGI_FACTORY1: OnceLock<Option<CreateDxgiFactory1Fn>> = OnceLock::new();
+
+    fn get_create_dxgi_factory1() -> Option<CreateDxgiFactory1Fn> {
+        *CREATE_DXGI_FACTORY1.get_or_init(|| {
+            let dll_name: [u16; 9] = [
+                b'd' as u16, b'x' as u16, b'g' as u16, b'i' as u16, b'.' as u16,
+                b'd' as u16, b'l' as u16, b'l' as u16, 0,
+            ];
+            unsafe {
+                let module = LoadLibraryExW(
+                    dll_name.as_ptr(),
+                    std::ptr::null_mut(),
+                    LOAD_LIBRARY_SEARCH_SYSTEM32,
+                );
+                if module.is_null() {
+                    return None;
+                }
+                let proc = GetProcAddress(module, c"CreateDXGIFactory1".as_ptr().cast::<u8>());
+                if proc.is_null() {
+                    return None;
+                }
+                Some(std::mem::transmute::<*const c_void, CreateDxgiFactory1Fn>(proc))
+            }
+        })
+    }
+
+    unsafe fn vtable_slot(com_ptr: *mut c_void, idx: usize) -> *const c_void {
+        unsafe {
+            let vtable = *(com_ptr as *const *const *const c_void);
+            *vtable.add(idx)
+        }
+    }
+
+    unsafe fn com_release(com_ptr: *mut c_void) {
+        if !com_ptr.is_null() {
+            unsafe {
+                let release: ReleaseFn = std::mem::transmute(vtable_slot(com_ptr, 2));
+                release(com_ptr);
+            }
+        }
+    }
+
+    pub(crate) fn query_available_vram_info() -> Option<(u64, usize)> {
+        // CONSTRAINT: Query DXGI 1.4 per-process local VRAM budget dynamically via dxgi.dll so
+        // external GPU workloads filling VRAM trigger a safe CPU fallback before DirectML pages
+        // into Shared GPU Memory and stalls desktop rendering. Prefer adapter 0 to match DirectML.
+        let create_factory = get_create_dxgi_factory1()?;
+        unsafe {
+            let mut factory: *mut c_void = std::ptr::null_mut();
+            if create_factory(&IID_IDXGIFACTORY1, &mut factory) < 0 || factory.is_null() {
+                return None;
+            }
+            let enum_adapters1: EnumAdapters1Fn = std::mem::transmute(vtable_slot(factory, 12));
+            let mut best_dedicated: usize = 0;
+            let mut best_info: Option<(u64, usize)> = None;
+            for idx in 0..16u32 {
+                let mut adapter1: *mut c_void = std::ptr::null_mut();
+                if enum_adapters1(factory, idx, &mut adapter1) < 0 || adapter1.is_null() {
+                    break;
+                }
+                let get_desc1: GetDesc1Fn = std::mem::transmute(vtable_slot(adapter1, 10));
+                let mut desc: DxgiAdapterDesc1 = std::mem::zeroed();
+                if get_desc1(adapter1, &mut desc) >= 0
+                    && (desc.flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0
+                    && desc.dedicated_video_memory > 0
+                    && (idx == 0 || desc.dedicated_video_memory > best_dedicated)
+                {
+                    let qi: QueryInterfaceFn = std::mem::transmute(vtable_slot(adapter1, 0));
+                    let mut adapter3: *mut c_void = std::ptr::null_mut();
+                    if qi(adapter1, &IID_IDXGIADAPTER3, &mut adapter3) >= 0 && !adapter3.is_null() {
+                        let query_mem: QueryVideoMemoryInfoFn =
+                            std::mem::transmute(vtable_slot(adapter3, 14));
+                        let mut info: DxgiQueryVideoMemoryInfo = std::mem::zeroed();
+                        if query_mem(adapter3, 0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) >= 0 {
+                            let sample = (
+                                info.budget.saturating_sub(info.current_usage),
+                                desc.dedicated_video_memory,
+                            );
+                            if idx == 0 {
+                                com_release(adapter3);
+                                com_release(adapter1);
+                                com_release(factory);
+                                return Some(sample);
+                            }
+                            best_dedicated = desc.dedicated_video_memory;
+                            best_info = Some(sample);
+                        }
+                        com_release(adapter3);
+                    }
+                }
+                com_release(adapter1);
+            }
+            com_release(factory);
+            best_info
+        }
+    }
+}
+
+#[cfg(not(all(target_os = "windows", target_pointer_width = "64")))]
+mod dxgi_vram {
+    pub(crate) fn query_available_vram_bytes() -> Option<u64> {
+        None
+    }
 }
 
 impl UpscalePipeline {
@@ -38,6 +248,7 @@ impl UpscalePipeline {
             gpu: false,
             gpu_fallback_model: None,
             gpu_max_tile: None,
+            gpu_cooldown_until: None,
             session: None,
         })
     }
@@ -122,7 +333,27 @@ impl UpscalePipeline {
         tile_pad: u32,
         gpu: bool,
     ) -> Result<(RgbImage, Option<[u8; 256]>)> {
-        self.ensure_model(model_path, gpu)?;
+        let mut effective_gpu = gpu;
+        if effective_gpu {
+            if let Some(until) = self.gpu_cooldown_until {
+                if Instant::now() < until {
+                    effective_gpu = false;
+                } else {
+                    self.gpu_cooldown_until = None;
+                }
+            }
+        }
+        if effective_gpu {
+            if let Some((avail, dedicated)) = dxgi_vram::query_available_vram_info() {
+                let min_vram = vram_threshold_bytes(range_255);
+                if dedicated >= min_vram as usize && avail < min_vram {
+                    effective_gpu = false;
+                    self.gpu_cooldown_until =
+                        Some(Instant::now() + Duration::from_secs(GPU_VRAM_PRECHECK_COOLDOWN_SECS));
+                }
+            }
+        }
+        self.ensure_model(model_path, effective_gpu)?;
         let mut tile = tile_size.clamp(64, 768);
         if self.active_ep.is_gpu() {
             if let Some(cap) = self.gpu_max_tile {
@@ -133,13 +364,32 @@ impl UpscalePipeline {
         let dynamic_tile = !self.session_has_fixed_hw();
 
         let out = match self.run_tiled(img, range_255, tile, pad) {
-            Ok(out) => out,
+            Ok((out, thrashed)) => {
+                if thrashed && self.active_ep.is_gpu() {
+                    self.session = None;
+                    self.gpu_cooldown_until =
+                        Some(Instant::now() + Duration::from_secs(GPU_THRASH_COOLDOWN_SECS));
+                }
+                out
+            }
             Err(TiledError::Fatal(e)) => return Err(e),
+            Err(TiledError::VramThrashing(_)) if self.active_ep.is_gpu() => {
+                // CONSTRAINT: WDDM shared-memory paging stalls desktop rendering; do not retry
+                // smaller GPU tiles. Drop the GPU session immediately, arm a cooldown, and finish on CPU.
+                self.session = None;
+                self.gpu_cooldown_until =
+                    Some(Instant::now() + Duration::from_secs(GPU_THRASH_COOLDOWN_SECS));
+                self.ensure_model(model_path, false)?;
+                self.run_tiled(img, range_255, tile.min(256), pad)
+                    .map(|(o, _)| o)
+                    .map_err(TiledError::into_anyhow)?
+            }
             Err(TiledError::Retryable(_)) if self.active_ep.is_gpu() && dynamic_tile && tile > 256 => {
                 // CONSTRAINT: On GPU OOM/TDR, drop and reload the session before stepping down
                 // tile size so DirectML releases the failed larger-tile VRAM pool first, and
                 // remember the working cap so subsequent pages do not repeat allocation failures.
                 let mut fallback_out = None;
+                let mut thrashed = false;
                 for &cand in &[512u32, 384u32, 256u32] {
                     if cand < tile {
                         self.session = None;
@@ -147,22 +397,45 @@ impl UpscalePipeline {
                             break;
                         }
                         match self.run_tiled(img, range_255, cand, pad) {
-                            Ok(o) => {
-                                self.gpu_max_tile = Some(cand);
+                            Ok((o, tile_thrashed)) => {
+                                if tile_thrashed {
+                                    thrashed = true;
+                                    self.session = None;
+                                } else {
+                                    self.gpu_max_tile = Some(cand);
+                                }
                                 fallback_out = Some(o);
                                 break;
                             }
                             Err(TiledError::Fatal(e)) => return Err(e),
+                            Err(TiledError::VramThrashing(_)) => {
+                                thrashed = true;
+                                break;
+                            }
                             Err(TiledError::Retryable(_)) => {}
                         }
                     }
                 }
                 match fallback_out {
-                    Some(o) => o,
+                    Some(o) => {
+                        if thrashed {
+                            self.gpu_cooldown_until = Some(
+                                Instant::now() + Duration::from_secs(GPU_THRASH_COOLDOWN_SECS),
+                            );
+                        }
+                        o
+                    }
                     None => {
-                        self.gpu_fallback_model = Some(model_path.to_string());
+                        if thrashed {
+                            self.gpu_cooldown_until = Some(
+                                Instant::now() + Duration::from_secs(GPU_THRASH_COOLDOWN_SECS),
+                            );
+                        } else {
+                            self.gpu_fallback_model = Some(model_path.to_string());
+                        }
                         self.ensure_model(model_path, false)?;
                         self.run_tiled(img, range_255, 256, pad)
+                            .map(|(o, _)| o)
                             .map_err(TiledError::into_anyhow)?
                     }
                 }
@@ -171,9 +444,10 @@ impl UpscalePipeline {
                 self.gpu_fallback_model = Some(model_path.to_string());
                 self.ensure_model(model_path, false)?;
                 self.run_tiled(img, range_255, tile.min(256), pad)
+                    .map(|(o, _)| o)
                     .map_err(TiledError::into_anyhow)?
             }
-            Err(TiledError::Retryable(e)) => return Err(e),
+            Err(TiledError::VramThrashing(e)) | Err(TiledError::Retryable(e)) => return Err(e),
         };
         let lut = compute_tonal_lut(img, &out);
         Ok((out, lut))
@@ -185,7 +459,7 @@ impl UpscalePipeline {
         range_255: bool,
         tile: u32,
         pad: u32,
-    ) -> std::result::Result<RgbImage, TiledError> {
+    ) -> std::result::Result<(RgbImage, bool), TiledError> {
         let (w, h) = img.dimensions();
         let is_gpu = self.active_ep.is_gpu();
         let sess = self
@@ -243,6 +517,9 @@ impl UpscalePipeline {
         let mut input_scratch = Vec::<f32>::with_capacity(3 * max_h * max_w);
         let img_raw = img.as_raw();
         let img_stride = (w as usize) * 3;
+        let page_start = Instant::now();
+        let mut tile_idx: usize = 0;
+        let mut page_thrashed = false;
 
         let mut y0 = 0u32;
         while y0 < h {
@@ -313,9 +590,27 @@ impl UpscalePipeline {
 
                 let tensor = TensorRef::from_array_view(([1usize, 3, in_h, in_w], input_scratch.as_slice()))
                     .map_err(|e| TiledError::Fatal(e.into()))?;
+                let tile_start = Instant::now();
                 let outputs = sess
                     .run(ort::inputs![input_name.as_str() => tensor])
                     .map_err(|e| TiledError::Retryable(e.into()))?;
+                if is_gpu {
+                    let tile_ms = tile_start.elapsed().as_millis();
+                    let page_ms = page_start.elapsed().as_millis();
+                    let has_remaining = x1 < w || y1 < h;
+                    if is_gpu_tile_thrashing(tile_idx, tile_ms, page_ms, has_remaining) {
+                        if has_remaining {
+                            return Err(TiledError::VramThrashing(anyhow!(
+                                "DirectML GPU tile {} stalled ({}ms, total {}ms)",
+                                tile_idx,
+                                tile_ms,
+                                page_ms
+                            )));
+                        }
+                        page_thrashed = true;
+                    }
+                }
+                tile_idx += 1;
                 let (shape, out_slice) = outputs[0]
                     .try_extract_tensor::<f32>()
                     .map_err(|e| TiledError::Retryable(e.into()))?;
@@ -403,19 +698,21 @@ impl UpscalePipeline {
             y0 = y1;
         }
 
-        out_img.ok_or_else(|| TiledError::Fatal(anyhow!("Upscale produced no output")))
+        let out = out_img.ok_or_else(|| TiledError::Fatal(anyhow!("Upscale produced no output")))?;
+        Ok((out, page_thrashed))
     }
 }
 
 enum TiledError {
     Retryable(anyhow::Error),
+    VramThrashing(anyhow::Error),
     Fatal(anyhow::Error),
 }
 
 impl TiledError {
     fn into_anyhow(self) -> anyhow::Error {
         match self {
-            Self::Retryable(e) | Self::Fatal(e) => e,
+            Self::Retryable(e) | Self::VramThrashing(e) | Self::Fatal(e) => e,
         }
     }
 }
@@ -864,5 +1161,21 @@ mod tests {
         assert!(p00 + p01 + p10 + p11 <= 4, "2x2 black block mean should drop from 2.5 to <= 1.0");
         assert!(out2.get_pixel(160, 4)[0] >= 254);
         assert_eq!(out2.get_pixel(161, 4)[0], 255);
+    }
+
+    #[test]
+    fn vram_guard_thresholds_and_thrash_detection() {
+        assert_eq!(vram_threshold_bytes(true), 1024 * 1024 * 1024);
+        assert_eq!(vram_threshold_bytes(false), 640 * 1024 * 1024);
+        assert!(!is_gpu_tile_thrashing(0, 2000, 2000, true));
+        assert!(is_gpu_tile_thrashing(0, 5600, 5600, true));
+        assert!(!is_gpu_tile_thrashing(1, 1500, 3500, true));
+        assert!(is_gpu_tile_thrashing(1, 2600, 4600, true));
+        assert!(is_gpu_tile_thrashing(3, 1200, 9200, true));
+        assert!(!is_gpu_tile_thrashing(3, 1200, 9200, false));
+        if let Some((avail, dedicated)) = dxgi_vram::query_available_vram_info() {
+            assert!(avail <= 256 * 1024 * 1024 * 1024);
+            assert!(dedicated <= 256 * 1024 * 1024 * 1024);
+        }
     }
 }

@@ -1,6 +1,7 @@
 package app.gamanga.desktop.core.translate
 
 import app.gamanga.desktop.core.AppLog
+import app.gamanga.desktop.core.Win32FfmInterop
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
@@ -51,6 +52,8 @@ data class LocalUpscaleReport(
     val height: Int,
     val providerUsed: String,
     val elapsedMs: Long,
+    val vramFallback: Boolean = false,
+    val availableVramMb: Long? = null,
 )
 
 class LocalUpscaleMemReport(
@@ -62,6 +65,15 @@ class LocalUpscaleMemReport(
     val downscaledFrom: Pair<Int, Int>? = null,
     val providerUsed: String,
     val elapsedMs: Long,
+    val vramFallback: Boolean = false,
+    val availableVramMb: Long? = null,
+)
+
+internal data class UpscaleVramDecision(
+    val useGpu: Boolean,
+    val tileSize: Int,
+    val vramFallback: Boolean,
+    val availableVramMb: Long?,
 )
 
 /**
@@ -93,6 +105,34 @@ object LocalOcrClient {
     @Volatile private var writer: BufferedWriter? = null
     @Volatile private var reader: BufferedReader? = null
     @Volatile private var idleFuture: ScheduledFuture<*>? = null
+    @Volatile private var upscaleVramCooldownUntilMs: Long = 0L
+    @Volatile private var lastVramWarnAtMs: Long = 0L
+
+    private const val UPSCALE_VRAM_PRECHECK_COOLDOWN_MS = 30_000L
+    private const val UPSCALE_VRAM_COOLDOWN_MS = 60_000L
+    private const val MIB = 1024L * 1024L
+    private const val REAL_CUGAN_MIN_VRAM_MIB = 1024L
+    private const val REAL_CUGAN_COMFORT_VRAM_MIB = 1792L
+    private const val SPAN_MIN_VRAM_MIB = 640L
+    private const val SPAN_COMFORT_VRAM_MIB = 1152L
+
+    internal fun isUpscaleVramConstrained(nowMs: Long = System.currentTimeMillis()): Boolean =
+        nowMs < upscaleVramCooldownUntilMs
+
+    internal fun resetUpscaleVramCooldownForTest() {
+        upscaleVramCooldownUntilMs = 0L
+        lastVramWarnAtMs = 0L
+    }
+
+    private fun recordUpscaleVramFallback(cooldownMs: Long, availableVramMb: Long?) {
+        val nowMs = System.currentTimeMillis()
+        upscaleVramCooldownUntilMs = maxOf(upscaleVramCooldownUntilMs, nowMs + cooldownMs)
+        if (nowMs - lastVramWarnAtMs >= UPSCALE_VRAM_COOLDOWN_MS) {
+            lastVramWarnAtMs = nowMs
+            val detail = availableVramMb?.let { "（约 $it MB）" }.orEmpty()
+            AppLog.w("LocalOcr", "可用显存不足$detail，超分已自动切换 CPU 兼容模式以防卡顿")
+        }
+    }
 
     /** 判断当前是否满足按需拉起本地 OCR 常驻进程的全部前置条件。 */
     fun canActivate(
@@ -310,6 +350,73 @@ object LocalOcrClient {
         else -> 512
     }
 
+    /**
+     * 纯函数：根据当前进程实时可用显存与冷却状态，决定超分是否启用 GPU 以及安全分块尺寸。
+     * 当其他程序已占满系统显存导致可用余量低于阈值时，主动切回 CPU 兼容模式，避免 WDDM 共享内存换页卡死界面。
+     */
+    internal fun decideUpscaleExecution(
+        requestedGpu: Boolean,
+        requestedTileSize: Int,
+        range255: Boolean,
+        availableVramBytes: Long?,
+        vramCooldownActive: Boolean = false,
+        dedicatedTotalBytes: Long? = null,
+    ): UpscaleVramDecision {
+        val availMb = availableVramBytes?.let { (it / MIB).coerceAtLeast(0L) }
+        if (!requestedGpu) {
+            return UpscaleVramDecision(
+                useGpu = false,
+                tileSize = resolveUpscaleTileSize(false, requestedTileSize, range255),
+                vramFallback = false,
+                availableVramMb = availMb,
+            )
+        }
+        val minMb = if (range255) REAL_CUGAN_MIN_VRAM_MIB else SPAN_MIN_VRAM_MIB
+        val comfortMb = if (range255) REAL_CUGAN_COMFORT_VRAM_MIB else SPAN_COMFORT_VRAM_MIB
+        if (vramCooldownActive) {
+            return UpscaleVramDecision(
+                useGpu = false,
+                tileSize = resolveUpscaleTileSize(false, requestedTileSize, range255),
+                vramFallback = true,
+                availableVramMb = availMb?.takeIf { it < minMb },
+            )
+        }
+        val dedicatedMb = dedicatedTotalBytes?.let { (it / MIB).coerceAtLeast(0L) }
+        val isUmaCarveout = dedicatedMb != null && dedicatedMb in 1L until minMb
+        if (availMb == null || isUmaCarveout) {
+            return UpscaleVramDecision(
+                useGpu = true,
+                tileSize = resolveUpscaleTileSize(true, requestedTileSize, range255),
+                vramFallback = false,
+                availableVramMb = null,
+            )
+        }
+        return when {
+            availMb < minMb -> UpscaleVramDecision(
+                useGpu = false,
+                tileSize = resolveUpscaleTileSize(false, requestedTileSize, range255),
+                vramFallback = true,
+                availableVramMb = availMb,
+            )
+            availMb < comfortMb -> {
+                val safeTile = if (range255) 256 else 384
+                val resolved = if (requestedTileSize > 0) minOf(requestedTileSize, safeTile) else safeTile
+                UpscaleVramDecision(
+                    useGpu = true,
+                    tileSize = resolved,
+                    vramFallback = false,
+                    availableVramMb = availMb,
+                )
+            }
+            else -> UpscaleVramDecision(
+                useGpu = true,
+                tileSize = resolveUpscaleTileSize(true, requestedTileSize, range255),
+                vramFallback = false,
+                availableVramMb = availMb,
+            )
+        }
+    }
+
     private suspend inline fun <T> withWorkerAccess(crossinline block: () -> T): T {
         if (LocalOcrNativeBridge.ensureLoaded() != null) {
             return nativePipelinePermits.withPermit { block() }
@@ -354,8 +461,21 @@ object LocalOcrClient {
                 cancelIdleShutdownLocked()
                 try {
                     lifecycleGeneration.incrementAndGet()
-                    val effectiveGpu = LocalOcrNativeBridge.gpuSentinel.effectiveGpu(gpuAcceleration)
-                    val resolvedTileSize = resolveUpscaleTileSize(effectiveGpu, tileSize, range255)
+                    val sentinelGpu = LocalOcrNativeBridge.gpuSentinel.effectiveGpu(gpuAcceleration)
+                    val vramInfo = if (sentinelGpu) Win32FfmInterop.queryPrimaryGpuVramInfo() else null
+                    val decision = decideUpscaleExecution(
+                        requestedGpu = sentinelGpu,
+                        requestedTileSize = tileSize,
+                        range255 = range255,
+                        availableVramBytes = vramInfo?.availableBytes,
+                        vramCooldownActive = isUpscaleVramConstrained(),
+                        dedicatedTotalBytes = vramInfo?.dedicatedTotalBytes,
+                    )
+                    if (decision.vramFallback) {
+                        recordUpscaleVramFallback(UPSCALE_VRAM_PRECHECK_COOLDOWN_MS, decision.availableVramMb)
+                    }
+                    val effectiveGpu = decision.useGpu
+                    val resolvedTileSize = decision.tileSize
                     val req = buildJsonObject {
                         put("cmd", "upscale_page")
                         put("image_path", imageFile.absolutePath)
@@ -376,7 +496,14 @@ object LocalOcrClient {
                         val respLine = sendCommandLocked(req)
                         val parsed = parseUpscaleResponse(respLine, outputFile)
                         usedGpu = isGpuProviderLabel(parsed.providerUsed)
-                        parsed
+                        val runtimeFallback = effectiveGpu && !usedGpu
+                        if (runtimeFallback) {
+                            recordUpscaleVramFallback(UPSCALE_VRAM_COOLDOWN_MS, decision.availableVramMb)
+                        }
+                        parsed.copy(
+                            vramFallback = decision.vramFallback || runtimeFallback,
+                            availableVramMb = decision.availableVramMb,
+                        )
                     } finally {
                         LocalOcrNativeBridge.gpuSentinel.endGpuCall(armed, usedGpu)
                     }
@@ -432,8 +559,21 @@ object LocalOcrClient {
                 cancelIdleShutdownLocked()
                 try {
                     lifecycleGeneration.incrementAndGet()
-                    val effectiveGpu = LocalOcrNativeBridge.gpuSentinel.effectiveGpu(gpuAcceleration)
-                    val resolvedTileSize = resolveUpscaleTileSize(effectiveGpu, tileSize, range255)
+                    val sentinelGpu = LocalOcrNativeBridge.gpuSentinel.effectiveGpu(gpuAcceleration)
+                    val vramInfo = if (sentinelGpu) Win32FfmInterop.queryPrimaryGpuVramInfo() else null
+                    val decision = decideUpscaleExecution(
+                        requestedGpu = sentinelGpu,
+                        requestedTileSize = tileSize,
+                        range255 = range255,
+                        availableVramBytes = vramInfo?.availableBytes,
+                        vramCooldownActive = isUpscaleVramConstrained(),
+                        dedicatedTotalBytes = vramInfo?.dedicatedTotalBytes,
+                    )
+                    if (decision.vramFallback) {
+                        recordUpscaleVramFallback(UPSCALE_VRAM_PRECHECK_COOLDOWN_MS, decision.availableVramMb)
+                    }
+                    val effectiveGpu = decision.useGpu
+                    val resolvedTileSize = decision.tileSize
                     val req = buildJsonObject {
                         put("model_path", modelFile.absolutePath)
                         put("range_255", range255)
@@ -449,7 +589,22 @@ object LocalOcrClient {
                         val (respLine, rgbaBytes) = LocalOcrNativeBridge.upscaleMem(req, imageBytes)
                         val parsed = parseUpscaleMemResponse(respLine, rgbaBytes)
                         usedGpu = isGpuProviderLabel(parsed.providerUsed)
-                        parsed
+                        val runtimeFallback = effectiveGpu && !usedGpu
+                        if (runtimeFallback) {
+                            recordUpscaleVramFallback(UPSCALE_VRAM_COOLDOWN_MS, decision.availableVramMb)
+                        }
+                        LocalUpscaleMemReport(
+                            rgbaBytes = parsed.rgbaBytes,
+                            width = parsed.width,
+                            height = parsed.height,
+                            inputWidth = parsed.inputWidth,
+                            inputHeight = parsed.inputHeight,
+                            downscaledFrom = parsed.downscaledFrom,
+                            providerUsed = parsed.providerUsed,
+                            elapsedMs = parsed.elapsedMs,
+                            vramFallback = decision.vramFallback || runtimeFallback,
+                            availableVramMb = decision.availableVramMb,
+                        )
                     } finally {
                         LocalOcrNativeBridge.gpuSentinel.endGpuCall(armed, usedGpu)
                     }

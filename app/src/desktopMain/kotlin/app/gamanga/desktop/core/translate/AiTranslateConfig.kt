@@ -284,6 +284,61 @@ fun computeContinuousPrefetchPages(
     return result
 }
 
+data class PrefetchBudget(
+    val minAheadBuffer: Int,
+    val replenishBatch: Int,
+)
+
+/**
+ * 计算持续翻译前瞻缓冲预算（按阅读模式、免费/API 引擎与「提前预译」开关自适应）：
+ * - 双页模式下下一屏为 2 页跨页，因此无论免费还是 API 引擎，
+ *   最小缓冲与单批补齐数均至少为 2 页，确保翻到下一跨页时两页均已预译完成、不会漏译其中一页；
+ * - 单页/条漫模式保持轻量节奏，开启「提前预译」时单批补齐 2 页避免停留在 1 页不再补齐。
+ */
+fun computePrefetchBudget(
+    isDoubleMode: Boolean,
+    isFreeMode: Boolean,
+    prefetchNext: Boolean,
+): PrefetchBudget = when {
+    isDoubleMode && isFreeMode -> PrefetchBudget(
+        minAheadBuffer = if (prefetchNext) 3 else 2,
+        replenishBatch = 2,
+    )
+    isDoubleMode -> PrefetchBudget(
+        minAheadBuffer = if (prefetchNext) 4 else 2,
+        replenishBatch = 2,
+    )
+    isFreeMode -> PrefetchBudget(
+        minAheadBuffer = if (prefetchNext) 2 else 1,
+        replenishBatch = if (prefetchNext) 2 else 1,
+    )
+    else -> PrefetchBudget(
+        minAheadBuffer = if (prefetchNext) 3 else 2,
+        replenishBatch = 2,
+    )
+}
+
+/**
+ * 切换「译为 / 排版 / 引擎」任一选项后，判断是否应立即自动重新翻译本页及后续页：
+ * - 新配置未启用或未就绪（例如切到未填 Key 的 AI API）：绝不触发翻译；
+ * - 开启持续翻译时：仅当持续翻译会话处于运行中（未暂停、非未启动）才触发重译；
+ *   暂停持续翻译后切换选项仅清理失效缓存，绝不自动恢复翻译；
+ * - 未开启持续翻译时：仅当当前可见页已有译文或正在翻译中才重译，当前无翻译时不触发。
+ */
+fun shouldAutoRetranslateOnOptionChange(
+    nextSettings: AiTranslateSettings,
+    continuousSessionActive: Boolean,
+    visiblePages: List<Int>,
+    translatedPages: Set<Int>,
+    translatingPages: Set<Int>,
+): Boolean {
+    if (!nextSettings.enabled || !nextSettings.isReady || visiblePages.isEmpty()) return false
+    if (nextSettings.continuousTranslate) {
+        return continuousSessionActive
+    }
+    return visiblePages.any { it in translatedPages || it in translatingPages }
+}
+
 /**
  * 统一漫画翻译规则（所有 OpenAI 兼容服务商共用同一套高质量提示词与结构化输出规范）。
  */

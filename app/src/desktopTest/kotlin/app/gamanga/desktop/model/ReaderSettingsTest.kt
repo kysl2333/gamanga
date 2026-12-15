@@ -7,7 +7,7 @@ import kotlin.test.assertEquals
  * 阅读设置。
  *
  * 这些断言锁住的是**用户能感知的约束**：非法/缺失的 prefs 值不能让阅读器崩或出现怪值，
- * 缩放必须落在可用区间（0.4×~2.0×，两种模式通用——页模式的缩放现在直接作用在图片上，
+ * 缩放必须落在可用区间（0.4×~4.0×，两种模式通用——页模式的缩放现在直接作用在图片上，
  * 见 修复）。滚轮手势与布局计算见 ReaderGesturesTest。
  */
 class ReaderSettingsTest {
@@ -35,7 +35,7 @@ class ReaderSettingsTest {
     @Test
     fun `zoom clamps at both ends`() {
         var s = ReaderSettings()
-        repeat(20) { s = s.zoomIn() }
+        repeat(40) { s = s.zoomIn() }
         assertEquals(ReaderSettings.ZOOM_MAX, s.zoom, "放大不能超过上限")
 
         s = ReaderSettings()

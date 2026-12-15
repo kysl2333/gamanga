@@ -52,6 +52,7 @@ import app.gamanga.desktop.source.Sources
 import app.gamanga.desktop.ui.ImageCache
 import app.gamanga.desktop.ui.ReaderTarget
 import app.gamanga.desktop.ui.migrate.SourceMigrateDialog
+import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.Tokens
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -616,16 +617,7 @@ class DetailHostState internal constructor(
     }
 
     private fun localChaptersOf(localId: String): List<SourceChapter> =
-        repository.chaptersOf(localId).map { c ->
-            SourceChapter(
-                // 本地 id 是 "<localMangaId>#<sourceChapterId>"，**按第一个 # 切**
-                // （源站 id 可能自带 #，用 substringAfterLast 会切错）
-                id = c.id.substringAfter('#', c.id),
-                name = c.name,
-                index = c.index,
-                pageCount = c.pageCount,
-            )
-        }
+        repository.sourceChaptersOf(localId)
 
     /** 后台刷新：详情 + 章节，成功才覆盖本地那份。 */
     private suspend fun refresh(
@@ -819,7 +811,15 @@ fun DetailHost(
         val panelHeight = maxHeight - PanelTopGap
 
         // 遮罩压在面板**下面**：把一级内容暗 8%，点它 = 关详情
-        DetailScrim(visible = visible, onClick = { state.close() })
+        // CONSTRAINT: 忽略阅读器独立窗口刚关闭 300ms 内的残余指针事件，防止关闭阅读器时误关下方详情页。
+        DetailScrim(
+            visible = visible,
+            onClick = {
+                if (!app.gamanga.desktop.ui.reader.ReaderWindows.closedWithinMs(300L)) {
+                    state.close()
+                }
+            },
+        )
 
         DetailPanelSlide(
             visible = visible,
@@ -923,17 +923,26 @@ private fun DetailPanelSlide(
     height: androidx.compose.ui.unit.Dp,
     content: @Composable () -> Unit,
 ) {
+    val reduced = LocalReduceMotion.current
     AnimatedVisibility(
         visible = visible,
         modifier = modifier.width(width).height(height),
-        enter = slideInVertically(
-            animationSpec = tween(DetailEnterMs, easing = DetailEasing),
-            initialOffsetY = { it },
-        ) + fadeIn(tween(DetailFadeInMs, delayMillis = DetailFadeInDelayMs)),
-        exit = slideOutVertically(
-            animationSpec = tween(DetailExitMs, easing = DetailEasing),
-            targetOffsetY = { it },
-        ) + fadeOut(tween(DetailFadeOutMs)),
+        enter = if (reduced) {
+            fadeIn(tween(80))
+        } else {
+            slideInVertically(
+                animationSpec = tween(DetailEnterMs, easing = DetailEasing),
+                initialOffsetY = { it },
+            ) + fadeIn(tween(DetailFadeInMs, delayMillis = DetailFadeInDelayMs))
+        },
+        exit = if (reduced) {
+            fadeOut(tween(60))
+        } else {
+            slideOutVertically(
+                animationSpec = tween(DetailExitMs, easing = DetailEasing),
+                targetOffsetY = { it },
+            ) + fadeOut(tween(DetailFadeOutMs))
+        },
     ) {
         Box(
             Modifier
@@ -960,11 +969,12 @@ private fun DetailPanelSlide(
  */
 @Composable
 private fun DetailScrim(visible: Boolean, onClick: () -> Unit) {
+    val reduced = LocalReduceMotion.current
     AnimatedVisibility(
         visible = visible,
         modifier = Modifier.fillMaxSize(),
-        enter = fadeIn(tween(200)),
-        exit = fadeOut(tween(200)),
+        enter = fadeIn(tween(if (reduced) 60 else 200)),
+        exit = fadeOut(tween(if (reduced) 60 else 200)),
     ) {
         Box(
             Modifier

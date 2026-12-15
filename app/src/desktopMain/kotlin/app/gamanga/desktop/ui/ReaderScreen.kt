@@ -1,6 +1,8 @@
 package app.gamanga.desktop.ui
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -33,6 +35,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
@@ -56,6 +59,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
@@ -85,11 +89,13 @@ import androidx.compose.ui.unit.sp
 import app.gamanga.desktop.core.AppLog
 import app.gamanga.desktop.core.AppKeyDispatcher
 import app.gamanga.desktop.core.BossKeyTray
+import app.gamanga.desktop.ui.theme.GamangaPalettes
 import app.gamanga.desktop.core.translate.AiReasoningEffort
 import app.gamanga.desktop.core.translate.AiTranslateCache
 import app.gamanga.desktop.core.translate.AiTranslateClient
 import app.gamanga.desktop.core.translate.AiTranslateMode
 import app.gamanga.desktop.core.translate.AiTranslateResult
+import app.gamanga.desktop.core.translate.AiTranslateSettings
 import app.gamanga.desktop.core.translate.AiTranslateStore
 import app.gamanga.desktop.core.translate.LocalOcrClient
 import app.gamanga.desktop.core.translate.LocalOcrStore
@@ -109,6 +115,7 @@ import app.gamanga.desktop.model.ReaderBgPreset
 import app.gamanga.desktop.model.ReaderCropSettings
 import app.gamanga.desktop.model.ReaderDirection
 import app.gamanga.desktop.model.ReaderFilterPreset
+import app.gamanga.desktop.model.ReaderHudStore
 import app.gamanga.desktop.model.ReaderMode
 import app.gamanga.desktop.model.ReaderRotation
 import app.gamanga.desktop.model.ReaderSettings
@@ -135,12 +142,15 @@ import app.gamanga.desktop.model.spreadRangeForPage
 import app.gamanga.desktop.model.shouldKeepEndPanelVisible
 import app.gamanga.desktop.model.stepSpreadStart
 import app.gamanga.desktop.model.trimStripChunks
+import app.gamanga.desktop.source.ChapterKind
+import app.gamanga.desktop.source.LocalMangaSource
 import app.gamanga.desktop.source.PageImage
 import app.gamanga.desktop.source.SourceChapter
 import app.gamanga.desktop.source.SourceManga
 import app.gamanga.desktop.source.Sources
 import app.gamanga.desktop.source.formatLocalChapterDisplayName
 import app.gamanga.desktop.source.requestHeaders
+import app.gamanga.desktop.source.resolveChapterKinds
 import app.gamanga.desktop.ui.detail.DetailHost
 import app.gamanga.desktop.ui.detail.rememberDetailHostState
 import app.gamanga.desktop.ui.reader.PageBubbleOverlay
@@ -153,6 +163,8 @@ import app.gamanga.desktop.ui.reader.ReaderBar
 import app.gamanga.desktop.ui.reader.ReaderBottomGroup
 import app.gamanga.desktop.ui.reader.ReaderBottomInset
 import app.gamanga.desktop.ui.reader.ReaderChapterPanel
+import app.gamanga.desktop.ui.reader.adjacentChapterIndex
+import app.gamanga.desktop.ui.reader.groupedChapterPosition
 import app.gamanga.desktop.ui.reader.ReaderChromeAnimMs
 import app.gamanga.desktop.ui.reader.ReaderChromeEasing
 import app.gamanga.desktop.ui.reader.ReaderChromeExitMs
@@ -176,6 +188,7 @@ import app.gamanga.desktop.ui.reader.resolveScreenshotDir
 import app.gamanga.desktop.ui.reader.saveReaderScreenshot
 import app.gamanga.desktop.ui.reader.zoomBy
 import app.gamanga.desktop.ui.shell.LocalComposeWindow
+import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.Tokens
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -212,15 +225,18 @@ fun ReaderScreen(
     onOpenBrowser: () -> Unit,
     onOpenLogin: (() -> Unit)? = null,
     downloadManager: DownloadManager = AppGraph.downloadManager,
+    onActiveChapterChanged: (String?) -> Unit = {},
 ) {
     val adapter = remember(target.type) { Sources.of(target.type) }
     val detail = rememberDetailHostState(repository, downloadManager)
-    var index by remember { mutableIntStateOf(target.startIndex.coerceIn(0, target.chapters.lastIndex)) }
-    val initialIndex = remember { target.startIndex.coerceIn(0, target.chapters.lastIndex) }
+    var targetChapters by remember(target.chapters) { mutableStateOf(target.chapters) }
+    val resolvedChapters = remember(targetChapters) { resolveChapterKinds(targetChapters) }
+    var index by remember { mutableIntStateOf(target.startIndex.coerceIn(0, resolvedChapters.lastIndex.coerceAtLeast(0))) }
+    val initialIndex = remember { target.startIndex.coerceIn(0, resolvedChapters.lastIndex.coerceAtLeast(0)) }
     val savedPage = remember(target.localMangaId, initialIndex) {
         val localId = target.localMangaId ?: return@remember 0
         val progress = repository.progressOf(localId) ?: return@remember 0
-        val initialChapter = target.chapters.getOrNull(initialIndex) ?: return@remember 0
+        val initialChapter = resolvedChapters.getOrNull(initialIndex) ?: return@remember 0
         // CONSTRAINT: 必须核对 chapterId，否则从目录打开任意新话都会错误恢复上次退出的页码。
         if (progress.chapterId == "$localId#${initialChapter.id}") progress.page else 0
     }
@@ -238,6 +254,7 @@ fun ReaderScreen(
     var screenshotToastPath by remember { mutableStateOf<java.nio.file.Path?>(null) }
     var pendingJumpPage by remember { mutableStateOf<Int?>(null) }
     val shortcutBindings by ShortcutStore.bindings.collectAsState()
+    val hudSettings by ReaderHudStore.settings.collectAsState()
     var pageEditing by remember { mutableStateOf(false) }
 
     val sSeq = remember { intArrayOf(0) }
@@ -250,7 +267,18 @@ fun ReaderScreen(
     val listState = remember { LazyListState() }
     val focus = remember { FocusRequester() }
     val scope = rememberCoroutineScope()
-    val chapter = target.chapters.getOrNull(index)
+    val chapter = resolvedChapters.getOrNull(index)
+    val prevChapterIdx = adjacentChapterIndex(resolvedChapters, index, -1)
+    val nextChapterIdx = adjacentChapterIndex(resolvedChapters, index, +1)
+    val currentIsVolume = chapter?.kind == ChapterKind.VOLUME
+
+    DisposableEffect(target.localMangaId, chapter?.id) {
+        val activeId = target.localMangaId?.let { lid -> chapter?.id?.let { cid -> "$lid#$cid" } }
+        onActiveChapterChanged(activeId)
+        onDispose {
+            onActiveChapterChanged(null)
+        }
+    }
 
     val mangaPrefKey = remember(target.localMangaId, target.type, target.sourceMangaId) {
         target.localMangaId ?: "${target.type.name}-${target.sourceMangaId}"
@@ -404,10 +432,13 @@ fun ReaderScreen(
     val localOcrSettings by LocalOcrStore.settings.collectAsState()
     val upscaleSettings by MangaUpscaleStore.settings.collectAsState()
     val upscalePageStatus by MangaUpscaleService.pageStatus.collectAsState()
+    val upscaleVramNotice by MangaUpscaleService.vramFallbackNotice.collectAsState()
     var upscaleRevision by remember { mutableIntStateOf(0) }
     var upscaleSwitchSeq by remember { mutableIntStateOf(0) }
     var upscaleDownscaleNotice by remember { mutableStateOf<String?>(null) }
+    var upscaleVramNoticeBanner by remember { mutableStateOf<String?>(null) }
     var upscaleDownscaleNotifiedKey by remember(mangaPrefKey) { mutableStateOf<String?>(null) }
+    var upscaleVramNotifiedKey by remember(mangaPrefKey) { mutableStateOf<String?>(null) }
     val activeUpscaleModel = if (
         upscaleSettings.pluginEnabled &&
         upscaleSettings.enabled &&
@@ -451,21 +482,23 @@ fun ReaderScreen(
         }
     }
 
-    fun nextPrefetchPagesNow(visible: List<Int>): List<Int> {
-        val freeMode = aiSettings.isFreeMode
-        val minBuffer = if (freeMode) {
-            if (aiSettings.effectivePrefetchNext) 2 else 1
-        } else {
-            if (aiSettings.effectivePrefetchNext) 3 else 2
-        }
+    fun nextPrefetchPagesNow(
+        visible: List<Int>,
+        cfg: AiTranslateSettings = aiSettings,
+    ): List<Int> {
+        val budget = app.gamanga.desktop.core.translate.computePrefetchBudget(
+            isDoubleMode = settings.mode == ReaderMode.DOUBLE,
+            isFreeMode = cfg.isFreeMode,
+            prefetchNext = cfg.effectivePrefetchNext,
+        )
         return app.gamanga.desktop.core.translate.computeContinuousPrefetchPages(
             visiblePages = visible,
             totalPages = pages.size,
             translatedPages = chapterTranslations.keys,
             translatingPages = translatingPages.keys,
             failedPages = pageTranslateErrors.filterValues { it != null }.keys,
-            minAheadBuffer = minBuffer,
-            replenishBatch = if (freeMode) 1 else 2,
+            minAheadBuffer = budget.minAheadBuffer,
+            replenishBatch = budget.replenishBatch,
         )
     }
 
@@ -554,12 +587,13 @@ fun ReaderScreen(
         isPrefetch: Boolean = false,
         waitBeforeLlm: kotlinx.coroutines.CompletableDeferred<Unit>? = null,
         signalEnteredLlm: kotlinx.coroutines.CompletableDeferred<Unit>? = null,
+        cfgOverride: AiTranslateSettings? = null,
     ) {
         val targetPage = pages.getOrNull(pageIdx) ?: run {
             signalEnteredLlm?.complete(Unit)
             return
         }
-        val cfg = aiSettings
+        val cfg = cfgOverride ?: aiSettings
         val ocrCfg = localOcrSettings
         val useLocalOcr = mode == AiTranslateMode.FULL_PAGE && LocalOcrClient.canActivate(aiSettings = cfg, ocrSettings = ocrCfg)
         val cacheModelKey = if (useLocalOcr) {
@@ -574,6 +608,8 @@ fun ReaderScreen(
             targetLang = cfg.targetLang,
             model = cacheModelKey,
             effort = cfg.effectiveReasoningEffort,
+            provider = cfg.provider.id,
+            textDirection = cfg.textDirection,
         )
         if (!bypassCache) {
             AiTranslateCache.get(cacheKey)?.let { cached ->
@@ -591,10 +627,11 @@ fun ReaderScreen(
         pageStreamingThinking[pageIdx] = ""
         pageStreamingRaw[pageIdx] = ""
         lateinit var selfJob: Job
-        selfJob = scope.launch {
+        fun isCurrentJob(): Boolean = translateJobs[pageIdx] === selfJob
+        selfJob = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
             val slowWatcher = launch {
                 delay(TRANSLATE_SLOW_TIMEOUT_MS)
-                if (translatingPages[pageIdx] == true) {
+                if (isCurrentJob() && translatingPages[pageIdx] == true) {
                     pageTranslateTimedOut[pageIdx] = true
                 }
             }
@@ -619,7 +656,9 @@ fun ReaderScreen(
                 }
                 val bmp = payload?.primary
                 if (bmp == null) {
-                    pageTranslateErrors[pageIdx] = "当前页图片尚未加载完成，请稍后重试"
+                    if (isCurrentJob()) {
+                        pageTranslateErrors[pageIdx] = "当前页图片尚未加载完成，请稍后重试"
+                    }
                     return@launch
                 }
                 val readingOrderRtl = settings.direction == ReaderDirection.RTL && settings.mode != ReaderMode.VERTICAL
@@ -661,9 +700,11 @@ fun ReaderScreen(
                                 elapsedMs = ocrReport.elapsedMs.coerceAtLeast(1L),
                                 model = "${cfg.model.trim()} + OCR(${ocrReport.providerUsed})",
                             )
-                            AiTranslateCache.put(cacheKey, emptyResult)
-                            chapterTranslations[pageIdx] = emptyResult
-                            pageTranslateErrors[pageIdx] = null
+                            if (isCurrentJob()) {
+                                AiTranslateCache.put(cacheKey, emptyResult)
+                                chapterTranslations[pageIdx] = emptyResult
+                                pageTranslateErrors[pageIdx] = null
+                            }
                         } else if (ocrReport.regions.isNotEmpty()) {
                             ocrHandled = true
                             waitBeforeLlm?.await()
@@ -678,8 +719,10 @@ fun ReaderScreen(
                                 isPrefetch = isPrefetch,
                                 onProgress = { liveThink, liveRaw ->
                                     scope.launch {
-                                        pageStreamingThinking[pageIdx] = liveThink
-                                        pageStreamingRaw[pageIdx] = liveRaw
+                                        if (isCurrentJob()) {
+                                            pageStreamingThinking[pageIdx] = liveThink
+                                            pageStreamingRaw[pageIdx] = liveRaw
+                                        }
                                     }
                                 },
                             )
@@ -705,13 +748,17 @@ fun ReaderScreen(
                                         (refinedPlain + refinedInpaint).sortedBy { it.index }
                                     }
                                     val finalResult = ok.copy(items = refinedItems)
-                                    AiTranslateCache.put(cacheKey, finalResult)
-                                    chapterTranslations[pageIdx] = finalResult
-                                    translateOverlayOnPage = true
-                                    pageTranslateErrors[pageIdx] = null
+                                    if (isCurrentJob()) {
+                                        AiTranslateCache.put(cacheKey, finalResult)
+                                        chapterTranslations[pageIdx] = finalResult
+                                        translateOverlayOnPage = true
+                                        pageTranslateErrors[pageIdx] = null
+                                    }
                                 },
                                 onFailure = { err ->
-                                    pageTranslateErrors[pageIdx] = err.message ?: "翻译失败"
+                                    if (isCurrentJob()) {
+                                        pageTranslateErrors[pageIdx] = err.message ?: "翻译失败"
+                                    }
                                 },
                             )
                         }
@@ -740,8 +787,10 @@ fun ReaderScreen(
                         isPrefetch = isPrefetch,
                         onProgress = { liveThink, liveRaw ->
                             scope.launch {
-                                pageStreamingThinking[pageIdx] = liveThink
-                                pageStreamingRaw[pageIdx] = liveRaw
+                                if (isCurrentJob()) {
+                                    pageStreamingThinking[pageIdx] = liveThink
+                                    pageStreamingRaw[pageIdx] = liveRaw
+                                }
                             }
                         },
                     )
@@ -751,24 +800,30 @@ fun ReaderScreen(
                                 AiTranslateClient.refineItemsWithBitmap(ok.items, bmp, cropBounds = cropRect)
                             }
                             val finalResult = ok.copy(items = refinedItems)
-                            AiTranslateCache.put(cacheKey, finalResult)
-                            chapterTranslations[pageIdx] = finalResult
-                            translateOverlayOnPage = true
-                            pageTranslateErrors[pageIdx] = null
+                            if (isCurrentJob()) {
+                                AiTranslateCache.put(cacheKey, finalResult)
+                                chapterTranslations[pageIdx] = finalResult
+                                translateOverlayOnPage = true
+                                pageTranslateErrors[pageIdx] = null
+                            }
                         },
                         onFailure = { err ->
-                            pageTranslateErrors[pageIdx] = err.message ?: "翻译失败"
+                            if (isCurrentJob()) {
+                                pageTranslateErrors[pageIdx] = err.message ?: "翻译失败"
+                            }
                         },
                     )
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
-                pageTranslateErrors[pageIdx] = e.message ?: "翻译失败"
+                if (isCurrentJob()) {
+                    pageTranslateErrors[pageIdx] = e.message ?: "翻译失败"
+                }
             } finally {
                 signalEnteredLlm?.complete(Unit)
                 slowWatcher.cancel()
-                if (translateJobs[pageIdx] === selfJob) {
+                if (isCurrentJob()) {
                     pageTranslateTimedOut.remove(pageIdx)
                     translatingPages.remove(pageIdx)
                     translateJobs.remove(pageIdx)
@@ -778,6 +833,7 @@ fun ReaderScreen(
         // CONSTRAINT: 无论协程在启动前还是运行中被取消，必须保证释放后继页的 LLM 进入门闩，防止双页/持续翻译死锁。
         selfJob.invokeOnCompletion { signalEnteredLlm?.complete(Unit) }
         translateJobs[pageIdx] = selfJob
+        selfJob.start()
     }
 
     fun runAiTranslate(
@@ -785,10 +841,11 @@ fun ReaderScreen(
         targetPageIdx: Int? = null,
         cropRect: CropRect? = null,
         bypassCache: Boolean = false,
+        cfgOverride: AiTranslateSettings? = null,
     ) {
         val visible = visibleTranslatePagesNow()
         if (visible.isEmpty()) return
-        val cfg = aiSettings
+        val cfg = cfgOverride ?: aiSettings
         if (!cfg.enabled || !cfg.isReady) {
             translateOpen = true
             translateMinimized = false
@@ -799,7 +856,14 @@ fun ReaderScreen(
 
         if (mode == AiTranslateMode.REGION || targetPageIdx != null) {
             val pIdx = (targetPageIdx ?: visible.first()).coerceIn(0, pages.lastIndex)
-            launchSinglePageTranslate(pIdx, mode, cropRect, bypassCache, isPrefetch = false)
+            launchSinglePageTranslate(
+                pageIdx = pIdx,
+                mode = mode,
+                cropRect = cropRect,
+                bypassCache = bypassCache,
+                isPrefetch = false,
+                cfgOverride = cfg,
+            )
             return
         }
 
@@ -818,25 +882,75 @@ fun ReaderScreen(
                 isPrefetch = false,
                 waitBeforeLlm = prevLlmGate,
                 signalEnteredLlm = nextGate,
+                cfgOverride = cfg,
             )
             prevLlmGate = nextGate
         }
         if (cfg.continuousTranslate) {
-            nextPrefetchPagesNow(orderedVisible).forEach { nextIdx ->
+            nextPrefetchPagesNow(orderedVisible, cfg).forEach { nextIdx ->
                 if (chapterTranslations[nextIdx] == null && translatingPages[nextIdx] != true) {
                     val nextGate = kotlinx.coroutines.CompletableDeferred<Unit>()
                     launchSinglePageTranslate(
                         pageIdx = nextIdx,
                         mode = AiTranslateMode.FULL_PAGE,
                         cropRect = null,
-                        bypassCache = false,
+                        bypassCache = bypassCache,
                         isPrefetch = true,
                         waitBeforeLlm = prevLlmGate,
                         signalEnteredLlm = nextGate,
+                        cfgOverride = cfg,
                     )
                     prevLlmGate = nextGate
                 }
             }
+        }
+    }
+
+    fun handleTranslateOptionChanged(nextSettings: AiTranslateSettings) {
+        val visible = visibleTranslatePagesNow()
+        val shouldRetranslate = app.gamanga.desktop.core.translate.shouldAutoRetranslateOnOptionChange(
+            nextSettings = nextSettings,
+            continuousSessionActive = continuousSessionActive,
+            visiblePages = visible,
+            translatedPages = chapterTranslations.keys,
+            translatingPages = translatingPages.filterValues { it }.keys,
+        )
+        AiTranslateStore.save(nextSettings, repository)
+        if (!nextSettings.enabled || !nextSettings.isReady) {
+            continuousSessionActive = false
+        }
+        val startPage = (visible.minOrNull() ?: currentPage).coerceIn(0, maxOf(0, pages.lastIndex))
+        val affectedUrls = if (pages.isNotEmpty() && startPage in pages.indices) {
+            pages.subList(startPage, pages.size).map { it.url }.toSet()
+        } else {
+            emptySet()
+        }
+        AiTranslateCache.removeByPageUrls(affectedUrls)
+        val staleIndices = buildSet {
+            chapterTranslations.keys.filterTo(this) { it >= startPage }
+            translateJobs.keys.filterTo(this) { it >= startPage }
+            translatingPages.keys.filterTo(this) { it >= startPage }
+            pageTranslateTimedOut.keys.filterTo(this) { it >= startPage }
+            pageStreamingThinking.keys.filterTo(this) { it >= startPage }
+            pageStreamingRaw.keys.filterTo(this) { it >= startPage }
+            pageTranslateErrors.keys.filterTo(this) { it >= startPage }
+        }
+        staleIndices.forEach { pIdx ->
+            translateJobs.remove(pIdx)?.cancel()
+            translatingPages.remove(pIdx)
+            pageTranslateTimedOut.remove(pIdx)
+            pageStreamingThinking.remove(pIdx)
+            pageStreamingRaw.remove(pIdx)
+            chapterTranslations.remove(pIdx)
+            pageTranslateErrors.remove(pIdx)
+        }
+        if (shouldRetranslate) {
+            runAiTranslate(
+                mode = AiTranslateMode.FULL_PAGE,
+                cropRect = null,
+                bypassCache = true,
+                cfgOverride = nextSettings,
+            )
         }
     }
 
@@ -860,16 +974,43 @@ fun ReaderScreen(
             upscaleDownscaleNotice = "当前为高分辨率原图，已通过预降采样执行超分"
         }
     }
+    LaunchedEffect(upscaleSwitchSeq, upscaleVramNotice, activeUpscaleModel) {
+        val model = activeUpscaleModel ?: run {
+            upscaleVramNoticeBanner = null
+            upscaleVramNotifiedKey = null
+            return@LaunchedEffect
+        }
+        val notice = upscaleVramNotice ?: run {
+            upscaleVramNoticeBanner = null
+            return@LaunchedEffect
+        }
+        if (notice.model != model) return@LaunchedEffect
+        val key = "${model.id}|$upscaleSwitchSeq"
+        if (upscaleVramNotifiedKey == key) return@LaunchedEffect
+        upscaleVramNotifiedKey = key
+        val availMb = notice.availableVramMb
+        upscaleVramNoticeBanner = if (availMb != null) {
+            "当前系统可用显存不足（约 ${availMb} MB），超分辨率已自动切换为 CPU 兼容模式以防卡顿"
+        } else {
+            "当前系统显存紧张，超分辨率已自动切换为 CPU 兼容模式以防卡顿"
+        }
+    }
     LaunchedEffect(upscaleDownscaleNotice) {
         if (upscaleDownscaleNotice != null) {
             delay(1_800L)
             upscaleDownscaleNotice = null
         }
     }
-    LaunchedEffect(visibleTranslatePages, aiSettings.isFreeMode) {
+    LaunchedEffect(upscaleVramNoticeBanner) {
+        if (upscaleVramNoticeBanner != null) {
+            delay(3_200L)
+            upscaleVramNoticeBanner = null
+        }
+    }
+    LaunchedEffect(visibleTranslatePages, aiSettings.isFreeMode, settings.mode) {
         if (!aiSettings.isFreeMode || visibleTranslatePages.isEmpty()) return@LaunchedEffect
         val keepMin = (visibleTranslatePages.min() - 1).coerceAtLeast(0)
-        val keepMax = visibleTranslatePages.max() + 3
+        val keepMax = visibleTranslatePages.max() + if (settings.mode == ReaderMode.DOUBLE) 4 else 3
         val stale = translateJobs.keys.filter { it !in keepMin..keepMax }
         stale.forEach { pIdx ->
             translateJobs.remove(pIdx)?.cancel()
@@ -940,6 +1081,7 @@ fun ReaderScreen(
         activeUpscaleModel,
         upscaleSettings.gpuAcceleration,
         upscaleRevision,
+        upscaleVramNotice,
         settings.mode,
         chapter?.id,
         pages,
@@ -950,11 +1092,13 @@ fun ReaderScreen(
         }
         if (visibleTranslatePages.isEmpty() || pages.isEmpty()) return@LaunchedEffect
         val allowTiling = settings.mode == ReaderMode.VERTICAL
-        val lookahead = if (settings.mode == ReaderMode.DOUBLE) 4 else 2
         delay(if (allowTiling) 120L else 60L)
         // CONSTRAINT: 监听 ImageCache.decodeVersion，原图一就绪即自动补齐后 2~4 页预超分，
         // 且仅取消滑出窗口的旧任务，避免滚动时把算到一半的下一页预超分误杀重算。
         ImageCache.decodeVersion.collect {
+            val vramConstrained = LocalOcrClient.isUpscaleVramConstrained() ||
+                MangaUpscaleService.vramFallbackNotice.value?.model == model
+            val lookahead = if (vramConstrained) 1 else if (settings.mode == ReaderMode.DOUBLE) 4 else 2
             val visibleUrls = visibleTranslatePages.mapNotNull { pages.getOrNull(it)?.url }.toSet()
             val cachedAhead = buildSet {
                 val anchor = visibleTranslatePages.max()
@@ -1145,10 +1289,11 @@ fun ReaderScreen(
     }
 
     fun jumpChapter(delta: Int, edge: ChapterEdge) {
-        val next = index + delta
+        val next = adjacentChapterIndex(resolvedChapters, index, delta)
         sLog("JUMP chapter delta=$delta from=$index to=$next pos=${listState.firstVisibleItemIndex}")
-        if (next !in target.chapters.indices) {
-            if (edge == ChapterEdge.NEXT) showEndPanel = true else chapterToast = "已经是第一话了"
+        if (next < 0) {
+            if (edge == ChapterEdge.NEXT) showEndPanel = true
+            else chapterToast = if (currentIsVolume) "已经是第一卷了" else "已经是第一话了"
             return
         }
         if (System.currentTimeMillis() - lastChapterJumpAt < CHAPTER_JUMP_COOLDOWN_MS) return
@@ -1168,24 +1313,26 @@ fun ReaderScreen(
         pageIndex = 0
         currentPage = 0
         streamSessionKey++
+        val unitLabel = if (resolvedChapters.getOrNull(next)?.kind == ChapterKind.VOLUME) "卷" else "话"
         val prefix = when {
             seamless -> "已衔接"
-            delta > 0 -> "下一话"
-            else -> "上一话"
+            delta > 0 -> "下一$unitLabel"
+            else -> "上一$unitLabel"
         }
-        chapterToast = "$prefix · " + target.chapters.getOrNull(next)?.name.orEmpty()
+        chapterToast = "$prefix · " + resolvedChapters.getOrNull(next)?.name.orEmpty()
     }
 
     val pagesEmptyState by rememberUpdatedState(pages.isEmpty())
     val jumpChapterState by rememberUpdatedState(::jumpChapter)
     val autoNextState by rememberUpdatedState(autoNextChapter)
     val streamActiveState by rememberUpdatedState(settings.mode == ReaderMode.VERTICAL && autoNextChapter)
-    val hasNextState by rememberUpdatedState(index + 1 < target.chapters.size)
+    val hasNextState by rememberUpdatedState(nextChapterIdx >= 0)
     val nextReadyState by rememberUpdatedState(
         autoNextChapter &&
             settings.mode == ReaderMode.VERTICAL &&
             nextPrefetchedChapterId != null &&
-            nextPrefetchedChapterId == target.chapters.getOrNull(index + 1)?.id
+            nextChapterIdx >= 0 &&
+            nextPrefetchedChapterId == resolvedChapters.getOrNull(nextChapterIdx)?.id
     )
     val scrollController = remember(listState) {
         ReaderScrollController(
@@ -1474,7 +1621,7 @@ fun ReaderScreen(
     LaunchedEffect(streamSessionKey, pages.size, settings.mode) {
         val localId = target.localMangaId
         fun recordForChapter(chIdx: Int, page: Int, chPages: List<PageImage>) {
-            val ch = target.chapters.getOrNull(chIdx)
+            val ch = resolvedChapters.getOrNull(chIdx)
             if (page != currentPage) {
                 sLog("record ch=$chIdx page=$page (was $currentPage) mode=${settings.mode} firstVisible=${listState.firstVisibleItemIndex}")
             }
@@ -1521,8 +1668,8 @@ fun ReaderScreen(
                     index to listState.firstVisibleItemIndex.coerceIn(0, maxOf(0, pages.lastIndex))
                 }
             }.distinctUntilChanged().collect { (visChIdx, visPageIdx) ->
-                if (visChIdx != index && visChIdx in target.chapters.indices) {
-                    val prevCh = target.chapters.getOrNull(index)
+                if (visChIdx != index && visChIdx in resolvedChapters.indices) {
+                    val prevCh = resolvedChapters.getOrNull(index)
                     val prevPages = pages
                     if (localId != null && prevCh != null && prevPages.isNotEmpty()) {
                         repository.saveProgressAsync(
@@ -1597,8 +1744,8 @@ fun ReaderScreen(
             Triple(listState.firstVisibleItemIndex, rows.size, chunks.lastOrNull()?.chapterIndex)
         }.distinctUntilChanged().collect { (firstVis, rowCount, lastChIdx) ->
             if (loading || appendingNext || lastChIdx == null || rowCount == 0) return@collect
-            val nextIdx = lastChIdx + 1
-            val nextCh = target.chapters.getOrNull(nextIdx) ?: return@collect
+            val nextIdx = adjacentChapterIndex(resolvedChapters, lastChIdx, +1)
+            val nextCh = resolvedChapters.getOrNull(nextIdx) ?: return@collect
             if (appendBlockedChId == nextCh.id) return@collect
             val isCopymanga = target.type == SourceType.COPYMANGA
             val threshold = if (isCopymanga) 2 else 4
@@ -1850,11 +1997,11 @@ fun ReaderScreen(
                     return true
                 }
                 ShortcutAction.NEXT_CHAPTER -> {
-                    if (index < target.chapters.lastIndex) jumpChapter(+1, ChapterEdge.NEXT)
+                    if (nextChapterIdx >= 0) jumpChapter(+1, ChapterEdge.NEXT)
                     return true
                 }
                 ShortcutAction.PREV_CHAPTER -> {
-                    if (index > 0) jumpChapter(-1, ChapterEdge.PREV)
+                    if (prevChapterIdx >= 0) jumpChapter(-1, ChapterEdge.PREV)
                     return true
                 }
                 ShortcutAction.TOGGLE_AUTO_SCROLL -> {
@@ -1985,9 +2132,10 @@ fun ReaderScreen(
                 )
             }
     ) {
+        val reduceMotion = LocalReduceMotion.current
         ReaderViewportMotion(
             visible = chromeVisible,
-            reducedMotion = false,
+            reducedMotion = reduceMotion,
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color(visual.bgPreset.argb))
@@ -2008,13 +2156,14 @@ fun ReaderScreen(
                 } else {
                     null
                 }
+                val (groupIndex, groupTotal) = groupedChapterPosition(resolvedChapters, index)
                 ReaderBar(
                     title = target.title,
                     chapterName = chapter?.let {
                         if (target.type == SourceType.LOCAL) formatLocalChapterDisplayName(it.name) else it.name
                     } ?: "-",
-                    index = index,
-                    total = target.chapters.size,
+                    index = groupIndex,
+                    total = groupTotal,
                     page = currentPage,
                     pageCount = pages.size,
                     onJumpPage = { n -> jumpToPage(n - 1) },
@@ -2035,10 +2184,63 @@ fun ReaderScreen(
                     pageRangeLabel = rangeLabel,
                     onPageEditingChanged = { pageEditing = it },
                     showBrowser = target.type != SourceType.LOCAL,
+                    onOpenLocalFolder = if (target.type == SourceType.LOCAL) {
+                        {
+                            scope.launch {
+                                val resolved = withContext(Dispatchers.IO) {
+                                    LocalMangaSource.decodePathId(target.sourceMangaId)
+                                        ?.toAbsolutePath()
+                                        ?.normalize()
+                                }
+                                if (resolved == null) {
+                                    chapterToast = "未找到本地漫画路径"
+                                    return@launch
+                                }
+                                val result = withContext(Dispatchers.IO) {
+                                    val isDir = java.nio.file.Files.isDirectory(resolved)
+                                    val isFile = java.nio.file.Files.isRegularFile(resolved)
+                                    if (!java.nio.file.Files.exists(resolved) || (!isDir && !isFile)) {
+                                        0
+                                    } else {
+                                        runCatching {
+                                            val abs = resolved.toString()
+                                            if (app.gamanga.desktop.core.Win32FfmInterop.isWindows()) {
+                                                // CONSTRAINT: Windows explorer.exe /select, 必须与路径拆成独立参数，
+                                                // 否则路径含空格时会被整体加引号导致打开默认文档目录；含逗号的路径会导致 /select, 解析截断，回退打开父目录。
+                                                when {
+                                                    isDir -> ProcessBuilder("explorer.exe", abs).start()
+                                                    !abs.contains(',') -> ProcessBuilder("explorer.exe", "/select,", abs).start()
+                                                    else -> ProcessBuilder("explorer.exe", (resolved.parent ?: resolved).toString()).start()
+                                                }
+                                            } else {
+                                                val targetDir = if (isDir) resolved.toFile() else (resolved.parent ?: resolved).toFile()
+                                                java.awt.Desktop.getDesktop().open(targetDir)
+                                            }
+                                            1
+                                        }.onFailure { err ->
+                                            AppLog.w("Reader", "打开本地文件夹失败：${err.message}")
+                                        }.getOrDefault(2)
+                                    }
+                                }
+                                when (result) {
+                                    0 -> chapterToast = "本地目录或文件不存在"
+                                    2 -> chapterToast = "无法打开本地文件夹"
+                                }
+                            }
+                        }
+                    } else {
+                        null
+                    },
                 )
             },
             progress = {
-                if (loading) LinearProgressIndicator(Modifier.fillMaxWidth().height(Tokens.ReaderChrome.LoadingHeight))
+                if (loading) {
+                    LinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth().height(Tokens.ReaderChrome.LoadingHeight),
+                        color = Tokens.Color.Indicator,
+                        trackColor = Tokens.Color.BgSunken,
+                    )
+                }
             },
         ) {
             Box(
@@ -2053,11 +2255,12 @@ fun ReaderScreen(
                 ) {
                     Box(Modifier.fillMaxSize()) {
                         val isLightBg = visual.bgPreset.isLight
-                        val primaryInk = if (isLightBg) Tokens.Color.TextPrimary else Tokens.Color.ReaderText
-                        val secondaryInk = if (isLightBg) Tokens.Color.TextSecondary else Tokens.Color.ReaderTextSecondary
-                        val softInk = if (isLightBg) Tokens.Color.TextSecondary else Tokens.Color.ReaderTextSoft
+                        val lightPaper = GamangaPalettes.SkyBlueLight
+                        val primaryInk = if (isLightBg) lightPaper.textPrimary else Tokens.Color.ReaderText
+                        val secondaryInk = if (isLightBg) lightPaper.textSecondary else Tokens.Color.ReaderTextSecondary
+                        val softInk = if (isLightBg) lightPaper.textSecondary else Tokens.Color.ReaderTextSoft
                         val errorInk = if (isLightBg) Tokens.Color.Danger else Tokens.Color.ReaderError
-                        val dividerColor = if (isLightBg) Tokens.Color.BorderHairline else Tokens.Color.ReaderPanelBorder
+                        val dividerColor = if (isLightBg) lightPaper.borderHairline else Tokens.Color.ReaderPanelBorder
                         when {
                     error != null -> Column(
                         Modifier.align(Alignment.Center),
@@ -2088,12 +2291,16 @@ fun ReaderScreen(
                             )
                         }
                         Spacer(Modifier.height(10.dp))
+                        val actionBtnColors = ButtonDefaults.buttonColors(
+                            containerColor = Tokens.Color.Accent,
+                            contentColor = Tokens.Color.OnAccent,
+                        )
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(onClick = { reloadKey++ }) { Text("重试") }
+                            Button(onClick = { reloadKey++ }, colors = actionBtnColors) { Text("重试") }
                             if (onOpenLogin != null && error!!.contains("quota", ignoreCase = true)) {
-                                Button(onClick = onOpenLogin) { Text("登录提额度") }
+                                Button(onClick = onOpenLogin, colors = actionBtnColors) { Text("登录提额度") }
                             }
-                            Button(onClick = onOpenBrowser) { Text("用浏览器查看") }
+                            Button(onClick = onOpenBrowser, colors = actionBtnColors) { Text("用浏览器查看") }
                         }
                     }
 
@@ -2118,15 +2325,30 @@ fun ReaderScreen(
                             ?.let { it.width.toFloat() / it.height }
                             ?: learnedRatio.takeIf { it > 0f }
                             ?: 0.7f
+                        val animatedVerticalZoom by animateFloatAsState(
+                            targetValue = settings.zoom,
+                            animationSpec = spring(dampingRatio = 0.86f, stiffness = 420f),
+                            label = "readerVerticalZoom",
+                        )
                         val fitWidth = fitHeightColumnWidth(maxWidth.value, maxHeight.value, ratio)
-                        val targetWidth = (fitWidth * settings.zoom).dp
-                        val targetHeight = (maxHeight.value * settings.zoom).dp
+                        val targetWidth = (fitWidth * animatedVerticalZoom).dp
+                        val targetHeight = (maxHeight.value * animatedVerticalZoom).dp
                         val crossScroll = rememberScrollState()
                         LaunchedEffect(quarterTurn) {
                             scrollController.interruptMotion()
                             crossScroll.scrollTo(0)
                         }
                         val needsCrossScroll = if (quarterTurn) targetHeight > maxHeight else targetWidth > maxWidth
+                        var crossScrollCentered by remember { mutableStateOf(false) }
+                        LaunchedEffect(needsCrossScroll, crossScroll.maxValue) {
+                            if (!needsCrossScroll) {
+                                crossScrollCentered = false
+                                if (crossScroll.value != 0) crossScroll.scrollTo(0)
+                            } else if (!crossScrollCentered && crossScroll.maxValue > 0) {
+                                crossScroll.scrollTo(crossScroll.maxValue / 2)
+                                crossScrollCentered = true
+                            }
+                        }
                         val stripContent: LazyListScope.() -> Unit = {
                             val pageModifier = if (quarterTurn) Modifier.fillMaxHeight() else Modifier.fillMaxWidth()
                             if (streamActive && stripRows.isNotEmpty()) {
@@ -2287,7 +2509,9 @@ fun ReaderScreen(
                                 }
                             }
                             val tailChapterIdx = stripChunks.lastOrNull()?.chapterIndex ?: index
-                            val tailNextCh = target.chapters.getOrNull(tailChapterIdx + 1)
+                            val tailNextIdx = adjacentChapterIndex(resolvedChapters, tailChapterIdx, +1)
+                            val tailNextCh = if (tailNextIdx >= 0) resolvedChapters.getOrNull(tailNextIdx) else null
+                            val tailUnit = if (resolvedChapters.getOrNull(tailChapterIdx)?.kind == ChapterKind.VOLUME) "卷" else "话"
                             if (pages.isNotEmpty() && (!streamActive || appendingNext || tailNextCh == null || appendBlockedChId == tailNextCh.id)) {
                                 item(key = "chapter-footer") {
                                     Column(
@@ -2303,7 +2527,7 @@ fun ReaderScreen(
                                         when {
                                             tailNextCh != null && streamActive && appendingNext -> {
                                                 Text(
-                                                    text = "正在加载下一话：${tailNextCh.name}…",
+                                                    text = "正在加载下一$tailUnit：${tailNextCh.name}…",
                                                     color = secondaryInk,
                                                     fontSize = 13.sp,
                                                     textAlign = TextAlign.Center,
@@ -2311,14 +2535,14 @@ fun ReaderScreen(
                                             }
                                             tailNextCh != null -> {
                                                 Text(
-                                                    text = "本话已读完 · 下一话：${tailNextCh.name}",
+                                                    text = "本${tailUnit}已读完 · 下一$tailUnit：${tailNextCh.name}",
                                                     color = primaryInk,
                                                     fontSize = 14.sp,
                                                     fontWeight = FontWeight.Medium,
                                                     textAlign = TextAlign.Center,
                                                 )
                                                 val statusText = if (streamActive) {
-                                                    "下一话加载未完成，可点击下方按钮手动切换"
+                                                    "下一${tailUnit}加载未完成，可点击下方按钮手动切换"
                                                 } else {
                                                     "已关闭自动衔接，点击按钮或继续滚动进入"
                                                 }
@@ -2330,12 +2554,12 @@ fun ReaderScreen(
                                                 )
                                                 Spacer(Modifier.height(2.dp))
                                                 Button(onClick = { jumpChapter(+1, ChapterEdge.NEXT) }) {
-                                                    Text("进入下一话")
+                                                    Text("进入下一$tailUnit")
                                                 }
                                             }
                                             else -> {
                                                 Text(
-                                                    text = "已读完 · 已是最后一话",
+                                                    text = "已读完 · 已是最后一$tailUnit",
                                                     color = primaryInk,
                                                     fontSize = 14.sp,
                                                     fontWeight = FontWeight.Medium,
@@ -2462,109 +2686,8 @@ fun ReaderScreen(
                     }
                 }
 
-                screenshotToastPath?.let { savedPath ->
-                    val folderName = savedPath.parent?.fileName?.toString().orEmpty()
-                    val locationHint = if (folderName.isNotEmpty()) "$folderName\\${savedPath.fileName}" else savedPath.fileName.toString()
-                    Row(
-                        Modifier
-                            .align(Alignment.TopCenter)
-                            .padding(top = 12.dp)
-                            .background(Tokens.Color.ReaderScrim, RoundedCornerShape(8.dp))
-                            .padding(horizontal = 14.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Text(
-                            text = "已保存截图：$locationHint",
-                            color = Tokens.Color.ReaderText,
-                            fontSize = 13.sp,
-                        )
-                        Text(
-                            text = "打开位置",
-                            color = Tokens.Color.Accent,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier.clickable {
-                                val abs = savedPath.toAbsolutePath().normalize().toString()
-                                scope.launch(Dispatchers.IO) {
-                                    // CONSTRAINT: Windows explorer.exe /select, 必须与路径拆成独立参数，
-                                    // 否则文件名含空格时 JDK 会把 "/select,..." 整体加引号导致 Explorer 退回 Documents。
-                                    runCatching { ProcessBuilder("explorer.exe", "/select,", abs).start() }
-                                }
-                                screenshotToastPath = null
-                            },
-                        )
-                    }
-                } ?: autoWebtoonBannerPrevMode?.let { prevMode ->
-                    Row(
-                        Modifier
-                            .align(Alignment.TopCenter)
-                            .padding(top = 12.dp)
-                            .background(Tokens.Color.ReaderScrim, RoundedCornerShape(8.dp))
-                            .padding(horizontal = 14.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Text(
-                            text = "已自动识别为条漫",
-                            color = Tokens.Color.ReaderText,
-                            fontSize = 13.sp,
-                        )
-                        Text(
-                            text = "切回${prevMode.label}",
-                            color = Tokens.Color.Accent,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier.clickable {
-                                autoWebtoonDismissed = true
-                                autoWebtoonBannerPrevMode = null
-                                repository.setPrefAsync(
-                                    ReaderCropSettings.KEY_AUTO_WEBTOON_DISMISSED_PREFIX + mangaPrefKey,
-                                    "1",
-                                )
-                                settings = settings.copy(mode = prevMode)
-                            },
-                        )
-                    }
-                } ?: chapterToast?.let { msg ->
-                    Text(
-                        msg,
-                        color = Tokens.Color.ReaderText,
-                        fontSize = 13.sp,
-                        modifier = Modifier
-                            .align(Alignment.TopCenter)
-                            .padding(top = 12.dp)
-                            .background(Tokens.Color.ReaderScrim, RoundedCornerShape(6.dp))
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                    )
-                }
-
-                val showEdgeHint = scrollController.edgeAccum < 0f || (scrollController.edgeAccum > 0f && !streamActive)
-                if (showEdgeHint) {
-                    Text(
-                        if (scrollController.edgeAccum < 0f) "继续翻页就切至上一话" else "继续翻页就切至下一话",
-                        color = Tokens.Color.ReaderText,
-                        fontSize = 14.sp,
-                        modifier = Modifier
-                            .align(Alignment.Center)
-                            .background(Tokens.Color.ReaderScrim, RoundedCornerShape(8.dp))
-                            .padding(horizontal = 16.dp, vertical = 10.dp),
-                    )
-                } else {
-                    upscaleDownscaleNotice?.let { msg ->
-                        Text(
-                            msg,
-                            color = Tokens.Color.ReaderText,
-                            fontSize = 14.sp,
-                            modifier = Modifier
-                                .align(Alignment.Center)
-                                .background(Tokens.Color.ReaderScrim, RoundedCornerShape(8.dp))
-                                .padding(horizontal = 16.dp, vertical = 10.dp),
-                        )
-                    }
-                }
-
                 if (showEndPanel) {
+                    val endUnit = if (currentIsVolume) "卷" else "话"
                     Column(
                         Modifier
                             .align(Alignment.Center)
@@ -2572,16 +2695,28 @@ fun ReaderScreen(
                             .padding(horizontal = 24.dp, vertical = 20.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
-                        Text("已读完 · 已是最后一话", color = Tokens.Color.ReaderText, fontSize = 15.sp)
+                        Text("已读完 · 已是最后一$endUnit", color = Tokens.Color.ReaderText, fontSize = 15.sp)
                         Spacer(Modifier.height(12.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(onClick = { showEndPanel = false; reloadKey++ }) { Text("重读本话") }
+                            Button(onClick = { showEndPanel = false; reloadKey++ }) { Text("重读本$endUnit") }
                             Button(onClick = onReturnToShelf) { Text("返回书架") }
                         }
                     }
                 }
             }
         }
+
+        val showEdgeHint = scrollController.edgeAccum < 0f || (scrollController.edgeAccum > 0f && !streamActive)
+        val edgeHintText = if (showEdgeHint) {
+            val unit = if (currentIsVolume) "卷" else "话"
+            if (scrollController.edgeAccum < 0f) "继续翻页就切至上一$unit" else "继续翻页就切至下一$unit"
+        } else null
+        val hasBottomBubble = screenshotToastPath != null ||
+            autoWebtoonBannerPrevMode != null ||
+            chapterToast != null ||
+            edgeHintText != null ||
+            upscaleVramNoticeBanner != null ||
+            upscaleDownscaleNotice != null
 
         AnimatedVisibility(
             visible = chromeVisible,
@@ -2621,10 +2756,10 @@ fun ReaderScreen(
                         ReaderPanelMotion(
                             settingsOpen = settingsOpen,
                             chaptersOpen = chaptersOpen,
-                            reducedMotion = false,
+                            reducedMotion = LocalReduceMotion.current,
                             chapters = {
                                 ReaderChapterPanel(
-                                    chapters = target.chapters,
+                                    chapters = resolvedChapters,
                                     currentIndex = index,
                                     formatName = { ch ->
                                         if (target.type == SourceType.LOCAL) formatLocalChapterDisplayName(ch.name) else ch.name
@@ -2641,7 +2776,7 @@ fun ReaderScreen(
                                     },
                                     bookmarks = bookmarks,
                                     onSelectBookmark = { bm ->
-                                        val bmIdx = target.chapters.indexOfFirst { it.id == bm.chapterId }
+                                        val bmIdx = resolvedChapters.indexOfFirst { it.id == bm.chapterId }
                                         if (bmIdx >= 0) {
                                             if (bmIdx == index) {
                                                 jumpToPage(bm.page)
@@ -2701,6 +2836,9 @@ fun ReaderScreen(
                                     },
                                     rotation = rotation,
                                     onRotation = { next -> updateRotation(next, showToast = false) },
+                                    hudSettings = hudSettings,
+                                    onHudSettings = { next -> ReaderHudStore.update(repository) { next } },
+                                    onResetHudToolbar = { ReaderHudStore.resetToolbar(repository) },
                                 )
                             },
                         )
@@ -2710,15 +2848,16 @@ fun ReaderScreen(
                                 pages = pages,
                                 mode = settings.mode,
                                 onSeekPage = ::jumpToPage,
+                                showThumbnail = hudSettings.showSeekThumbnail,
                                 modifier = Modifier.padding(bottom = 8.dp),
                             )
                         }
                         ReaderBottomGroup(
-                            canPrev = index > 0,
-                            canNext = index < target.chapters.lastIndex,
+                            canPrev = prevChapterIdx >= 0,
+                            canNext = nextChapterIdx >= 0,
                             settingsOpen = settingsOpen,
-                            onPrev = { if (index > 0) jumpChapter(-1, ChapterEdge.PREV) },
-                            onNext = { if (index < target.chapters.lastIndex) jumpChapter(+1, ChapterEdge.NEXT) },
+                            onPrev = { if (prevChapterIdx >= 0) jumpChapter(-1, ChapterEdge.PREV) },
+                            onNext = { if (nextChapterIdx >= 0) jumpChapter(+1, ChapterEdge.NEXT) },
                             onToggleSettings = { settingsOpen = !settingsOpen; chaptersOpen = false },
                             chaptersOpen = chaptersOpen,
                             onToggleChapters = { chaptersOpen = !chaptersOpen; settingsOpen = false },
@@ -2739,6 +2878,7 @@ fun ReaderScreen(
                             onScreenshot = ::captureCurrentScreenshot,
                             showTranslate = true,
                             translateOpen = translateOpen || activeUpscaleModel != null,
+                            hudSettings = hudSettings,
                             onToggleTranslate = {
                                 settingsOpen = false
                                 chaptersOpen = false
@@ -2766,11 +2906,63 @@ fun ReaderScreen(
             }
         }
 
-        if (settings.mode == ReaderMode.VERTICAL &&
+        val autoScrollBarVisible = settings.mode == ReaderMode.VERTICAL &&
             scrollController.autoScrollEnabled &&
             !settingsOpen &&
             !chaptersOpen
-        ) {
+        val seekBarVisible = !settingsOpen && !chaptersOpen && !scrollController.autoScrollEnabled && pages.size > 1
+        val bottomPanelOpen = chromeVisible && (settingsOpen || chaptersOpen)
+
+        if (hasBottomBubble) {
+            val bubbleBottomPadding by androidx.compose.animation.core.animateDpAsState(
+                targetValue = when {
+                    chromeVisible && autoScrollBarVisible -> ReaderBottomInset + 104.dp
+                    chromeVisible && seekBarVisible -> ReaderBottomInset + 94.dp
+                    chromeVisible -> ReaderBottomInset + 52.dp
+                    autoScrollBarVisible -> ReaderBottomInset + 48.dp
+                    else -> ReaderBottomInset
+                },
+                animationSpec = tween(chromeAnimMs),
+                label = "readerBubbleBottomPadding",
+            )
+            ReaderBottomNoticeBubble(
+                screenshotToastPath = screenshotToastPath,
+                onOpenScreenshotLocation = { savedPath ->
+                    val abs = savedPath.toAbsolutePath().normalize().toString()
+                    scope.launch(Dispatchers.IO) {
+                        // CONSTRAINT: Windows explorer.exe /select, 必须与路径拆成独立参数，
+                        // 否则文件名含空格时 JDK 会把 "/select,..." 整体加引号导致 Explorer 退回 Documents。
+                        runCatching { ProcessBuilder("explorer.exe", "/select,", abs).start() }
+                    }
+                    screenshotToastPath = null
+                },
+                autoWebtoonBannerPrevMode = autoWebtoonBannerPrevMode,
+                onRevertAutoWebtoon = { prevMode ->
+                    autoWebtoonDismissed = true
+                    autoWebtoonBannerPrevMode = null
+                    repository.setPrefAsync(
+                        ReaderCropSettings.KEY_AUTO_WEBTOON_DISMISSED_PREFIX + mangaPrefKey,
+                        "1",
+                    )
+                    settings = settings.copy(mode = prevMode)
+                },
+                chapterToast = chapterToast,
+                edgeHintText = edgeHintText,
+                upscaleVramNoticeText = upscaleVramNoticeBanner,
+                upscaleDownscaleNotice = upscaleDownscaleNotice,
+                modifier = if (bottomPanelOpen) {
+                    Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 14.dp)
+                } else {
+                    Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = bubbleBottomPadding)
+                },
+            )
+        }
+
+        if (autoScrollBarVisible) {
             ReaderAutoScrollBar(
                 paused = scrollController.autoScrollPaused,
                 speedPx = scrollController.autoScrollSpeedPx,
@@ -2872,6 +3064,8 @@ fun ReaderScreen(
                     if (chosen == null) {
                         upscaleDownscaleNotice = null
                         upscaleDownscaleNotifiedKey = null
+                        upscaleVramNoticeBanner = null
+                        upscaleVramNotifiedKey = null
                         MangaUpscaleService.cancelOtherModels(null)
                         MangaUpscaleStore.save(upscaleSettings.copy(enabled = false), repository)
                         MangaUpscaleService.clearCache()
@@ -2905,10 +3099,7 @@ fun ReaderScreen(
                 onToggleMinimized = { translateMinimized = !translateMinimized },
                 onToggleOverlayOnPage = { translateOverlayOnPage = !translateOverlayOnPage },
                 onSwitchTranslateMode = { useFree ->
-                    val next = aiSettings.switchMode(useFree)
-                    AiTranslateStore.save(next, repository)
-                    AiTranslateCache.clear()
-                    pageTranslateErrors.clear()
+                    handleTranslateOptionChanged(aiSettings.switchMode(useFree))
                 },
                 onChangeReasoningEffort = { effort ->
                     AiTranslateStore.save(
@@ -2920,10 +3111,10 @@ fun ReaderScreen(
                     )
                 },
                 onChangeTargetLang = { lang ->
-                    AiTranslateStore.save(aiSettings.copy(targetLang = lang), repository)
+                    handleTranslateOptionChanged(aiSettings.copy(targetLang = lang))
                 },
                 onChangeTextDirection = { dir ->
-                    AiTranslateStore.save(aiSettings.copy(textDirection = dir), repository)
+                    handleTranslateOptionChanged(aiSettings.copy(textDirection = dir))
                 },
                 onToggleContinuous = {
                     val next = !aiSettings.continuousTranslate
@@ -2975,13 +3166,143 @@ fun ReaderScreen(
             downloadManager = downloadManager,
             onRead = { newTarget ->
                 detail.close()
-                index = newTarget.startIndex.coerceIn(0, target.chapters.lastIndex)
+                scrollController.stopAll(clearEdge = true)
+                val updatedList = newTarget.chapters.ifEmpty { targetChapters }
+                targetChapters = updatedList
+                val chosenId = newTarget.chapters.getOrNull(newTarget.startIndex)?.id
+                val mappedIdx = chosenId?.let { cid -> updatedList.indexOfFirst { it.id == cid } }
+                    ?.takeIf { it >= 0 }
+                    ?: newTarget.startIndex.coerceIn(0, updatedList.lastIndex.coerceAtLeast(0))
+                index = mappedIdx
                 pageIndex = 0
                 currentPage = 0
                 streamSessionKey++
             },
             onOpenBrowser = { _, _ -> onOpenBrowser() },
         )
+    }
+}
+
+@Composable
+private fun ReaderBottomNoticeBubble(
+    screenshotToastPath: java.nio.file.Path?,
+    onOpenScreenshotLocation: (java.nio.file.Path) -> Unit,
+    autoWebtoonBannerPrevMode: ReaderMode?,
+    onRevertAutoWebtoon: (ReaderMode) -> Unit,
+    chapterToast: String?,
+    edgeHintText: String?,
+    upscaleVramNoticeText: String?,
+    upscaleDownscaleNotice: String?,
+    modifier: Modifier = Modifier,
+) {
+    val bubbleShape = RoundedCornerShape(Tokens.Radius.Capsule)
+    val bubbleModifier = modifier
+        .shadow(Tokens.Elevation.Overlay, bubbleShape, clip = false)
+        .clip(bubbleShape)
+        .background(Tokens.Color.ReaderSurface)
+        .border(1.dp, Tokens.Color.ReaderSurfaceBorder, bubbleShape)
+        .clickable(
+            interactionSource = remember { MutableInteractionSource() },
+            indication = null,
+            onClick = {},
+        )
+        .padding(horizontal = 14.dp, vertical = 7.dp)
+
+    when {
+        screenshotToastPath != null -> {
+            val folderName = screenshotToastPath.parent?.fileName?.toString().orEmpty()
+            val locationHint = if (folderName.isNotEmpty()) {
+                "$folderName\\${screenshotToastPath.fileName}"
+            } else {
+                screenshotToastPath.fileName.toString()
+            }
+            Row(
+                bubbleModifier,
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = "已保存截图：$locationHint",
+                    color = Tokens.Color.ReaderInk,
+                    fontSize = 13.sp,
+                )
+                Text(
+                    text = "打开位置",
+                    color = Tokens.Color.AccentText,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.clickable { onOpenScreenshotLocation(screenshotToastPath) },
+                )
+            }
+        }
+        autoWebtoonBannerPrevMode != null -> {
+            Row(
+                bubbleModifier,
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = "已自动识别为条漫",
+                    color = Tokens.Color.ReaderInk,
+                    fontSize = 13.sp,
+                )
+                Text(
+                    text = "切回${autoWebtoonBannerPrevMode.label}",
+                    color = Tokens.Color.AccentText,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.clickable { onRevertAutoWebtoon(autoWebtoonBannerPrevMode) },
+                )
+            }
+        }
+        chapterToast != null -> {
+            Row(
+                bubbleModifier,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = chapterToast,
+                    color = Tokens.Color.ReaderInk,
+                    fontSize = 13.sp,
+                )
+            }
+        }
+        edgeHintText != null -> {
+            Row(
+                bubbleModifier,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = edgeHintText,
+                    color = Tokens.Color.ReaderInk,
+                    fontSize = 13.sp,
+                )
+            }
+        }
+        upscaleVramNoticeText != null -> {
+            Row(
+                bubbleModifier,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = upscaleVramNoticeText,
+                    color = Tokens.Color.ReaderInk,
+                    fontSize = 13.sp,
+                )
+            }
+        }
+        upscaleDownscaleNotice != null -> {
+            Row(
+                bubbleModifier,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = upscaleDownscaleNotice,
+                    color = Tokens.Color.ReaderInk,
+                    fontSize = 13.sp,
+                )
+            }
+        }
     }
 }
 

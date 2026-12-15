@@ -1,7 +1,21 @@
 package app.gamanga.desktop.ui.theme
 
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.Easing
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.FiniteAnimationSpec
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -14,78 +28,147 @@ import androidx.compose.ui.unit.sp
 /**
  * 设计令牌（颜色、圆角、字号、间距、材质与动效）。
  *
- * CONSTRAINT: 壳层（书架/浏览/历史/下载/设置）使用亮色语义令牌，阅读器保持独立深色值；
- * 统一在令牌中维护样式，避免将字面色值散落到各组件。
+ * CONSTRAINT: 壳层（书架/浏览/历史/下载/设置）与阅读器悬浮控件读取 [LocalGamangaColors] 动态语义令牌，
+ * 阅读器画布本身保持独立深色值；统一在令牌中维护样式，避免将字面色值散落到各组件。
  */
 object Tokens {
 
     /** 颜色语义令牌。 */
     object Color {
-        // ---- 壳层亮色语义令牌 ----
+        // ---- 动态主题语义令牌（随当前主题实时响应） ----
 
-        /** `bg/base` #F6F6F8 —— 窗口底。 */
-        val BgBase = Color(0xFFF6F6F8)
+        val IsDark: Boolean
+            @Composable @ReadOnlyComposable
+            get() = LocalGamangaColors.current.isDark
 
-        /** `bg/elevated` 白 72% —— 卡片、抽屉半透明底色。 */
-        val BgElevated = Color(0xB8FFFFFF)
+        /** `bg/base` —— 窗口底。 */
+        val BgBase: androidx.compose.ui.graphics.Color
+            @Composable @ReadOnlyComposable
+            get() = LocalGamangaColors.current.bgBase
 
-        /** 卡片/弹层需要实心时的底（毛玻璃失效时的兜底，如 DropdownMenu 弹层）。 */
-        val BgElevatedSolid = Color(0xFFFFFFFF)
+        /** `bg/elevated` —— 卡片、抽屉半透明底色。 */
+        val BgElevated: androidx.compose.ui.graphics.Color
+            @Composable @ReadOnlyComposable
+            get() = LocalGamangaColors.current.bgElevated
 
-        /** `bg/sunken` #F9F9FB —— 卡片内嵌灰框、搜索框内底、图片占位（严格淡于设置页窗口底色 #F6F6F8）。 */
-        val BgSunken = Color(0xFFF9F9FB)
+        /** 卡片/弹层需要实心时的底。 */
+        val BgElevatedSolid: androidx.compose.ui.graphics.Color
+            @Composable @ReadOnlyComposable
+            get() = LocalGamangaColors.current.bgElevatedSolid
 
-        /** 统一标准中性悬停灰 #F9F9FB（普通按钮、文字操作、图标按钮与列表行通用 hover 底色，严格淡于窗口底色 #F6F6F8）。
+        /** `bg/sunken` —— 卡片内嵌框、搜索框内底、图片占位。 */
+        val BgSunken: androidx.compose.ui.graphics.Color
+            @Composable @ReadOnlyComposable
+            get() = LocalGamangaColors.current.bgSunken
+
+        /** 统一标准中性悬停底色。
          * CONSTRAINT: 颜色动画从透明渐变到浅灰/浅红时，零透明端必须使用 `color.copy(alpha = 0f)`，
          * 禁止用 `Color.Transparent`（RGB 为纯黑），否则中途帧会闪现浓重暗灰。 */
-        val HoverNeutral = BgSunken
+        val HoverNeutral: androidx.compose.ui.graphics.Color
+            @Composable @ReadOnlyComposable
+            get() = LocalGamangaColors.current.hoverNeutral
 
-        /** 可折叠卡片/折叠条页眉通用悬停灰 #F9F9FB：严格淡于设置页背景 #F6F6F8，在纯白卡片上呈现轻盈清晰的层次。 */
-        val HoverCollapsible = Color(0xFFF9F9FB)
+        /** 可折叠卡片/折叠条页眉通用悬停底色。 */
+        val HoverCollapsible: androidx.compose.ui.graphics.Color
+            @Composable @ReadOnlyComposable
+            get() = LocalGamangaColors.current.hoverCollapsible
 
-        /** `border/hairline` 黑 6% —— 1px 极细分隔。 */
-        val BorderHairline = Color(0x0F000000)
+        /** `border/hairline` —— 1px 极细分隔。 */
+        val BorderHairline: androidx.compose.ui.graphics.Color
+            @Composable @ReadOnlyComposable
+            get() = LocalGamangaColors.current.borderHairline
 
-        /** `border/highlight` 白 65% —— 玻璃面板顶部高光。 */
-        val BorderHighlight = Color(0xA6FFFFFF)
+        /** `border/highlight` —— 玻璃面板顶部高光。 */
+        val BorderHighlight: androidx.compose.ui.graphics.Color
+            @Composable @ReadOnlyComposable
+            get() = LocalGamangaColors.current.borderHighlight
 
-        /** `text/primary` #1C1C1E —— 主文字。 */
-        val TextPrimary = Color(0xFF1C1C1E)
+        /** `text/primary` —— 主文字。 */
+        val TextPrimary: androidx.compose.ui.graphics.Color
+            @Composable @ReadOnlyComposable
+            get() = LocalGamangaColors.current.textPrimary
 
-        /** `text/secondary` #6E6E73 —— 次要文字、说明。 */
-        val TextSecondary = Color(0xFF6E6E73)
+        /** `text/secondary` —— 次要文字、说明。 */
+        val TextSecondary: androidx.compose.ui.graphics.Color
+            @Composable @ReadOnlyComposable
+            get() = LocalGamangaColors.current.textSecondary
 
-        /** `text/tertiary` #A1A1A6 —— 禁用/占位/空状态。 */
-        val TextTertiary = Color(0xFFA1A1A6)
+        /** `text/tertiary` —— 禁用/占位/空状态。 */
+        val TextTertiary: androidx.compose.ui.graphics.Color
+            @Composable @ReadOnlyComposable
+            get() = LocalGamangaColors.current.textTertiary
 
-        /** `accent` #0A84FF —— 主按钮、进度、菜单栏/筛选/开关选中态。 */
-        val Accent = Color(0xFF0A84FF)
+        /** `accent` —— 主按钮、菜单栏/筛选/分段选中态。 */
+        val Accent: androidx.compose.ui.graphics.Color
+            @Composable @ReadOnlyComposable
+            get() = LocalGamangaColors.current.accent
 
-        /** 主蓝按钮悬停深色调。 */
-        val AccentHover = Color(0xFF0073E6)
+        /** 主按钮悬停色调。 */
+        val AccentHover: androidx.compose.ui.graphics.Color
+            @Composable @ReadOnlyComposable
+            get() = LocalGamangaColors.current.accentHover
 
-        /** `accent/soft` 蓝 10% —— 列表行等大面积轻高亮底。 */
-        val AccentSoft = Color(0x1A0A84FF)
+        /** `accent/soft` —— 列表行与提示条浅底高亮。 */
+        val AccentSoft: androidx.compose.ui.graphics.Color
+            @Composable @ReadOnlyComposable
+            get() = LocalGamangaColors.current.accentSoft
 
-        /** `success` #30B15A —— 全应用统一成功绿（搜索完成态、设置/同步成功打勾徽章、已复制打勾与源正常）。 */
-        val Success = Color(0xFF30B15A)
+        /** 文本链接与强调字色（在对应主题底色上保证可读性）。 */
+        val AccentText: androidx.compose.ui.graphics.Color
+            @Composable @ReadOnlyComposable
+            get() = LocalGamangaColors.current.accentText
+
+        /** 强调色底上的前景文字/图标（如亮色薄荷绿的深墨绿字）。 */
+        val OnAccent: androidx.compose.ui.graphics.Color
+            @Composable @ReadOnlyComposable
+            get() = LocalGamangaColors.current.onAccent
+
+        /** 进度条、开关开启态、加载圈、聚焦边框、光标与选中描边指示色。 */
+        val Indicator: androidx.compose.ui.graphics.Color
+            @Composable @ReadOnlyComposable
+            get() = LocalGamangaColors.current.indicator
+
+        /** 开关开启态圆球颜色。 */
+        val SwitchThumbOn: androidx.compose.ui.graphics.Color
+            @Composable @ReadOnlyComposable
+            get() = LocalGamangaColors.current.switchThumbOn
+
+        /** 开关关闭态轨道颜色。 */
+        val SwitchTrackOff: androidx.compose.ui.graphics.Color
+            @Composable @ReadOnlyComposable
+            get() = LocalGamangaColors.current.switchTrackOff
+
+        /** 开关关闭态圆球颜色。 */
+        val SwitchThumbOff: androidx.compose.ui.graphics.Color
+            @Composable @ReadOnlyComposable
+            get() = LocalGamangaColors.current.switchThumbOff
+
+        /** `success` #30B15A —— 全应用统一成功绿。 */
+        val Success: androidx.compose.ui.graphics.Color
+            @Composable @ReadOnlyComposable
+            get() = LocalGamangaColors.current.success
 
         /** `warning` #E8A33D —— 源降级、置顶标记。 */
-        val Warning = Color(0xFFE8A33D)
+        val Warning: androidx.compose.ui.graphics.Color
+            @Composable @ReadOnlyComposable
+            get() = LocalGamangaColors.current.warning
 
-        /** `danger` #FF453A —— 全应用统一危险红色主色（对齐多选删除按钮）。 */
-        val Danger = Color(0xFFFF453A)
+        /** `danger` #FF453A —— 全应用统一危险红色主色。 */
+        val Danger: androidx.compose.ui.graphics.Color
+            @Composable @ReadOnlyComposable
+            get() = LocalGamangaColors.current.danger
 
         /** 危险主按钮悬停深色调。 */
-        val DangerHover = Color(0xFFE03930)
+        val DangerHover: androidx.compose.ui.graphics.Color
+            @Composable @ReadOnlyComposable
+            get() = LocalGamangaColors.current.dangerHover
 
-        /** `danger/soft` 红 10% —— 危险按钮的 hover 底（关窗键、删除键）。 */
-        val DangerSoft = Color(0x1AFF453A)
+        /** `danger/soft` —— 危险按钮的 hover 底。 */
+        val DangerSoft: androidx.compose.ui.graphics.Color
+            @Composable @ReadOnlyComposable
+            get() = LocalGamangaColors.current.dangerSoft
 
-        /** 亮色底上的「白字」（强调色/危险色按钮的前景）。 */
-        val OnAccent = Color(0xFFFFFFFF)
-
-        // ---- 阅读器深色语义令牌 ----
+        // ---- 阅读器深色画布静态语义令牌（不随界面主题变白） ----
 
         /** 阅读器整页底 —— #111111。 */
         val ReaderBg = Color(0xFF111111)
@@ -114,7 +197,7 @@ object Tokens {
         /** 空态文字 —— #BDBDBD。 */
         val ReaderTextSoft = Color(0xFFBDBDBD)
 
-        /** 深底上的错误色（亮红在深底才看得清） —— #FF8A80。 */
+        /** 深底上的错误色 —— #FF8A80。 */
         val ReaderError = Color(0xFFFF8A80)
 
         /** 页码输入框高亮 —— #FFD54F。 */
@@ -123,61 +206,58 @@ object Tokens {
         /** 页码输入框底 —— #2A2A2A。 */
         val ReaderInputBg = Color(0xFF2A2A2A)
 
-        /** 深底上的浮层底（提示气泡/结束面板） —— 现 #CC000000 / #E6111111。 */
+        /** 深底上的浮层底（提示气泡/结束面板）。 */
         val ReaderScrim = Color(0xCC000000)
         val ReaderPanel = Color(0xE6111111)
 
-        /**
-         * 深底浮层的**边框**（实测钮风格并**保留菜单边框**」）。
-         *
-         * 一级界面的 `BorderHairline` 是 6% 黑，压在深色阅读器上等于没有；
-         * 深底必须反过来用**浅色描边**，12% 白在 #111 上刚好勾出轮廓、不抢内容。
-         */
+        /** 深底浮层的边框。 */
         val ReaderPanelBorder = Color(0x1FFFFFFF)
 
-        /** 深底按钮的 hover / 选中底色（菜单栏按钮那套「浅底浮起」的深色版）。 */
+        /** 深底按钮的 hover / 选中底色。 */
         val ReaderHover = Color(0x1AFFFFFF)
 
-        /** 深底上的强调色（选中的阅读方式/方向、进度条）。 */
+        /** 深底上的强调色。 */
         val ReaderAccent = Color(0xFF7FB2FF)
 
-        // ---- 阅读器**亮色菜单栏**（实测栏用白色风格」） ----
-        //
-        // 底色仍是深色画布（[ReaderBg]，看图时最不干扰），但**所有 chrome（顶栏 /
-        // 底部悬浮组 / 设置面板 / 全屏键）改成白卡**：与壳子（书架/详情）同一套
-        // 「纯白卡片 + 6% 黑细边 + 极淡投影」语言，用户从主界面进阅读器不会有断层感。
-        //
-        // 为什么不是半透明白：白 72% 压在 #111 上会变成一块灰膜，字也发灰；
-        // 阅读器是独立窗口、chrome 是浮在画面上的卡片，实心白才是「浮起」的读法。
+        // ---- 阅读器悬浮控件动态语义令牌（跟随亮/深主题，避免夜间白卡刺眼） ----
 
-        /** 亮色 chrome 的白底（顶栏 / 悬浮组 / 设置面板）。 */
-        val ReaderSurface = Color(0xFFFFFFFF)
+        val ReaderSurface: androidx.compose.ui.graphics.Color
+            @Composable @ReadOnlyComposable
+            get() = LocalGamangaColors.current.readerSurface
 
-        /** 白卡描边（6% 黑，与壳子 [BorderHairline] 同口径）。 */
-        val ReaderSurfaceBorder = Color(0x14000000)
+        val ReaderSurfaceBorder: androidx.compose.ui.graphics.Color
+            @Composable @ReadOnlyComposable
+            get() = LocalGamangaColors.current.readerSurfaceBorder
 
-        /** 白卡上的 hover / 选中浅底（黑 6%）。 */
-        val ReaderSurfaceHover = Color(0x0F000000)
+        val ReaderSurfaceHover: androidx.compose.ui.graphics.Color
+            @Composable @ReadOnlyComposable
+            get() = LocalGamangaColors.current.readerSurfaceHover
 
-        /** 白卡主文字（与壳子 [TextPrimary] 同值，跨页视觉一致）。 */
-        val ReaderInk = Color(0xFF1C1C1E)
+        val ReaderInk: androidx.compose.ui.graphics.Color
+            @Composable @ReadOnlyComposable
+            get() = LocalGamangaColors.current.readerInk
 
-        /** 白卡次级文字（章节名、页码、未选中选项）。 */
-        val ReaderInkSecondary = Color(0xFF6E6E73)
+        val ReaderInkSecondary: androidx.compose.ui.graphics.Color
+            @Composable @ReadOnlyComposable
+            get() = LocalGamangaColors.current.readerInkSecondary
 
-        /** 白卡最弱文字（分组标签、禁用项）。 */
-        val ReaderInkTertiary = Color(0xFFA1A1A6)
+        val ReaderInkTertiary: androidx.compose.ui.graphics.Color
+            @Composable @ReadOnlyComposable
+            get() = LocalGamangaColors.current.readerInkTertiary
 
-        /** 白卡强调色（选中胶囊底、选中图标）——沿用壳子主色，不再另起一套蓝。 */
-        val ReaderInkAccent = Color(0xFF0A84FF)
+        val ReaderInkAccent: androidx.compose.ui.graphics.Color
+            @Composable @ReadOnlyComposable
+            get() = LocalGamangaColors.current.readerInkAccent
 
-        // ---- 兼容：仍被个别屏幕直接用到的中性色 ----
-
-        /** 图片占位底（与 [BgSunken] 同值，语义是「图还没到」）。 */
-        val ImagePlaceholder = BgSunken
+        /** 图片占位底。 */
+        val ImagePlaceholder: androidx.compose.ui.graphics.Color
+            @Composable @ReadOnlyComposable
+            get() = LocalGamangaColors.current.imagePlaceholder
 
         /** 无封面时的兜底图标色。 */
-        val CoverFallbackTint = Color(0xFF7C6BD6)
+        val CoverFallbackTint: androidx.compose.ui.graphics.Color
+            @Composable @ReadOnlyComposable
+            get() = LocalGamangaColors.current.coverFallbackTint
     }
 
     /** 圆角令牌（卡片 16 / 抽屉 20 / 按钮·输入框·封面 10 / 胶囊 999）。 */
@@ -208,21 +288,15 @@ object Tokens {
 
     /**
      * 字号角色表。
-     *
-     * 一个角色 = 尺寸 + 行高 + 字重 + 字距，调用点只选角色、不再逐项写 `fontSize`：
-     * - 18px 以下字重 ≥400（本项目只用 400/500/600）；
-     * - 正文行高 1.5~1.6，会折行的文字 ≥1.4；
-     * - 说明文字 13px 起、尽量不低于 12px → [Micro] 只给角标/单位，不承载正文；
-     * - 变动的数字一律 `tabular-nums`（页码/百分比/进度）。
      */
     object Type {
-        /** 页面标题、书名。20 / 26 / 600 / -0.2（20px 标题取 -0.01em）。 */
+        /** 页面标题、书名。20 / 26 / 600 / -0.2。 */
         val Title = TypeRole(20.sp, 26.sp, FontWeight.SemiBold, (-0.2).sp)
 
         /** 分区标题、卡片主标题。15 / 20 / 500 / 0。 */
         val Subtitle = TypeRole(15.sp, 20.sp, FontWeight.Medium, 0.sp)
 
-        /** 正文、按钮文字。13 / 20 / 400 / 0（行高 1.54）。 */
+        /** 正文、按钮文字。13 / 20 / 400 / 0。 */
         val Body = TypeRole(13.sp, 20.sp, FontWeight.Normal, 0.sp)
 
         /** 说明、元信息、页码。12 / 17 / 400 / 0。 */
@@ -232,7 +306,7 @@ object Tokens {
         val Micro = TypeRole(11.sp, 15.sp, FontWeight.Normal, 0.sp)
     }
 
-    /** 阴影（`0 8 24 rgba(0,0,0,.08)`），用于浮层与毛玻璃卡片。 */
+    /** 阴影，用于浮层与毛玻璃卡片。 */
     object Elevation {
         /** 卡片浮起高度。 */
         val Card = 8.dp
@@ -273,54 +347,42 @@ object Tokens {
         /** 加载骨架呼吸周期。 */
         const val SkeletonMs = 1200
 
-        /** 抽屉曲线 `cubic-bezier(.32,.72,0,1)`——苹果式「快起慢收」。 */
+        /** 抽屉曲线 `cubic-bezier(.32,.72,0,1)`。 */
         val DrawerEasing: Easing = CubicBezierEasing(0.32f, 0.72f, 0f, 1f)
+
+        fun <T> tweenOrSnap(
+            durationMs: Int,
+            reduced: Boolean,
+            easing: Easing = FastOutSlowInEasing,
+        ): FiniteAnimationSpec<T> = if (reduced) snap() else tween(durationMs, easing = easing)
+
+        fun <T> springOrSnap(
+            reduced: Boolean,
+            dampingRatio: Float = Spring.DampingRatioNoBouncy,
+            stiffness: Float = Spring.StiffnessMedium,
+        ): FiniteAnimationSpec<T> = if (reduced) snap() else spring(dampingRatio = dampingRatio, stiffness = stiffness)
+
+        fun fadeOrExpandEnter(reduced: Boolean, durationMs: Int = 180): EnterTransition =
+            if (reduced) fadeIn(tween(80))
+            else expandVertically(tween(durationMs)) + fadeIn(tween((durationMs - 20).coerceAtLeast(60)))
+
+        fun fadeOrShrinkExit(reduced: Boolean, durationMs: Int = 160): ExitTransition =
+            if (reduced) fadeOut(tween(60))
+            else shrinkVertically(tween(durationMs)) + fadeOut(tween((durationMs - 20).coerceAtLeast(60)))
     }
 
     /**
-     * 封面墙布局（实测 先按你推荐的来」）。
-     *
-     * **规则：只按宽度算列数，不做任何整体系数缩放。**
-     *
-     * 为什么不做系数缩放：Compose Desktop 的 `dp` **已经跟着系统 DPI 缩放走**
-     * （Windows 150% 时 1dp = 1.5px）。再乘一个 1.5 的系数就是双重放大，
-     * 字号和间距会一起失控。要改的只有一件事——**窗口变宽时列数要不要变多**。
-     *
-     * 为什么用「目标卡片宽」而不是固定列数：固定 7 列在 4K（3840）上每张封面 520dp，
-     * 一屏只看得到 7 本，封面墙就失去意义；反过来固定 12 列在 1280 小窗上每张只有 96dp，
-     * 书名会被压成省略号。所以按目标宽度反算列数，再夹在 [MinColumns, MaxColumns]。
-     *
-     * 实测对照（gap 16 / 内容左右各 40）：
-     * - 1280 窗口 → 6 列（卡片 183dp）
-     * - 1920 窗口 → 10 列（卡片 169dp）
-     * - 2560（2K）→ 12 列（卡片 194dp）
-     * - 3840（4K）→ 16 列（卡片 222dp）
+     * 封面墙布局（只按可用宽度算列数）。
      */
     object Grid {
-        /** 反算列数用的目标卡片宽（原型 `minmax(154px,1fr)` 的甜点值再放宽一点）。 */
         val CoverTargetWidth: Dp = 176.dp
-
-        /** 卡片最小宽（再窄书名就没法看）。 */
         val CoverMinWidth: Dp = 154.dp
-
-        /** 列数下限：小窗也至少 4 列。 */
         const val MinColumns = 4
-
-        /** 列数上限：4K 也最多 16 列，再多就是邮票。 */
         const val MaxColumns = 16
-
-        /** 卡片之间的横/纵间距（原型 `gap:22px 16px`）。 */
         val CoverGapH: Dp = 16.dp
         val CoverGapV: Dp = 22.dp
-
-        /** 内容区左右留白（原型 `.content{padding:4px 40px 132px}`）。 */
         val ContentPaddingH: Dp = 40.dp
 
-        /**
-         * 按可用宽度算列数。
-         *
-         * @param availableWidth 内容区可用宽（已扣掉左右留白）
-         */
         fun columnsFor(availableWidth: Dp): Int {
             val gap = CoverGapH
             val usable = availableWidth.value
@@ -333,27 +395,13 @@ object Tokens {
 
 /**
  * 一个排版角色的完整定义。
- *
- * 为什么把四项绑在一起：如果调用点分别写 `fontSize` / `lineHeight` / `fontWeight` / `letterSpacing`，
- * 同一个角色在不同屏幕就会被配出不同组合（本项目现状：13sp 出现 88 次、行高从不指定）。
- * 绑成角色后，改一处就整体一致。
  */
 data class TypeRole(
-    /** 字号。 */
     val size: TextUnit,
-    /** 行高（标题 1.2~1.3 / 正文 1.5~1.6）。 */
     val lineHeight: TextUnit,
-    /** 字重。只用 400 / 500 / 600。 */
     val weight: FontWeight,
-    /** 字距。正文 0；20px 以上标题取 -0.01em 左右。 */
     val tracking: TextUnit,
 ) {
-    /**
-     * 转成 Compose 的 [TextStyle]，同时套上界面字体（[AppFont.Ui]，缺资源时为 null）。
-     *
-     * 为什么不在这里套 Inter：中英混排要靠 [MixedText] 按字符分段，
-     * 家族级回落不生效（见 `AppFont.kt` 文件头）。
-     */
     fun toTextStyle(family: FontFamily? = AppFont.Ui): TextStyle = TextStyle(
         fontSize = size,
         lineHeight = lineHeight,

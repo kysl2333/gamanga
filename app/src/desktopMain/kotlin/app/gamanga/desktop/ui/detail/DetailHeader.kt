@@ -364,7 +364,7 @@ internal fun DetailHeaderIconButton(
     tooltip: String,
     onClick: () -> Unit,
     iconSize: Dp = 17.dp,
-    hoverTint: Color = Tokens.Color.Accent,
+    hoverTint: Color = Tokens.Color.AccentText,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
@@ -584,7 +584,7 @@ internal fun ProgressRail(
                 Modifier
                     .fillMaxWidth(fraction)
                     .fillMaxHeight()
-                    .background(Tokens.Color.Accent),
+                    .background(Tokens.Color.Indicator),
             )
         }
         Spacer(Modifier.height(10.dp))

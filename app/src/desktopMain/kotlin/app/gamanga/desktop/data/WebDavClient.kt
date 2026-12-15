@@ -129,14 +129,22 @@ class WebDavClient(
      * 父目录缺失时部分服务器（坚果云）不会自动建，调用方需从根逐级建。
      */
     suspend fun ensureDir(dir: String): Boolean {
-        if (dir.isBlank()) return false // 留空 = 用根地址，不建子目录
-        // **结尾斜杠必须带**：Apache-WebDAV 对 `/dir` 的 MKCOL 会回 301 → `/dir/`，
-        // 而反代后面生成的 Location 常是 `http://`（方案丢失）→ JDK 拒绝 https→http 降级，
-        // 于是永远建不成目录（例如被重定向 301 → http://example.invalid/Gamanga/）。
-        val (code, _) = send("MKCOL", joinUrl(baseUrl, dir) + "/", null)
-        if (code in 200..299) return true
-        if (code == 405) return false // 已存在
-        throw WebDavException("MKCOL $dir → HTTP $code")
+        val segments = dir.trim('/').split('/')
+            .filter { it.isNotBlank() && it != "." && it != ".." }
+        if (segments.isEmpty()) return false
+        // CONSTRAINT: 结尾斜杠必须保留（避免 Apache-WebDAV 301 降级），且按层级逐级 MKCOL 以避免父目录缺失返回 409。
+        var createdAny = false
+        var currentPath = ""
+        for (seg in segments) {
+            currentPath = if (currentPath.isEmpty()) seg else "$currentPath/$seg"
+            val (code, _) = send("MKCOL", joinUrl(baseUrl, currentPath) + "/", null)
+            when {
+                code in 200..299 -> createdAny = true
+                code == 405 -> Unit
+                else -> throw WebDavException("MKCOL $currentPath → HTTP $code")
+            }
+        }
+        return createdAny
     }
 
     /**
@@ -198,7 +206,7 @@ class WebDavClient(
                 setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
                 setFeature("http://xml.org/sax/features/external-general-entities", false)
                 setFeature("http://xml.org/sax/features/external-parameter-entities", false)
-                setFeature("http://xml.org/sax/features/nonvalidating/load-external-dtd", false)
+                setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false)
                 setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "")
                 setAttribute(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "")
             }
@@ -215,8 +223,11 @@ class WebDavClient(
                     ?.textContent?.trim()?.toLongOrNull() ?: 0L
                 val modified = descendants.firstOrNull { it.localName() == "getlastmodified" }
                     ?.textContent?.trim() ?: ""
-                // **目录要跳过**：Depth 1 会把目录自身也返回，其 href 以 "/" 结尾。
-                if (href.endsWith("/")) continue
+                // CONSTRAINT: 部分 WebDAV 服务返回目录时不带尾斜杠，必须同时依据 resourcetype/collection 过滤。
+                val isCollection = descendants
+                    .filter { it.localName() == "resourcetype" }
+                    .any { rt -> rt.descendants().any { it.localName() == "collection" } }
+                if (isCollection || href.endsWith("/")) continue
                 val raw = href.substringAfterLast('/')
                 val name = try {
                     java.net.URLDecoder.decode(raw, "UTF-8")
@@ -253,6 +264,17 @@ class WebDavClient(
         }
     }
 }
+
+/**
+ * 拼接不做 URL 编码的相对路径：过滤空段以及 `.` / `..`，按 `/` 连接。
+ * 供 `WebDavClient` 的 `upload`/`download`/`move`/`delete` 传参使用，由内部 `joinUrl` 统一单次编码。
+ */
+fun joinRelativePath(vararg parts: String): String =
+    parts
+        .filter { it.isNotBlank() }
+        .flatMap { it.trim('/').split('/') }
+        .filter { it.isNotBlank() && it != "." && it != ".." }
+        .joinToString("/")
 
 /**
  * 拼接 base 与相对路径：base 尾 `/`、parts 首尾 `/` 都容忍，

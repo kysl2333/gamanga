@@ -15,10 +15,10 @@ import kotlin.random.Random
  * 避免短时间连续翻页或刷新触发站点频控。
  */
 class CopyPacer(
-    private val minIntervalMs: Long = 3_000L,
-    private val jitterMaxMs: Long = 1_500L,
+    private val minIntervalMs: Long = 1_600L,
+    private val jitterMaxMs: Long = 800L,
     private val windowMs: Long = 60_000L,
-    private val maxPerWindow: Int = 10,
+    private val maxPerWindow: Int = 17,
     private val clock: () -> Long = System::currentTimeMillis,
     private val sleep: suspend (Long) -> Unit = { delay(it) },
     private val jitter: (Long) -> Long = { max -> if (max <= 0L) 0L else Random.nextLong(0L, max + 1L) },

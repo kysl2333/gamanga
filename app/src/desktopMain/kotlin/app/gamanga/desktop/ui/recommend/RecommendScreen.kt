@@ -36,6 +36,9 @@ import app.gamanga.desktop.ui.detail.DetailExitMs
 import app.gamanga.desktop.ui.detail.DetailFadeInDelayMs
 import app.gamanga.desktop.ui.detail.DetailFadeInMs
 import app.gamanga.desktop.ui.detail.DetailFadeOutMs
+import app.gamanga.desktop.ui.theme.GamangaPalettes
+import app.gamanga.desktop.ui.theme.LocalGamangaColors
+import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
 import app.gamanga.desktop.ui.search.CopyTitleIconButton
@@ -51,9 +54,9 @@ internal object RecommendTokens {
     val Pink = Color(0xFFD94C7B)
     val Bright = Color(0xFFFB7299)
     val Soft = Color(0xFFFFEDF3)
-    val Ground = Tokens.Color.BgBase
-    val Ink = Tokens.Color.TextPrimary
-    val Muted = Tokens.Color.TextSecondary
+    val Ground = GamangaPalettes.SkyBlueLight.bgBase
+    val Ink = GamangaPalettes.SkyBlueLight.textPrimary
+    val Muted = GamangaPalettes.SkyBlueLight.textSecondary
     val Pad = 28.dp
     val Gap = 12.dp
     val Shape = RoundedCornerShape(16.dp)
@@ -77,7 +80,6 @@ internal fun Modifier.primaryPress(action: () -> Unit): Modifier = this
     .semantics { role = Role.Button; onClick { action(); true } }
     .onKeyEvent { if (it.type == KeyEventType.KeyUp && (it.key == Key.Enter || it.key == Key.Spacebar)) { action(); true } else false }
     .focusable().onPointerEvent(PointerEventType.Press) { event -> if (event.buttons.isPrimaryPressed && event.changes.any { !it.isConsumed }) { event.changes.forEach { it.consume() }; action() } }
-internal val LocalReduceMotion = staticCompositionLocalOf { false }
 private val labels = listOf("想读", "读过", "在读", "搁置", "抛弃")
 private val categories = listOf("全部", "恋爱", "冒险", "奇幻", "日常", "科幻", "悬疑", "搞笑", "校园", "热血")
 private fun symbol(name: String, draw: androidx.compose.ui.graphics.vector.PathBuilder.() -> Unit) = ImageVector.Builder(name, 24.dp, 24.dp, 24f, 24f).apply {
@@ -86,7 +88,6 @@ private fun symbol(name: String, draw: androidx.compose.ui.graphics.vector.PathB
 private val SearchIcon = symbol("搜索") { moveTo(10f,3f); curveTo(1f,3f,1f,17f,10f,17f); curveTo(19f,17f,19f,3f,10f,3f); moveTo(15f,15f); lineTo(21f,21f) }
 private val RefreshIcon = symbol("刷新") { moveTo(20f,10f); curveTo(19f,3f,9f,1f,5f,7f); moveTo(20f,4f); lineTo(20f,10f); lineTo(14f,10f); moveTo(4f,14f); curveTo(5f,21f,15f,23f,19f,17f); moveTo(4f,20f); lineTo(4f,14f); lineTo(10f,14f) }
 private val SortIcon = symbol("排序") { moveTo(4f,6f); lineTo(19f,6f); moveTo(4f,12f); lineTo(14f,12f); moveTo(4f,18f); lineTo(9f,18f); moveTo(18f,11f); lineTo(18f,21f); moveTo(15f,18f); lineTo(18f,21f); lineTo(21f,18f) }
-private val MotionIcon = symbol("动效") { moveTo(3f,8f); curveTo(7f,1f,11f,15f,15f,8f); moveTo(3f,16f); curveTo(7f,9f,11f,23f,15f,16f); moveTo(20f,5f); lineTo(20f,19f) }
 private val UserIcon = symbol("账号") { moveTo(12f,3f); curveTo(5f,3f,5f,12f,12f,12f); curveTo(19f,12f,19f,3f,12f,3f); moveTo(3f,22f); curveTo(3f,12f,21f,12f,21f,22f) }
 private val TrashIcon = symbol("删除") { moveTo(4f,6f); lineTo(20f,6f); moveTo(9f,6f); lineTo(9f,3f); lineTo(15f,3f); lineTo(15f,6f); moveTo(6f,6f); lineTo(7f,21f); lineTo(17f,21f); lineTo(18f,6f); moveTo(10f,10f); lineTo(10f,17f); moveTo(14f,10f); lineTo(14f,17f) }
 internal val CloseIcon = symbol("关闭") { moveTo(6f,6f); lineTo(18f,18f); moveTo(18f,6f); lineTo(6f,18f) }
@@ -102,8 +103,9 @@ internal fun Copy(text: String, modifier: Modifier = Modifier, strong: Boolean =
 @Composable
 internal fun Chip(text: String, selected: Boolean = false, enabled: Boolean = true, onClick: () -> Unit) {
     val interaction = remember { MutableInteractionSource() }; val hover by interaction.collectIsHoveredAsState()
-    val bg by animateColorAsState(if (selected) RecommendTokens.Pink else if (hover) RecommendTokens.Soft else RecommendTokens.Pale, tween(if (LocalReduceMotion.current) 0 else Tokens.Motion.HoverMs))
-    val lift by animateFloatAsState(if (hover && enabled && !LocalReduceMotion.current) -1f else 0f, tween(Tokens.Motion.HoverMs))
+    val reduced = LocalReduceMotion.current
+    val bg by animateColorAsState(if (selected) RecommendTokens.Pink else if (hover) RecommendTokens.Soft else RecommendTokens.Pale, Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced))
+    val lift by animateFloatAsState(if (hover && enabled && !reduced) -1f else 0f, Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced))
     Box(Modifier.graphicsLayer { translationY = lift }.clip(RecommendTokens.Button).background(bg).hoverable(interaction).then(if (enabled) Modifier.primaryPress(onClick) else Modifier)
         .semantics(mergeDescendants = true) { this.selected = selected; if (!enabled) disabled() }
         .padding(horizontal = 16.dp, vertical = 9.dp)) { Copy(text, strong = selected, color = if (!enabled) RecommendTokens.Muted else if (selected) Color.White else RecommendTokens.Pink) }
@@ -119,7 +121,7 @@ internal fun RoundAction(icon: ImageVector, label: String, selected: Boolean = f
             .semantics { contentDescription = label }.then(if (enabled) Modifier.primaryPress { clicked = true; onClick() } else Modifier), contentAlignment = Alignment.Center) {
             Icon(icon, null, Modifier.size(18.dp), tint = if (enabled) RecommendTokens.Pink else Tokens.Color.TextTertiary)
         }
-        if (clicked) Popup(alignment = Alignment.BottomCenter) { Surface(shape = RecommendTokens.Button, shadowElevation = 3.dp) { Copy(label, Modifier.padding(8.dp), small = true) } }
+        if (clicked) Popup(alignment = Alignment.BottomCenter) { Surface(shape = RecommendTokens.Button, color = Color.White, shadowElevation = 3.dp) { Copy(label, Modifier.padding(8.dp), small = true) } }
     }
 }
 private fun external(url: String, state: RecommendState) { try { Desktop.getDesktop().browse(URI.create(url)) } catch (_: Exception) { state.message = "无法打开系统浏览器" } }
@@ -143,7 +145,9 @@ fun RecommendScreen(state: RecommendState, onPick: (String) -> Unit, onPreviewIm
                  if (state.tab == "发现" && !state.randomBrowse && state.stack.isEmpty() && !busy && state.error == null && count > 0 && last >= count - 3 && state.offset < state.total) state.search(true)
             }
     }
-    CompositionLocalProvider(LocalReduceMotion provides state.reduceMotion) {
+    val reduced = LocalReduceMotion.current
+    // CONSTRAINT: 推荐页及其二级详情/弹窗固定使用亮色 + 独立粉色外观，不受主应用主题色与深色模式影响。
+    CompositionLocalProvider(LocalGamangaColors provides GamangaPalettes.SkyBlueLight) {
         MaterialTheme(colorScheme = lightColorScheme(primary = RecommendTokens.Pink, secondary = RecommendTokens.Bright, surface = Color.White)) {
             Box(Modifier.fillMaxSize().background(RecommendTokens.Ground)) {
                 Column(Modifier.fillMaxSize()) {
@@ -176,7 +180,6 @@ fun RecommendScreen(state: RecommendState, onPick: (String) -> Unit, onPreviewIm
                         }
                         if (state.tab == "发现") RoundAction(ShuffleIcon, if (state.random) "随机漫画，点击切回推荐" else "推荐漫画，点击切换随机", state.random) { state.setRandomMode(!state.random || state.keyword.isNotBlank()) }
                         if (state.tab == "最近浏览") RoundAction(TrashIcon, "清空最近浏览", enabled = state.history.isNotEmpty()) { confirmClear = true }
-                        RoundAction(MotionIcon, if (state.reduceMotion) "恢复动效" else "减少动效", state.reduceMotion) { state.setReducedMotion(!state.reduceMotion) }
                          RoundAction(RefreshIcon, if (state.tab == "我的漫画") "同步我的漫画" else "刷新", enabled = !state.loading && !state.syncing) {
                             if (state.tab == "我的漫画") { if (state.token.isBlank()) account = true else state.connect(state.token, false) }
                              else if (state.tab == "发现") state.refresh()
@@ -210,7 +213,7 @@ fun RecommendScreen(state: RecommendState, onPick: (String) -> Unit, onPreviewIm
                 }
                 val detail = state.stack.lastOrNull()
                 if (detail != null) Box(Modifier.fillMaxSize().primaryPress { state.clearDetails() })
-                AnimatedVisibility(detail != null, enter = slideInVertically(tween(if (state.reduceMotion) 0 else DetailEnterMs, easing = DetailEasing)) { it } + fadeIn(tween(if (state.reduceMotion) 0 else DetailFadeInMs, delayMillis = if (state.reduceMotion) 0 else DetailFadeInDelayMs)), exit = slideOutVertically(tween(if (state.reduceMotion) 0 else DetailExitMs, easing = DetailEasing)) { it } + fadeOut(tween(if (state.reduceMotion) 0 else DetailFadeOutMs)), modifier = Modifier.align(Alignment.BottomCenter)) {
+                AnimatedVisibility(detail != null, enter = if (reduced) EnterTransition.None else slideInVertically(tween(DetailEnterMs, easing = DetailEasing)) { it } + fadeIn(tween(DetailFadeInMs, delayMillis = DetailFadeInDelayMs)), exit = if (reduced) ExitTransition.None else slideOutVertically(tween(DetailExitMs, easing = DetailEasing)) { it } + fadeOut(tween(DetailFadeOutMs)), modifier = Modifier.align(Alignment.BottomCenter)) {
                     var retained by remember { mutableStateOf(detail) }; if (detail != null) retained = detail
                     retained?.let {
                         DetailPanel(
@@ -271,9 +274,9 @@ internal fun RandomBatchAction(loading: Boolean, onClick: () -> Unit) {
 internal fun NavigationLabel(text: String, selected: Boolean, onClick: () -> Unit) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    val duration = if (LocalReduceMotion.current) 0 else Tokens.Motion.HoverMs
-    val scale by animateFloatAsState(if (selected) 1.15f else 1f, tween(duration))
-    val ink by animateColorAsState(if (selected) RecommendTokens.Ink else RecommendTokens.Muted, tween(duration))
+    val reduced = LocalReduceMotion.current
+    val scale by animateFloatAsState(if (selected) 1.15f else 1f, Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced))
+    val ink by animateColorAsState(if (selected) RecommendTokens.Ink else RecommendTokens.Muted, Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced))
     // 固定占位并禁止折行，选择动画只改绘制尺寸，不挤动相邻标签与内容。
     Box(Modifier.width(RecommendTokens.NavWidth).height(RecommendTokens.NavHeight)
         .clip(RecommendTokens.NavShape).hoverable(interaction).primaryPress(onClick)
@@ -298,6 +301,7 @@ internal fun NavigationLabel(text: String, selected: Boolean, onClick: () -> Uni
 @Composable
 internal fun SyncBubble(state: RecommendState) {
     val busy = state.saving || state.showSyncProgress
+    val reduced = LocalReduceMotion.current
     var confirming by remember { mutableStateOf(false) }
     var visible by remember { mutableStateOf(false) }
     LaunchedEffect(busy, state.syncNoticeVersion) {
@@ -305,7 +309,7 @@ internal fun SyncBubble(state: RecommendState) {
         else if (state.syncNotice != null) {
             val version = state.syncNoticeVersion
             visible = true; confirming = true
-            delay(if (state.reduceMotion) 0 else 420)
+            delay(if (reduced) 0 else 420)
             confirming = false
             delay(2800)
             visible = false
@@ -316,11 +320,13 @@ internal fun SyncBubble(state: RecommendState) {
         onDispose { state.consumeSyncNotice(state.syncNoticeVersion) }
     }
     if (visible) Popup(alignment = Alignment.BottomCenter, offset = androidx.compose.ui.unit.IntOffset(0, -110)) {
-        Surface(shape = RoundedCornerShape(22.dp), color = Color.White, shadowElevation = 9.dp, border = BorderStroke(1.dp, Tokens.Color.BorderHairline)) {
-            Row(Modifier.padding(horizontal = 20.dp, vertical = 13.dp).testTag("recommend-sync-bubble"), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (busy || confirming) CircularProgressIndicator(Modifier.size(19.dp), color = RecommendTokens.Pink, strokeWidth = 2.dp)
-                else SuccessCheckBadge(size = 20.dp, iconSize = 12.dp, animationKey = state.syncNoticeVersion)
-                Copy(if (busy) "正在同步 Bangumi…" else state.syncNotice.orEmpty(), strong = true)
+        CompositionLocalProvider(LocalGamangaColors provides GamangaPalettes.SkyBlueLight) {
+            Surface(shape = RoundedCornerShape(22.dp), color = Color.White, shadowElevation = 9.dp, border = BorderStroke(1.dp, Tokens.Color.BorderHairline)) {
+                Row(Modifier.padding(horizontal = 20.dp, vertical = 13.dp).testTag("recommend-sync-bubble"), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (busy || confirming) CircularProgressIndicator(Modifier.size(19.dp), color = RecommendTokens.Pink, strokeWidth = 2.dp)
+                    else SuccessCheckBadge(size = 20.dp, iconSize = 12.dp, animationKey = state.syncNoticeVersion)
+                    Copy(if (busy) "正在同步 Bangumi…" else state.syncNotice.orEmpty(), strong = true)
+                }
             }
         }
     }
@@ -330,7 +336,8 @@ internal fun SyncBubble(state: RecommendState) {
 internal fun CoverCard(item: BangumiClient.Item, compact: Boolean = false, onDelete: (() -> Unit)? = null, onClick: () -> Unit) {
     val interaction = remember { MutableInteractionSource() }; val hovered by interaction.collectIsHoveredAsState()
     val focused by interaction.collectIsFocusedAsState()
-    val lift by animateFloatAsState(if (hovered && !LocalReduceMotion.current) -3f else 0f, spring(dampingRatio = .85f, stiffness = 350f))
+    val reduced = LocalReduceMotion.current
+    val lift by animateFloatAsState(if (hovered && !reduced) -3f else 0f, Tokens.Motion.springOrSnap(reduced, dampingRatio = .85f, stiffness = 350f))
     Column(Modifier.fillMaxWidth().hoverable(interaction).primaryPress(onClick).graphicsLayer { translationY = lift }) {
         Box(Modifier.fillMaxWidth().aspectRatio(.75f).clip(RecommendTokens.Shape).background(Tokens.Color.BgSunken)) {
             item.coverUrl?.let { RecommendImage(it, item.title, Modifier.fillMaxSize()) }
@@ -434,7 +441,7 @@ internal fun DetailPanel(state: RecommendState, entry: RecommendState.Detail, on
             }
         }
         val driftX = remember { Animatable(0f) }; val driftY = remember { Animatable(0f) }
-        val reduced = state.reduceMotion || LocalReduceMotion.current
+        val reduced = LocalReduceMotion.current
         LaunchedEffect(reduced) {
             if (reduced) { driftX.snapTo(0f); driftY.snapTo(0f) }
             else while (isActive) { coroutineScope {
@@ -446,7 +453,7 @@ internal fun DetailPanel(state: RecommendState, entry: RecommendState.Detail, on
             Column(Modifier.align(Alignment.Center).graphicsLayer { translationX = driftX.value.dp.toPx(); translationY = driftY.value.dp.toPx() },
                 horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 FloatingActionButton(onClick = { onPick(BangumiClient.searchTitle(item.title)) }, modifier = Modifier.size(RecommendTokens.Floating), shape = CircleShape, containerColor = RecommendTokens.Pink, contentColor = Color.White) { Icon(SearchIcon, "在浏览页搜索") }
-                SmallFloatingActionButton(onClick = { scope.launch { if (state.reduceMotion) entry.scroll.scrollTo(0) else entry.scroll.animateScrollTo(0, tween(420)) } }, shape = CircleShape, containerColor = Color.White) { Icon(UpIcon, "回到顶部", tint = RecommendTokens.Pink) }
+                SmallFloatingActionButton(onClick = { scope.launch { if (reduced) entry.scroll.scrollTo(0) else entry.scroll.animateScrollTo(0, tween(420)) } }, shape = CircleShape, containerColor = Color.White) { Icon(UpIcon, "回到顶部", tint = RecommendTokens.Pink) }
             }
         }
     }

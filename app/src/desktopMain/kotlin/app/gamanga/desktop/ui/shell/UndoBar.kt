@@ -47,6 +47,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
 import kotlinx.coroutines.CoroutineScope
@@ -185,24 +186,33 @@ fun UndoBar(state: UndoState, modifier: Modifier = Modifier) {
     var last by remember { mutableStateOf<UndoRequest?>(null) }
     LaunchedEffect(request) { if (request != null) last = request }
 
+    val reduced = LocalReduceMotion.current
     AnimatedVisibility(
         visible = request != null,
-        enter = fadeIn(tween(180, easing = Tokens.Motion.DrawerEasing)) +
-            slideInVertically(
-                animationSpec = spring(
-                    dampingRatio = 0.72f,
-                    stiffness = Spring.StiffnessMediumLow,
-                ),
-                // 从下方 40% 自身高度浮上来：幅度小才像「浮起」，不是「弹窗」
-                initialOffsetY = { it * 2 / 5 },
-            ) +
-            scaleIn(
-                initialScale = 0.94f,
-                animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow),
-            ),
-        exit = fadeOut(tween(160, easing = Tokens.Motion.DrawerEasing)) +
-            slideOutVertically(tween(200, easing = Tokens.Motion.DrawerEasing)) { it / 3 } +
-            scaleOut(tween(200, easing = Tokens.Motion.DrawerEasing), targetScale = 0.96f),
+        enter = if (reduced) {
+            fadeIn(tween(80))
+        } else {
+            fadeIn(tween(180, easing = Tokens.Motion.DrawerEasing)) +
+                slideInVertically(
+                    animationSpec = spring(
+                        dampingRatio = 0.72f,
+                        stiffness = Spring.StiffnessMediumLow,
+                    ),
+                    // 从下方 40% 自身高度浮上来：幅度小才像「浮起」，不是「弹窗」
+                    initialOffsetY = { it * 2 / 5 },
+                ) +
+                scaleIn(
+                    initialScale = 0.94f,
+                    animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow),
+                )
+        },
+        exit = if (reduced) {
+            fadeOut(tween(60))
+        } else {
+            fadeOut(tween(160, easing = Tokens.Motion.DrawerEasing)) +
+                slideOutVertically(tween(200, easing = Tokens.Motion.DrawerEasing)) { it / 3 } +
+                scaleOut(tween(200, easing = Tokens.Motion.DrawerEasing), targetScale = 0.96f)
+        },
         // 底部让位在组件内部加：四个调用点共用同一份位置，避免各页自己算（有人 18dp、有人漏写）。
         // 起横向也读 dock 实测中心线（[DockMetrics.centerOffsetX]），
         // 不再用写死的 32dp —— dock 一旦改了推荐按钮尺寸，条子会自动跟着对齐。
@@ -288,7 +298,7 @@ private fun UndoAction(onUndo: () -> Unit) {
     ) {
         MixText(
             text = "撤销",
-            color = Tokens.Color.Accent,
+            color = Tokens.Color.AccentText,
             fontSize = Tokens.Type.Body.size,
             style = Tokens.Type.Body.copy(weight = FontWeight.SemiBold).toTextStyle(),
         )
@@ -308,7 +318,7 @@ private fun UndoProgressLine(seq: Int, durationMs: Long) {
             Modifier
                 .fillMaxWidth(progress.value.coerceIn(0f, 1f))
                 .height(2.dp)
-                .background(Tokens.Color.Accent.copy(alpha = 0.55f)),
+                .background(Tokens.Color.Indicator.copy(alpha = 0.55f)),
         )
     }
 }

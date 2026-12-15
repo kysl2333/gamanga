@@ -1,7 +1,6 @@
 package app.gamanga.desktop.ui.recommend
 
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -22,6 +21,9 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import app.gamanga.desktop.ui.theme.GamangaPalettes
+import app.gamanga.desktop.ui.theme.LocalGamangaColors
+import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.Tokens
 
 @Composable
@@ -29,17 +31,19 @@ internal fun BangumiAccountDialog(state: RecommendState, access: String, onAcces
     onCreate: () -> Unit, onDismiss: () -> Unit) {
     var reveal by remember { mutableStateOf(false) }
     var confirmDisconnect by remember { mutableStateOf(false) }
-    var appeared by remember { mutableStateOf(false) }
+    val reduced = LocalReduceMotion.current
+    var appeared by remember(reduced) { mutableStateOf(reduced) }
     var closing by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { appeared = true }
     LaunchedEffect(closing) {
         if (closing) {
-            kotlinx.coroutines.delay(if (state.reduceMotion) 0 else Tokens.Motion.HoverMs.toLong())
+            kotlinx.coroutines.delay(if (reduced) 0 else Tokens.Motion.HoverMs.toLong())
             onDismiss()
         }
     }
     val dismiss = { closing = true }
-    val entrance by animateFloatAsState(if (appeared && !closing) 1f else 0f, tween(if (state.reduceMotion) 0 else Tokens.Motion.HoverMs))
+    val entrance by animateFloatAsState(if (appeared && !closing) 1f else 0f, Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced))
+    CompositionLocalProvider(LocalGamangaColors provides GamangaPalettes.SkyBlueLight) {
     Dialog(onDismissRequest = dismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Column(Modifier.width(RecommendTokens.AccountWidth).graphicsLayer {
             alpha = entrance; translationY = (1f - entrance) * Tokens.Space.Md.toPx()
@@ -101,4 +105,5 @@ internal fun BangumiAccountDialog(state: RecommendState, access: String, onAcces
         title = { Copy("断开 Bangumi 连接？", strong = true) }, text = { Copy("移除本机账号凭据与收藏缓存，不影响 Bangumi 网站上的数据。") },
         confirmButton = { Chip("断开连接", selected = true) { state.disconnect(); onAccess(""); confirmDisconnect = false } },
         dismissButton = { Chip("取消") { confirmDisconnect = false } })
+    }
 }

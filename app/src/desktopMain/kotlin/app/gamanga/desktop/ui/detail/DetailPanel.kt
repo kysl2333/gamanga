@@ -154,7 +154,20 @@ internal fun DetailPanel(
     val extraCount = kindChapters.count { !it.navigationOnly && it.kind == ChapterKind.EXTRA }
     val chapterCount = kindChapters.count { !it.navigationOnly } - volumeCount - extraCount
     val hasVolume = volumeCount > 0 && chapterCount > 0
-    var showVolumes by remember(chapters) { mutableStateOf(false) }
+    val savedChapterIsVolume = saved?.let { p ->
+        kindChapters.firstOrNull { "$localId#${it.id}" == p.chapterId }?.kind == ChapterKind.VOLUME
+    } == true
+    var userPickedTab by remember(localId) { mutableStateOf(false) }
+    var showVolumes by remember(localId) {
+        mutableStateOf(repository.detailChapterShowVolumes(localId) ?: savedChapterIsVolume)
+    }
+    LaunchedEffect(localId, hasVolume, savedChapterIsVolume) {
+        if (!hasVolume) {
+            showVolumes = false
+        } else if (!userPickedTab) {
+            showVolumes = repository.detailChapterShowVolumes(localId) ?: savedChapterIsVolume
+        }
+    }
 
     val baseChapters = remember(kindChapters, showVolumes, hasVolume) {
         when {
@@ -220,8 +233,8 @@ internal fun DetailPanel(
         type = sourceType,
         sourceMangaId = manga.sourceId,
         title = manga.title,
-        chapters = chapters,
-        startIndex = startIdx.coerceIn(0, chapters.lastIndex.coerceAtLeast(0)),
+        chapters = kindChapters,
+        startIndex = startIdx.coerceIn(0, kindChapters.lastIndex.coerceAtLeast(0)),
         localMangaId = localId,
         coverUrl = manga.coverUrl,
     )
@@ -266,7 +279,7 @@ internal fun DetailPanel(
                     Spacer(Modifier.width(10.dp))
                     SmoothLoadingArc(
                         size = 18.dp,
-                        color = Tokens.Color.Accent,
+                        color = Tokens.Color.Indicator,
                         strokeWidth = 2.dp,
                     )
                 }
@@ -365,7 +378,7 @@ internal fun DetailPanel(
                         hasChapters = chapters.isNotEmpty(),
                         loading = loading,
                         downloadMode = downloadMode,
-                        continueLabel = if (savedIndex >= 0) "继续阅读 · ${chapters[savedIndex].name}" else "开始阅读",
+                        continueLabel = if (savedIndex >= 0) "继续阅读 · ${kindChapters[savedIndex].name}" else "开始阅读",
                         isLocal = isLocal,
                         showMigrate = !isLocal && !pureLocalModeForActions,
                         onRead = { onRead(targetFor(startAt)) },
@@ -389,7 +402,7 @@ internal fun DetailPanel(
                     }
                     state.hint?.let {
                         Spacer(Modifier.height(8.dp))
-                        MixText(text = it, style = Tokens.Type.Caption.toTextStyle(), color = Tokens.Color.Accent)
+                        MixText(text = it, style = Tokens.Type.Caption.toTextStyle(), color = Tokens.Color.AccentText)
                     }
                     coverHint?.let {
                         Spacer(Modifier.height(8.dp))
@@ -404,7 +417,7 @@ internal fun DetailPanel(
                     Spacer(Modifier.width(20.dp))
                     ProgressRail(
                         percent = percent,
-                        chapterLabel = if (savedIndex >= 0) chapters[savedIndex].name else "未开始",
+                        chapterLabel = if (savedIndex >= 0) kindChapters[savedIndex].name else "未开始",
                         total = chapters.size,
                         readCount = readCount,
                         downloadedCount = downloadedCount,
@@ -418,7 +431,7 @@ internal fun DetailPanel(
                 Spacer(Modifier.height(16.dp))
                 ProgressRail(
                     percent = percent,
-                    chapterLabel = if (savedIndex >= 0) chapters[savedIndex].name else "未开始",
+                    chapterLabel = if (savedIndex >= 0) kindChapters[savedIndex].name else "未开始",
                     total = chapters.size,
                     readCount = readCount,
                     downloadedCount = downloadedCount,
@@ -443,6 +456,17 @@ internal fun DetailPanel(
                     style = Tokens.Type.Subtitle.toTextStyle(),
                     color = Tokens.Color.TextPrimary,
                 )
+                if (hasVolume) {
+                    Spacer(Modifier.width(Tokens.Space.Sm))
+                    ChapterKindSwitch(
+                        showVolumes = showVolumes,
+                        onChange = { next ->
+                            userPickedTab = true
+                            showVolumes = next
+                            repository.setDetailChapterShowVolumesAsync(localId, next)
+                        },
+                    )
+                }
                 if (state.chapterNotice != null && !loading) {
                     Spacer(Modifier.width(Tokens.Space.Sm))
                     MixText(
@@ -452,18 +476,14 @@ internal fun DetailPanel(
                     )
                 }
                 Spacer(Modifier.weight(1f))
-                if (hasVolume && !loading) {
-                    ChapterKindSwitch(showVolumes = showVolumes, onChange = { showVolumes = it })
-                    Spacer(Modifier.width(Tokens.Space.Sm))
-                }
                 if (!loading) {
-                    TextAction(text = "刷新", onClick = { state.reload() }, idleColor = Tokens.Color.Accent)
+                    TextAction(text = "刷新", onClick = { state.reload() }, idleColor = Tokens.Color.AccentText)
                 }
                 // CONSTRAINT: 正倒序仅影响显示顺序；传给 ReaderTarget 必须始终是升序 chapters 列表。
                 TextAction(
                     text = if (chapterDesc) "倒序 ↓" else "正序 ↑",
                     onClick = { state.toggleOrder() },
-                    idleColor = Tokens.Color.Accent,
+                    idleColor = Tokens.Color.AccentText,
                 )
             }
             if (downloadMode) {
@@ -534,7 +554,7 @@ internal fun DetailPanel(
                                         downloadMode = downloadMode,
                                         checked = ch.id in downloadSelected,
                                         onToggle = { state.toggleSelected(ch.id) },
-                                        onOpen = { onRead(targetFor(chapters.indexOfFirst { it.id == ch.id })) },
+                                        onOpen = { onRead(targetFor(kindChapters.indexOfFirst { it.id == ch.id })) },
                                         onContext = { windowPoint ->
                                             menuAnchor = windowPoint
                                             menuChapterId = ch.id
@@ -548,7 +568,7 @@ internal fun DetailPanel(
                                                 ) {
                                                     MenuItemRow("开始阅读", DockIcons.Play, false) {
                                                         menuChapterId = null
-                                                        onRead(targetFor(chapters.indexOfFirst { it.id == ch.id }))
+                                                        onRead(targetFor(kindChapters.indexOfFirst { it.id == ch.id }))
                                                     }
                                                     MenuSeparator()
                                                     MenuItemRow("标记已读", DockIcons.Check, false) {

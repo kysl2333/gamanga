@@ -86,9 +86,9 @@ internal fun AppCompactDropdown(
     )
     val triggerBorder by animateColorAsState(
         targetValue = when {
-            expanded -> Tokens.Color.Accent.copy(alpha = 0.55f)
-            triggerHovered && enabled -> Color(0x24000000)
-            else -> Color(0x18000000)
+            expanded -> Tokens.Color.Indicator.copy(alpha = 0.55f)
+            triggerHovered && enabled -> Tokens.Color.TextTertiary.copy(alpha = 0.5f)
+            else -> Tokens.Color.BorderHairline
         },
         animationSpec = tween(120),
         label = "dropdownTriggerBorder",
@@ -117,7 +117,7 @@ internal fun AppCompactDropdown(
             )
             MixText(
                 if (expanded) "▴" else "▾",
-                color = if (expanded) Tokens.Color.Accent else Tokens.Color.TextSecondary,
+                color = if (expanded) Tokens.Color.AccentText else Tokens.Color.TextSecondary,
                 fontSize = 10.sp,
             )
         }
@@ -143,7 +143,7 @@ internal fun AppCompactDropdown(
                         )
                         .clip(menuShape)
                         .background(Tokens.Color.BgElevatedSolid)
-                        .border(1.dp, Color(0x16000000), menuShape)
+                        .border(1.dp, Tokens.Color.BorderHairline, menuShape)
                         .padding(5.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
@@ -193,7 +193,7 @@ private fun AppDropdownOptionRow(
     ) {
         MixText(
             option.label,
-            color = if (option.selected) Tokens.Color.Accent else Tokens.Color.TextPrimary,
+            color = if (option.selected) Tokens.Color.AccentText else Tokens.Color.TextPrimary,
             fontSize = 12.sp,
             style = TextStyle(
                 fontWeight = if (option.selected) FontWeight.SemiBold else FontWeight.Normal,
@@ -206,7 +206,7 @@ private fun AppDropdownOptionRow(
             Spacer(Modifier.width(4.dp))
             MixText(
                 "✓",
-                color = Tokens.Color.Accent,
+                color = Tokens.Color.AccentText,
                 fontSize = 11.5.sp,
                 style = TextStyle(fontWeight = FontWeight.SemiBold),
             )

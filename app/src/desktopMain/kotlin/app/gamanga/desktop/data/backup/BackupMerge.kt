@@ -1,15 +1,16 @@
 package app.gamanga.desktop.data.backup
 
+import app.gamanga.desktop.core.AppVersion
 import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.source.KomiicQuotaTracker
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 
@@ -75,6 +76,12 @@ data class BackupSnapshot(
     val categories: List<BackupCategoryRecord> = emptyList(),
     val mangaCategories: List<BackupMangaCategoryRecord> = emptyList(),
     val bookmarks: List<BackupBookmarkRecord> = emptyList(),
+    val minCompatibleVersion: Long = BackupCompatibility.MIN_COMPATIBLE_FORMAT_VERSION,
+    val compatBaseline: String? = BackupCompatibility.COMPAT_BASELINE,
+    val sourceAppVersion: String? = AppVersion.VERSION,
+    val capabilities: List<String> = BackupCompatibility.CORE_CAPABILITIES,
+    val unknownExtensions: Map<String, JsonElement> = emptyMap(),
+    val presentSections: Set<String> = emptySet(),
 )
 
 data class BackupMergeStats(
@@ -99,6 +106,7 @@ data class WebDavSyncReport(
     val uploadedMerged: Boolean,
     val totalMangaCount: Int,
     val stats: BackupMergeStats,
+    val compatibility: BackupCompatibilityInfo = BackupCompatibility.exact(),
 )
 
 private val DEVICE_LOCAL_PREF_KEYS = setOf(
@@ -133,21 +141,33 @@ private val SENSITIVE_PREF_KEYWORDS = listOf(
     "api_key",
     "token",
     "cookie",
+    "auth",
+)
+
+private val SENSITIVE_VALUE_PREFIXES = listOf(
+    "sk-",
+    "ttp-",
+    "tp-",
+    "AIza",
+    "Bearer ",
 )
 
 internal fun isDeviceLocalPrefKey(key: String): Boolean {
     if (key in DEVICE_LOCAL_PREF_KEYS) return true
-    if (key.startsWith("proxy.source.")) return true
-    if (key.startsWith("cookies.")) return true
-    if (key.startsWith("webdav.")) return true
     val lower = key.lowercase()
+    if (lower.startsWith("proxy.")) return true
+    if (lower.startsWith("cookies.")) return true
+    if (lower.startsWith("webdav.")) return true
+    if (lower.startsWith("source.config.")) return true
     if (SENSITIVE_PREF_KEYWORDS.any { lower.contains(it) }) return true
     return false
 }
 
 internal fun isSensitiveOrDeviceLocalPref(key: String, value: String): Boolean {
     if (isDeviceLocalPrefKey(key)) return true
-    if (value.startsWith("dpapi:v1:", ignoreCase = true)) return true
+    val trimmed = value.trim()
+    if (trimmed.startsWith("dpapi:v1:", ignoreCase = true)) return true
+    if (SENSITIVE_VALUE_PREFIXES.any { trimmed.startsWith(it, ignoreCase = false) }) return true
     return false
 }
 
@@ -173,6 +193,8 @@ internal fun mergeBackupSnapshots(
     val mergedManga = ArrayList<BackupMangaRecord>(allMangaIds.size)
     var addedLocalManga = 0
     var addedRemoteManga = 0
+    var updatedLocalMeta = false
+    var updatedRemoteMeta = false
 
     for (id in allMangaIds) {
         val l = localMangaMap[id]
@@ -187,19 +209,37 @@ internal fun mergeBackupSnapshots(
                 addedLocalManga++
             }
             l != null && r != null -> {
+                val mergedCoverUrl = l.coverUrl?.takeIf { it.isNotBlank() } ?: r.coverUrl?.takeIf { it.isNotBlank() }
+                val mergedCoverColorHex = l.coverColorHex?.takeIf { it.isNotBlank() } ?: r.coverColorHex?.takeIf { it.isNotBlank() }
+                val mergedAuthor = l.author?.takeIf { it.isNotBlank() } ?: r.author?.takeIf { it.isNotBlank() }
+                val mergedAddedAt = when {
+                    l.addedAt > 0L && r.addedAt > 0L -> minOf(l.addedAt, r.addedAt)
+                    l.addedAt > 0L -> l.addedAt
+                    else -> r.addedAt
+                }
+                if ((l.coverUrl.isNullOrBlank() && !mergedCoverUrl.isNullOrBlank()) ||
+                    (l.coverColorHex.isNullOrBlank() && !mergedCoverColorHex.isNullOrBlank()) ||
+                    (l.author.isNullOrBlank() && !mergedAuthor.isNullOrBlank()) ||
+                    mergedAddedAt != l.addedAt
+                ) {
+                    updatedLocalMeta = true
+                }
+                if ((r.coverUrl.isNullOrBlank() && !mergedCoverUrl.isNullOrBlank()) ||
+                    (r.coverColorHex.isNullOrBlank() && !mergedCoverColorHex.isNullOrBlank()) ||
+                    (r.author.isNullOrBlank() && !mergedAuthor.isNullOrBlank()) ||
+                    mergedAddedAt != r.addedAt
+                ) {
+                    updatedRemoteMeta = true
+                }
                 mergedManga += BackupMangaRecord(
                     id = l.id,
                     title = l.title.ifBlank { r.title },
                     source = l.source.ifBlank { r.source },
                     sourceMangaId = l.sourceMangaId.ifBlank { r.sourceMangaId },
-                    coverUrl = l.coverUrl?.takeIf { it.isNotBlank() } ?: r.coverUrl,
-                    coverColorHex = l.coverColorHex?.takeIf { it.isNotBlank() } ?: r.coverColorHex,
-                    author = l.author?.takeIf { it.isNotBlank() } ?: r.author,
-                    addedAt = when {
-                        l.addedAt > 0L && r.addedAt > 0L -> minOf(l.addedAt, r.addedAt)
-                        l.addedAt > 0L -> l.addedAt
-                        else -> r.addedAt
-                    },
+                    coverUrl = mergedCoverUrl,
+                    coverColorHex = mergedCoverColorHex,
+                    author = mergedAuthor,
+                    addedAt = mergedAddedAt,
                 )
             }
         }
@@ -229,14 +269,22 @@ internal fun mergeBackupSnapshots(
             l != null && r != null -> {
                 if (!l.isRead && r.isRead) newlyReadForLocal++
                 if (l.isRead && !r.isRead) newlyReadForRemote++
+                val mergedPageCount = maxOf(l.pageCount, r.pageCount)
+                val mergedLastOpenedAt = maxOf(l.lastOpenedAt, r.lastOpenedAt)
+                if (mergedLastOpenedAt > l.lastOpenedAt || mergedPageCount > l.pageCount) {
+                    updatedLocalMeta = true
+                }
+                if (mergedLastOpenedAt > r.lastOpenedAt || mergedPageCount > r.pageCount) {
+                    updatedRemoteMeta = true
+                }
                 mergedChapters += BackupChapterRecord(
                     id = l.id,
                     mangaId = l.mangaId,
                     name = l.name.ifBlank { r.name },
                     chapterIndex = minOf(l.chapterIndex, r.chapterIndex).takeIf { it >= 0 } ?: l.chapterIndex,
                     isRead = l.isRead || r.isRead,
-                    pageCount = maxOf(l.pageCount, r.pageCount),
-                    lastOpenedAt = maxOf(l.lastOpenedAt, r.lastOpenedAt),
+                    pageCount = mergedPageCount,
+                    lastOpenedAt = mergedLastOpenedAt,
                 )
             }
         }
@@ -368,6 +416,7 @@ internal fun mergeBackupSnapshots(
     val needsLocalApply = addedLocalManga > 0 ||
         updatedLocalProgress > 0 ||
         newlyReadForLocal > 0 ||
+        updatedLocalMeta ||
         addedLocalCategories > 0 ||
         (remoteCatLinks - localCatLinks).isNotEmpty() ||
         addedLocalBookmarks > 0 ||
@@ -376,15 +425,31 @@ internal fun mergeBackupSnapshots(
     val needsRemotePush = addedRemoteManga > 0 ||
         updatedRemoteProgress > 0 ||
         newlyReadForRemote > 0 ||
+        updatedRemoteMeta ||
         addedRemoteCategories > 0 ||
         (localCatLinks - remoteCatLinks).isNotEmpty() ||
         addedRemoteBookmarks > 0 ||
         local.prefs.any { (k, v) -> !isSensitiveOrDeviceLocalPref(k, v) && remote.prefs[k] != v }
 
+    val mergedVersion = maxOf(local.version, remote.version)
+    val mergedMinCompat = maxOf(
+        BackupCompatibility.MIN_COMPATIBLE_FORMAT_VERSION,
+        minOf(local.minCompatibleVersion, remote.minCompatibleVersion),
+    )
+    val mergedCompatBaseline = local.compatBaseline ?: remote.compatBaseline ?: BackupCompatibility.COMPAT_BASELINE
+    val mergedSourceAppVersion = local.sourceAppVersion ?: remote.sourceAppVersion ?: AppVersion.VERSION
+    val mergedCapabilities = (local.capabilities + remote.capabilities).distinct()
+    // CONSTRAINT: 双向合并必须无损透传云端未知顶层扩展块，防止旧版客户端回推时洗掉新版数据。
+    val mergedUnknownExtensions = linkedMapOf<String, JsonElement>().apply {
+        putAll(remote.unknownExtensions)
+        putAll(local.unknownExtensions)
+    }
+    val mergedPresentSections = local.presentSections + remote.presentSections
+
     return BackupMergeResult(
         merged = BackupSnapshot(
             format = BackupManager.FORMAT_NAME,
-            version = BackupManager.FORMAT_VERSION,
+            version = mergedVersion,
             createdAt = nowMs,
             manga = mergedManga.sortedByDescending { it.addedAt },
             chapters = mergedChapters,
@@ -393,6 +458,12 @@ internal fun mergeBackupSnapshots(
             categories = mergedCategoryList,
             mangaCategories = mergedCatLinks,
             bookmarks = mergedBookmarks,
+            minCompatibleVersion = mergedMinCompat,
+            compatBaseline = mergedCompatBaseline,
+            sourceAppVersion = mergedSourceAppVersion,
+            capabilities = mergedCapabilities,
+            unknownExtensions = mergedUnknownExtensions,
+            presentSections = mergedPresentSections,
         ),
         stats = BackupMergeStats(
             addedLocalMangaCount = addedLocalManga,
@@ -408,10 +479,45 @@ internal fun mergeBackupSnapshots(
     )
 }
 
+private val RESERVED_SNAPSHOT_KEYS = setOf(
+    "format",
+    "version",
+    "minCompatibleVersion",
+    "compatBaseline",
+    "appVersion",
+    "capabilities",
+    "createdAt",
+    "manga",
+    "chapters",
+    "progress",
+    "prefs",
+    "categories",
+    "mangaCategories",
+    "bookmarks",
+)
+
+private val KNOWN_SECTION_KEYS = setOf(
+    "manga",
+    "chapters",
+    "progress",
+    "prefs",
+    "categories",
+    "mangaCategories",
+    "bookmarks",
+)
+
 internal fun encodeBackupSnapshotJson(snapshot: BackupSnapshot): ByteArray {
     val root = buildJsonObject {
         put("format", snapshot.format)
         put("version", snapshot.version)
+        put("minCompatibleVersion", snapshot.minCompatibleVersion)
+        snapshot.compatBaseline?.takeIf { it.isNotBlank() }?.let { put("compatBaseline", it) }
+        snapshot.sourceAppVersion?.takeIf { it.isNotBlank() }?.let { put("appVersion", it) }
+        if (snapshot.capabilities.isNotEmpty()) {
+            putJsonArray("capabilities") {
+                for (cap in snapshot.capabilities.distinct()) add(JsonPrimitive(cap))
+            }
+        }
         put("createdAt", snapshot.createdAt)
         putJsonArray("manga") {
             for (m in snapshot.manga) add(buildJsonObject {
@@ -482,6 +588,12 @@ internal fun encodeBackupSnapshotJson(snapshot: BackupSnapshot): ByteArray {
                 })
             }
         }
+        // CONSTRAINT: 仅透传非保留的未知顶层扩展块，防止污染核心字段。
+        for ((k, v) in snapshot.unknownExtensions) {
+            if (k !in RESERVED_SNAPSHOT_KEYS) {
+                put(k, v)
+            }
+        }
     }
     return Json.encodeToString(JsonElement.serializer(), root).toByteArray(Charsets.UTF_8)
 }
@@ -496,11 +608,31 @@ internal fun parseBackupSnapshotJson(jsonText: String): BackupSnapshot {
         throw BackupFormatException("备份格式不是 ${BackupManager.FORMAT_NAME}")
     }
     val version = root.long("version") ?: 0L
-    if (version > BackupManager.FORMAT_VERSION) {
-        throw BackupFormatException("备份版本过新（v$version），请先升级应用")
+    val rawMinCompat = root.long("minCompatibleVersion")
+    val minCompatibleVersion = rawMinCompat ?: if (version > BackupManager.FORMAT_VERSION) {
+        version
+    } else {
+        BackupCompatibility.MIN_COMPATIBLE_FORMAT_VERSION
+    }
+    if (minCompatibleVersion > BackupManager.FORMAT_VERSION) {
+        throw BackupFormatException(
+            "备份版本过新且不兼容（v$version，最低需要 v$minCompatibleVersion），请先升级应用"
+        )
+    }
+    val compatBaseline = root.str("compatBaseline")
+    val sourceAppVersion = root.str("appVersion")
+    val capabilities = root.arr("capabilities").mapNotNull { el ->
+        (el as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+    }.distinct()
+    val presentSections = KNOWN_SECTION_KEYS.filterTo(linkedSetOf()) { root.containsKey(it) }
+    val unknownExtensions = linkedMapOf<String, JsonElement>()
+    for ((k, v) in root) {
+        if (k !in RESERVED_SNAPSHOT_KEYS) {
+            unknownExtensions[k] = v
+        }
     }
     val manga = root.arr("manga").mapNotNull { el ->
-        val o = el.jsonObject
+        val o = el as? JsonObject ?: return@mapNotNull null
         val id = o.str("id") ?: return@mapNotNull null
         BackupMangaRecord(
             id = id,
@@ -514,7 +646,7 @@ internal fun parseBackupSnapshotJson(jsonText: String): BackupSnapshot {
         )
     }
     val chapters = root.arr("chapters").mapNotNull { el ->
-        val o = el.jsonObject
+        val o = el as? JsonObject ?: return@mapNotNull null
         val id = o.str("id") ?: return@mapNotNull null
         val mangaId = o.str("mangaId") ?: return@mapNotNull null
         BackupChapterRecord(
@@ -528,7 +660,7 @@ internal fun parseBackupSnapshotJson(jsonText: String): BackupSnapshot {
         )
     }
     val progress = root.arr("progress").mapNotNull { el ->
-        val o = el.jsonObject
+        val o = el as? JsonObject ?: return@mapNotNull null
         val mangaId = o.str("mangaId") ?: return@mapNotNull null
         val chapterId = o.str("chapterId") ?: return@mapNotNull null
         BackupProgressRecord(
@@ -541,12 +673,12 @@ internal fun parseBackupSnapshotJson(jsonText: String): BackupSnapshot {
     }
     val prefs = linkedMapOf<String, String>()
     for (el in root.arr("prefs")) {
-        val o = el.jsonObject
+        val o = el as? JsonObject ?: continue
         val k = o.str("key") ?: continue
         prefs[k] = o.str("value") ?: ""
     }
     val categories = root.arr("categories").mapNotNull { el ->
-        val o = el.jsonObject
+        val o = el as? JsonObject ?: return@mapNotNull null
         val id = o.str("id") ?: return@mapNotNull null
         val name = o.str("name") ?: return@mapNotNull null
         BackupCategoryRecord(
@@ -557,13 +689,13 @@ internal fun parseBackupSnapshotJson(jsonText: String): BackupSnapshot {
         )
     }
     val mangaCategories = root.arr("mangaCategories").mapNotNull { el ->
-        val o = el.jsonObject
+        val o = el as? JsonObject ?: return@mapNotNull null
         val mangaId = o.str("mangaId") ?: return@mapNotNull null
         val categoryId = o.str("categoryId") ?: return@mapNotNull null
         BackupMangaCategoryRecord(mangaId, categoryId)
     }
     val bookmarks = root.arr("bookmarks").mapNotNull { el ->
-        val o = el.jsonObject
+        val o = el as? JsonObject ?: return@mapNotNull null
         val id = o.str("id") ?: return@mapNotNull null
         val mangaId = o.str("mangaId") ?: return@mapNotNull null
         val chapterId = o.str("chapterId") ?: return@mapNotNull null
@@ -588,17 +720,23 @@ internal fun parseBackupSnapshotJson(jsonText: String): BackupSnapshot {
         categories = categories,
         mangaCategories = mangaCategories,
         bookmarks = bookmarks,
+        minCompatibleVersion = minCompatibleVersion,
+        compatBaseline = compatBaseline,
+        sourceAppVersion = sourceAppVersion,
+        capabilities = capabilities,
+        unknownExtensions = unknownExtensions,
+        presentSections = presentSections,
     )
 }
 
 private fun JsonObject.str(key: String): String? =
-    this[key]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
+    (this[key] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() }
 
 private fun JsonObject.long(key: String): Long? =
-    this[key]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
+    (this[key] as? JsonPrimitive)?.contentOrNull?.toLongOrNull()
 
 private fun JsonObject.bool(key: String): Boolean? =
-    this[key]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull()
+    (this[key] as? JsonPrimitive)?.contentOrNull?.toBooleanStrictOrNull()
 
 private fun JsonObject.arr(key: String): List<JsonElement> =
-    this[key]?.jsonArray ?: emptyList()
+    (this[key] as? JsonArray) ?: emptyList()

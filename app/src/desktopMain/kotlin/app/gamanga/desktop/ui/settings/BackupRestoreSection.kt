@@ -30,7 +30,7 @@ import app.gamanga.desktop.data.backup.MihonImportPreview
 import app.gamanga.desktop.data.backup.MihonImportProgress
 import app.gamanga.desktop.data.backup.MihonImportReport
 import app.gamanga.desktop.data.backup.SettingsConfigCodec
-import app.gamanga.desktop.data.joinUrl
+import app.gamanga.desktop.data.joinRelativePath
 import app.gamanga.desktop.ui.common.AppFileDialogMode
 import app.gamanga.desktop.ui.common.AppFileDialogRequest
 import app.gamanga.desktop.ui.common.LocalFileDialogState
@@ -59,6 +59,9 @@ internal fun BackupRestoreSection(
     var localBusy by remember { mutableStateOf(false) }
     var webdavBusy by remember { mutableStateOf(false) }
     var backups by remember { mutableStateOf<List<WebDavEntry>>(emptyList()) }
+    var autoSyncOnExit by remember(repository) {
+        mutableStateOf(repository.getPref(BackupManager.PREF_AUTO_SYNC_ON_EXIT) == "1")
+    }
     var pendingDeleteBackup by remember { mutableStateOf<WebDavEntry?>(null) }
     var pendingForceBackup by remember { mutableStateOf(false) }
     var pendingCloudRestore by remember { mutableStateOf<WebDavEntry?>(null) }
@@ -143,10 +146,11 @@ internal fun BackupRestoreSection(
         scope.launch {
             try {
                 val bytes = withContext(Dispatchers.IO) { f.readBytes() }
-                val report = backupManager.restoreBackup(bytes)
+                val report = backupManager.restoreBackup(bytes, skipDeviceLocalPrefs = true)
+                val compatSuffix = report.compatibility.summaryText()?.let { " · $it" } ?: ""
                 say(
                     "已恢复：${report.mangaCount} 部漫画、${report.chapterCount} 章、" +
-                        "${report.progressCount} 条进度、${report.prefsCount} 项设置",
+                        "${report.progressCount} 条进度、${report.prefsCount} 项设置$compatSuffix",
                     false,
                 )
             } catch (e: CancellationException) {
@@ -187,7 +191,8 @@ internal fun BackupRestoreSection(
                     SettingsConfigCodec.importToRepository(repository, raw)
                 }
                 val skippedText = if (report.skippedCount > 0) "（已安全忽略 ${report.skippedCount} 项受限键）" else ""
-                say("已导入 ${report.appliedCount} 项应用配置$skippedText", false)
+                val compatSuffix = report.compatibility.summaryText()?.let { " · $it" } ?: ""
+                say("已导入 ${report.appliedCount} 项应用配置$skippedText$compatSuffix", false)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -411,7 +416,7 @@ internal fun BackupRestoreSection(
                     },
                     primary = true,
                     enabled = !webdavBusy && url.isNotBlank(),
-                ) { MixText("保存配置", color = Color.White, fontSize = 12.5.sp) }
+                ) { MixText("保存配置", color = Tokens.Color.OnAccent, fontSize = 12.5.sp) }
                 SettingsButton(
                     onClick = {
                         webdavBusy = true
@@ -442,7 +447,7 @@ internal fun BackupRestoreSection(
                     onClick = { refreshList() },
                     enabled = !webdavBusy && url.isNotBlank(),
                 ) { MixText("刷新", color = Tokens.Color.TextSecondary, fontSize = 12.5.sp) }
-                if (webdavBusy) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Accent)
+                if (webdavBusy) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Indicator)
             }
         }
         SettingsDivider()
@@ -478,7 +483,8 @@ internal fun BackupRestoreSection(
                                     if (report.uploadedMerged) append(" · 已更新云端")
                                 }
                             }
-                            say(msg, false)
+                            val compatSuffix = report.compatibility.summaryText()?.let { " · $it" } ?: ""
+                            say("$msg$compatSuffix", false)
                             refreshList()
                         } catch (e: CancellationException) {
                             throw e
@@ -492,7 +498,25 @@ internal fun BackupRestoreSection(
                 },
                 primary = true,
                 enabled = !webdavBusy && url.isNotBlank(),
-            ) { MixText("合并同步", color = Color.White, fontSize = 12.5.sp) }
+            ) { MixText("合并同步", color = Tokens.Color.OnAccent, fontSize = 12.5.sp) }
+        }
+        SettingsDivider()
+        SettingsRow(
+            title = "退出时自动同步",
+            help = "默认关闭。开启且已配置有效账号后，仅在本地数据有变动且真正退出应用时自动执行双向合并同步（最长等待 5 秒超时即退出，缩入系统托盘不触发）。",
+        ) {
+            SettingsSwitch(
+                checked = autoSyncOnExit,
+                onCheckedChange = { checked ->
+                    autoSyncOnExit = checked
+                    repository.setPrefAsync(BackupManager.PREF_AUTO_SYNC_ON_EXIT, if (checked) "1" else "0")
+                    say(
+                        if (checked) "已开启退出时自动 WebDAV 同步"
+                        else "已关闭退出时自动 WebDAV 同步",
+                        false,
+                    )
+                },
+            )
         }
         SettingsDivider()
         SettingsRow(
@@ -647,12 +671,13 @@ internal fun BackupRestoreSection(
                 scope.launch {
                     try {
                         val bytes = withContext(Dispatchers.IO) {
-                            client.download(joinUrl(client.dir, entry.name))
+                            client.download(joinRelativePath(client.dir, entry.name))
                         }
                         val report = backupManager.restoreBackup(bytes, skipDeviceLocalPrefs = true)
+                        val compatSuffix = report.compatibility.summaryText()?.let { " · $it" } ?: ""
                         say(
                             "已从 ${entry.name} 恢复：${report.mangaCount} 部漫画、" +
-                                "${report.chapterCount} 章、${report.progressCount} 条进度",
+                                "${report.chapterCount} 章、${report.progressCount} 条进度$compatSuffix",
                             false,
                         )
                     } catch (e: CancellationException) {
@@ -694,7 +719,7 @@ internal fun BackupRestoreSection(
                     try {
                         val ok = suspendRunCatching {
                             withContext(Dispatchers.IO) {
-                                client.delete(joinUrl(client.dir, entry.name))
+                                client.delete(joinRelativePath(client.dir, entry.name))
                             }
                         }.getOrDefault(false)
                         say(if (ok) "已删除 ${entry.name}" else "删除失败", !ok)

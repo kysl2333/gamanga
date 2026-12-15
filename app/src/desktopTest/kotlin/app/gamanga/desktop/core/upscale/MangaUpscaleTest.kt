@@ -399,4 +399,86 @@ class MangaUpscaleTest {
         assertEquals(64, target.first)
         assertTrue(target.second <= 1920, "超长条漫缩放后长边必须不超过 1920，实际=${target.second}")
     }
+
+    @Test
+    fun decideUpscaleExecutionGuardsAgainstExternalVramExhaustion() {
+        val mib = 1024L * 1024L
+        // 1. Real-CUGAN 2x (range255=true): < 1024 MiB -> CPU fallback
+        val cuganLow = LocalOcrClient.decideUpscaleExecution(
+            requestedGpu = true,
+            requestedTileSize = 0,
+            range255 = true,
+            availableVramBytes = 320L * mib,
+        )
+        assertFalse(cuganLow.useGpu)
+        assertTrue(cuganLow.vramFallback)
+        assertEquals(256, cuganLow.tileSize)
+        assertEquals(320L, cuganLow.availableVramMb)
+
+        // 2. Real-CUGAN 2x: 1024..1791 MiB -> GPU with reduced 256 tile
+        val cuganTight = LocalOcrClient.decideUpscaleExecution(
+            requestedGpu = true,
+            requestedTileSize = 0,
+            range255 = true,
+            availableVramBytes = 1400L * mib,
+        )
+        assertTrue(cuganTight.useGpu)
+        assertFalse(cuganTight.vramFallback)
+        assertEquals(256, cuganTight.tileSize)
+
+        // 3. Real-CUGAN 2x: >= 1792 MiB -> GPU with full 384 tile
+        val cuganPlenty = LocalOcrClient.decideUpscaleExecution(
+            requestedGpu = true,
+            requestedTileSize = 0,
+            range255 = true,
+            availableVramBytes = 4096L * mib,
+        )
+        assertTrue(cuganPlenty.useGpu)
+        assertFalse(cuganPlenty.vramFallback)
+        assertEquals(384, cuganPlenty.tileSize)
+
+        // 4. SPAN 2x (range255=false): < 640 MiB -> CPU fallback; 800 MiB -> GPU 384; 2048 MiB -> GPU 512
+        val spanLow = LocalOcrClient.decideUpscaleExecution(true, 0, false, 400L * mib)
+        assertFalse(spanLow.useGpu)
+        assertTrue(spanLow.vramFallback)
+        assertEquals(256, spanLow.tileSize)
+
+        val spanTight = LocalOcrClient.decideUpscaleExecution(true, 0, false, 800L * mib)
+        assertTrue(spanTight.useGpu)
+        assertEquals(384, spanTight.tileSize)
+
+        val spanPlenty = LocalOcrClient.decideUpscaleExecution(true, 0, false, 2048L * mib)
+        assertTrue(spanPlenty.useGpu)
+        assertEquals(512, spanPlenty.tileSize)
+
+        // 5. Cooldown active forces CPU fallback even if DXGI briefly shows free VRAM (hides misleading high MB)
+        val cooled = LocalOcrClient.decideUpscaleExecution(true, 0, true, 4096L * mib, vramCooldownActive = true)
+        assertFalse(cooled.useGpu)
+        assertTrue(cooled.vramFallback)
+        assertNull(cooled.availableVramMb)
+
+        // 6. iGPU/UMA carveout (< minVram) must not trigger pre-check CPU force-fallback
+        val umaGpu = LocalOcrClient.decideUpscaleExecution(
+            requestedGpu = true,
+            requestedTileSize = 0,
+            range255 = true,
+            availableVramBytes = 320L * mib,
+            vramCooldownActive = false,
+            dedicatedTotalBytes = 512L * mib,
+        )
+        assertTrue(umaGpu.useGpu)
+        assertFalse(umaGpu.vramFallback)
+
+        // 7. User requested CPU directly -> no vramFallback flag
+        val cpuRequested = LocalOcrClient.decideUpscaleExecution(false, 0, true, 100L * mib)
+        assertFalse(cpuRequested.useGpu)
+        assertFalse(cpuRequested.vramFallback)
+
+        // 8. Live Windows DXGI query sanity check (must never throw)
+        val liveVram = app.gamanga.desktop.core.Win32FfmInterop.queryPrimaryGpuVramInfo()
+        if (liveVram != null) {
+            assertTrue(liveVram.dedicatedTotalBytes > 0L)
+            assertTrue(liveVram.availableBytes >= 0L)
+        }
+    }
 }

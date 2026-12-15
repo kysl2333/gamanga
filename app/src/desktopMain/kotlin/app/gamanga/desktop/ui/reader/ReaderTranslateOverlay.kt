@@ -352,7 +352,7 @@ private fun ReaderTranslateBall(
             CircularProgressIndicator(
                 modifier = Modifier.size(40.dp),
                 strokeWidth = 2.dp,
-                color = Tokens.Color.Accent,
+                color = Tokens.Color.Indicator,
             )
         }
         Text(
@@ -575,9 +575,10 @@ internal fun ReaderTranslatePanel(
                     .testTag("reader-translate-minimize-btn"),
                 contentAlignment = Alignment.Center,
             ) {
+                val minIconInk = Tokens.Color.ReaderInkSecondary
                 Canvas(Modifier.size(11.dp)) {
                     drawLine(
-                        color = Tokens.Color.ReaderInkSecondary,
+                        color = minIconInk,
                         start = Offset(1f, size.height / 2f),
                         end = Offset(size.width - 1f, size.height / 2f),
                         strokeWidth = 1.6.dp.toPx(),
@@ -1267,7 +1268,7 @@ private fun PageSlotContentSection(
                     CircularProgressIndicator(
                         Modifier.size(14.dp),
                         strokeWidth = 2.dp,
-                        color = Tokens.Color.Accent,
+                        color = Tokens.Color.Indicator,
                     )
                     Text(
                         if (slot.streamingRaw.isNotBlank()) "正在生成译文…" else if (slot.streamingThinking.isNotBlank()) "思考中…" else "翻译中…",
@@ -2027,6 +2028,8 @@ internal fun ReaderRegionSelectOverlay(
     var start by remember { mutableStateOf<Offset?>(null) }
     var current by remember { mutableStateOf<Offset?>(null) }
 
+    val selectionFill = Tokens.Color.AccentSoft
+    val selectionStroke = Tokens.Color.Indicator
     Box(
         modifier
             .fillMaxSize()
@@ -2101,12 +2104,12 @@ internal fun ReaderRegionSelectOverlay(
             val tl = Offset(minOf(s.x, e.x), minOf(s.y, e.y))
             val rectSize = Size(abs(e.x - s.x), abs(e.y - s.y))
             drawRect(
-                color = Color(0x283B82F6),
+                color = selectionFill,
                 topLeft = tl,
                 size = rectSize,
             )
             drawRect(
-                color = Color(0xFF3B82F6),
+                color = selectionStroke,
                 topLeft = tl,
                 size = rectSize,
                 style = Stroke(width = 2.dp.toPx()),
@@ -2129,7 +2132,7 @@ internal fun ReaderRegionSelectOverlay(
             )
             Text(
                 "取消",
-                color = Tokens.Color.Accent,
+                color = Tokens.Color.ReaderAccent,
                 fontSize = 12.5.sp,
                 fontWeight = FontWeight.Medium,
                 modifier = Modifier.clickable(onClick = onCancel),

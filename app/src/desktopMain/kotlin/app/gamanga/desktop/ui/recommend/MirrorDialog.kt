@@ -2,9 +2,7 @@ package app.gamanga.desktop.ui.recommend
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -43,6 +41,9 @@ import app.gamanga.desktop.source.BangumiMirror
 import app.gamanga.desktop.source.BangumiMirrors
 import app.gamanga.desktop.source.MirrorProbe
 import app.gamanga.desktop.source.isUsable
+import app.gamanga.desktop.ui.theme.GamangaPalettes
+import app.gamanga.desktop.ui.theme.LocalGamangaColors
+import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.Tokens
 import kotlinx.coroutines.delay
 
@@ -101,7 +102,7 @@ private val BoltIcon = mirrorSymbol("检测") {
  */
 @Composable
 internal fun MirrorDialog(state: RecommendState, onDismiss: () -> Unit) {
-    val reduce = state.reduceMotion
+    val reduce = LocalReduceMotion.current
     val showWarning = remember { MirrorWarningGate.claim() }
     var pending by remember { mutableStateOf(state.mirror) }
     var customOpen by remember { mutableStateOf(state.mirror.id == "custom") }
@@ -109,7 +110,7 @@ internal fun MirrorDialog(state: RecommendState, onDismiss: () -> Unit) {
     var imageText by remember { mutableStateOf(if (state.mirror.id == "custom") state.mirror.image else "") }
     var error by remember { mutableStateOf<String?>(null) }
     var confirmTarget by remember { mutableStateOf<BangumiMirror?>(null) }
-    var entered by remember { mutableStateOf(false) }
+    var entered by remember(reduce) { mutableStateOf(reduce) }
     LaunchedEffect(Unit) {
         entered = true
         // 打开就探一次：否则用户看到一排「未检测」，还得自己找按钮。
@@ -127,9 +128,10 @@ internal fun MirrorDialog(state: RecommendState, onDismiss: () -> Unit) {
         state.mirrors.firstOrNull { it.id == best.key }?.let { pending = it; customOpen = false; error = null }
     }
 
-    val scale by animateFloatAsState(if (entered) 1f else .97f, spring(dampingRatio = .82f, stiffness = 420f))
+    val scale by animateFloatAsState(if (entered || reduce) 1f else .97f, Tokens.Motion.springOrSnap(reduce, dampingRatio = .82f, stiffness = 420f))
     val alpha by animateFloatAsState(if (entered) 1f else 0f, tween(if (reduce) 0 else 160))
 
+    CompositionLocalProvider(LocalGamangaColors provides GamangaPalettes.SkyBlueLight) {
     BoxWithConstraints(
         Modifier.fillMaxSize().background(Color(0x33000000))
             .clickable(remember { MutableInteractionSource() }, null, onClick = onDismiss),
@@ -282,13 +284,15 @@ internal fun MirrorDialog(state: RecommendState, onDismiss: () -> Unit) {
             }
         }
     }
+    }
 }
 
 @Composable
 private fun ProbeButton(state: RecommendState) {
+    val reduce = LocalReduceMotion.current
     val interaction = remember { MutableInteractionSource() }
     val hover by interaction.collectIsHoveredAsState()
-    val bg by animateColorAsState(if (hover && !state.probing) RecommendTokens.Soft else Color(0xFFFFF7FA), tween(160))
+    val bg by animateColorAsState(if (hover && !state.probing) RecommendTokens.Soft else Color(0xFFFFF7FA), Tokens.Motion.tweenOrSnap(160, reduce))
     Row(
         Modifier.clip(RecommendTokens.Button).background(bg).hoverable(interaction)
             .then(if (state.probing) Modifier else Modifier.primaryPress { state.probeMirrors() })
@@ -316,7 +320,7 @@ private fun MirrorRow(
     val hover by interaction.collectIsHoveredAsState()
     val reduce = LocalReduceMotion.current
     // 列表错峰入场：一眼看出「这几条是一起探测出来的」。
-    var shown by remember { mutableStateOf(false) }
+    var shown by remember(reduce) { mutableStateOf(reduce) }
     LaunchedEffect(Unit) { delay(if (reduce) 0 else index * 55L); shown = true }
     val slide by animateFloatAsState(if (shown) 0f else 8f, tween(if (reduce) 0 else 260))
     val fade by animateFloatAsState(if (shown) 1f else 0f, tween(if (reduce) 0 else 260))
@@ -361,10 +365,11 @@ private fun ProbeBadge(probe: MirrorProbe?, probing: Boolean) {
 
 @Composable
 private fun CustomRow(open: Boolean, pending: BangumiMirror, onToggle: () -> Unit) {
+    val reduce = LocalReduceMotion.current
     val interaction = remember { MutableInteractionSource() }
     val hover by interaction.collectIsHoveredAsState()
-    val bg by animateColorAsState(if (open) RecommendTokens.Soft else if (hover) Color(0xFFFAFAFC) else Color.White, tween(160))
-    val border by animateColorAsState(if (open) RecommendTokens.Pink.copy(alpha = .45f) else Tokens.Color.BorderHairline, tween(160))
+    val bg by animateColorAsState(if (open) RecommendTokens.Soft else if (hover) Color(0xFFFAFAFC) else Color.White, Tokens.Motion.tweenOrSnap(160, reduce))
+    val border by animateColorAsState(if (open) RecommendTokens.Pink.copy(alpha = .45f) else Tokens.Color.BorderHairline, Tokens.Motion.tweenOrSnap(160, reduce))
     Row(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(Tokens.Radius.Card)).background(bg)
             .border(1.dp, border, RoundedCornerShape(Tokens.Radius.Card))

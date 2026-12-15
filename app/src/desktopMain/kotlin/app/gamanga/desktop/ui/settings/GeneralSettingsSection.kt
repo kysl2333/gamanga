@@ -1,23 +1,47 @@
 package app.gamanga.desktop.ui.settings
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.hoverable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.gamanga.desktop.core.AppModeStore
+import app.gamanga.desktop.core.AppMotionStore
 import app.gamanga.desktop.core.BossKeyTray
+import app.gamanga.desktop.core.MotionMode
 import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.data.backup.SettingsSectionDefaults
+import app.gamanga.desktop.ui.recommend.primaryPress
+import app.gamanga.desktop.ui.theme.AppAccentPalette
+import app.gamanga.desktop.ui.theme.AppThemeMode
+import app.gamanga.desktop.ui.theme.AppThemeStore
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun GeneralSettingsSection(
     repository: LibraryRepository,
@@ -28,10 +52,14 @@ internal fun GeneralSettingsSection(
         mutableStateOf(repository.getPref(LibraryRepository.PREF_CLOSE_TO_TRAY) == "1")
     }
     val appMode by AppModeStore.settings.collectAsState()
+    val motionMode by AppMotionStore.mode.collectAsState()
+    val themeMode by AppThemeStore.mode.collectAsState()
+    val accentPalette by AppThemeStore.palette.collectAsState()
+    val themeColors by AppThemeStore.colors.collectAsState()
 
     SettingsPageHeader(
         title = "通用与界面",
-        help = "配置应用窗口关闭行为、纯本地看书模式以及界面功能模块的显隐开关。",
+        help = "配置应用外观主题、窗口关闭行为、纯本地看书模式以及界面功能模块的显隐开关。",
         action = {
             SettingsTextButton(
                 onClick = {
@@ -46,6 +74,54 @@ internal fun GeneralSettingsSection(
     )
 
     Spacer(Modifier.height(16.dp))
+
+    SettingsCard(cardKey = "general.appearance") {
+        SettingsRow(
+            title = "主题模式",
+            help = "选择跟随 Windows 系统深浅色、固定亮色或标准深色（推荐页保持固定亮色外观不变）。",
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                AppThemeMode.entries.forEach { mode ->
+                    SettingsSegmented(
+                        label = mode.label,
+                        selected = themeMode == mode,
+                        onClick = {
+                            AppThemeStore.setMode(mode, repository)
+                            say("主题模式已切换为「${mode.label}」", false)
+                        },
+                    )
+                }
+            }
+        }
+        SettingsDivider()
+        SettingsRow(
+            title = if (themeColors.isDark) "亮色主题色（亮色下生效）" else "亮色主题色",
+            help = "选择亮色模式下的界面主强调色与纯白极简外观；标准深色模式采用独立石墨灰方案。",
+        ) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                AppAccentPalette.entries.forEach { palette ->
+                    AppearancePaletteChip(
+                        palette = palette,
+                        selected = accentPalette == palette,
+                        onClick = {
+                            AppThemeStore.setPalette(palette, repository)
+                            val tip = if (themeColors.isDark) {
+                                "已预选亮色主题色「${palette.label}」（切回亮色生效）"
+                            } else {
+                                "主题色已切换为「${palette.label}」"
+                            }
+                            say(tip, false)
+                        },
+                    )
+                }
+            }
+        }
+    }
+
+    Spacer(Modifier.height(12.dp))
 
     SettingsCard(cardKey = "general.modules") {
         SettingsRow(
@@ -146,5 +222,76 @@ internal fun GeneralSettingsSection(
                 },
             )
         }
+        SettingsDivider()
+        SettingsRow(
+            title = "减弱动效",
+            help = "减少界面弹性位移动画与波浪装饰，改用极短淡入淡出或瞬态切换（不影响阅读器正常翻页与条漫平滑滚动）。默认「跟随系统」读取 Windows 动画效果设置。",
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                MotionMode.entries.forEach { mode ->
+                    SettingsSegmented(
+                        label = mode.label,
+                        selected = motionMode == mode,
+                        onClick = {
+                            AppMotionStore.setMode(mode, repository)
+                            say("减弱动效已设为「${mode.label}」", false)
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AppearancePaletteChip(
+    palette: AppAccentPalette,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val shape = RoundedCornerShape(8.dp)
+    val swatchColor = if (palette == AppAccentPalette.PURE_WHITE) Color(0xFFFFFFFF) else palette.previewColor
+    Row(
+        Modifier.height(28.dp)
+            .clip(shape)
+            .background(
+                when {
+                    selected -> Tokens.Color.Accent
+                    hovered -> Tokens.Color.HoverNeutral
+                    else -> Tokens.Color.BgBase
+                },
+            )
+            .border(
+                1.dp,
+                if (selected) Color.Transparent else Tokens.Color.BorderHairline,
+                shape,
+            )
+            .hoverable(interaction)
+            .primaryPress(onClick = onClick)
+            .padding(horizontal = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Box(
+            Modifier.size(10.dp)
+                .clip(CircleShape)
+                .background(swatchColor)
+                .border(
+                    1.dp,
+                    if (selected) Tokens.Color.OnAccent.copy(alpha = 0.55f) else Tokens.Color.BorderHairline,
+                    CircleShape,
+                ),
+        )
+        MixText(
+            palette.label,
+            color = when {
+                selected -> Tokens.Color.OnAccent
+                hovered -> Tokens.Color.TextPrimary
+                else -> Tokens.Color.TextSecondary
+            },
+            fontSize = 11.5.sp,
+        )
     }
 }

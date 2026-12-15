@@ -9,7 +9,7 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.size
-import androidx.compose.material3.MaterialTheme
+
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
@@ -20,6 +20,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import app.gamanga.desktop.ui.theme.Tokens
 import kotlin.math.floor
 
 /**
@@ -34,7 +35,7 @@ import kotlin.math.floor
 fun LoadingArc(
     modifier: Modifier = Modifier,
     size: Dp = 28.dp,
-    color: Color = MaterialTheme.colorScheme.primary,
+    color: Color = Tokens.Color.Indicator,
     strokeWidth: Dp = 3.dp,
 ) {
     val transition = rememberInfiniteTransition(label = "loading-arc")
@@ -76,7 +77,7 @@ private val SmoothArcEasing = CubicBezierEasing(0.4f, 0.0f, 0.2f, 1.0f)
 fun SmoothLoadingArc(
     modifier: Modifier = Modifier,
     size: Dp = 20.dp,
-    color: Color = MaterialTheme.colorScheme.primary,
+    color: Color = Tokens.Color.Indicator,
     strokeWidth: Dp = 2.dp,
 ) {
     val transition = rememberInfiniteTransition(label = "smooth-loading-arc")

@@ -1,56 +1,94 @@
 package app.gamanga.desktop.ui.theme
 
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
+import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.getValue
+import app.gamanga.desktop.core.AppMotionStore
+import app.gamanga.desktop.core.Win32FfmInterop
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+/** 全局减弱动效信号，由 [AppTheme] 自动注入全应用所有窗口。 */
+internal val LocalReduceMotion = compositionLocalOf { false }
 
 /**
- * 应用主题（阶段 3.1 建，接入字体与排版角色）。
- *
- * **只有亮色**：UI-SPEC 第 6 节写明「暗色（后补）」，也确认
- * 「亮色为主」。旧实现跟系统切暗色，会让同一份令牌在两套底色上算出不同对比度——
- * 等阶段 4 把暗色令牌定下来再开。
- *
- * 角色映射为什么这么配（都是实测过的坑）：
- * - `outline` → [Tokens.Color.TextTertiary]：空态文字「(·_·;)」和未选中导航图标用它，
- *   若映射成 `border/hairline`（黑 6%）在 #F6F6F8 上几乎看不见。
- * - `tertiary` / `onTertiary` → 警告色 + 深字：「置顶」角标是白字压在琥珀底上，
- *   白字对比度只有 2.2，必须换成深色前景。
- * - `surfaceVariant` → 沉底灰：浏览页用它做选中项底。
+ * 应用主题：注入动态 [LocalGamangaColors] 与 [LocalReduceMotion]，并在 Windows 下同步顶层窗口 DWM 暗色边框。
  */
 @Composable
 fun AppTheme(content: @Composable () -> Unit) {
-    MaterialTheme(colorScheme = AppLightScheme, typography = AppTypography, content = content)
+    val reduced by AppMotionStore.reduced.collectAsState()
+    val colors by AppThemeStore.colors.collectAsState()
+
+    LaunchedEffect(colors.isDark) {
+        withContext(Dispatchers.IO) {
+            Win32FfmInterop.applyWindowsDarkModeToProcessWindows(colors.isDark)
+        }
+    }
+
+    CompositionLocalProvider(
+        LocalGamangaColors provides colors,
+        LocalReduceMotion provides reduced,
+    ) {
+        MaterialTheme(
+            colorScheme = colors.toMaterialColorScheme(),
+            typography = AppTypography,
+            content = content,
+        )
+    }
 }
 
-/** 由令牌拼出来的亮色方案（不要在别处再写一遍颜色值）。 */
-private val AppLightScheme = lightColorScheme(
-    primary = Tokens.Color.Accent,
-    onPrimary = Tokens.Color.OnAccent,
-    primaryContainer = Tokens.Color.AccentSoft,
-    onPrimaryContainer = Tokens.Color.Accent,
-    secondary = Tokens.Color.TextSecondary,
-    onSecondary = Tokens.Color.OnAccent,
-    tertiary = Tokens.Color.Warning,
-    onTertiary = Tokens.Color.TextPrimary,
-    background = Tokens.Color.BgBase,
-    onBackground = Tokens.Color.TextPrimary,
-    surface = Tokens.Color.BgElevatedSolid,
-    onSurface = Tokens.Color.TextPrimary,
-    surfaceVariant = Tokens.Color.BgSunken,
-    onSurfaceVariant = Tokens.Color.TextSecondary,
-    outline = Tokens.Color.TextTertiary,
-    error = Tokens.Color.Danger,
-    onError = Tokens.Color.OnAccent,
-)
+private fun GamangaColors.toMaterialColorScheme(): ColorScheme = if (isDark) {
+    darkColorScheme(
+        primary = accent,
+        onPrimary = onAccent,
+        primaryContainer = accentSoft,
+        onPrimaryContainer = accentText,
+        secondary = textSecondary,
+        onSecondary = onAccent,
+        tertiary = warning,
+        onTertiary = textPrimary,
+        background = bgBase,
+        onBackground = textPrimary,
+        surface = bgElevatedSolid,
+        onSurface = textPrimary,
+        surfaceVariant = bgSunken,
+        onSurfaceVariant = textSecondary,
+        outline = textTertiary,
+        error = danger,
+        onError = onAccent,
+    )
+} else {
+    lightColorScheme(
+        primary = accent,
+        onPrimary = onAccent,
+        primaryContainer = accentSoft,
+        onPrimaryContainer = accentText,
+        secondary = textSecondary,
+        onSecondary = onAccent,
+        tertiary = warning,
+        onTertiary = textPrimary,
+        background = bgBase,
+        onBackground = textPrimary,
+        surface = bgElevatedSolid,
+        onSurface = textPrimary,
+        surfaceVariant = bgSunken,
+        onSurfaceVariant = textSecondary,
+        outline = textTertiary,
+        error = danger,
+        onError = onAccent,
+    )
+}
 
 /**
  * 排版：直接由 [Tokens.Type] 的「角色表」生成（UI-SPEC 4.3）。
- *
- * 为什么一个角色映射到多个 M3 slot：Material3 的 15 个 slot 是给手机端层级准备的，
- * 本项目只有 5 个角色。硬凑成 15 个不同值等于自己造第二套规格，
- * 所以这里**多对一**（bodyLarge/bodyMedium 都是 Body 等），保持单一事实源。
  *
  * 字体：家族统一 [AppFont.Ui]（MiSans）。中英混排靠 [MixText] 在文本内部按字符分段
  * ——家族级回落不生效，原因见 `AppFont.kt` 文件头。

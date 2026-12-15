@@ -41,6 +41,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.Tokens
 import kotlin.math.PI
 import kotlinx.coroutines.delay
@@ -189,9 +190,11 @@ internal fun rememberCyclingColor(
  */
 @Composable
 internal fun rememberWavePhaseState(active: Boolean, periodMs: Int = 1600): State<Float> {
+    val reduced = LocalReduceMotion.current
+    val effectiveActive = active && !reduced
     val phase = remember { mutableFloatStateOf(0f) }
-    LaunchedEffect(active) {
-        if (!active) return@LaunchedEffect
+    LaunchedEffect(effectiveActive) {
+        if (!effectiveActive) return@LaunchedEffect
         var last = withFrameNanos { it }
         while (true) {
             withFrameNanos { now ->
@@ -219,9 +222,11 @@ internal fun rememberCyclingColorState(
     palette: List<Color> = SoftFillPalette,
     stepMs: Long = 1400L,
 ): State<Color> {
+    val reduced = LocalReduceMotion.current
+    val effectiveActive = active && !reduced
     var index by remember { mutableIntStateOf(0) }
-    LaunchedEffect(active) {
-        if (!active) return@LaunchedEffect
+    LaunchedEffect(effectiveActive) {
+        if (!effectiveActive) return@LaunchedEffect
         while (true) {
             delay(stepMs)
             index = (index + 1) % palette.size
@@ -229,7 +234,7 @@ internal fun rememberCyclingColorState(
     }
     return animateColorAsState(
         targetValue = palette[index % palette.size],
-        animationSpec = tween(durationMillis = stepMs.toInt(), easing = LinearEasing),
+        animationSpec = Tokens.Motion.tweenOrSnap(stepMs.toInt(), reduced, LinearEasing),
         label = "cyclingColorState",
     )
 }
@@ -261,6 +266,7 @@ internal fun WaveIconButton(
     val hovered by interaction.collectIsHoveredAsState()
     val pressed by interaction.collectIsPressedAsState()
 
+    val reduced = LocalReduceMotion.current
     val level by animateFloatAsState(
         targetValue = when {
             pressed -> 1f
@@ -268,8 +274,9 @@ internal fun WaveIconButton(
             else -> idleLevel
         },
         // 上涨比回落快一点：涨 420ms、落 520ms，手感上「按下去很有劲、松开慢慢退」
-        animationSpec = tween(
-            durationMillis = if (pressed) 420 else 520,
+        animationSpec = Tokens.Motion.tweenOrSnap(
+            durationMs = if (pressed) 420 else 520,
+            reduced = reduced,
             easing = Tokens.Motion.DrawerEasing,
         ),
         label = "waveBtnLevel",
@@ -278,28 +285,39 @@ internal fun WaveIconButton(
     // 颜色：从柔和色板里随机挑一个，一次平滑过渡过去。
     // **目标色存在 state 里、由 LaunchedEffect(pressed) 决定**，而不是在组合里现算——
     // 组合里现算 `Random` 会让每次重组都换色（视觉上就是闪）。
-    var targetFill by remember { mutableStateOf(accent) }
-    LaunchedEffect(pressed) {
-        targetFill = if (pressed) {
-            if (accent == Tokens.Color.Accent) SoftFillPalette[Random.nextInt(SoftFillPalette.size)] else accent
+    var targetFill by remember(accent) { mutableStateOf(accent) }
+    val usingThemeAccent = accent == Tokens.Color.Accent
+    val idleTint = if (usingThemeAccent) Tokens.Color.Indicator else accent
+    val filledTint = if (usingThemeAccent) Tokens.Color.OnAccent else Color.White
+    var usedSoftRandom by remember(accent) { mutableStateOf(false) }
+    LaunchedEffect(pressed, accent) {
+        if (pressed) {
+            if (usingThemeAccent) {
+                targetFill = SoftFillPalette[Random.nextInt(SoftFillPalette.size)]
+                usedSoftRandom = true
+            } else {
+                targetFill = accent
+                usedSoftRandom = false
+            }
         } else {
-            accent
+            targetFill = accent
+            usedSoftRandom = false
         }
     }
     val fill by animateColorAsState(
         targetValue = targetFill,
         // 过渡放慢到 520/620ms（上一版 420/520 且扫过整个色相环，观感就是「闪」）
         // 实测也各降 25%（520→650 / 620→775）
-        animationSpec = tween(if (pressed) 650 else 775, easing = Tokens.Motion.DrawerEasing),
+        animationSpec = Tokens.Motion.tweenOrSnap(if (pressed) 650 else 775, reduced, Tokens.Motion.DrawerEasing),
         label = "waveBtnFill",
     )
 
     val phaseState = rememberWavePhaseState(active = hovered || pressed)
-    val amplitude = if (hovered || pressed) amplitudeActive else 0f
-    // 被水淹没时图标转白；常态保持强调色（白底上要够清晰）
+    val amplitude = if (!reduced && (hovered || pressed)) amplitudeActive else 0f
+    // 被水淹没时走随机柔色保持白字，主题主色按 OnAccent，常态用高可见指示色
     val tint by animateColorAsState(
-        targetValue = if (level > 0.55f) Color.White else accent,
-        animationSpec = tween(200),
+        targetValue = if (level > 0.55f) (if (usedSoftRandom) Color.White else filledTint) else idleTint,
+        animationSpec = Tokens.Motion.tweenOrSnap(200, reduced),
         label = "waveBtnTint",
     )
 
@@ -308,24 +326,32 @@ internal fun WaveIconButton(
             .size(size)
             .shadow(elevation = 3.dp, shape = CircleShape, clip = false)
             .clip(CircleShape)
-            .background(Tokens.Color.BgElevatedSolid)
+            .background(
+                when {
+                    reduced && pressed -> accent
+                    reduced && hovered -> Tokens.Color.HoverNeutral
+                    else -> Tokens.Color.BgElevatedSolid
+                },
+            )
             .border(1.dp, Tokens.Color.BorderHairline, CircleShape)
             .hoverable(interaction)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        WaveFill(
-            level = level,
-            phase = 0f,
-            phaseProvider = { phaseState.value },
-            amplitude = amplitude,
-            color = fill,
-            modifier = Modifier.fillMaxSize(),
-        )
+        if (!reduced) {
+            WaveFill(
+                level = level,
+                phase = 0f,
+                phaseProvider = { phaseState.value },
+                amplitude = amplitude,
+                color = fill,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
         Icon(
             imageVector = icon,
             contentDescription = contentDescription,
-            tint = tint,
+            tint = if (reduced) (if (pressed) filledTint else idleTint) else tint,
             modifier = Modifier.size(iconSize),
         )
     }

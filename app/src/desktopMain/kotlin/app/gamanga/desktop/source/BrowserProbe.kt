@@ -23,6 +23,22 @@ import javax.swing.SwingUtilities
  * 结果通道：`executeJavaScript` 不返回值，但页面改标题会经 DisplayHandler 回到
  * `uiState.title`，所以约定「结果写进 document.title，前缀 GAJS:」。
  */
+/** 规范化比对页面 URL（忽略协议 http/https、www. 前缀与路径尾斜杠差异），用于安全复用已打开章节页。 */
+internal fun isSamePageUrl(currentUrl: String?, targetUrl: String): Boolean {
+    val cur = currentUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+    val tgt = targetUrl.trim()
+    if (cur == tgt) return true
+    return runCatching {
+        val u1 = java.net.URI(cur)
+        val u2 = java.net.URI(tgt)
+        val h1 = u1.host?.lowercase()?.removePrefix("www.") ?: return@runCatching cur == tgt
+        val h2 = u2.host?.lowercase()?.removePrefix("www.") ?: return@runCatching cur == tgt
+        val p1 = (u1.path ?: "").trimEnd('/')
+        val p2 = (u2.path ?: "").trimEnd('/')
+        h1 == h2 && p1 == p2 && (u1.rawQuery ?: "") == (u2.rawQuery ?: "")
+    }.getOrDefault(cur == tgt)
+}
+
 object BrowserProbe {
 
     private const val OK = "GAJS:"
@@ -152,7 +168,7 @@ object BrowserProbe {
                 val deadline = System.currentTimeMillis() + timeoutMs
                 var reusable = true
                 try {
-                    if (reused != null && !(reusePage && host.uiState.value.url == url)) {
+                    if (reused != null && !(reusePage && isSamePageUrl(host.uiState.value.url, url))) {
                         host.open(url)
                     }
                     if (!host.awaitLoaded(deadline, expectHost, if (reused != null) url else null)) {
@@ -162,7 +178,7 @@ object BrowserProbe {
                         return@withLock null
                     }
                     // 清掉上一轮的结果，避免复用 host 时读到旧 JSON
-                    host.executeJavaScript("window.__gaP = null; document.title='';")
+                    host.executeJavaScript("window.__gaP = null; window.__gaEmptyPoll = 0; document.title='';")
 
                     // **必须先装一条自维持的 rAF 循环**（第一个关键）。
                     // CEF 的离屏浏览器只在"有人持续请求帧"时才产帧；单个 requestAnimationFrame
@@ -286,7 +302,7 @@ object BrowserProbe {
             val landed = u.isNotBlank() && u != "about:blank" &&
                 !u.startsWith("chrome-error") && !u.startsWith("data:")
             val hostOk = expectHost == null || u.contains(expectHost, ignoreCase = true)
-            val urlOk = expectUrlPrefix == null || u.startsWith(expectUrlPrefix)
+            val urlOk = expectUrlPrefix == null || u.startsWith(expectUrlPrefix) || isSamePageUrl(u, expectUrlPrefix)
             if (!s.isLoading && landed && hostOk && urlOk) return true
             delay(50) // 100 → 50，页面就绪能早半拍发现
         }

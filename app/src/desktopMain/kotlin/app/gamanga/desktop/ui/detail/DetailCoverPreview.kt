@@ -1,5 +1,6 @@
 package app.gamanga.desktop.ui.detail
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -256,18 +257,19 @@ fun DetailCoverPreview(
                 .clickable(interactionSource = closeInteraction, indication = null, onClick = onDismiss),
             contentAlignment = Alignment.Center,
         ) {
+            val closeIconInk = Tokens.Color.TextPrimary
             Canvas(Modifier.size(14.dp)) {
                 val stroke = 1.8.dp.toPx()
                 val pad = stroke / 2f
                 drawLine(
-                    color = Tokens.Color.TextPrimary,
+                    color = closeIconInk,
                     start = Offset(pad, pad),
                     end = Offset(size.width - pad, size.height - pad),
                     strokeWidth = stroke,
                     cap = StrokeCap.Round,
                 )
                 drawLine(
-                    color = Tokens.Color.TextPrimary,
+                    color = closeIconInk,
                     start = Offset(size.width - pad, pad),
                     end = Offset(pad, size.height - pad),
                     strokeWidth = stroke,
@@ -302,7 +304,8 @@ fun DetailCoverPreview(
         message?.let { text ->
             Surface(
                 shape = RoundedCornerShape(Tokens.Radius.Capsule),
-                color = Color.White,
+                color = Tokens.Color.BgElevatedSolid,
+                border = BorderStroke(1.dp, Tokens.Color.BorderHairline),
                 shadowElevation = 4.dp,
                 modifier = Modifier.align(Alignment.TopCenter).padding(top = 20.dp),
             ) {

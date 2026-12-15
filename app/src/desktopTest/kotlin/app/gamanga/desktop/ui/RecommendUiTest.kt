@@ -11,6 +11,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.unit.dp
 import app.gamanga.desktop.source.BangumiClient
 import app.gamanga.desktop.ui.recommend.*
+import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import kotlinx.coroutines.*
 import org.junit.Rule
 import org.junit.Test
@@ -24,10 +25,13 @@ class RecommendUiTest {
         val job = SupervisorJob().apply { cancel() }
         val state = RecommendState(CoroutineScope(job + Dispatchers.Default), prefs)
         state.username = "fixture-account"
-        state.setReducedMotion(true)
         var access by mutableStateOf("")
         try {
-            rule.setContent { MaterialTheme { BangumiAccountDialog(state, access, { access = it }, {}, {}) } }
+            rule.setContent {
+                CompositionLocalProvider(LocalReduceMotion provides true) {
+                    MaterialTheme { BangumiAccountDialog(state, access, { access = it }, {}, {}) }
+                }
+            }
             rule.onNodeWithTag("bangumi-account-panel").assertExists()
             rule.onNodeWithTag("bangumi-access-token").performTextInput("fixture-token")
             rule.onNodeWithText("显示").performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.OnClick) { it() }
@@ -135,12 +139,15 @@ class RecommendUiTest {
         val job = SupervisorJob()
         val prefs = java.util.prefs.Preferences.userRoot().node("Gamanga/tests/recommend-${java.util.UUID.randomUUID()}")
         val state = RecommendState(CoroutineScope(job + Dispatchers.Main), prefs)
-        state.setReducedMotion(true)
         val entry = RecommendState.Detail(item(987654))
         entry.loading = false
         state.stack.add(entry)
         var searched = ""
-        rule.setContent { MaterialTheme { Box(Modifier.requiredSize(1100.dp, 900.dp)) { DetailPanel(state, entry) { searched = it } } } }
+        rule.setContent {
+            CompositionLocalProvider(LocalReduceMotion provides true) {
+                MaterialTheme { Box(Modifier.requiredSize(1100.dp, 900.dp)) { DetailPanel(state, entry) { searched = it } } }
+            }
+        }
         val cover = rule.onNodeWithTag("recommend-cover").fetchSemanticsNode().boundsInRoot
         val rating = rule.onNodeWithTag("recommend-rating").fetchSemanticsNode().boundsInRoot
         val intro = rule.onNodeWithText("作品介绍").fetchSemanticsNode().boundsInRoot
@@ -237,9 +244,12 @@ class RecommendUiTest {
         val state = RecommendState(CoroutineScope(job + Dispatchers.Default), prefs)
         var mounted by mutableStateOf(true)
         try {
-            state.setReducedMotion(true)
             state.notifySynced("同步完成测试")
-            rule.setContent { if (mounted) SyncBubble(state) }
+            rule.setContent {
+                CompositionLocalProvider(LocalReduceMotion provides true) {
+                    if (mounted) SyncBubble(state)
+                }
+            }
             rule.onNodeWithTag("recommend-sync-bubble").assertExists()
             rule.runOnIdle { mounted = false }
             rule.waitForIdle()
@@ -369,7 +379,6 @@ class RecommendUiTest {
         val prefs = java.util.prefs.Preferences.userRoot().node("Gamanga/tests/preview-${java.util.UUID.randomUUID()}")
         val job = SupervisorJob()
         val state = RecommendState(CoroutineScope(job + Dispatchers.Main), prefs)
-        state.setReducedMotion(true)
         val entry = RecommendState.Detail(
             BangumiClient.Item(12345, "预览测试", "http://127.0.0.1:1/pic/cover/l/test.jpg", 8.5, 10)
         )
@@ -378,11 +387,13 @@ class RecommendUiTest {
         var preview by mutableStateOf<Pair<String, String>?>(null)
         try {
             rule.setContent {
-                MaterialTheme {
-                    Box(Modifier.fillMaxSize()) {
-                        DetailPanel(state, entry, onPreviewImage = { url, title -> preview = url to title }, onPick = {})
-                        preview?.let { (url, title) ->
-                            RecommendImagePreview(url, title) { preview = null }
+                CompositionLocalProvider(LocalReduceMotion provides true) {
+                    MaterialTheme {
+                        Box(Modifier.fillMaxSize()) {
+                            DetailPanel(state, entry, onPreviewImage = { url, title -> preview = url to title }, onPick = {})
+                            preview?.let { (url, title) ->
+                                RecommendImagePreview(url, title) { preview = null }
+                            }
                         }
                     }
                 }
@@ -407,7 +418,6 @@ class RecommendUiTest {
         val prefs = java.util.prefs.Preferences.userRoot().node("Gamanga/tests/recommend-host-${java.util.UUID.randomUUID()}")
         val job = SupervisorJob()
         val state = RecommendState(CoroutineScope(job + Dispatchers.Main), prefs)
-        state.setReducedMotion(true)
         val entry = RecommendState.Detail(
             BangumiClient.Item(54321, "顶层预览", "http://127.0.0.1:1/pic/cover/l/host.jpg", 9.0, 1)
         )
@@ -416,12 +426,18 @@ class RecommendUiTest {
         var delegated: Pair<String, String>? = null
         try {
             rule.setContent {
-                RecommendScreen(
-                    state = state,
-                    onPick = {},
-                    onPreviewImage = { url, title -> delegated = url to title },
-                )
+                CompositionLocalProvider(LocalReduceMotion provides true) {
+                    RecommendScreen(
+                        state = state,
+                        onPick = {},
+                        onPreviewImage = { url, title -> delegated = url to title },
+                    )
+                }
             }
+            rule.onNodeWithContentDescription("减少动效").assertDoesNotExist()
+            rule.onNodeWithContentDescription("恢复动效").assertDoesNotExist()
+            rule.onNodeWithContentDescription("减弱动效").assertDoesNotExist()
+            rule.onNodeWithContentDescription("恢复完整动效").assertDoesNotExist()
             rule.onNodeWithTag("recommend-cover").performMouseInput { click(button = MouseButton.Primary) }
             rule.runOnIdle {
                 assertEquals("http://127.0.0.1:1/pic/cover/l/host.jpg" to "顶层预览", delegated)

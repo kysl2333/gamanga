@@ -80,6 +80,7 @@ import app.gamanga.desktop.ui.shell.UndoBar
 import app.gamanga.desktop.ui.shell.UndoRequest
 import app.gamanga.desktop.ui.shell.WindowMenu
 import app.gamanga.desktop.ui.shell.rememberUndoState
+import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
 import kotlinx.coroutines.CancellationException
@@ -174,9 +175,10 @@ fun HistoryScreen(
      * 如果每张卡都在组合那一刻开始淡入，那么用户往下滚时，新出现的卡永远在「慢慢浮现」——
      * 一屏一屏地闪，像卡了。所以错峰只在首屏跑一次，之后组合出来的卡直接是 1.0。
      */
-    var entranceDone by remember { mutableStateOf(false) }
-    LaunchedEffect(entries.size) {
-        if (entries.isEmpty()) {
+    val reduced = LocalReduceMotion.current
+    var entranceDone by remember(reduced) { mutableStateOf(reduced) }
+    LaunchedEffect(entries.size, reduced) {
+        if (reduced || entries.isEmpty()) {
             entranceDone = true
             return@LaunchedEffect
         }
@@ -192,15 +194,7 @@ fun HistoryScreen(
         scope.launch {
             try {
                 // CONSTRAINT: 本地章节优先，立即打开阅读器；仅本地无章节时再请求远端目录。
-                val local = repository.chaptersOf(entry.mangaId)
-                    .map { c ->
-                        app.gamanga.desktop.source.SourceChapter(
-                            id = LibraryRepository.sourceChapterIdOf(c.id),
-                            name = c.name,
-                            index = c.index,
-                            pageCount = c.pageCount,
-                        )
-                    }
+                val local = repository.sourceChaptersOf(entry.mangaId)
                 val chapters = if (local.isNotEmpty()) {
                     local
                 } else {
@@ -452,19 +446,22 @@ private fun HistoryCard(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    // hover 只抬 3dp（与书架卡同一套）：整页几十张卡同时大动会晕
+    val reduced = LocalReduceMotion.current
+    // hover 只抬 3dp（与书架卡同一套）：整页几十张卡同时大动会晕；减弱动效时关闭上浮
     val lift by animateDpAsState(
-        targetValue = if (hovered) 3.dp else 0.dp,
-        animationSpec = tween(Tokens.Motion.HoverMs),
+        targetValue = if (hovered && !reduced) 3.dp else 0.dp,
+        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
         label = "historyLift",
     )
     // Keep the shadow static; hover motion only changes the drawing layer.
     var originInWindow by remember { mutableStateOf(IntOffset.Zero) }
 
-    // 入场：初始值就按「错峰是否已经跑完」定，滚到后面的卡直接 1.0，不再延迟淡入
-    val appear = remember { Animatable(if (entranceDone) 1f else 0f) }
-    LaunchedEffect(Unit) {
-        if (appear.value < 1f) {
+    // 入场：初始值就按「错峰是否已经跑完」或减弱动效定，滚到后面的卡直接 1.0，不再延迟淡入
+    val appear = remember { Animatable(if (entranceDone || reduced) 1f else 0f) }
+    LaunchedEffect(reduced) {
+        if (reduced) {
+            appear.snapTo(1f)
+        } else if (appear.value < 1f) {
             delay(index.coerceAtMost(MaxStagger - 1).coerceAtLeast(0).toLong() * RevealStepMs)
             appear.animateTo(1f, tween(RevealDurationMs, easing = RevealEasing))
         }
@@ -558,7 +555,7 @@ private fun HistoryCard(
                 TextAction(
                     text = if (busy) "打开中…" else "继续阅读",
                     onClick = { if (enabled) onResume() },
-                    idleColor = Tokens.Color.Accent,
+                    idleColor = Tokens.Color.AccentText,
                 )
                 Spacer(Modifier.weight(1f))
                 if (entry.totalPages > 0) {
@@ -656,10 +653,10 @@ private fun HistoryCover(entry: HistoryEntry, busy: Boolean, onClick: () -> Unit
             Box(
                 Modifier
                     .fillMaxSize()
-                    .background(Color(0xCCFFFFFF)),
+                    .background(Tokens.Color.BgElevatedSolid.copy(alpha = 0.84f)),
                 contentAlignment = Alignment.Center,
             ) {
-                LoadingArc(size = 20.dp, color = Tokens.Color.Accent, strokeWidth = 2.dp)
+                LoadingArc(size = 20.dp, color = Tokens.Color.Indicator, strokeWidth = 2.dp)
             }
         }
     }
@@ -670,15 +667,16 @@ private fun HistoryCover(entry: HistoryEntry, busy: Boolean, onClick: () -> Unit
 private fun DeleteIconButton(enabled: Boolean, onClick: () -> Unit) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
+    val reduced = LocalReduceMotion.current
     val active = hovered && enabled
     val bg by animateColorAsState(
         targetValue = if (active) Tokens.Color.DangerSoft else Tokens.Color.DangerSoft.copy(alpha = 0f),
-        animationSpec = tween(140),
+        animationSpec = Tokens.Motion.tweenOrSnap(140, reduced),
         label = "historyDelBg",
     )
     val tint by animateColorAsState(
         targetValue = if (active) Tokens.Color.Danger else Tokens.Color.TextTertiary,
-        animationSpec = tween(140),
+        animationSpec = Tokens.Motion.tweenOrSnap(140, reduced),
         label = "historyDelTint",
     )
     Box(

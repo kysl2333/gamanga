@@ -332,7 +332,7 @@ internal fun LocalOcrSettingsCard(
                                         if (installed) {
                                             MixText(
                                                 "已就绪 (${DownloadManager.formatBytes(installedBytes)})",
-                                                color = Tokens.Color.Accent,
+                                                color = Tokens.Color.AccentText,
                                                 fontSize = 11.sp,
                                             )
                                         }
@@ -405,13 +405,13 @@ internal fun LocalOcrSettingsCard(
                                     LinearProgressIndicator(
                                         progress = { p },
                                         modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(999.dp)),
-                                        color = Tokens.Color.Accent,
+                                        color = Tokens.Color.Indicator,
                                         trackColor = Tokens.Color.BgSunken,
                                     )
                                 } else {
                                     LinearProgressIndicator(
                                         modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(999.dp)),
-                                        color = Tokens.Color.Accent,
+                                        color = Tokens.Color.Indicator,
                                         trackColor = Tokens.Color.BgSunken,
                                     )
                                 }

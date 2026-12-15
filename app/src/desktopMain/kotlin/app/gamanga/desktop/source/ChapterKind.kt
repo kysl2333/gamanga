@@ -41,25 +41,45 @@ fun ChapterKind.sortRank(): Int = when (this) {
 
 /** 番外类标记：先于卷/话判定，避免「特别篇」被算进卷里。 */
 private val ExtraMark = Regex(
-    "番外|特別篇|特别篇|番外篇|外传|外傳|贺图|賀圖|附录|附錄|后记|後記|短篇|休刊|休載|公告|omake",
+    "番外|特別篇|特别篇|番外篇|外传|外傳|贺图|賀圖|附录|附錄|后记|後記|短篇|休刊|休載|公告|特典|彩蛋|小剧场|小劇場|(?<![a-z0-9])(?:sp|extra|special|omake)(?![a-z])",
     RegexOption.IGNORE_CASE,
 )
 
-/** 卷标记：`第3卷` / `3卷` / `卷3` / `Vol.3` / `Book 3` / 中文数字卷。 */
+/** 卷标记：`第3卷` / `3卷` / `卷三` / `上卷` / `Vol.3` / `Book 3` / `v02` / `单行本` / `完全版`。 */
 private val VolumeMark = Regex(
     "(?:第\\s*[0-9一二三四五六七八九十百零〇两兩]+\\s*[卷冊册])" +
         "|(?:[0-9]+\\s*[卷冊册])" +
-        "|(?:[卷冊册]\\s*[0-9]+)" +
-        "|(?:vol\\.?\\s*[0-9]+)" +
-        "|(?:book\\.?\\s*[0-9]+)",
+        "|(?:[卷冊册]\\s*[0-9一二三四五六七八九十百零〇两兩]+)" +
+        "|(?:(?:^|[\\s_\\-\\[【(（])[上中下终終前后前後全]\\s*[卷冊册])" +
+        "|(?:全[一1]\\s*[卷冊册])" +
+        "|(?:(?<![a-z0-9])(?:vol(?:ume)?|book|tome)\\.?\\s*[0-9]+(?:\\.[0-9]+)?)" +
+        "|(?:(?:^|[\\s_\\-\\[【(（])v\\.?\\s*[0-9]+(?:\\.[0-9]+)?(?=$|[\\s_\\-\\]】)）]))" +
+        "|(?:单行本|單行本|合订本|合訂本|完全版|文库版|文庫版|爱藏版|愛藏版|精装版|精裝版)",
     RegexOption.IGNORE_CASE,
 )
 
-/** 话标记：`第12話` / `12话` / 纯数字（Komiic 的 serial `"012"`）。 */
+/** 明确「卷单位」标记（排除仅用于版本修饰的 `v2` / `完全版`）。 */
+private val ExplicitVolumeUnitMark = Regex(
+    "(?:[卷冊册])" +
+        "|(?:(?<![a-z0-9])(?:vol(?:ume)?|book|tome)\\.?\\s*[0-9]+(?:\\.[0-9]+)?)",
+    RegexOption.IGNORE_CASE,
+)
+
+/** 明确「话单位」标记（不含纯数字，用于防止 `第12话 v2`、`完全版 第1话` 被版本号误判成卷）。 */
+private val ExplicitChapterUnitMark = Regex(
+    "(?:[0-9]+(?:\\.[0-9]+)?\\s*[话話回章])" +
+        "|(?:第\\s*[0-9一二三四五六七八九十百零〇两兩]+(?:\\.[0-9]+)?\\s*[话話回章])" +
+        "|(?:(?<![a-z0-9])(?:ch(?:apter)?|ep(?:isode)?)\\.?\\s*[0-9]+(?:\\.[0-9]+)?)",
+    RegexOption.IGNORE_CASE,
+)
+
+/** 话标记：`第12話` / `12回` / `Ch.5` / `Ep.3` / 纯数字（Komiic 的 serial `"012"`）。 */
 private val ChapterMark = Regex(
-    "(?:[0-9]+\\s*[话話])" +
-        "|(?:第\\s*[0-9一二三四五六七八九十百零〇两兩]+\\s*[话話])" +
+    "(?:[0-9]+(?:\\.[0-9]+)?\\s*[话話回章])" +
+        "|(?:第\\s*[0-9一二三四五六七八九十百零〇两兩]+(?:\\.[0-9]+)?\\s*[话話回章])" +
+        "|(?:(?<![a-z0-9])(?:ch(?:apter)?|ep(?:isode)?)\\.?\\s*[0-9]+(?:\\.[0-9]+)?)" +
         "|(?:^[0-9]+(?:\\.[0-9]+)?$)",
+    RegexOption.IGNORE_CASE,
 )
 
 private val NumberOnly = Regex("""^[0-9]+(?:\.[0-9]+)?$""")
@@ -74,6 +94,9 @@ fun chapterKindOf(name: String): ChapterKind {
     val s = name.trim()
     if (s.isEmpty()) return ChapterKind.UNKNOWN
     if (ExtraMark.containsMatchIn(s)) return ChapterKind.EXTRA
+    if (ExplicitChapterUnitMark.containsMatchIn(s) && !ExplicitVolumeUnitMark.containsMatchIn(s)) {
+        return ChapterKind.CHAPTER
+    }
     if (VolumeMark.containsMatchIn(s)) return ChapterKind.VOLUME
     if (ChapterMark.containsMatchIn(s)) return ChapterKind.CHAPTER
     return ChapterKind.UNKNOWN
@@ -85,8 +108,11 @@ private fun isNumberOnly(name: String): Boolean = NumberOnly.matches(name.trim()
 /** 章节名里的第一个编号（话号或卷号）；取不到返回 null。 */
 internal fun chapterNumberOrNull(name: String): Double? {
     Regex("""[0-9]+(?:\.[0-9]+)?""").find(name)?.value?.toDoubleOrNull()?.let { return it }
-    val token = Regex("""第\s*([零〇一二三四五六七八九十百千万两兩]+)\s*[卷冊册话話前]""")
-        .find(name)?.groupValues?.get(1) ?: return null
+    val token = Regex("""第\s*([零〇一二三四五六七八九十百千万两兩]+)\s*[卷冊册话話回章前]""")
+        .find(name)?.groupValues?.get(1)
+        ?: Regex("""[卷冊册话話回章]\s*([零〇一二三四五六七八九十百千万两兩]+)""")
+            .find(name)?.groupValues?.get(1)
+        ?: return null
     return chineseNumber(token)?.toDouble()
 }
 
@@ -167,6 +193,28 @@ fun resolveChapterKinds(chapters: List<SourceChapter>): List<SourceChapter> {
         promote += idxs.maxBy { list[it].pageCount }
     }
     if (promote.isEmpty()) return list
+    // 基于成对重复编号已确立的页数分布，把同书里未配对的纯数字高页数卷（如卷比话多）一并升格。
+    val pairedMaxChPages = byNumber.values
+        .filter { it.size >= 2 }
+        .flatMap { idxs -> idxs.filter { it !in promote } }
+        .map { list[it].pageCount }
+        .filter { it > 0 }
+        .maxOrNull() ?: 0
+    val promotedMinVolPages = promote.minOf { list[it].pageCount }
+    if (pairedMaxChPages > 0 && promotedMinVolPages >= VOLUME_MIN_PAGES &&
+        promotedMinVolPages >= pairedMaxChPages * VOLUME_PAGE_RATIO
+    ) {
+        val threshold = maxOf(
+            VOLUME_MIN_PAGES,
+            (pairedMaxChPages * VOLUME_PAGE_RATIO).toInt(),
+            (promotedMinVolPages * 0.7).toInt(),
+        )
+        for (i in ambiguous) {
+            if (i !in promote && isNumberOnly(list[i].name) && list[i].pageCount >= threshold) {
+                promote += i
+            }
+        }
+    }
     list = list.mapIndexed { i, ch ->
         when {
             i in promote -> ch.copy(kind = ChapterKind.VOLUME)

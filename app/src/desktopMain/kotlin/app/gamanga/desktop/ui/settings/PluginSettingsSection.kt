@@ -259,7 +259,7 @@ internal fun PluginSettingsSection(
                                     Column {
                                         MixText(
                                             preset.label,
-                                            color = if (preset == aiProvider) Tokens.Color.Accent else Tokens.Color.TextPrimary,
+                                            color = if (preset == aiProvider) Tokens.Color.AccentText else Tokens.Color.TextPrimary,
                                             fontSize = 12.5.sp,
                                             style = Tokens.Type.Body.toTextStyle().copy(
                                                 fontWeight = if (preset == aiProvider) FontWeight.Medium else FontWeight.Normal,
@@ -375,7 +375,7 @@ internal fun PluginSettingsSection(
                                         text = {
                                             MixText(
                                                 modelId,
-                                                color = if (selected) Tokens.Color.Accent else Tokens.Color.TextPrimary,
+                                                color = if (selected) Tokens.Color.AccentText else Tokens.Color.TextPrimary,
                                                 fontSize = 12.5.sp,
                                                 style = Tokens.Type.Body.toTextStyle().copy(
                                                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
@@ -426,7 +426,7 @@ internal fun PluginSettingsSection(
                                 CircularProgressIndicator(
                                     Modifier.size(12.dp),
                                     strokeWidth = 1.6.dp,
-                                    color = Tokens.Color.Accent,
+                                    color = Tokens.Color.Indicator,
                                 )
                             }
                             MixText(if (fetchingModels) "获取中…" else "获取模型", fontSize = 12.5.sp)
@@ -538,7 +538,7 @@ internal fun PluginSettingsSection(
                     CircularProgressIndicator(
                         Modifier.size(15.dp),
                         strokeWidth = 1.8.dp,
-                        color = Tokens.Color.Accent,
+                        color = Tokens.Color.Indicator,
                     )
                 }
                 SettingsButton(

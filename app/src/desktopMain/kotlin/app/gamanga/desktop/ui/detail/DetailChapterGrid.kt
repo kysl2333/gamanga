@@ -119,7 +119,7 @@ internal fun DownloadToolbar(
             TextAction(text = "取消", onClick = onCancel)
             TextAction(text = "标记未读", onClick = onMarkUnread)
             TextAction(text = "标记已读", onClick = onMarkRead)
-            TextAction(text = "开始下载", onClick = onStart, idleColor = Tokens.Color.Accent)
+            TextAction(text = "开始下载", onClick = onStart, idleColor = Tokens.Color.AccentText)
         }
     }
 }
@@ -153,8 +153,8 @@ internal fun ChapterKindSwitch(
                 .offset(x = inset + thumbOffset)
                 .width(thumbWidth)
                 .height(trackHeight - inset * 2)
-                .background(Color.White, pill)
-                .border(1.dp, Color(0x0F000000), pill),
+                .background(Tokens.Color.BgElevatedSolid, pill)
+                .border(1.dp, Tokens.Color.BorderHairline, pill),
         )
         val leftInteraction = remember { MutableInteractionSource() }
         val rightInteraction = remember { MutableInteractionSource() }
@@ -180,7 +180,7 @@ internal fun ChapterKindSwitch(
 @Composable
 private fun ChapterKindText(text: String, selected: Boolean) {
     val color by animateColorAsState(
-        targetValue = if (selected) Tokens.Color.Accent else Tokens.Color.TextTertiary,
+        targetValue = if (selected) Tokens.Color.AccentText else Tokens.Color.TextTertiary,
         animationSpec = tween(Tokens.Motion.HoverMs),
         label = "chapterKindText",
     )
@@ -227,9 +227,9 @@ internal fun ChapterCell(
     )
     val outline by animateColorAsState(
         targetValue = when {
-            current -> Tokens.Color.Accent.copy(alpha = 0.45f)
-            hovered && !downloadMode -> Color(0x18000000)
-            else -> Color(0x0A000000)
+            current -> Tokens.Color.Indicator.copy(alpha = 0.50f)
+            hovered && !downloadMode -> Tokens.Color.TextTertiary.copy(alpha = 0.45f)
+            else -> Tokens.Color.BorderHairline
         },
         animationSpec = tween(Tokens.Motion.HoverMs),
         label = "chapterOutline",
@@ -285,7 +285,7 @@ internal fun ChapterCell(
                         fontWeight = if (current) FontWeight.Medium else FontWeight.Normal
                     ),
                     color = when {
-                        current -> Tokens.Color.Accent
+                        current -> Tokens.Color.AccentText
                         opened -> Tokens.Color.TextTertiary
                         else -> Tokens.Color.TextPrimary
                     },
@@ -307,7 +307,7 @@ internal fun ChapterCell(
                     MixText(
                         text = "读到这",
                         style = Tokens.Type.Micro.toTextStyle(),
-                        color = Tokens.Color.Accent,
+                        color = Tokens.Color.AccentText,
                     )
                     Spacer(Modifier.width(4.dp))
                 }
@@ -320,7 +320,7 @@ internal fun ChapterCell(
                     DownloadStatus.DOWNLOADING -> MixText(
                         text = "${dlTask.downloadedPages}/${dlTask.pageCount}",
                         style = Tokens.Type.Micro.toTextStyle().copy(fontFeatureSettings = "tnum"),
-                        color = Tokens.Color.Accent,
+                        color = Tokens.Color.AccentText,
                     )
                     DownloadStatus.QUEUED -> MixText(
                         text = "等待中",
@@ -357,12 +357,12 @@ internal fun ChapterCell(
 @Composable
 private fun SelectRing(checked: Boolean) {
     val fill by animateColorAsState(
-        targetValue = if (checked) Tokens.Color.Accent else Tokens.Color.Accent.copy(alpha = 0f),
+        targetValue = if (checked) Tokens.Color.Indicator else Tokens.Color.Indicator.copy(alpha = 0f),
         animationSpec = tween(Tokens.Motion.HoverMs),
         label = "selectRingFill",
     )
     val stroke by animateColorAsState(
-        targetValue = if (checked) Tokens.Color.Accent else Tokens.Color.TextTertiary,
+        targetValue = if (checked) Tokens.Color.Indicator else Tokens.Color.TextTertiary,
         animationSpec = tween(Tokens.Motion.HoverMs),
         label = "selectRingStroke",
     )

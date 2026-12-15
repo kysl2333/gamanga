@@ -391,7 +391,7 @@ class CopymangaSource(
                     if (expectedTotal != null && expectedTotal != total) throw CopyApiFailure("directory-changed")
                     expectedTotal = total
                     if (page.int("offset")?.let { it != offset } == true) throw CopyApiFailure("directory-offset")
-                    val parsed = parseCopyChapterRows(page, mangaId)
+                    val parsed = parseCopyChapterRows(page, mangaId, groupHint = group)
                     if (parsed.size != list.size || offset + list.size > total ||
                         parsed.any { !seen.add(it.id) }) throw CopyApiFailure("directory-duplicate-or-missing")
                     collected += parsed
@@ -660,6 +660,30 @@ $COPY_DOM_BLOCK_HELPER_JS
   if (ae) author = textOf(ae);
   var out = [];
   var seen = {};
+  var tabLabels = {};
+  try {
+    var tabs = document.querySelectorAll('[data-bs-target],[href^="#"],[aria-controls],.nav-tabs a,.nav-tabs button');
+    for (var ti = 0; ti < tabs.length; ti++) {
+      var target = tabs[ti].getAttribute('data-bs-target') || tabs[ti].getAttribute('aria-controls') || tabs[ti].getAttribute('href') || '';
+      if (target.indexOf('#') === 0) target = target.substring(1);
+      var lbl = textOf(tabs[ti]);
+      if (target && lbl) tabLabels[target] = lbl;
+    }
+  } catch (e) {}
+  function groupHintOf(el) {
+    try {
+      var p = el.parentElement;
+      for (var d = 0; d < 8 && p; d++, p = p.parentElement) {
+        var cls = (p.className && typeof p.className === 'string') ? p.className : '';
+        var pid = p.getAttribute('id') || '';
+        if (pid && tabLabels[pid]) return tabLabels[pid];
+        if (cls.indexOf('tab-pane') >= 0 || /volume|tankobon|extra|default/i.test(pid)) {
+          if (pid) return pid;
+        }
+      }
+    } catch (e) {}
+    return '';
+  }
   var as = document.querySelectorAll('a[href*="/chapter/"]');
   for (var j = 0; j < as.length; j++) {
     var href = as[j].getAttribute('href') || '';
@@ -668,7 +692,7 @@ $COPY_DOM_BLOCK_HELPER_JS
     var uuid = m[1];
     // 同一uuid可能先有导航按钮、后有真实名称，交给Kotlin统一选名。
     var name = (as[j].getAttribute('title') || textOf(as[j]) || '').replace(/\s+/g, ' ').trim();
-    out.push({id: uuid, name: name});
+    out.push({id: uuid, name: name, group: groupHintOf(as[j])});
   }
   // **不要因为章节少就 return null**（教训）：
   // 那样会把「站点只给 1 条」误判成「还没加载完」，一直轮询到 40 秒超时，
@@ -716,53 +740,66 @@ $COPY_DOM_BLOCK_HELPER_JS
     for (var i = 0; i < arr.length; i++) if (arr[i].value === value) return;
     arr.push({name: name, value: value});
   }
-  var cks = [], keys = [];
-  try { if (typeof contentKey === 'string') pushUnique(cks, 'contentKey', contentKey); } catch (e) {}
-  try { if (typeof cct === 'string') pushUnique(keys, 'cct', cct); } catch (e) {}
-
-  var names = [];
-  try { names = Object.getOwnPropertyNames(window); } catch (e) { names = []; }
-  var scan = Math.min(names.length, 3000);
-  // 密文候选：长度 > 100，前 16 位可见字符 + 后面是 hex
-  for (var i = 0; i < scan && cks.length < 6; i++) {
-    var v;
-    try { v = window[names[i]]; } catch (e) { continue; }
-    if (typeof v !== 'string' || v.length < 100) continue;
-    if (/^[0-9a-zA-Z]{16}[0-9a-fA-F]{32,}$/.test(v)) pushUnique(cks, names[i], v);
-  }
-  // 密钥候选：AES 合法长度
-  for (var j = 0; j < scan && keys.length < 10; j++) {
-    var v2;
-    try { v2 = window[names[j]]; } catch (e) { continue; }
-    if (typeof v2 !== 'string') continue;
-    if (v2.length === 16 || v2.length === 24 || v2.length === 32) pushUnique(keys, names[j], v2);
-  }
-
   var enc = new TextEncoder();
-  for (var a = 0; a < cks.length; a++) {
-    var ck = cks[a].value;
-    var ivPart = ck.substring(0, 16);
-    var hexPart = ck.substring(16);
-    if (hexPart.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(hexPart)) continue;
-    var bytes;
-    try {
-      bytes = new Uint8Array(hexPart.match(/../g).map(function(h){ return parseInt(h, 16); }));
-    } catch (e) { continue; }
-    for (var b = 0; b < keys.length; b++) {
+  var lastCks = [], lastKeys = [], lastNamesCount = 0;
+  for (var attempt = 0; attempt < 12; attempt++) {
+    var blockedNow = gaCopyBlocked();
+    if (blockedNow) {
+      return {ok: false, blocked: blockedNow, ckCandidates: lastCks, keyCandidates: lastKeys, globals: lastNamesCount};
+    }
+    var cks = [], keys = [];
+    try { if (typeof contentKey === 'string') pushUnique(cks, 'contentKey', contentKey); } catch (e) {}
+    try { if (typeof cct === 'string') pushUnique(keys, 'cct', cct); } catch (e) {}
+
+    var names = [];
+    try { names = Object.getOwnPropertyNames(window); } catch (e) { names = []; }
+    lastNamesCount = names.length;
+    var scan = Math.min(names.length, 3000);
+    // 密文候选：长度 > 100，前 16 位可见字符 + 后面是 hex
+    for (var i = 0; i < scan && cks.length < 6; i++) {
+      var v;
+      try { v = window[names[i]]; } catch (e) { continue; }
+      if (typeof v !== 'string' || v.length < 100) continue;
+      if (/^[0-9a-zA-Z]{16}[0-9a-fA-F]{32,}$/.test(v)) pushUnique(cks, names[i], v);
+    }
+    // 密钥候选：AES 合法长度
+    for (var j = 0; j < scan && keys.length < 10; j++) {
+      var v2;
+      try { v2 = window[names[j]]; } catch (e) { continue; }
+      if (typeof v2 !== 'string') continue;
+      if (v2.length === 16 || v2.length === 24 || v2.length === 32) pushUnique(keys, names[j], v2);
+    }
+    lastCks = cks.map(function(x){ return x.name + ':' + x.value.length; });
+    lastKeys = keys.map(function(x){ return x.name + ':' + x.value.length; });
+
+    for (var a = 0; a < cks.length; a++) {
+      var ck = cks[a].value;
+      var ivPart = ck.substring(0, 16);
+      var hexPart = ck.substring(16);
+      if (hexPart.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(hexPart)) continue;
+      var bytes;
       try {
-        var key = await crypto.subtle.importKey(
-          'raw', enc.encode(keys[b].value), {name: 'AES-CBC'}, false, ['decrypt']);
-        var plain = await crypto.subtle.decrypt({name: 'AES-CBC', iv: enc.encode(ivPart)}, key, bytes);
-        var obj = JSON.parse(new TextDecoder().decode(plain));
-        return {ok: true, ckName: cks[a].name, keyName: keys[b].name, data: obj};
-      } catch (e) { /* 组合不对，继续试 */ }
+        bytes = new Uint8Array(hexPart.match(/../g).map(function(h){ return parseInt(h, 16); }));
+      } catch (e) { continue; }
+      for (var b = 0; b < keys.length; b++) {
+        try {
+          var key = await crypto.subtle.importKey(
+            'raw', enc.encode(keys[b].value), {name: 'AES-CBC'}, false, ['decrypt']);
+          var plain = await crypto.subtle.decrypt({name: 'AES-CBC', iv: enc.encode(ivPart)}, key, bytes);
+          var obj = JSON.parse(new TextDecoder().decode(plain));
+          return {ok: true, ckName: cks[a].name, keyName: keys[b].name, data: obj};
+        } catch (e) { /* 组合不对，继续试 */ }
+      }
+    }
+    if (attempt < 11) {
+      await new Promise(function(resolve){ setTimeout(resolve, 250); });
     }
   }
   var res = {
     ok: false,
-    ckCandidates: cks.map(function(x){ return x.name + ':' + x.value.length; }),
-    keyCandidates: keys.map(function(x){ return x.name + ':' + x.value.length; }),
-    globals: names.length
+    ckCandidates: lastCks,
+    keyCandidates: lastKeys,
+    globals: lastNamesCount
   };
   var b = gaCopyBlocked();
   if (b) res.blocked = b;
@@ -849,6 +886,10 @@ $COPY_DOM_BLOCK_HELPER_JS
   if (out.length === 0) {
     var b = gaCopyBlocked();
     if (b) return {blocked: b};
+    window.__gaEmptyPoll = (window.__gaEmptyPoll || 0) + 1;
+    if (window.__gaEmptyPoll <= 12) return null;
+  } else {
+    window.__gaEmptyPoll = 0;
   }
   return {urls: out, expectedTotal: expectedTotal};
 })()
@@ -891,6 +932,29 @@ private fun copyNumberOf(name: String): Double? {
 /** 章节名是不是「卷」。交给通用分类器，避免源内源外两套正则各说各话。 */
 internal fun isCopyVolume(name: String): Boolean = chapterKindOf(name) == ChapterKind.VOLUME
 
+/** 根据拷贝漫画分组标签或 tab id 推断默认章节类型。 */
+internal fun inferCopyGroupKind(groupHint: String?): ChapterKind {
+    val raw = groupHint?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return ChapterKind.UNKNOWN
+    return when {
+        raw.contains("extra") || raw.contains("special") || raw.contains("番外") ||
+            raw.contains("特別篇") || raw.contains("特别篇") || raw.contains("特典") -> ChapterKind.EXTRA
+        raw.contains("volume") || raw.contains("tankobon") || raw.contains("单行本") || raw.contains("單行本") || raw.contains("book") -> ChapterKind.VOLUME
+        else -> ChapterKind.UNKNOWN
+    }
+}
+
+/** 结合章节名与源分组线索解析最终类型（名字显式标明卷/话/番外时优先于分组线索）。 */
+private fun resolveCopyKindWithGroup(name: String, groupHint: String?): ChapterKind {
+    val byName = chapterKindOf(name)
+    val byGroup = inferCopyGroupKind(groupHint)
+    if (byGroup == ChapterKind.UNKNOWN) return byName
+    if (byName == ChapterKind.UNKNOWN) return byGroup
+    if (byName == ChapterKind.CHAPTER && Regex("""^[0-9]+(?:\.[0-9]+)?$""").matches(name.trim())) {
+        return byGroup
+    }
+    return byName
+}
+
 /** 卷、话、无编号附录；同组升序，编号相同时保留站点顺序。 */
 private fun orderCopyChapters(chapters: List<SourceChapter>): List<SourceChapter> =
     chapters.sortedWith(compareBy<SourceChapter>(
@@ -920,14 +984,25 @@ internal fun parseCopymangaDetailDom(
         val c = el.jsonObject
         val uuid = c.str("id")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
         val name = c.str("name").orEmpty().trim()
-        uuid to name
+        val group = c.str("group")
+        uuid to (name to group)
     }.groupBy({ it.first }, { it.second })
-    val chapters = grouped.map { (uuid, names) ->
-        val real = names.firstOrNull { it.isNotBlank() && !isNavButtonName(it) }
+    val chapters = grouped.map { (uuid, pairs) ->
+        val realPair = pairs.firstOrNull { it.first.isNotBlank() && !isNavButtonName(it.first) }
+        val real = realPair?.first
+        val groupKind = pairs.mapNotNull { it.second }.firstNotNullOfOrNull { g ->
+            inferCopyGroupKind(g).takeIf { it != ChapterKind.UNKNOWN }
+        }
         SourceChapter(
             id = "$mangaId#$uuid", name = real ?: "阅读入口", index = 0,
             navigationOnly = real == null,
-            kind = real?.let { chapterKindOf(it) } ?: ChapterKind.UNKNOWN,
+            kind = if (realPair != null) {
+                val usableHint = realPair.second?.takeIf { inferCopyGroupKind(it) != ChapterKind.UNKNOWN }
+                    ?: groupKind?.name
+                resolveCopyKindWithGroup(realPair.first, usableHint)
+            } else {
+                groupKind ?: ChapterKind.UNKNOWN
+            },
         )
     }
     // **按章节号排序，而不是靠 DOM 顺序/整体反转**（实测）：
@@ -1078,7 +1153,11 @@ internal fun parseCopymangaChapters(json: String): List<SourceChapter> = runCatc
     orderCopyChapters(parseCopyChapterRows(results).sortedWith(compareBy({ it.index }, { it.id })))
 }.getOrDefault(emptyList())
 
-private fun parseCopyChapterRows(results: JsonObject, requestedId: String? = null): List<SourceChapter> =
+private fun parseCopyChapterRows(
+    results: JsonObject,
+    requestedId: String? = null,
+    groupHint: String? = null,
+): List<SourceChapter> =
     results.arr("list").orEmpty().mapNotNull { el ->
         val o = el.jsonObject
         val name = o.str("name")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
@@ -1088,7 +1167,7 @@ private fun parseCopyChapterRows(results: JsonObject, requestedId: String? = nul
         SourceChapter(
             id = "$pathWord#$uuid", name = name, index = o.int("ordered") ?: o.int("index") ?: 0,
             pageCount = o.int("size") ?: 0,
-            kind = chapterKindOf(name),
+            kind = resolveCopyKindWithGroup(name, groupHint),
         )
     }
 

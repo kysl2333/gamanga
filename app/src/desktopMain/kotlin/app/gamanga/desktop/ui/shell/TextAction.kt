@@ -2,7 +2,6 @@ package app.gamanga.desktop.ui.shell
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.hoverable
@@ -21,6 +20,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
 
@@ -45,6 +45,7 @@ import app.gamanga.desktop.ui.theme.Tokens
  */
 @Composable
 internal fun PageFilter(text: String, selected: Boolean, onClick: () -> Unit) {
+    val reduced = LocalReduceMotion.current
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val bg by animateColorAsState(
@@ -53,7 +54,7 @@ internal fun PageFilter(text: String, selected: Boolean, onClick: () -> Unit) {
             hovered -> Tokens.Color.HoverNeutral
             else -> Tokens.Color.HoverNeutral.copy(alpha = 0f)
         },
-        animationSpec = tween(Tokens.Motion.HoverMs),
+        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
         label = "pageFilterBg",
     )
     Box(
@@ -88,12 +89,13 @@ internal fun TextAction(
     enabled: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
+    val reduced = LocalReduceMotion.current
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val pressed by interaction.collectIsPressedAsState()
     val hoverInk = when {
         danger -> Tokens.Color.Danger
-        idleColor == Tokens.Color.Accent -> Tokens.Color.Accent
+        idleColor == Tokens.Color.AccentText || idleColor == Tokens.Color.Accent -> idleColor
         else -> Tokens.Color.TextPrimary
     }
     val soft = if (danger) Tokens.Color.DangerSoft else Tokens.Color.HoverNeutral
@@ -103,17 +105,17 @@ internal fun TextAction(
             hovered || pressed -> hoverInk
             else -> idleColor
         },
-        animationSpec = tween(160),
+        animationSpec = Tokens.Motion.tweenOrSnap(160, reduced),
         label = "textActionColor",
     )
     val bg by animateColorAsState(
         targetValue = if (enabled && (hovered || pressed)) soft else soft.copy(alpha = 0f),
-        animationSpec = tween(160),
+        animationSpec = Tokens.Motion.tweenOrSnap(160, reduced),
         label = "textActionBg",
     )
     val scale by animateFloatAsState(
-        targetValue = if (enabled && pressed) 0.94f else 1f,
-        animationSpec = tween(if (enabled && pressed) 90 else 220),
+        targetValue = if (enabled && pressed && !reduced) 0.94f else 1f,
+        animationSpec = Tokens.Motion.tweenOrSnap(if (enabled && pressed) 90 else 220, reduced),
         label = "textActionScale",
     )
     Box(

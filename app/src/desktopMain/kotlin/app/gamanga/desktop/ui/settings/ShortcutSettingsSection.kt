@@ -28,10 +28,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.model.KeyStrokeSpec
+import app.gamanga.desktop.model.ReaderHudStore
 import app.gamanga.desktop.model.ShortcutAction
 import app.gamanga.desktop.model.ShortcutStore
 import app.gamanga.desktop.model.keyStrokeFromAwtEvent
 import app.gamanga.desktop.model.keyStrokeFromComposeEvent
+import app.gamanga.desktop.ui.reader.ReaderToolbarCustomizer
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
 import java.awt.event.KeyEvent as AwtKeyEvent
@@ -43,6 +45,7 @@ internal fun ShortcutSettingsSection(
     say: (String, Boolean) -> Unit,
 ) {
     val bindings by ShortcutStore.bindings.collectAsState()
+    val hudSettings by ReaderHudStore.settings.collectAsState()
     var capturingAction by remember { mutableStateOf<ShortcutAction?>(null) }
     val captureFocus = remember { FocusRequester() }
 
@@ -179,6 +182,48 @@ internal fun ShortcutSettingsSection(
             ) {
                 MixText("恢复默认", fontSize = 12.sp, color = Tokens.Color.TextPrimary)
             }
+        }
+    }
+
+    Spacer(Modifier.height(12.dp))
+
+    val visibleToolbarCount = hudSettings.visibleCount()
+    SettingsCollapsibleCard(
+        title = "阅读器工具栏与界面",
+        cardKey = "reading.toolbar",
+        summary = "${visibleToolbarCount}/5 图标 · 缩略图${if (hudSettings.showSeekThumbnail) "开" else "关"}",
+        help = "定制阅读器底部控制栏显示的图标按钮与排列顺序，以及拖动进度条时是否显示页面缩略图；隐藏图标不影响对应快捷键。",
+        defaultExpanded = true,
+    ) {
+        SettingsRow(
+            title = "进度条缩略图预览",
+            help = "默认开启。关闭后悬停或拖动阅读器底部进度条时仅显示紧凑页码气泡，不显示缩略图。",
+        ) {
+            SettingsSwitch(
+                checked = hudSettings.showSeekThumbnail,
+                onCheckedChange = { checked ->
+                    ReaderHudStore.update(repository) { it.copy(showSeekThumbnail = checked) }
+                    say(
+                        if (checked) "已开启阅读器进度条缩略图预览"
+                        else "已关闭阅读器进度条缩略图预览",
+                        false,
+                    )
+                },
+            )
+        }
+        SettingsDivider()
+        SettingsStackRow(
+            title = "底部菜单栏按钮定制",
+            help = "点击图标切换显示或隐藏（目录为常驻按钮），左右拖动图标调整在阅读器底栏中的顺序；已打开的阅读器窗口实时生效。",
+        ) {
+            ReaderToolbarCustomizer(
+                hudSettings = hudSettings,
+                onHudSettings = { next -> ReaderHudStore.update(repository) { next } },
+                onReset = {
+                    ReaderHudStore.resetToolbar(repository)
+                    say("已恢复阅读器底部菜单栏默认顺序", false)
+                },
+            )
         }
     }
 }

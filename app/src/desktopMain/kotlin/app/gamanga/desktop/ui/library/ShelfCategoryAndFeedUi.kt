@@ -93,6 +93,7 @@ import app.gamanga.desktop.ui.shell.DockIcons
 import app.gamanga.desktop.ui.shell.DockReservedHeight
 import app.gamanga.desktop.ui.shell.TextAction
 import app.gamanga.desktop.ui.theme.AppFont
+import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
 
@@ -209,20 +210,21 @@ internal fun ShelfCategoryBar(
         if (outcome.nextFilter != selected) onSelect(outcome.nextFilter)
     }
 
+    val reduced = LocalReduceMotion.current
     val density = LocalDensity.current
     val pillGapPx = with(density) { 8.dp.toPx() }
     val measuredWidths = remember { mutableStateMapOf<String, Int>() }
     val expandProgress by animateFloatAsState(
         targetValue = if (expanded && hasStack) 1f else 0f,
-        animationSpec = spring(dampingRatio = 0.88f, stiffness = Spring.StiffnessMediumLow),
+        animationSpec = Tokens.Motion.springOrSnap(reduced, dampingRatio = 0.88f, stiffness = Spring.StiffnessMediumLow),
         label = "shelfStackExpand",
     )
     val stackInteraction = remember { MutableInteractionSource() }
     val stackHovered by stackInteraction.collectIsHoveredAsState()
     val peekCount = (orderedPills.size - 1).coerceIn(0, 2)
     val peekStepDp by animateDpAsState(
-        targetValue = if (!expanded && hasStack && stackHovered) 9.dp else 6.dp,
-        animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMedium),
+        targetValue = if (!expanded && hasStack && stackHovered && !reduced) 9.dp else 6.dp,
+        animationSpec = Tokens.Motion.springOrSnap(reduced, dampingRatio = 0.82f, stiffness = Spring.StiffnessMedium),
         label = "shelfStackHoverPeek",
     )
     val peekStepPx = with(density) { peekStepDp.toPx() }
@@ -313,7 +315,7 @@ internal fun ShelfCategoryBar(
                         }
                         val animX by animateFloatAsState(
                             targetValue = targetX,
-                            animationSpec = spring(dampingRatio = 0.88f, stiffness = Spring.StiffnessMediumLow),
+                            animationSpec = Tokens.Motion.springOrSnap(reduced, dampingRatio = 0.88f, stiffness = Spring.StiffnessMediumLow),
                             label = "pillX-${pill.key}",
                         )
                         val pillAlpha = if (isPrimary) {
@@ -552,7 +554,7 @@ internal fun CategoryManagerDialog(
                         Icon(
                             imageVector = DockIcons.Sliders,
                             contentDescription = null,
-                            tint = Tokens.Color.Accent,
+                            tint = Tokens.Color.AccentText,
                             modifier = Modifier.size(16.dp),
                         )
                     }
@@ -640,7 +642,7 @@ internal fun CategoryManagerDialog(
                             val rowInteraction = remember { MutableInteractionSource() }
                             val rowHovered by rowInteraction.collectIsHoveredAsState()
                             val rowBg by animateColorAsState(
-                                targetValue = if (rowHovered && !isEditing) Color(0xFFFAFAFC) else Tokens.Color.BgElevatedSolid,
+                                targetValue = if (rowHovered && !isEditing) Tokens.Color.HoverNeutral else Tokens.Color.BgElevatedSolid,
                                 animationSpec = tween(Tokens.Motion.HoverMs),
                                 label = "catRowBg",
                             )
@@ -681,14 +683,14 @@ internal fun CategoryManagerDialog(
                                                 }
                                             },
                                     )
-                                    TextAction("保存", idleColor = Tokens.Color.Accent, onClick = ::commitRename)
+                                    TextAction("保存", idleColor = Tokens.Color.AccentText, onClick = ::commitRename)
                                     TextAction("取消", onClick = { editingId = null })
                                 } else {
                                     Box(
                                         Modifier
                                             .size(7.dp)
                                             .clip(CircleShape)
-                                            .background(Tokens.Color.Accent.copy(alpha = 0.72f)),
+                                            .background(Tokens.Color.Indicator.copy(alpha = 0.72f)),
                                     )
                                     MixText(
                                         text = cat.name,
@@ -863,7 +865,7 @@ internal fun AssignCategoryDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = Color.White,
+        containerColor = Tokens.Color.BgElevatedSolid,
         titleContentColor = Tokens.Color.TextPrimary,
         textContentColor = Tokens.Color.TextSecondary,
         title = {
@@ -883,7 +885,7 @@ internal fun AssignCategoryDialog(
                             .fillMaxWidth()
                             .height(minOf(220.dp, (categories.size * 44 + 12).dp))
                             .clip(RoundedCornerShape(10.dp))
-                            .background(Color(0xFFF7F8FA))
+                            .background(Tokens.Color.BgSunken)
                             .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(10.dp))
                             .padding(6.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -894,7 +896,7 @@ internal fun AssignCategoryDialog(
                                 Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(8.dp))
-                                    .background(if (checked) Tokens.Color.HoverNeutral else Color.White)
+                                    .background(if (checked) Tokens.Color.HoverNeutral else Tokens.Color.BgElevatedSolid)
                                     .clickable {
                                         selectedIds = if (checked) selectedIds - cat.id else selectedIds + cat.id
                                     }
@@ -907,7 +909,11 @@ internal fun AssignCategoryDialog(
                                     onCheckedChange = { on ->
                                         selectedIds = if (on) selectedIds + cat.id else selectedIds - cat.id
                                     },
-                                    colors = CheckboxDefaults.colors(checkedColor = Tokens.Color.Accent),
+                                    colors = CheckboxDefaults.colors(
+                                        checkedColor = Tokens.Color.Indicator,
+                                        checkmarkColor = if (Tokens.Color.IsDark) Tokens.Color.BgElevatedSolid else Tokens.Color.OnAccent,
+                                        uncheckedColor = Tokens.Color.TextTertiary,
+                                    ),
                                 )
                                 MixText(
                                     text = cat.name,
@@ -934,7 +940,7 @@ internal fun AssignCategoryDialog(
                     )
                     TextAction(
                         text = "添加",
-                        idleColor = Tokens.Color.Accent,
+                        idleColor = Tokens.Color.AccentText,
                         enabled = draftName.isNotBlank(),
                         onClick = {
                             onCreateCategory(draftName).fold(
@@ -955,7 +961,7 @@ internal fun AssignCategoryDialog(
             }
         },
         confirmButton = {
-            TextAction("确定", idleColor = Tokens.Color.Accent, onClick = { onSave(selectedIds) })
+            TextAction("确定", idleColor = Tokens.Color.AccentText, onClick = { onSave(selectedIds) })
         },
         dismissButton = {
             TextAction("取消", onClick = onDismiss)
@@ -988,7 +994,7 @@ private fun CompactTextInput(
                 onValueChange = onValueChange,
                 singleLine = true,
                 textStyle = Tokens.Type.Caption.toTextStyle(AppFont.Ui).copy(color = Tokens.Color.TextPrimary),
-                cursorBrush = SolidColor(Tokens.Color.Accent),
+                cursorBrush = SolidColor(Tokens.Color.Indicator),
                 modifier = Modifier.fillMaxWidth(),
             )
         }
@@ -1037,7 +1043,7 @@ internal fun UpdateFeedScreen(
             }
             TextAction(
                 text = if (refreshing) "刷新中…" else "刷新更新",
-                idleColor = Tokens.Color.Accent,
+                idleColor = Tokens.Color.AccentText,
                 enabled = !refreshing,
                 onClick = onRefresh,
             )
@@ -1148,7 +1154,7 @@ private fun UpdateFeedCard(
                 Box(
                     Modifier
                         .clip(RoundedCornerShape(Tokens.Radius.Capsule))
-                        .background(Color(0x1A34C759))
+                        .background(Tokens.Color.Success.copy(alpha = 0.14f))
                         .padding(horizontal = 7.dp, vertical = 2.dp),
                 ) {
                     MixText(
@@ -1173,6 +1179,6 @@ private fun UpdateFeedCard(
             style = Tokens.Type.Micro.toTextStyle().copy(fontFeatureSettings = "tnum"),
             color = Tokens.Color.TextTertiary,
         )
-        TextAction("阅读", idleColor = Tokens.Color.Accent, onClick = onRead)
+        TextAction("阅读", idleColor = Tokens.Color.AccentText, onClick = onRead)
     }
 }

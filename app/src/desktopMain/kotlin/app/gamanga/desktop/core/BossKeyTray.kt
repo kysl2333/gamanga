@@ -3,8 +3,10 @@ package app.gamanga.desktop.core
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.toArgb
 import app.gamanga.desktop.model.ShortcutAction
 import app.gamanga.desktop.model.ShortcutStore
+import app.gamanga.desktop.ui.theme.AppThemeStore
 import java.awt.BasicStroke
 import java.awt.Color
 import java.awt.Dimension
@@ -248,10 +250,11 @@ object BossKeyTray {
                             g2.fill(RoundRectangle2D.Double(x0 - pad * 0.45, y0 + pad * 0.55, w + pad * 0.9, h + pad * 0.9, arc + pad, arc + pad))
                         }
 
+                        val themeColors = AppThemeStore.currentColors()
                         val cardShape = RoundRectangle2D.Double(x0, y0, w, h, arc, arc)
-                        g2.color = Color(0xFFFFFF)
+                        g2.color = Color(themeColors.bgElevatedSolid.toArgb(), true)
                         g2.fill(cardShape)
-                        g2.color = Color(0xE6E6E6)
+                        g2.color = Color(themeColors.borderHairline.toArgb(), true)
                         g2.stroke = BasicStroke(1f)
                         g2.draw(cardShape)
 
@@ -269,7 +272,7 @@ object BossKeyTray {
                         )
 
                         val sepY = showY + itemHeight + sepHeight / 2.0
-                        g2.color = Color(0xEFEFEF)
+                        g2.color = Color(themeColors.borderHairline.toArgb(), true)
                         g2.stroke = BasicStroke(1f)
                         g2.draw(Line2D.Double(x0 + 10.0, sepY, x0 + w - 10.0, sepY))
 
@@ -366,12 +369,17 @@ object BossKeyTray {
             label: String,
             hovered: Boolean,
         ) {
+            val themeColors = AppThemeStore.currentColors()
             if (hovered) {
-                g2.color = Color(0xF0F0F0)
+                g2.color = if (themeColors.isDark) {
+                    Color(themeColors.hoverNeutral.toArgb(), true)
+                } else {
+                    Color(0xF0, 0xF0, 0xF3)
+                }
                 g2.fill(RoundRectangle2D.Double(x, y, w, h, 5.0, 5.0))
             }
             g2.font = menuFont
-            g2.color = Color(0x1F1F1F)
+            g2.color = Color(themeColors.textPrimary.toArgb(), true)
             val fm = g2.fontMetrics
             val textY = (y + (h - fm.height) / 2.0 + fm.ascent).toFloat()
             g2.drawString(label, (x + 12.0).toFloat(), textY)

@@ -9,14 +9,19 @@ import androidx.compose.foundation.TooltipArea
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
@@ -46,6 +51,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.Icon
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -56,12 +63,16 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -79,19 +90,25 @@ import app.gamanga.desktop.model.ReaderBgPreset
 import app.gamanga.desktop.model.ReaderCropSettings
 import app.gamanga.desktop.model.ReaderDirection
 import app.gamanga.desktop.model.ReaderFilterPreset
+import app.gamanga.desktop.model.ReaderHudSettings
 import app.gamanga.desktop.model.READER_DISPLAY_MAX_PIXELS
 import app.gamanga.desktop.model.READER_DISPLAY_MAX_SIDE
 import app.gamanga.desktop.model.ReaderMode
 import app.gamanga.desktop.model.ReaderRotation
 import app.gamanga.desktop.model.ReaderSettings
+import app.gamanga.desktop.model.ReaderToolbarButton
 import app.gamanga.desktop.model.ReaderVisualSettings
+import kotlin.math.abs
 import kotlin.math.roundToInt
 import app.gamanga.desktop.ui.ImageCache
 import app.gamanga.desktop.ui.RemoteImage
 import app.gamanga.desktop.ui.shell.DockIcons
 import app.gamanga.desktop.ui.shell.WindowDragHandle
+import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.Tokens
+import app.gamanga.desktop.source.ChapterKind
 import app.gamanga.desktop.source.SourceChapter
+import app.gamanga.desktop.source.resolveChapterKinds
 import app.gamanga.desktop.ui.recommend.primaryPress
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.lazy.items
@@ -100,7 +117,11 @@ import androidx.compose.ui.input.pointer.isPrimaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalViewConfiguration
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.sp
 import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.source.PageImage
 import app.gamanga.desktop.source.requestHeaders
@@ -155,7 +176,9 @@ internal fun ReaderBar(
     pageRangeLabel: String? = null,
     onPageEditingChanged: (Boolean) -> Unit = {},
     showBrowser: Boolean = true,
+    onOpenLocalFolder: (() -> Unit)? = null,
 ) {
+    val barBorderColor = Tokens.Color.ReaderSurfaceBorder
     Row(
         Modifier
             .fillMaxWidth()
@@ -166,7 +189,7 @@ internal fun ReaderBar(
             .drawBehind {
                 val y = size.height - 1f
                 drawLine(
-                    color = Tokens.Color.ReaderSurfaceBorder,
+                    color = barBorderColor,
                     start = Offset(0f, y),
                     end = Offset(size.width, y),
                     strokeWidth = 1f,
@@ -290,7 +313,14 @@ internal fun ReaderBar(
         // 高度 40 → 34dp：它是顶栏里最高的一颗（撑起整条的高度），
         // 不跟着收窄的话，上面 6 → 3dp 的收窄等于白做。
         WindowDragHandle(Modifier.weight(1f).padding(horizontal = 18.dp), height = 42.dp, onDoubleClick = onDoubleClickDrag)
-        if (showBrowser) {
+        val actionTooltip = when {
+            showBrowser -> "在浏览器查看"
+            onOpenLocalFolder != null -> "打开本地文件夹"
+            else -> null
+        }
+        val actionIcon = if (showBrowser) DockIcons.Globe else DockIcons.Folder
+        val actionHandler = if (showBrowser) onBrowser else onOpenLocalFolder
+        if (actionTooltip != null && actionHandler != null) {
             TooltipArea(
                 tooltip = {
                     Surface(
@@ -304,7 +334,7 @@ internal fun ReaderBar(
                         ),
                     ) {
                         Text(
-                            text = "在浏览器查看",
+                            text = actionTooltip,
                             color = Tokens.Color.ReaderInk,
                             fontSize = 12.sp,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
@@ -314,11 +344,11 @@ internal fun ReaderBar(
                 delayMillis = 320,
             ) {
                 ReaderIconButton(
-                    icon = DockIcons.Globe,
-                    contentDescription = "在浏览器查看",
+                    icon = actionIcon,
+                    contentDescription = actionTooltip,
                     size = Tokens.ReaderChrome.ControlSize,
                     iconSize = Tokens.ReaderChrome.IconSize,
-                    onClick = onBrowser,
+                    onClick = actionHandler,
                 )
             }
         }
@@ -327,6 +357,7 @@ internal fun ReaderBar(
             contentDescription = "关闭阅读器",
             size = Tokens.ReaderChrome.ControlSize,
             iconSize = Tokens.ReaderChrome.IconSize,
+            fireOnRelease = true,
             onClick = onClose,
         )
     }
@@ -339,6 +370,7 @@ private fun ReaderIconButton(
     contentDescription: String,
     size: androidx.compose.ui.unit.Dp,
     iconSize: androidx.compose.ui.unit.Dp,
+    fireOnRelease: Boolean = false,
     onClick: () -> Unit,
 ) {
     val interaction = remember { MutableInteractionSource() }
@@ -356,10 +388,17 @@ private fun ReaderIconButton(
     Box(
         Modifier
             .size(size)
+            .semantics(mergeDescendants = true) {}
             .clip(RoundedCornerShape(10.dp))
             .background(bg)
             .hoverable(interaction)
-            .primaryPress(onClick),
+            .then(
+                if (fireOnRelease) {
+                    Modifier.clickable(interactionSource = interaction, indication = null, onClick = onClick)
+                } else {
+                    Modifier.primaryPress(onClick)
+                }
+            ),
         contentAlignment = Alignment.Center,
     ) {
         Icon(icon, contentDescription, tint = tint, modifier = Modifier.size(iconSize))
@@ -397,7 +436,9 @@ internal fun ReaderBottomGroup(
     showTranslate: Boolean = false,
     translateOpen: Boolean = false,
     onToggleTranslate: () -> Unit = {},
+    hudSettings: ReaderHudSettings = ReaderHudSettings(),
 ) {
+    val normalizedHud = remember(hudSettings) { hudSettings.normalized() }
     val shape = RoundedCornerShape(Tokens.Radius.Capsule)
     // 静态投影避免面板切换期间重复生成阴影。
     val elevation = Tokens.Elevation.Overlay
@@ -419,7 +460,7 @@ internal fun ReaderBottomGroup(
     ) {
         ReaderPillText(text = "上一话", enabled = canPrev, onClick = onPrev)
         ReaderPillText(text = "下一话", enabled = canNext, onClick = onNext)
-        // 细分隔线：把「翻话」和「设置」两组动作分开，不加就是三颗并排的按钮
+        // 细分隔线：把「翻话」和「工具动作」分开，不加就是并排按钮
         Spacer(
             Modifier
                 .padding(horizontal = 3.dp)
@@ -427,37 +468,42 @@ internal fun ReaderBottomGroup(
                 .height(18.dp)
                 .background(Tokens.Color.ReaderSurfaceBorder)
         )
-        ReaderPillIcon(
-            icon = DockIcons.Toc,
-            contentDescription = "查看目录",
-            active = chaptersOpen,
-            onClick = onToggleChapters,
-        )
-        ReaderPillIcon(
-            icon = DockIcons.Bookmark,
-            contentDescription = if (bookmarked) "取消书签" else "添加书签",
-            active = bookmarked,
-            onClick = onToggleBookmark,
-        )
-        ReaderPillIcon(
-            icon = DockIcons.Camera,
-            contentDescription = "一键截图",
-            active = false,
-            onClick = onScreenshot,
-        )
-        if (showTranslate) {
-            ReaderPillAiButton(
-                active = translateOpen,
-                onClick = onToggleTranslate,
-            )
-        }
-        if (showAutoScroll) {
-            ReaderPillIcon(
-                icon = DockIcons.Play,
-                contentDescription = if (autoScrollActive) "停止自动滚动" else "自动滚动",
-                active = autoScrollActive,
-                onClick = onToggleAutoScroll,
-            )
+        normalizedHud.buttonOrder.forEach { button ->
+            if (!normalizedHud.isVisible(button)) return@forEach
+            when (button) {
+                ReaderToolbarButton.TOC -> ReaderPillIcon(
+                    icon = DockIcons.Toc,
+                    contentDescription = "查看目录",
+                    active = chaptersOpen,
+                    onClick = onToggleChapters,
+                )
+                ReaderToolbarButton.BOOKMARK -> ReaderPillIcon(
+                    icon = DockIcons.Bookmark,
+                    contentDescription = if (bookmarked) "取消书签" else "添加书签",
+                    active = bookmarked,
+                    onClick = onToggleBookmark,
+                )
+                ReaderToolbarButton.SCREENSHOT -> ReaderPillIcon(
+                    icon = DockIcons.Camera,
+                    contentDescription = "一键截图",
+                    active = false,
+                    onClick = onScreenshot,
+                )
+                ReaderToolbarButton.AI -> if (showTranslate) {
+                    ReaderPillAiButton(
+                        active = translateOpen,
+                        onClick = onToggleTranslate,
+                    )
+                }
+                ReaderToolbarButton.AUTO_SCROLL -> if (showAutoScroll) {
+                    ReaderPillIcon(
+                        icon = DockIcons.Play,
+                        contentDescription = if (autoScrollActive) "停止自动滚动" else "自动滚动",
+                        active = autoScrollActive,
+                        onClick = onToggleAutoScroll,
+                    )
+                }
+            }
         }
         ReaderPillIcon(
             icon = DockIcons.Sliders,
@@ -466,6 +512,65 @@ internal fun ReaderBottomGroup(
             onClick = onToggleSettings,
         )
     }
+}
+
+/**
+ * 计算同类型分组（卷 vs 话/番外）下的相邻章节下标；当同时存在「卷」与「话」时，
+ * 翻话与条漫无缝衔接仅在当前所属分组内步进，避免话末直接串入单行本卷。
+ */
+internal fun adjacentChapterIndex(
+    chapters: List<SourceChapter>,
+    currentIndex: Int,
+    delta: Int,
+): Int {
+    if (chapters.isEmpty() || delta == 0 || currentIndex !in chapters.indices) return -1
+    val resolved = if (chapters.any { it.kind == ChapterKind.UNKNOWN }) {
+        resolveChapterKinds(chapters)
+    } else {
+        chapters
+    }
+    val hasVolumes = resolved.any { !it.navigationOnly && it.kind == ChapterKind.VOLUME }
+    val hasNonVolumes = resolved.any { !it.navigationOnly && it.kind != ChapterKind.VOLUME }
+    if (!hasVolumes || !hasNonVolumes) {
+        val step = if (delta > 0) 1 else -1
+        return (currentIndex + step).takeIf { it in resolved.indices } ?: -1
+    }
+    val currentIsVolume = resolved[currentIndex].kind == ChapterKind.VOLUME
+    val step = if (delta > 0) 1 else -1
+    var i = currentIndex + step
+    while (i in resolved.indices) {
+        if ((resolved[i].kind == ChapterKind.VOLUME) == currentIsVolume) {
+            return i
+        }
+        i += step
+    }
+    return -1
+}
+
+/** 计算当前章节在其所属分组（话/卷）内的位置与总数，用于顶栏进度显示不串组。 */
+internal fun groupedChapterPosition(
+    chapters: List<SourceChapter>,
+    currentIndex: Int,
+): Pair<Int, Int> {
+    if (chapters.isEmpty() || currentIndex !in chapters.indices) return 0 to chapters.size
+    val resolved = if (chapters.any { it.kind == ChapterKind.UNKNOWN }) {
+        resolveChapterKinds(chapters)
+    } else {
+        chapters
+    }
+    val hasVolumes = resolved.any { !it.navigationOnly && it.kind == ChapterKind.VOLUME }
+    val hasNonVolumes = resolved.any { !it.navigationOnly && it.kind != ChapterKind.VOLUME }
+    if (!hasVolumes || !hasNonVolumes) return currentIndex to resolved.size
+    val currentIsVolume = resolved[currentIndex].kind == ChapterKind.VOLUME
+    var pos = 0
+    var total = 0
+    for (i in resolved.indices) {
+        if ((resolved[i].kind == ChapterKind.VOLUME) == currentIsVolume) {
+            if (i < currentIndex) pos++
+            total++
+        }
+    }
+    return pos to total.coerceAtLeast(1)
 }
 
 @Composable
@@ -480,10 +585,39 @@ internal fun ReaderChapterPanel(
     onRestoreBookmark: (LibraryRepository.BookmarkEntry) -> Unit = {},
     formatName: (SourceChapter) -> String = { it.name },
 ) {
-    val list = rememberLazyListState(initialFirstVisibleItemIndex = currentIndex.coerceIn(0, chapters.lastIndex.coerceAtLeast(0)))
-    LaunchedEffect(currentIndex) { list.requestScrollToItem(currentIndex.coerceIn(0, chapters.lastIndex.coerceAtLeast(0))) }
+    val kindChapters = remember(chapters) { resolveChapterKinds(chapters) }
+    val numberedEntries = remember(kindChapters) { kindChapters.mapIndexed { idx, ch -> idx to ch } }
+    val volumeEntries = remember(numberedEntries) { numberedEntries.filter { it.second.kind == ChapterKind.VOLUME } }
+    val chapterEntries = remember(numberedEntries) { numberedEntries.filter { it.second.kind != ChapterKind.VOLUME } }
+    val hasBoth = volumeEntries.isNotEmpty() && chapterEntries.isNotEmpty()
+    var showVolumes by remember(kindChapters, currentIndex) {
+        mutableStateOf(hasBoth && kindChapters.getOrNull(currentIndex)?.kind == ChapterKind.VOLUME)
+    }
+    val displayedEntries = remember(numberedEntries, volumeEntries, chapterEntries, hasBoth, showVolumes) {
+        when {
+            !hasBoth -> numberedEntries
+            showVolumes -> volumeEntries
+            else -> chapterEntries
+        }
+    }
+    val activePosInDisplayed = remember(displayedEntries, currentIndex) {
+        displayedEntries.indexOfFirst { it.first == currentIndex }.coerceAtLeast(0)
+    }
+    val list = rememberLazyListState(initialFirstVisibleItemIndex = activePosInDisplayed)
     var tab by remember { mutableStateOf(0) }
+    LaunchedEffect(currentIndex, showVolumes, tab, displayedEntries) {
+        if (tab == 0) {
+            list.requestScrollToItem(activePosInDisplayed.coerceIn(0, displayedEntries.lastIndex.coerceAtLeast(0)))
+        }
+    }
     val shape = RoundedCornerShape(Tokens.Radius.Drawer)
+    val countText = if (tab == 1) {
+        "${bookmarks.size} 条"
+    } else when {
+        hasBoth -> if (showVolumes) "${volumeEntries.size} 卷" else "${chapterEntries.size} 话"
+        volumeEntries.isNotEmpty() && chapterEntries.isEmpty() -> "${kindChapters.size} 卷"
+        else -> "${kindChapters.size} 话"
+    }
     Column(modifier.width(Tokens.ReaderChrome.ChapterWidth).shadow(Tokens.Elevation.Overlay, shape)
         .clip(shape).background(Tokens.Color.ReaderSurface).border(Tokens.ReaderChrome.BorderWidth, Tokens.Color.ReaderSurfaceBorder, shape)
         .padding(Tokens.Space.Md).testTag("reader-chapter-panel")) {
@@ -496,26 +630,46 @@ internal fun ReaderChapterPanel(
             ReaderPanelTabChip("书签 (${bookmarks.size})", selected = tab == 1, onClick = { tab = 1 })
             Spacer(Modifier.weight(1f))
             Text(
-                if (tab == 0) "${chapters.size} 话" else "${bookmarks.size} 条",
+                countText,
                 color = Tokens.Color.ReaderInkSecondary,
                 style = Tokens.Type.Caption.toTextStyle(),
             )
+        }
+        if (tab == 0 && hasBoth) {
+            Row(
+                Modifier.fillMaxWidth().padding(bottom = Tokens.Space.Sm),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(Tokens.Space.Xs),
+            ) {
+                ReaderPanelTabChip(
+                    text = "话 (${chapterEntries.size})",
+                    selected = !showVolumes,
+                    onClick = { showVolumes = false },
+                    modifier = Modifier.testTag("reader-toc-chapters"),
+                )
+                ReaderPanelTabChip(
+                    text = "卷 (${volumeEntries.size})",
+                    selected = showVolumes,
+                    onClick = { showVolumes = true },
+                    modifier = Modifier.testTag("reader-toc-volumes"),
+                )
+            }
         }
         if (tab == 0) {
             Box(Modifier.fillMaxWidth().heightIn(max = Tokens.ReaderChrome.ChapterHeight)) {
                 LazyColumn(state = list, modifier = Modifier.fillMaxWidth().padding(end = Tokens.Space.Md),
                     verticalArrangement = Arrangement.spacedBy(Tokens.Space.Xs)) {
-                    itemsIndexed(chapters, key = { i, chapter -> "$i:${chapter.id}" }) { i, chapter ->
-                        val active = i == currentIndex
+                    itemsIndexed(displayedEntries, key = { _, pair -> "${pair.first}:${pair.second.id}" }) { _, (originalIdx, chapter) ->
+                        val active = originalIdx == currentIndex
                         Row(Modifier.fillMaxWidth().height(Tokens.ReaderChrome.ChapterRowHeight)
                             .clip(RoundedCornerShape(Tokens.Radius.Control))
-                            .background(if (active) Tokens.Color.AccentSoft else Color.Transparent)
-                            .testTag("reader-chapter-$i")
+                            .background(if (active) Tokens.Color.Accent else Color.Transparent)
+                            .testTag("reader-chapter-$originalIdx")
                             .semantics { selected = active }
-                            .primaryPress { onSelect(i) }.padding(horizontal = Tokens.Space.Md), verticalAlignment = Alignment.CenterVertically) {
+                            .primaryPress { onSelect(originalIdx) }.padding(horizontal = Tokens.Space.Md), verticalAlignment = Alignment.CenterVertically) {
                             Text(formatName(chapter), Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                style = Tokens.Type.Body.toTextStyle(), color = if (active) Tokens.Color.ReaderInkAccent else Tokens.Color.ReaderInk)
-                            if (active) Icon(DockIcons.Check, "当前章节", Modifier.size(Tokens.ReaderChrome.IconSize), tint = Tokens.Color.ReaderInkAccent)
+                                style = Tokens.Type.Body.toTextStyle(), color = if (active) Tokens.Color.OnAccent else Tokens.Color.ReaderInk)
+                            if (active) Icon(DockIcons.Check, "当前章节", Modifier.size(Tokens.ReaderChrome.IconSize), tint = Tokens.Color.OnAccent)
                         }
                     }
                 }
@@ -586,24 +740,31 @@ internal fun ReaderChapterPanel(
                         .padding(bottom = 8.dp),
                 ) {
                     removedBookmark?.let { undoBm ->
+                        val undoShape = RoundedCornerShape(999.dp)
                         Row(
                             Modifier
-                                .clip(RoundedCornerShape(999.dp))
-                                .background(Tokens.Color.ReaderScrim)
-                                .border(1.dp, Tokens.Color.ReaderSurfaceBorder, RoundedCornerShape(999.dp))
+                                .shadow(Tokens.Elevation.Overlay, undoShape, clip = false)
+                                .clip(undoShape)
+                                .background(Tokens.Color.ReaderSurface)
+                                .border(1.dp, Tokens.Color.ReaderSurfaceBorder, undoShape)
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                    onClick = {},
+                                )
                                 .padding(horizontal = 12.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             Text(
                                 text = "已删除书签 · 第 ${undoBm.page + 1} 页",
-                                color = Tokens.Color.ReaderText,
+                                color = Tokens.Color.ReaderInk,
                                 fontSize = 12.sp,
                                 maxLines = 1,
                             )
                             Text(
                                 text = "撤销",
-                                color = Tokens.Color.Accent,
+                                color = Tokens.Color.AccentText,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 modifier = Modifier
@@ -623,7 +784,12 @@ internal fun ReaderChapterPanel(
 }
 
 @Composable
-private fun ReaderPanelTabChip(text: String, selected: Boolean, onClick: () -> Unit) {
+private fun ReaderPanelTabChip(
+    text: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val bg by animateColorAsState(
@@ -636,7 +802,7 @@ private fun ReaderPanelTabChip(text: String, selected: Boolean, onClick: () -> U
         label = "readerTabBg",
     )
     Box(
-        Modifier
+        modifier
             .clip(RoundedCornerShape(Tokens.Radius.Capsule))
             .background(bg)
             .hoverable(interaction)
@@ -667,6 +833,7 @@ internal fun ReaderSeekBar(
     mode: ReaderMode,
     onSeekPage: (Int) -> Unit,
     modifier: Modifier = Modifier,
+    showThumbnail: Boolean = true,
 ) {
     if (pages.size <= 1) return
     val safeCurrent = currentPage.coerceIn(0, pages.lastIndex)
@@ -681,26 +848,30 @@ internal fun ReaderSeekBar(
     Box(modifier.width(ReaderPanelWidth), contentAlignment = Alignment.BottomCenter) {
         hoverPage?.let { previewIdx ->
             val previewPage = pages.getOrNull(previewIdx)
-            val cachedBmp = remember(previewPage, mode) {
-                previewPage?.let { p ->
-                    val headers = p.requestHeaders()
-                    if (mode == ReaderMode.VERTICAL) {
-                        ImageCache.peekTiles(
-                            p.url,
-                            headers,
-                            maxSide = READER_DISPLAY_MAX_SIDE,
-                            maxPixels = READER_DISPLAY_MAX_PIXELS,
-                            allowVerticalTiling = true,
-                        )?.primary
-                    } else {
-                        ImageCache.peek(
-                            p.url,
-                            headers,
-                            maxSide = READER_DISPLAY_MAX_SIDE,
-                            maxPixels = READER_DISPLAY_MAX_PIXELS,
-                        )
+            val cachedBmp = if (showThumbnail) {
+                remember(previewPage, mode) {
+                    previewPage?.let { p ->
+                        val headers = p.requestHeaders()
+                        if (mode == ReaderMode.VERTICAL) {
+                            ImageCache.peekTiles(
+                                p.url,
+                                headers,
+                                maxSide = READER_DISPLAY_MAX_SIDE,
+                                maxPixels = READER_DISPLAY_MAX_PIXELS,
+                                allowVerticalTiling = true,
+                            )?.primary
+                        } else {
+                            ImageCache.peek(
+                                p.url,
+                                headers,
+                                maxSide = READER_DISPLAY_MAX_SIDE,
+                                maxPixels = READER_DISPLAY_MAX_PIXELS,
+                            )
+                        }
                     }
                 }
+            } else {
+                null
             }
             val bubbleW = if (cachedBmp != null) 104.dp else 96.dp
             val thumbShape = RoundedCornerShape(if (cachedBmp != null) 10.dp else Tokens.Radius.Capsule)
@@ -1006,9 +1177,30 @@ internal fun ReaderSettingsPanel(
     onToggleAutoWebtoon: (Boolean) -> Unit = {},
     rotation: ReaderRotation = ReaderRotation.DEG_0,
     onRotation: (ReaderRotation) -> Unit = {},
+    hudSettings: ReaderHudSettings = ReaderHudSettings(),
+    onHudSettings: (ReaderHudSettings) -> Unit = {},
+    onResetHudToolbar: () -> Unit = {},
 ) {
     val shape = RoundedCornerShape(Tokens.Radius.Drawer)
     val panelScroll = rememberScrollState()
+    var advancedExpanded by remember { mutableStateOf(false) }
+    var toolbarExpanded by remember { mutableStateOf(false) }
+    val normalizedHud = remember(hudSettings) { hudSettings.normalized() }
+
+    val advancedSummary = remember(rotation, crop, autoWebtoonEnabled, autoScrollEnabled, settings.mode) {
+        buildList {
+            if (rotation != ReaderRotation.DEG_0) add(rotation.label)
+            if (crop.mode != CropMode.OFF) add(crop.mode.label)
+            if (autoWebtoonEnabled) add("条漫识别")
+            if (settings.mode == ReaderMode.VERTICAL && autoScrollEnabled) add("自动滚动")
+        }.ifEmpty { listOf("默认") }.joinToString(" · ")
+    }
+    val toolbarSummary = remember(normalizedHud) {
+        val countText = "${normalizedHud.visibleCount()}/${ReaderToolbarButton.entries.size} 图标"
+        val thumbText = if (normalizedHud.showSeekThumbnail) "缩略图开" else "缩略图关"
+        "$countText · $thumbText"
+    }
+
     Box(
         modifier
             .width(ReaderPanelWidth)
@@ -1028,331 +1220,403 @@ internal fun ReaderSettingsPanel(
             Modifier
                 .fillMaxWidth()
                 .verticalScroll(panelScroll)
-                .padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(7.dp),
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Icon(DockIcons.Sliders, null, Modifier.size(Tokens.ReaderChrome.IconSize), tint = Tokens.Color.ReaderInkAccent)
-            Spacer(Modifier.width(Tokens.Space.Sm))
-            Text("阅读设置", style = Tokens.Type.Subtitle.toTextStyle(), color = Tokens.Color.ReaderInk)
-            Spacer(Modifier.weight(1f))
-            if (!visual.isDefaultAppearance) {
-                Text(
-                    "重置外观",
-                    color = Tokens.Color.ReaderInkAccent,
-                    fontSize = 11.5.sp,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .primaryPress { onVisual(ReaderVisualSettings()) }
-                        .padding(horizontal = 6.dp, vertical = 3.dp),
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    DockIcons.Sliders,
+                    null,
+                    Modifier.size(Tokens.ReaderChrome.IconSize),
+                    tint = Tokens.Color.ReaderInkAccent,
                 )
-            }
-        }
-        ReaderSettingRow(label = "生效范围") {
-            ReaderChoice(
-                text = "全局默认",
-                selected = !perMangaEnabled,
-                modifier = Modifier.weight(1f),
-            ) { onTogglePerManga(false) }
-            ReaderChoice(
-                text = "仅对本作",
-                selected = perMangaEnabled,
-                modifier = Modifier.weight(1f),
-            ) { onTogglePerManga(true) }
-        }
-        ReaderSettingRow(label = "阅读方式") {
-            ReaderMode.entries.forEach { mode ->
-                ReaderChoice(
-                    text = mode.label,
-                    selected = settings.mode == mode,
-                    modifier = Modifier.weight(1f),
-                ) { onSettings(settings.copy(mode = mode)) }
-            }
-        }
-        if (settings.mode != ReaderMode.VERTICAL) {
-            ReaderSettingRow(label = "翻页方向") {
-                ReaderDirection.entries.forEach { dir ->
-                    ReaderChoice(
-                        text = dir.label,
-                        selected = settings.direction == dir,
-                        modifier = Modifier.weight(1f),
-                    ) { onSettings(settings.copy(direction = dir)) }
+                Spacer(Modifier.width(Tokens.Space.Sm))
+                Text("阅读设置", style = Tokens.Type.Subtitle.toTextStyle(), color = Tokens.Color.ReaderInk)
+                Spacer(Modifier.weight(1f))
+                if (!visual.isDefaultAppearance) {
+                    Text(
+                        "重置外观",
+                        color = Tokens.Color.ReaderInkAccent,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .primaryPress { onVisual(ReaderVisualSettings()) }
+                            .padding(horizontal = 6.dp, vertical = 3.dp),
+                    )
                 }
             }
-        }
-        if (settings.mode == ReaderMode.DOUBLE) {
-            ReaderSettingRow(label = "首页单页") {
-                ReaderChoice(
-                    text = "关闭",
-                    selected = !settings.coverOffset,
-                    modifier = Modifier.weight(1f),
-                ) { onSettings(settings.copy(coverOffset = false)) }
-                ReaderChoice(
-                    text = "开启",
-                    selected = settings.coverOffset,
-                    modifier = Modifier.weight(1f),
-                ) { onSettings(settings.copy(coverOffset = true)) }
-            }
-        }
-        ReaderSettingRow(label = "缩放") {
-            ReaderChoice(
-                text = "−",
-                selected = false,
-                enabled = settings.zoom > ReaderSettings.ZOOM_MIN,
-                modifier = Modifier.weight(1f),
-            ) { onSettings(zoomBy(settings, -ReaderSettings.ZOOM_STEP)) }
-            // 数值格与选项同宽同高，三格等分 → 中间的百分比天然落在行中心
-            Box(
-                Modifier.weight(1f).height(ReaderChipHeight),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    "${(settings.zoom * 100).toInt()}%",
-                    color = Tokens.Color.ReaderInk,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                    textAlign = TextAlign.Center,
+
+            // 分区 1：阅读与排版
+            ReaderSettingsSectionCard(title = "阅读与排版") {
+                ReaderSettingRow(label = "生效范围") {
+                    ReaderChoice(
+                        text = "全局默认",
+                        selected = !perMangaEnabled,
+                        modifier = Modifier.weight(1f),
+                    ) { onTogglePerManga(false) }
+                    ReaderChoice(
+                        text = "仅对本作",
+                        selected = perMangaEnabled,
+                        modifier = Modifier.weight(1f),
+                    ) { onTogglePerManga(true) }
+                }
+                ReaderSettingRow(label = "阅读方式") {
+                    ReaderMode.entries.forEach { mode ->
+                        ReaderChoice(
+                            text = mode.label,
+                            selected = settings.mode == mode,
+                            modifier = Modifier.weight(1f),
+                        ) { onSettings(settings.copy(mode = mode)) }
+                    }
+                }
+                if (settings.mode != ReaderMode.VERTICAL) {
+                    ReaderSettingRow(label = "翻页方向") {
+                        ReaderDirection.entries.forEach { dir ->
+                            ReaderChoice(
+                                text = dir.label,
+                                selected = settings.direction == dir,
+                                modifier = Modifier.weight(1f),
+                            ) { onSettings(settings.copy(direction = dir)) }
+                        }
+                    }
+                }
+                if (settings.mode == ReaderMode.DOUBLE) {
+                    ReaderSettingRow(label = "首页单页") {
+                        ReaderChoice(
+                            text = "关闭",
+                            selected = !settings.coverOffset,
+                            modifier = Modifier.weight(1f),
+                        ) { onSettings(settings.copy(coverOffset = false)) }
+                        ReaderChoice(
+                            text = "开启",
+                            selected = settings.coverOffset,
+                            modifier = Modifier.weight(1f),
+                        ) { onSettings(settings.copy(coverOffset = true)) }
+                    }
+                }
+                ReaderSettingRow(label = "缩放") {
+                    ReaderChoice(
+                        text = "−",
+                        selected = false,
+                        enabled = settings.zoom > ReaderSettings.ZOOM_MIN,
+                        modifier = Modifier.weight(1f),
+                    ) { onSettings(zoomBy(settings, -ReaderSettings.ZOOM_STEP)) }
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .height(ReaderChipHeight)
+                            .clip(RoundedCornerShape(Tokens.Radius.Control))
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                            ) { onSettings(settings.copy(zoom = 1.0f)) },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            "${(settings.zoom * 100).roundToInt()}%",
+                            color = Tokens.Color.ReaderInk,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
+                    ReaderChoice(
+                        text = "+",
+                        selected = false,
+                        enabled = settings.zoom < ReaderSettings.ZOOM_MAX,
+                        modifier = Modifier.weight(1f),
+                    ) { onSettings(zoomBy(settings, +ReaderSettings.ZOOM_STEP)) }
+                }
+                Slider(
+                    value = settings.zoom.coerceIn(ReaderSettings.ZOOM_MIN, ReaderSettings.ZOOM_MAX),
+                    onValueChange = { v ->
+                        onSettings(settings.copy(zoom = v.coerceIn(ReaderSettings.ZOOM_MIN, ReaderSettings.ZOOM_MAX)))
+                    },
+                    valueRange = ReaderSettings.ZOOM_MIN..ReaderSettings.ZOOM_MAX,
+                    modifier = Modifier.fillMaxWidth().height(22.dp),
+                    colors = SliderDefaults.colors(
+                        thumbColor = Tokens.Color.Indicator,
+                        activeTrackColor = Tokens.Color.Indicator,
+                        inactiveTrackColor = Tokens.Color.ReaderSurfaceBorder,
+                    ),
                 )
             }
-            ReaderChoice(
-                text = "+",
-                selected = false,
-                enabled = settings.zoom < ReaderSettings.ZOOM_MAX,
-                modifier = Modifier.weight(1f),
-            ) { onSettings(zoomBy(settings, +ReaderSettings.ZOOM_STEP)) }
-        }
-        ReaderSettingRow(label = "画面旋转") {
-            ReaderChoice(
-                text = "↺ -90°",
-                selected = false,
-                modifier = Modifier.weight(1f),
-            ) { onRotation(rotation.rotateCounterClockwise()) }
-            ReaderChoice(
-                text = if (rotation == ReaderRotation.DEG_0) "0°" else "${rotation.label} 复位",
-                selected = rotation != ReaderRotation.DEG_0,
-                modifier = Modifier.weight(1f),
-            ) { onRotation(ReaderRotation.DEG_0) }
-            ReaderChoice(
-                text = "↻ +90°",
-                selected = false,
-                modifier = Modifier.weight(1f),
-            ) { onRotation(rotation.rotateClockwise()) }
-        }
-        if (settings.mode == ReaderMode.VERTICAL) {
-            ReaderSettingRow(label = "条漫衔接") {
-                ReaderChoice(
-                    text = "关闭",
-                    selected = !autoNextChapter,
-                    modifier = Modifier.weight(1f),
-                ) { onAutoNextChapter(false) }
-                ReaderChoice(
-                    text = "开启",
-                    selected = autoNextChapter,
-                    modifier = Modifier.weight(1f),
-                ) { onAutoNextChapter(true) }
+
+            // 分区 2：外观与护眼
+            ReaderSettingsSectionCard(title = "外观与护眼") {
+                ReaderSettingRow(label = "阅读底色") {
+                    ReaderBgPreset.entries.forEach { bg ->
+                        ReaderChoice(
+                            text = bg.label,
+                            selected = visual.bgPreset == bg,
+                            modifier = Modifier.weight(1f),
+                        ) { onVisual(visual.copy(bgPreset = bg)) }
+                    }
+                }
+                ReaderSettingRow(label = "画面滤镜") {
+                    ReaderFilterPreset.entries.forEach { preset ->
+                        ReaderChoice(
+                            text = preset.label,
+                            selected = visual.filterPreset == preset,
+                            modifier = Modifier.weight(1f),
+                        ) { onVisual(visual.copy(filterPreset = preset)) }
+                    }
+                }
+                ReaderSettingRow(label = "亮度") {
+                    ReaderChoice(
+                        text = "−",
+                        selected = false,
+                        enabled = visual.brightness > ReaderVisualSettings.BRIGHTNESS_MIN + 0.005f,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        val next = (visual.brightness - ReaderVisualSettings.STEP)
+                            .coerceIn(ReaderVisualSettings.BRIGHTNESS_MIN, ReaderVisualSettings.BRIGHTNESS_MAX)
+                        onVisual(visual.copy(brightness = next))
+                    }
+                    Box(Modifier.weight(1f).height(ReaderChipHeight), contentAlignment = Alignment.Center) {
+                        Text(
+                            "${(visual.brightness * 100).roundToInt()}%",
+                            color = Tokens.Color.ReaderInk,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
+                    ReaderChoice(
+                        text = "+",
+                        selected = false,
+                        enabled = visual.brightness < ReaderVisualSettings.BRIGHTNESS_MAX - 0.005f,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        val next = (visual.brightness + ReaderVisualSettings.STEP)
+                            .coerceIn(ReaderVisualSettings.BRIGHTNESS_MIN, ReaderVisualSettings.BRIGHTNESS_MAX)
+                        onVisual(visual.copy(brightness = next))
+                    }
+                }
+                ReaderSettingRow(label = "对比度") {
+                    ReaderChoice(
+                        text = "−",
+                        selected = false,
+                        enabled = visual.contrast > ReaderVisualSettings.CONTRAST_MIN + 0.005f,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        val next = (visual.contrast - ReaderVisualSettings.STEP)
+                            .coerceIn(ReaderVisualSettings.CONTRAST_MIN, ReaderVisualSettings.CONTRAST_MAX)
+                        onVisual(visual.copy(contrast = next))
+                    }
+                    Box(Modifier.weight(1f).height(ReaderChipHeight), contentAlignment = Alignment.Center) {
+                        Text(
+                            "${(visual.contrast * 100).roundToInt()}%",
+                            color = Tokens.Color.ReaderInk,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
+                    ReaderChoice(
+                        text = "+",
+                        selected = false,
+                        enabled = visual.contrast < ReaderVisualSettings.CONTRAST_MAX - 0.005f,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        val next = (visual.contrast + ReaderVisualSettings.STEP)
+                            .coerceIn(ReaderVisualSettings.CONTRAST_MIN, ReaderVisualSettings.CONTRAST_MAX)
+                        onVisual(visual.copy(contrast = next))
+                    }
+                }
             }
-            ReaderSettingRow(label = "自动滚动") {
-                ReaderChoice(
-                    text = "关闭",
-                    selected = !autoScrollEnabled,
-                    modifier = Modifier.weight(1f),
-                ) { onToggleAutoScroll(false) }
-                ReaderChoice(
-                    text = "开启",
-                    selected = autoScrollEnabled,
-                    modifier = Modifier.weight(1f),
-                ) { onToggleAutoScroll(true) }
-            }
-        }
-        ReaderSettingRow(label = "条漫识别") {
-            ReaderChoice(
-                text = "关闭",
-                selected = !autoWebtoonEnabled,
-                modifier = Modifier.weight(1f),
-            ) { onToggleAutoWebtoon(false) }
-            ReaderChoice(
-                text = "开启",
-                selected = autoWebtoonEnabled,
-                modifier = Modifier.weight(1f),
-            ) { onToggleAutoWebtoon(true) }
-        }
-        ReaderSettingRow(label = "切白边") {
-            CropMode.entries.forEach { mode ->
-                ReaderChoice(
-                    text = mode.label,
-                    selected = crop.mode == mode,
-                    modifier = Modifier.weight(1f),
-                ) {
-                    val allZero = crop.manualTopPercent == 0 &&
-                        crop.manualBottomPercent == 0 &&
-                        crop.manualLeftPercent == 0 &&
-                        crop.manualRightPercent == 0
-                    val next = if (mode == CropMode.MANUAL && allZero) {
-                        crop.copy(
-                            mode = mode,
-                            manualTopPercent = 5,
-                            manualBottomPercent = 5,
-                            manualLeftPercent = 5,
-                            manualRightPercent = 5,
+
+            // 分区 3：画面与高级（次要功能默认折叠）
+            ReaderCollapsibleSectionCard(
+                title = "画面与高级",
+                summary = advancedSummary,
+                expanded = advancedExpanded,
+                onToggle = { advancedExpanded = !advancedExpanded },
+                testTag = "reader-section-advanced",
+            ) {
+                ReaderSettingRow(label = "画面旋转") {
+                    ReaderChoice(
+                        text = "↺ -90°",
+                        selected = false,
+                        modifier = Modifier.weight(1f),
+                    ) { onRotation(rotation.rotateCounterClockwise()) }
+                    ReaderChoice(
+                        text = if (rotation == ReaderRotation.DEG_0) "0°" else "${rotation.label} 复位",
+                        selected = rotation != ReaderRotation.DEG_0,
+                        modifier = Modifier.weight(1f),
+                    ) { onRotation(ReaderRotation.DEG_0) }
+                    ReaderChoice(
+                        text = "↻ +90°",
+                        selected = false,
+                        modifier = Modifier.weight(1f),
+                    ) { onRotation(rotation.rotateClockwise()) }
+                }
+                if (settings.mode == ReaderMode.VERTICAL) {
+                    ReaderSettingRow(label = "条漫衔接") {
+                        ReaderChoice(
+                            text = "关闭",
+                            selected = !autoNextChapter,
+                            modifier = Modifier.weight(1f),
+                        ) { onAutoNextChapter(false) }
+                        ReaderChoice(
+                            text = "开启",
+                            selected = autoNextChapter,
+                            modifier = Modifier.weight(1f),
+                        ) { onAutoNextChapter(true) }
+                    }
+                    ReaderSettingRow(label = "自动滚动") {
+                        ReaderChoice(
+                            text = "关闭",
+                            selected = !autoScrollEnabled,
+                            modifier = Modifier.weight(1f),
+                        ) { onToggleAutoScroll(false) }
+                        ReaderChoice(
+                            text = "开启",
+                            selected = autoScrollEnabled,
+                            modifier = Modifier.weight(1f),
+                        ) { onToggleAutoScroll(true) }
+                    }
+                }
+                ReaderSettingRow(label = "条漫识别") {
+                    ReaderChoice(
+                        text = "关闭",
+                        selected = !autoWebtoonEnabled,
+                        modifier = Modifier.weight(1f),
+                    ) { onToggleAutoWebtoon(false) }
+                    ReaderChoice(
+                        text = "开启",
+                        selected = autoWebtoonEnabled,
+                        modifier = Modifier.weight(1f),
+                    ) { onToggleAutoWebtoon(true) }
+                }
+                ReaderSettingRow(label = "切白边") {
+                    CropMode.entries.forEach { mode ->
+                        ReaderChoice(
+                            text = mode.label,
+                            selected = crop.mode == mode,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            val allZero = crop.manualTopPercent == 0 &&
+                                crop.manualBottomPercent == 0 &&
+                                crop.manualLeftPercent == 0 &&
+                                crop.manualRightPercent == 0
+                            val next = if (mode == CropMode.MANUAL && allZero) {
+                                crop.copy(
+                                    mode = mode,
+                                    manualTopPercent = 5,
+                                    manualBottomPercent = 5,
+                                    manualLeftPercent = 5,
+                                    manualRightPercent = 5,
+                                )
+                            } else {
+                                crop.copy(mode = mode)
+                            }
+                            onCrop(next.normalized())
+                        }
+                    }
+                }
+                if (crop.mode == CropMode.MANUAL) {
+                    ReaderSettingRow(label = "联动锁定") {
+                        ReaderChoice(
+                            text = if (crop.lockVertical) "锁上下" else "自由上下",
+                            selected = crop.lockVertical,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            val nextLock = !crop.lockVertical
+                            onCrop(
+                                crop.copy(
+                                    lockVertical = nextLock,
+                                    manualBottomPercent = if (nextLock) crop.manualTopPercent else crop.manualBottomPercent,
+                                ).normalized()
+                            )
+                        }
+                        ReaderChoice(
+                            text = if (crop.lockHorizontal) "锁左右" else "自由左右",
+                            selected = crop.lockHorizontal,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            val nextLock = !crop.lockHorizontal
+                            onCrop(
+                                crop.copy(
+                                    lockHorizontal = nextLock,
+                                    manualRightPercent = if (nextLock) crop.manualLeftPercent else crop.manualRightPercent,
+                                ).normalized()
+                            )
+                        }
+                    }
+                    if (crop.lockVertical) {
+                        ReaderCropPercentRow(
+                            label = "上下边距",
+                            value = crop.manualTopPercent,
+                            onChange = { next ->
+                                onCrop(crop.copy(manualTopPercent = next, manualBottomPercent = next))
+                            },
                         )
                     } else {
-                        crop.copy(mode = mode)
+                        ReaderCropPercentRow(
+                            label = "上边距",
+                            value = crop.manualTopPercent,
+                            onChange = { next -> onCrop(crop.copy(manualTopPercent = next)) },
+                        )
+                        ReaderCropPercentRow(
+                            label = "下边距",
+                            value = crop.manualBottomPercent,
+                            onChange = { next -> onCrop(crop.copy(manualBottomPercent = next)) },
+                        )
                     }
-                    onCrop(next.normalized())
+                    if (crop.lockHorizontal) {
+                        ReaderCropPercentRow(
+                            label = "左右边距",
+                            value = crop.manualLeftPercent,
+                            onChange = { next ->
+                                onCrop(crop.copy(manualLeftPercent = next, manualRightPercent = next))
+                            },
+                        )
+                    } else {
+                        ReaderCropPercentRow(
+                            label = "左边距",
+                            value = crop.manualLeftPercent,
+                            onChange = { next -> onCrop(crop.copy(manualLeftPercent = next)) },
+                        )
+                        ReaderCropPercentRow(
+                            label = "右边距",
+                            value = crop.manualRightPercent,
+                            onChange = { next -> onCrop(crop.copy(manualRightPercent = next)) },
+                        )
+                    }
                 }
             }
-        }
-        if (crop.mode == CropMode.MANUAL) {
-            ReaderSettingRow(label = "联动锁定") {
-                ReaderChoice(
-                    text = if (crop.lockVertical) "锁上下" else "自由上下",
-                    selected = crop.lockVertical,
-                    modifier = Modifier.weight(1f),
-                ) {
-                    val nextLock = !crop.lockVertical
-                    onCrop(
-                        crop.copy(
-                            lockVertical = nextLock,
-                            manualBottomPercent = if (nextLock) crop.manualTopPercent else crop.manualBottomPercent,
-                        ).normalized()
-                    )
+
+            // 分区 4：工具栏与界面（默认折叠，支持缩略图开关与底部图标点击显隐/拖拽排序）
+            ReaderCollapsibleSectionCard(
+                title = "工具栏与界面",
+                summary = toolbarSummary,
+                expanded = toolbarExpanded,
+                onToggle = { toolbarExpanded = !toolbarExpanded },
+                testTag = "reader-section-toolbar",
+            ) {
+                ReaderSettingRow(label = "进度缩略图") {
+                    ReaderChoice(
+                        text = "开启",
+                        selected = normalizedHud.showSeekThumbnail,
+                        modifier = Modifier.weight(1f),
+                    ) { onHudSettings(normalizedHud.copy(showSeekThumbnail = true)) }
+                    ReaderChoice(
+                        text = "关闭",
+                        selected = !normalizedHud.showSeekThumbnail,
+                        modifier = Modifier.weight(1f),
+                    ) { onHudSettings(normalizedHud.copy(showSeekThumbnail = false)) }
                 }
-                ReaderChoice(
-                    text = if (crop.lockHorizontal) "锁左右" else "自由左右",
-                    selected = crop.lockHorizontal,
-                    modifier = Modifier.weight(1f),
-                ) {
-                    val nextLock = !crop.lockHorizontal
-                    onCrop(
-                        crop.copy(
-                            lockHorizontal = nextLock,
-                            manualRightPercent = if (nextLock) crop.manualLeftPercent else crop.manualRightPercent,
-                        ).normalized()
-                    )
-                }
-            }
-            if (crop.lockVertical) {
-                ReaderCropPercentRow(
-                    label = "上下边距",
-                    value = crop.manualTopPercent,
-                    onChange = { next ->
-                        onCrop(crop.copy(manualTopPercent = next, manualBottomPercent = next))
-                    },
-                )
-            } else {
-                ReaderCropPercentRow(
-                    label = "上边距",
-                    value = crop.manualTopPercent,
-                    onChange = { next -> onCrop(crop.copy(manualTopPercent = next)) },
-                )
-                ReaderCropPercentRow(
-                    label = "下边距",
-                    value = crop.manualBottomPercent,
-                    onChange = { next -> onCrop(crop.copy(manualBottomPercent = next)) },
+                ReaderToolbarCustomizer(
+                    hudSettings = normalizedHud,
+                    onHudSettings = onHudSettings,
+                    onReset = onResetHudToolbar,
                 )
             }
-            if (crop.lockHorizontal) {
-                ReaderCropPercentRow(
-                    label = "左右边距",
-                    value = crop.manualLeftPercent,
-                    onChange = { next ->
-                        onCrop(crop.copy(manualLeftPercent = next, manualRightPercent = next))
-                    },
-                )
-            } else {
-                ReaderCropPercentRow(
-                    label = "左边距",
-                    value = crop.manualLeftPercent,
-                    onChange = { next -> onCrop(crop.copy(manualLeftPercent = next)) },
-                )
-                ReaderCropPercentRow(
-                    label = "右边距",
-                    value = crop.manualRightPercent,
-                    onChange = { next -> onCrop(crop.copy(manualRightPercent = next)) },
-                )
-            }
-        }
-        HorizontalDivider(color = Tokens.Color.ReaderSurfaceBorder)
-        ReaderSettingRow(label = "阅读底色") {
-            ReaderBgPreset.entries.forEach { bg ->
-                ReaderChoice(
-                    text = bg.label,
-                    selected = visual.bgPreset == bg,
-                    modifier = Modifier.weight(1f),
-                ) { onVisual(visual.copy(bgPreset = bg)) }
-            }
-        }
-        ReaderSettingRow(label = "画面滤镜") {
-            ReaderFilterPreset.entries.forEach { preset ->
-                ReaderChoice(
-                    text = preset.label,
-                    selected = visual.filterPreset == preset,
-                    modifier = Modifier.weight(1f),
-                ) { onVisual(visual.copy(filterPreset = preset)) }
-            }
-        }
-        ReaderSettingRow(label = "亮度") {
-            ReaderChoice(
-                text = "−",
-                selected = false,
-                enabled = visual.brightness > ReaderVisualSettings.BRIGHTNESS_MIN + 0.005f,
-                modifier = Modifier.weight(1f),
-            ) {
-                val next = (visual.brightness - ReaderVisualSettings.STEP)
-                    .coerceIn(ReaderVisualSettings.BRIGHTNESS_MIN, ReaderVisualSettings.BRIGHTNESS_MAX)
-                onVisual(visual.copy(brightness = next))
-            }
-            Box(Modifier.weight(1f).height(ReaderChipHeight), contentAlignment = Alignment.Center) {
-                Text(
-                    "${(visual.brightness * 100).roundToInt()}%",
-                    color = Tokens.Color.ReaderInk,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                    textAlign = TextAlign.Center,
-                )
-            }
-            ReaderChoice(
-                text = "+",
-                selected = false,
-                enabled = visual.brightness < ReaderVisualSettings.BRIGHTNESS_MAX - 0.005f,
-                modifier = Modifier.weight(1f),
-            ) {
-                val next = (visual.brightness + ReaderVisualSettings.STEP)
-                    .coerceIn(ReaderVisualSettings.BRIGHTNESS_MIN, ReaderVisualSettings.BRIGHTNESS_MAX)
-                onVisual(visual.copy(brightness = next))
-            }
-        }
-        ReaderSettingRow(label = "对比度") {
-            ReaderChoice(
-                text = "−",
-                selected = false,
-                enabled = visual.contrast > ReaderVisualSettings.CONTRAST_MIN + 0.005f,
-                modifier = Modifier.weight(1f),
-            ) {
-                val next = (visual.contrast - ReaderVisualSettings.STEP)
-                    .coerceIn(ReaderVisualSettings.CONTRAST_MIN, ReaderVisualSettings.CONTRAST_MAX)
-                onVisual(visual.copy(contrast = next))
-            }
-            Box(Modifier.weight(1f).height(ReaderChipHeight), contentAlignment = Alignment.Center) {
-                Text(
-                    "${(visual.contrast * 100).roundToInt()}%",
-                    color = Tokens.Color.ReaderInk,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                    textAlign = TextAlign.Center,
-                )
-            }
-            ReaderChoice(
-                text = "+",
-                selected = false,
-                enabled = visual.contrast < ReaderVisualSettings.CONTRAST_MAX - 0.005f,
-                modifier = Modifier.weight(1f),
-            ) {
-                val next = (visual.contrast + ReaderVisualSettings.STEP)
-                    .coerceIn(ReaderVisualSettings.CONTRAST_MIN, ReaderVisualSettings.CONTRAST_MAX)
-                onVisual(visual.copy(contrast = next))
-            }
-        }
         }
         // CONSTRAINT: matchParentSize + maxValue > 0 时渲染滚动条，避免 fillMaxHeight() 把面板强行撑高到 620dp 上限。
         if (panelScroll.maxValue > 0) {
@@ -1365,6 +1629,414 @@ internal fun ReaderSettingsPanel(
                         .padding(vertical = 8.dp, horizontal = 3.dp),
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun ReaderSettingsSectionCard(
+    title: String,
+    content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit,
+) {
+    val cardShape = RoundedCornerShape(12.dp)
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(cardShape)
+            .background(Tokens.Color.BgSunken)
+            .border(1.dp, Tokens.Color.ReaderSurfaceBorder, cardShape)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Text(
+            text = title,
+            color = Tokens.Color.ReaderInkSecondary,
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(bottom = 1.dp),
+        )
+        content()
+    }
+}
+
+@Composable
+private fun ReaderCollapsibleSectionCard(
+    title: String,
+    summary: String,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    testTag: String,
+    content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit,
+) {
+    val cardShape = RoundedCornerShape(12.dp)
+    val headerInteraction = remember { MutableInteractionSource() }
+    val headerHovered by headerInteraction.collectIsHoveredAsState()
+    val reduced = LocalReduceMotion.current
+    val headerBg by animateColorAsState(
+        targetValue = if (headerHovered) Tokens.Color.ReaderSurface else Tokens.Color.BgSunken,
+        animationSpec = Tokens.Motion.tweenOrSnap(140, reduced),
+        label = "readerSectionHeaderBg",
+    )
+    val chevronRotation by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = Tokens.Motion.tweenOrSnap(180, reduced),
+        label = "readerSectionChevron",
+    )
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(cardShape)
+            .background(Tokens.Color.BgSunken)
+            .border(1.dp, Tokens.Color.ReaderSurfaceBorder, cardShape),
+    ) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .background(headerBg)
+                .hoverable(headerInteraction)
+                .primaryPress(onToggle)
+                .testTag(testTag)
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = title,
+                color = Tokens.Color.ReaderInk,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.Medium,
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = summary,
+                color = Tokens.Color.ReaderInkTertiary,
+                fontSize = 11.sp,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+                textAlign = TextAlign.End,
+            )
+            Spacer(Modifier.width(6.dp))
+            Icon(
+                imageVector = DockIcons.ChevronDown,
+                contentDescription = if (expanded) "收起$title" else "展开$title",
+                tint = Tokens.Color.ReaderInkTertiary,
+                modifier = Modifier.size(14.dp).rotate(chevronRotation),
+            )
+        }
+        AnimatedVisibility(
+            visible = expanded,
+            enter = Tokens.Motion.fadeOrExpandEnter(reduced, 180),
+            exit = Tokens.Motion.fadeOrShrinkExit(reduced, 160),
+        ) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(start = 12.dp, end = 12.dp, bottom = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(7.dp),
+            ) {
+                HorizontalDivider(color = Tokens.Color.ReaderSurfaceBorder)
+                content()
+            }
+        }
+    }
+}
+
+@Composable
+internal fun ReaderToolbarCustomizer(
+    hudSettings: ReaderHudSettings,
+    onHudSettings: (ReaderHudSettings) -> Unit,
+    onReset: () -> Unit,
+) {
+    val latestHud by androidx.compose.runtime.rememberUpdatedState(hudSettings)
+    val latestOnHud by androidx.compose.runtime.rememberUpdatedState(onHudSettings)
+    var pinnedHint by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(pinnedHint) {
+        if (pinnedHint != null) {
+            kotlinx.coroutines.delay(2_200L)
+            pinnedHint = null
+        }
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "底部菜单栏按钮",
+                color = Tokens.Color.ReaderInkSecondary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = "点击显隐 · 拖动排序",
+                color = Tokens.Color.ReaderInkTertiary,
+                fontSize = 11.sp,
+            )
+            Spacer(Modifier.weight(1f))
+            if (!hudSettings.isDefaultToolbar()) {
+                Text(
+                    text = "恢复默认",
+                    color = Tokens.Color.ReaderInkAccent,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .primaryPress(onReset)
+                        .padding(horizontal = 5.dp, vertical = 2.dp),
+                )
+            }
+        }
+
+        val trayShape = RoundedCornerShape(12.dp)
+        val density = LocalDensity.current
+        val touchSlop = LocalViewConfiguration.current.touchSlop
+        val slotGapDp = 6.dp
+        val slotGapPx = with(density) { slotGapDp.toPx() }
+        var rowSize by remember { mutableStateOf(IntSize.Zero) }
+        var draggedButton by remember { mutableStateOf<ReaderToolbarButton?>(null) }
+        var dragOffsetX by remember { mutableStateOf(0f) }
+
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .shadow(
+                    elevation = 4.dp,
+                    shape = trayShape,
+                    clip = false,
+                    ambientColor = Color(0x0D000000),
+                    spotColor = Color(0x16000000),
+                )
+                .clip(trayShape)
+                .background(Tokens.Color.ReaderSurface)
+                .border(1.dp, Tokens.Color.ReaderSurfaceBorder, trayShape)
+                .padding(6.dp),
+        ) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .onSizeChanged { rowSize = it }
+                    .pointerInput(Unit) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            var workingSettings = latestHud
+                            val count = workingSettings.buttonOrder.size.coerceAtLeast(1)
+                            val width = rowSize.width.toFloat().coerceAtLeast(1f)
+                            val totalGap = slotGapPx * (count - 1).coerceAtLeast(0)
+                            val slotW = ((width - totalGap) / count).coerceAtLeast(1f)
+                            val stride = slotW + slotGapPx
+                            val startIdx = (down.position.x / stride).toInt().coerceIn(0, count - 1)
+                            val targetBtn = workingSettings.buttonOrder.getOrNull(startIdx) ?: return@awaitEachGesture
+
+                            var dragging = false
+                            var cancelledTap = false
+                            var anchorX = down.position.x
+
+                            try {
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val change = event.changes.firstOrNull { it.id == down.id } ?: event.changes.firstOrNull()
+                                        ?: break
+                                    if (!change.pressed) {
+                                        if (!dragging && !cancelledTap && !change.isConsumed) {
+                                            if (targetBtn.removable) {
+                                                latestOnHud(latestHud.toggleButton(targetBtn))
+                                            } else {
+                                                pinnedHint = "${targetBtn.label}为常驻按钮，可左右拖动调整位置"
+                                            }
+                                        }
+                                        break
+                                    }
+                                    val dyFromDown = abs(change.position.y - down.position.y)
+                                    val movedX = abs(change.position.x - down.position.x)
+                                    val outOfBounds = change.position.x !in 0f..rowSize.width.toFloat() ||
+                                        change.position.y !in 0f..rowSize.height.toFloat()
+
+                                    if (!dragging) {
+                                        if (change.isConsumed || dyFromDown > touchSlop || outOfBounds) {
+                                            cancelledTap = true
+                                        }
+                                        if (!cancelledTap && movedX > touchSlop && movedX >= dyFromDown * 0.75f) {
+                                            dragging = true
+                                            draggedButton = targetBtn
+                                        }
+                                    }
+                                    if (dragging) {
+                                        change.consume()
+                                        var curOrder = workingSettings.buttonOrder
+                                        var curIdx = curOrder.indexOf(targetBtn)
+                                        if (curIdx >= 0) {
+                                            var delta = change.position.x - anchorX
+                                            val threshold = stride * 0.52f
+                                            var moved = false
+                                            while (delta > threshold && curIdx < curOrder.lastIndex) {
+                                                workingSettings = workingSettings.moveButton(curIdx, curIdx + 1)
+                                                curOrder = workingSettings.buttonOrder
+                                                curIdx += 1
+                                                anchorX += stride
+                                                delta -= stride
+                                                moved = true
+                                            }
+                                            while (delta < -threshold && curIdx > 0) {
+                                                workingSettings = workingSettings.moveButton(curIdx, curIdx - 1)
+                                                curOrder = workingSettings.buttonOrder
+                                                curIdx -= 1
+                                                anchorX -= stride
+                                                delta += stride
+                                                moved = true
+                                            }
+                                            if (moved) {
+                                                latestOnHud(workingSettings)
+                                            }
+                                            val maxLeft = -curIdx * stride
+                                            val maxRight = (curOrder.lastIndex - curIdx) * stride
+                                            dragOffsetX = delta.coerceIn(maxLeft, maxRight)
+                                        }
+                                    }
+                                }
+                            } finally {
+                                draggedButton = null
+                                dragOffsetX = 0f
+                            }
+                        }
+                    },
+                horizontalArrangement = Arrangement.spacedBy(slotGapDp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                hudSettings.buttonOrder.forEach { button ->
+                    val enabled = hudSettings.isVisible(button)
+                    val isDragging = draggedButton == button
+                    ReaderToolbarPreviewTile(
+                        button = button,
+                        enabled = enabled,
+                        dragging = isDragging,
+                        dragOffsetX = if (isDragging) dragOffsetX else 0f,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+
+        if (pinnedHint != null) {
+            Text(
+                text = pinnedHint.orEmpty(),
+                color = Tokens.Color.ReaderInkAccent,
+                fontSize = 11.sp,
+                modifier = Modifier.padding(horizontal = 2.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun ReaderToolbarPreviewTile(
+    button: ReaderToolbarButton,
+    enabled: Boolean,
+    dragging: Boolean,
+    dragOffsetX: Float,
+    modifier: Modifier = Modifier,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val tileShape = RoundedCornerShape(Tokens.Radius.Control)
+    val reduced = LocalReduceMotion.current
+    val scale by animateFloatAsState(
+        targetValue = if (dragging) 1.06f else 1f,
+        animationSpec = Tokens.Motion.tweenOrSnap(120, reduced),
+        label = "toolbarTileScale",
+    )
+    val bg by animateColorAsState(
+        targetValue = when {
+            dragging -> Tokens.Color.ReaderSurface
+            enabled -> Tokens.Color.AccentSoft
+            hovered -> Tokens.Color.HoverNeutral
+            else -> Tokens.Color.BgSunken
+        },
+        animationSpec = Tokens.Motion.tweenOrSnap(130, reduced),
+        label = "toolbarTileBg",
+    )
+    val borderColor = when {
+        dragging -> Tokens.Color.Indicator
+        enabled -> Tokens.Color.Indicator.copy(alpha = 0.55f)
+        else -> Tokens.Color.ReaderSurfaceBorder
+    }
+    val inkColor = when {
+        enabled -> Tokens.Color.AccentText
+        else -> Tokens.Color.ReaderInkTertiary
+    }
+
+    Box(
+        modifier
+            .zIndex(if (dragging) 10f else 0f)
+            .graphicsLayer {
+                translationX = dragOffsetX
+                scaleX = scale
+                scaleY = scale
+            }
+            .then(
+                if (dragging) {
+                    Modifier.shadow(8.dp, tileShape, clip = false)
+                } else {
+                    Modifier
+                }
+            )
+            .height(54.dp)
+            .clip(tileShape)
+            .background(bg)
+            .border(1.dp, borderColor, tileShape)
+            .hoverable(interaction)
+            .testTag("toolbar-tile-${button.id}"),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (!button.removable) {
+            Box(
+                Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(5.dp)
+                    .size(4.dp)
+                    .clip(CircleShape)
+                    .background(Tokens.Color.Indicator),
+            )
+        }
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            if (button == ReaderToolbarButton.AI) {
+                Text(
+                    text = "AI",
+                    color = inkColor.copy(alpha = if (enabled) 1f else 0.55f),
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                )
+            } else {
+                val icon = when (button) {
+                    ReaderToolbarButton.TOC -> DockIcons.Toc
+                    ReaderToolbarButton.BOOKMARK -> DockIcons.Bookmark
+                    ReaderToolbarButton.SCREENSHOT -> DockIcons.Camera
+                    ReaderToolbarButton.AUTO_SCROLL -> DockIcons.Play
+                    ReaderToolbarButton.AI -> DockIcons.Sparkle
+                }
+                Icon(
+                    imageVector = icon,
+                    contentDescription = button.label,
+                    tint = inkColor,
+                    modifier = Modifier
+                        .size(17.dp)
+                        .alpha(if (enabled) 1f else 0.5f),
+                )
+            }
+            Text(
+                text = button.label,
+                color = inkColor.copy(alpha = if (enabled) 1f else 0.7f),
+                fontSize = 10.5.sp,
+                fontWeight = if (enabled) FontWeight.SemiBold else FontWeight.Normal,
+                maxLines = 1,
+                softWrap = false,
+            )
         }
     }
 }
@@ -1599,7 +2271,7 @@ internal fun ReaderFullscreenButton(
 }
 
 /**
- * 缩放一步（0.4×~2.0×，两种模式通用）。
+ * 缩放一步（0.4×~4.0×，两种模式通用）。
  *
  * zoom 的基准是「适应高度」：竖向模式下是列宽倍率；页模式下缩放的是**格子尺寸**
  * （宽高同比放大，超出部分裁剪 + 拖动平移），不再用 graphicsLayer 缩放图片——

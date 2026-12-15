@@ -1,5 +1,6 @@
 package app.gamanga.desktop.ui
 
+import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.Tokens
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.shell.DockIcons
@@ -186,12 +187,16 @@ private fun DownloadsContent(
         app.gamanga.desktop.core.filterDownloadTasksForMode(rawTasks, pureLocalMode)
     }
     val metadata by repository.mangaMetadata.collectAsState()
-    // 分组按漫画标题排序；组内按 createdAt（入队时间）稳定排序。
+    // 分组按下载顺序（最近入队在前，同毫秒按 mangaId 稳定次级排序）；组内按 createdAt 稳定排序。
     val groups = remember(tasks, metadata) {
         tasks.values
             .groupBy { it.mangaId }
             .map { (mangaId, list) -> mangaId to list.sortedBy { it.createdAt } }
-            .sortedBy { (mangaId, list) -> resolveDownloadGroupTitle(mangaId, list, metadata) }
+            .sortedWith(
+                compareByDescending<Pair<String, List<DownloadTask>>> { (_, list) ->
+                    list.maxOfOrNull { it.createdAt } ?: 0L
+                }.thenBy { (mangaId, _) -> mangaId }
+            )
     }
     val totalBytes = tasks.values.sumOf { it.totalBytes }
     val completedCount = tasks.values.count { it.status == DownloadStatus.COMPLETED }
@@ -207,24 +212,19 @@ private fun DownloadsContent(
             delay(500)
         }
     }
-    // 暂停标志轮询（同上）：DownloadManager 的是普通 @Volatile var，
-    // 不是 Compose state，UI 要自己采样才能重组。
-    val paused by produceState(downloadManager.isPaused()) {
-        while (true) {
-            value = downloadManager.isPaused()
-            delay(500)
-        }
-    }
+    // 响应式订阅全局暂停状态，与菜单栏下载键即时同步
+    val paused by downloadManager.pausedState.collectAsState()
     val pausedActiveCount = activeTasks.count { paused || it.id in pausedTasks }
     val runningOrQueuedCount = activeCount - pausedActiveCount
     val allActivePaused = activeCount > 0 && runningOrQueuedCount == 0
 
+    val reduced = LocalReduceMotion.current
     val collapsed = remember { androidx.compose.runtime.mutableStateMapOf<String, Boolean>() }
     val retainedGroups = remember { androidx.compose.runtime.mutableStateMapOf<String, Boolean>() }
     val collapseSnapshot = collapsed.toMap()
-    LaunchedEffect(collapseSnapshot) {
+    LaunchedEffect(collapseSnapshot, reduced) {
         groups.forEach { (id, _) -> if (collapsed[id] != true) retainedGroups[id] = true }
-        delay(180)
+        if (!reduced) delay(180)
         groups.forEach { (id, _) -> if (collapsed[id] == true) retainedGroups[id] = false }
     }
     val scope = rememberCoroutineScope()
@@ -456,22 +456,22 @@ private fun DownloadsContent(
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
                     text = msg,
-                    color = if (msg.contains("失败") || msg.contains("暂无") || msg.contains("缺失")) Tokens.Color.Danger else Tokens.Color.Accent,
+                    color = if (msg.contains("失败") || msg.contains("暂无") || msg.contains("缺失")) Tokens.Color.Danger else Tokens.Color.AccentText,
                     fontSize = 12.5.sp,
                 )
                 if (transferredNotice) {
-                    TextAction("打开书库浏览器", onClick = onOpenLocalLibrary, idleColor = Tokens.Color.Accent)
+                    TextAction("打开书库浏览器", onClick = onOpenLocalLibrary, idleColor = Tokens.Color.AccentText)
                 }
             }
         }
-        Spacer(Modifier.height(6.dp))
+        Spacer(Modifier.height(Tokens.Space.Md))
 
         // 空列表不再写说明文案（「去掉图片上的文字」）：
         // 页头指标 + 筛选 + 并发行已经说明了这是下载页，再堆一段长句只是噪音。
         if (groups.isEmpty()) return@Column
 
         val listState = rememberLazyListState()
-        Box(Modifier.fillMaxSize()) {
+        Box(Modifier.fillMaxSize().clipToBounds()) {
             LazyColumn(
                 Modifier.fillMaxSize().padding(end = 24.dp),
                 state = listState,
@@ -493,14 +493,18 @@ private fun DownloadsContent(
                             onMoveToLocal = if (completedChapters > 0) { { pendingTransfer = Triple(mangaId, title, completedChapters) } } else null,
                             onDelete = { pendingDelete = mangaId to title })
                     }
-                    if (collapsed[mangaId] != true || retainedGroups[mangaId] == true) items(list, key = { "task:${it.id}" }) { task ->
+                    if (collapsed[mangaId] != true || (!reduced && retainedGroups[mangaId] == true)) items(list, key = { "task:${it.id}" }) { task ->
                         val expanded = collapsed[mangaId] != true
-                        val visibility = remember { Animatable(.35f) }
-                        LaunchedEffect(expanded) { visibility.animateTo(if (expanded) 1f else 0f, tween(if (expanded) 240 else 160)) }
+                        val visibility = remember { Animatable(if (reduced) (if (expanded) 1f else 0f) else .35f) }
+                        LaunchedEffect(expanded, reduced) {
+                            val target = if (expanded) 1f else 0f
+                            if (reduced) visibility.snapTo(target)
+                            else visibility.animateTo(target, tween(if (expanded) 240 else 160))
+                        }
                         Box(Modifier.fillMaxWidth().clipToBounds().layout { measurable, constraints ->
                             val placeable = measurable.measure(constraints)
                             layout(placeable.width, (placeable.height * visibility.value).toInt()) { placeable.placeRelative(0, 0) }
-                        }.graphicsLayer { alpha = visibility.value; translationY = -6.dp.toPx() * (1f - visibility.value) }
+                        }.graphicsLayer { alpha = visibility.value; translationY = if (reduced) 0f else -6.dp.toPx() * (1f - visibility.value) }
                             .clip(if (task.id == list.last().id) RoundedCornerShape(bottomStart = Tokens.Radius.Card, bottomEnd = Tokens.Radius.Card) else RoundedCornerShape(0.dp))
                             .background(Tokens.Color.BgElevatedSolid)) {
                             val taskPaused = paused || task.id in pausedTasks
@@ -548,27 +552,51 @@ private fun ConcurrencyRow(repository: LibraryRepository, downloadManager: Downl
         downloadManager.setMaxParallelChapters(concurrency)
         repository.setPrefAsync(LibraryRepository.PREF_DOWNLOAD_CONCURRENCY, concurrency.toString())
     }
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text("同时下载", fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        ConcurrencyStepButton(
-            symbol = "−",
-            enabled = concurrency > 1,
-            onClick = { apply(concurrency - 1) },
-        )
+    Row(
+        modifier = Modifier.height(30.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
         Text(
-            "$concurrency",
-            fontSize = 15.sp,
-            fontWeight = FontWeight.Medium,
-            color = Tokens.Color.TextPrimary,
-            modifier = Modifier.width(16.dp),
-            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+            "同时下载",
+            fontSize = 13.sp,
+            color = Tokens.Color.TextSecondary,
         )
-        ConcurrencyStepButton(
-            symbol = "+",
-            enabled = concurrency < 8,
-            onClick = { apply(concurrency + 1) },
+        Row(
+            modifier = Modifier
+                .height(30.dp)
+                .clip(RoundedCornerShape(Tokens.Radius.Control))
+                .background(Tokens.Color.BgElevatedSolid)
+                .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(Tokens.Radius.Control))
+                .padding(horizontal = 3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            ConcurrencyStepButton(
+                symbol = "−",
+                enabled = concurrency > 1,
+                onClick = { apply(concurrency - 1) },
+            )
+            Text(
+                "$concurrency",
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = Tokens.Color.TextPrimary,
+                style = androidx.compose.ui.text.TextStyle(fontFeatureSettings = "tnum"),
+                modifier = Modifier.width(24.dp),
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+            )
+            ConcurrencyStepButton(
+                symbol = "+",
+                enabled = concurrency < 8,
+                onClick = { apply(concurrency + 1) },
+            )
+        }
+        Text(
+            "章",
+            fontSize = 13.sp,
+            color = Tokens.Color.TextSecondary,
         )
-        Text("章", fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
@@ -576,9 +604,10 @@ private fun ConcurrencyRow(repository: LibraryRepository, downloadManager: Downl
 private fun ConcurrencyStepButton(symbol: String, enabled: Boolean, onClick: () -> Unit) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
+    val reduced = LocalReduceMotion.current
     val bg by animateColorAsState(
         targetValue = if (hovered && enabled) Tokens.Color.HoverNeutral else Tokens.Color.HoverNeutral.copy(alpha = 0f),
-        animationSpec = tween(Tokens.Motion.HoverMs),
+        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
         label = "concurrencyStepBg",
     )
     Box(
@@ -605,9 +634,10 @@ private fun ConcurrencyStepButton(symbol: String, enabled: Boolean, onClick: () 
 
 @Composable
 private fun DownloadMetric(label: String, value: String, modifier: Modifier = Modifier) {
+    val watermarkInk = Tokens.Color.TextTertiary.copy(alpha = .10f)
     Box(modifier.clip(RoundedCornerShape(Tokens.Radius.Card)).background(Tokens.Color.BgElevatedSolid)) {
         Canvas(Modifier.align(Alignment.BottomEnd).offset(x = 14.dp, y = 30.dp).size(86.dp)) {
-            val ink = Tokens.Color.TextTertiary.copy(alpha = .10f)
+            val ink = watermarkInk
             val stroke = 5.dp.toPx()
             val w = size.width; val h = size.height
             when (label) {
@@ -630,12 +660,32 @@ private fun DownloadMetric(label: String, value: String, modifier: Modifier = Mo
 }
 
 @Composable
+private fun DialogDangerButton(label: String, onClick: () -> Unit) {
+    Box(
+        Modifier
+            .height(34.dp)
+            .clip(RoundedCornerShape(Tokens.Radius.Control))
+            .background(Tokens.Color.Danger)
+            .primaryClick(onClick = onClick)
+            .padding(horizontal = 14.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            color = Color.White,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Medium,
+        )
+    }
+}
+
+@Composable
 internal fun ConfirmDownloadDeletion(title: String, count: Int, onDismiss: () -> Unit, onConfirm: () -> Unit) {
     androidx.compose.material3.AlertDialog(onDismissRequest = onDismiss,
-        containerColor = Color.White, titleContentColor = Tokens.Color.TextPrimary, textContentColor = Tokens.Color.TextSecondary,
+        containerColor = Tokens.Color.BgElevatedSolid, titleContentColor = Tokens.Color.TextPrimary, textContentColor = Tokens.Color.TextSecondary,
         title = { Text("删除《$title》的下载？") },
         text = { Text("将删除这部漫画的 $count 个下载任务及本地章节缓存，书架与阅读记录保留。") },
-        confirmButton = { TextAction("删除下载", danger = true, onClick = onConfirm) },
+        confirmButton = { DialogDangerButton("删除下载", onClick = onConfirm) },
         dismissButton = { TextAction("取消", onClick = onDismiss) })
 }
 
@@ -644,7 +694,7 @@ internal fun ConfirmSingleDownloadDeletion(task: DownloadTask, onDismiss: () -> 
     val completed = task.status == DownloadStatus.COMPLETED
     androidx.compose.material3.AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = Color.White,
+        containerColor = Tokens.Color.BgElevatedSolid,
         titleContentColor = Tokens.Color.TextPrimary,
         textContentColor = Tokens.Color.TextSecondary,
         title = { Text(if (completed) "删除「${task.chapterName}」的下载？" else "取消「${task.chapterName}」的下载？") },
@@ -654,7 +704,7 @@ internal fun ConfirmSingleDownloadDeletion(task: DownloadTask, onDismiss: () -> 
                 else "将取消本话下载任务并清理已缓存的临时文件。"
             )
         },
-        confirmButton = { TextAction(if (completed) "删除" else "取消下载", danger = true, onClick = onConfirm) },
+        confirmButton = { DialogDangerButton(if (completed) "删除" else "取消下载", onClick = onConfirm) },
         dismissButton = { TextAction("返回", onClick = onDismiss) },
     )
 }
@@ -667,11 +717,12 @@ private fun DownloadIconAction(
     onClick: () -> Unit,
     semanticLabel: String = tooltip,
     idleTint: Color = Tokens.Color.TextSecondary,
-    hoverTint: Color = Tokens.Color.Accent,
+    hoverTint: Color = Tokens.Color.AccentText,
     danger: Boolean = false,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
+    val reduced = LocalReduceMotion.current
     val effectiveIdle = if (danger) Tokens.Color.Danger.copy(alpha = 0.85f) else idleTint
     val effectiveHover = if (danger) Tokens.Color.Danger else hoverTint
     // CONSTRAINT: 零透明端必须使用同色系 alpha = 0f，禁止 Color.Transparent，避免悬停过渡闪灰。
@@ -682,12 +733,12 @@ private fun DownloadIconAction(
             danger -> Tokens.Color.DangerSoft.copy(alpha = 0f)
             else -> Tokens.Color.HoverNeutral.copy(alpha = 0f)
         },
-        animationSpec = tween(Tokens.Motion.HoverMs),
+        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
         label = "downloadIconActionBg",
     )
     val tint by animateColorAsState(
         targetValue = if (hovered) effectiveHover else effectiveIdle,
-        animationSpec = tween(Tokens.Motion.HoverMs),
+        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
         label = "downloadIconActionTint",
     )
     TooltipArea(
@@ -743,23 +794,25 @@ private fun DownloadQueueControlButton(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
+    val reduced = LocalReduceMotion.current
     val bg by animateColorAsState(
         targetValue = when {
             !enabled -> Tokens.Color.BgSunken.copy(alpha = 0.6f)
-            accent && hovered -> Tokens.Color.Accent.copy(alpha = 0.16f)
-            accent -> Tokens.Color.AccentSoft
+            accent && hovered -> Tokens.Color.AccentHover
+            accent -> Tokens.Color.Accent
             hovered -> Tokens.Color.HoverNeutral
             else -> Tokens.Color.BgElevatedSolid
         },
-        animationSpec = tween(Tokens.Motion.HoverMs),
+        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
         label = "downloadQueueControlBg",
     )
     val fg = when {
         !enabled -> Tokens.Color.TextTertiary
-        accent -> Tokens.Color.Accent
+        accent -> Tokens.Color.OnAccent
         hovered -> Tokens.Color.TextPrimary
         else -> Tokens.Color.TextSecondary
     }
+    val borderColor = if (accent && enabled) Tokens.Color.Indicator else Tokens.Color.BorderHairline
     TooltipArea(
         tooltip = {
             Surface(
@@ -784,12 +837,13 @@ private fun DownloadQueueControlButton(
     ) {
         Row(
             Modifier
+                .height(30.dp)
                 .clip(RoundedCornerShape(Tokens.Radius.Control))
                 .background(bg)
-                .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(Tokens.Radius.Control))
+                .border(1.dp, borderColor, RoundedCornerShape(Tokens.Radius.Control))
                 .hoverable(interaction, enabled = enabled)
                 .then(if (enabled) Modifier.primaryClick(onClick = onClick) else Modifier)
-                .padding(horizontal = 10.dp, vertical = 5.dp),
+                .padding(horizontal = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
@@ -797,7 +851,7 @@ private fun DownloadQueueControlButton(
                 imageVector = icon,
                 contentDescription = null,
                 tint = fg,
-                modifier = Modifier.size(13.dp),
+                modifier = Modifier.size(14.dp),
             )
             Text(
                 text = label,
@@ -822,7 +876,7 @@ private fun ConfirmMoveToLocalLibrary(
     var removeOriginal by remember { mutableStateOf(false) }
     androidx.compose.material3.AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = Color.White,
+        containerColor = Tokens.Color.BgElevatedSolid,
         titleContentColor = Tokens.Color.TextPrimary,
         textContentColor = Tokens.Color.TextSecondary,
         title = { Text("放入书库浏览器") },
@@ -833,7 +887,7 @@ private fun ConfirmMoveToLocalLibrary(
                     Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(8.dp))
-                        .background(Color(0xFFF7F8FA))
+                        .background(Tokens.Color.BgSunken)
                         .padding(horizontal = 10.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -846,7 +900,7 @@ private fun ConfirmMoveToLocalLibrary(
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    TextAction("更改位置", idleColor = Tokens.Color.Accent, onClick = {
+                    TextAction("更改位置", idleColor = Tokens.Color.AccentText, onClick = {
                         onPickDirectory(targetDir) { chosen -> targetDir = chosen }
                     })
                 }
@@ -854,7 +908,7 @@ private fun ConfirmMoveToLocalLibrary(
                     Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(8.dp))
-                        .background(if (removeOriginal) Tokens.Color.DangerSoft.copy(alpha = 0.45f) else Color(0xFFF7F8FA))
+                        .background(if (removeOriginal) Tokens.Color.DangerSoft.copy(alpha = 0.45f) else Tokens.Color.BgSunken)
                         .primaryClick { removeOriginal = !removeOriginal }
                         .padding(horizontal = 8.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -863,7 +917,11 @@ private fun ConfirmMoveToLocalLibrary(
                     Checkbox(
                         checked = removeOriginal,
                         onCheckedChange = { removeOriginal = it },
-                        colors = CheckboxDefaults.colors(checkedColor = Tokens.Color.Danger),
+                        colors = CheckboxDefaults.colors(
+                            checkedColor = Tokens.Color.Danger,
+                            checkmarkColor = Color.White,
+                            uncheckedColor = Tokens.Color.TextTertiary,
+                        ),
                     )
                     Text(
                         "同时清理原下载缓存",
@@ -876,7 +934,7 @@ private fun ConfirmMoveToLocalLibrary(
         confirmButton = {
             TextAction(
                 "确定",
-                idleColor = Tokens.Color.Accent,
+                idleColor = Tokens.Color.AccentText,
                 danger = removeOriginal,
                 onClick = { onTransfer(targetDir, removeOriginal) },
             )
@@ -901,21 +959,54 @@ internal fun DownloadGroupHeader(
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val localCover = remember(coverUrl) { app.gamanga.desktop.data.CoverCache.localUri(coverUrl) }
-    Row(Modifier.fillMaxWidth().hoverable(interaction)
-        .clip(if (expanded) RoundedCornerShape(topStart = Tokens.Radius.Card, topEnd = Tokens.Radius.Card) else RoundedCornerShape(Tokens.Radius.Card))
-        .background(Tokens.Color.BgElevatedSolid).primaryClick(onClick = onToggle).padding(Tokens.Space.Md), verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(Tokens.Space.Md)) {
-        Box(Modifier.size(32.dp, 44.dp).clip(RoundedCornerShape(5.dp))
-            .semantics { contentDescription = "查看详情：$title"; onClick { onOpenDetail(); true } }
-            .primaryClick(onClick = onOpenDetail)) {
-            RemoteImage(localCover ?: coverUrl, null, Modifier.fillMaxSize(), maxDecodeSide = ImageCache.COVER_MAX_SIDE)
+    val reduced = LocalReduceMotion.current
+    val chevronRotation by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = Tokens.Motion.tweenOrSnap(180, reduced),
+        label = "downloadGroupChevron",
+    )
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .hoverable(interaction)
+            .clip(if (expanded) RoundedCornerShape(topStart = Tokens.Radius.Card, topEnd = Tokens.Radius.Card) else RoundedCornerShape(Tokens.Radius.Card))
+            .background(Tokens.Color.BgElevatedSolid)
+            .primaryClick(onClick = onToggle)
+            .padding(Tokens.Space.Md),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        // 固定 36.dp 左侧槽位，与下方章节行 36.dp 状态图标严格同轴对齐
+        Box(Modifier.width(36.dp), contentAlignment = Alignment.Center) {
+            Box(
+                Modifier
+                    .size(32.dp, 44.dp)
+                    .clip(RoundedCornerShape(5.dp))
+                    .semantics { contentDescription = "查看详情：$title"; onClick { onOpenDetail(); true } }
+                    .primaryClick(onClick = onOpenDetail),
+            ) {
+                RemoteImage(localCover ?: coverUrl, null, Modifier.fillMaxSize(), maxDecodeSide = ImageCache.COVER_MAX_SIDE)
+            }
         }
-        Row(Modifier.weight(1f).semantics { contentDescription = "${if (expanded) "收起" else "展开"}下载：$title"; onClick { onToggle(); true } }
-            .primaryClick(onClick = onToggle).padding(vertical = Tokens.Space.Sm), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            Modifier
+                .weight(1f)
+                .semantics { contentDescription = "${if (expanded) "收起" else "展开"}下载：$title"; onClick { onToggle(); true } }
+                .primaryClick(onClick = onToggle)
+                .padding(vertical = Tokens.Space.Sm),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
             Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(title, Modifier.weight(1f, fill = false), fontSize = Tokens.Type.Subtitle.size, fontWeight = FontWeight.SemiBold,
-                    color = Tokens.Color.TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    title,
+                    Modifier.weight(1f, fill = false),
+                    fontSize = Tokens.Type.Subtitle.size,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Tokens.Color.TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
                 if (!sourceName.isNullOrBlank()) {
                     Text(
                         text = sourceName,
@@ -929,35 +1020,54 @@ internal fun DownloadGroupHeader(
                     )
                 }
             }
-            Text("$count 话  ${if (expanded) "⌃" else "⌄"}", color = Tokens.Color.TextSecondary, fontSize = Tokens.Type.Caption.size)
-        }
-        if (onMoveToLocal != null) {
-            DownloadIconAction(
-                icon = DockIcons.FolderPlus,
-                tooltip = "移至书库浏览器",
-                onClick = onMoveToLocal,
-                idleTint = Tokens.Color.Accent,
-                hoverTint = Tokens.Color.Accent,
-            )
-        }
-        if (onExportAll != null) {
-            DownloadIconAction(
-                icon = DockIcons.Archive,
-                tooltip = "导出整本 CBZ",
-                onClick = onExportAll,
-                idleTint = Tokens.Color.Accent,
-                hoverTint = Tokens.Color.Accent,
-            )
-        }
-        Box(Modifier.size(32.dp), contentAlignment = Alignment.Center) {
-            if (hovered) {
-                DownloadIconAction(
-                    icon = DockIcons.Trash,
-                    tooltip = "删除整部下载",
-                    semanticLabel = "删除整部下载：$title",
-                    onClick = onDelete,
-                    danger = true,
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text("$count 话", color = Tokens.Color.TextSecondary, fontSize = Tokens.Type.Caption.size)
+                Icon(
+                    imageVector = DockIcons.ChevronDown,
+                    contentDescription = null,
+                    tint = Tokens.Color.TextSecondary,
+                    modifier = Modifier
+                        .size(14.dp)
+                        .graphicsLayer { rotationZ = chevronRotation },
                 )
+            }
+        }
+        // 右侧操作图标区统一 4.dp 间距，与下方章节行右侧图标逐列垂直对齐
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            if (onMoveToLocal != null) {
+                DownloadIconAction(
+                    icon = DockIcons.FolderPlus,
+                    tooltip = "移至书库浏览器",
+                    onClick = onMoveToLocal,
+                    idleTint = Tokens.Color.AccentText,
+                    hoverTint = Tokens.Color.AccentText,
+                )
+            }
+            if (onExportAll != null) {
+                DownloadIconAction(
+                    icon = DockIcons.Archive,
+                    tooltip = "导出整本 CBZ",
+                    onClick = onExportAll,
+                    idleTint = Tokens.Color.AccentText,
+                    hoverTint = Tokens.Color.AccentText,
+                )
+            }
+            Box(Modifier.size(32.dp), contentAlignment = Alignment.Center) {
+                if (hovered) {
+                    DownloadIconAction(
+                        icon = DockIcons.Trash,
+                        tooltip = "删除整部下载",
+                        semanticLabel = "删除整部下载：$title",
+                        onClick = onDelete,
+                        danger = true,
+                    )
+                }
             }
         }
     }
@@ -977,18 +1087,63 @@ internal fun DownloadTaskCard(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    val lift = animateFloatAsState(if (hovered) -2f else 0f, tween(Tokens.Motion.HoverMs))
+    val reduced = LocalReduceMotion.current
+    val lift = animateFloatAsState(
+        targetValue = if (hovered && !reduced) -2f else 0f,
+        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
+    )
     val active = task.status == DownloadStatus.DOWNLOADING
     val failed = task.status == DownloadStatus.FAILED
+    val completed = task.status == DownloadStatus.COMPLETED
     val canPauseOrResume = task.status == DownloadStatus.DOWNLOADING || task.status == DownloadStatus.QUEUED
     Column(Modifier.fillMaxWidth()) {
     if (grouped) androidx.compose.material3.HorizontalDivider(Modifier.padding(horizontal = Tokens.Space.Md), color = Tokens.Color.BorderHairline, thickness = 1.dp)
-    Row(Modifier.fillMaxWidth().hoverable(interaction).graphicsLayer { translationY = if (grouped) 0f else lift.value.dp.toPx() }
-        .then(if (grouped) Modifier else Modifier.clip(RoundedCornerShape(Tokens.Radius.Card)).background(Tokens.Color.BgElevatedSolid)
-        .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(Tokens.Radius.Card)))
-        .padding(Tokens.Space.Md), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Tokens.Space.Sm)) {
-        Box(Modifier.size(36.dp).clip(RoundedCornerShape(Tokens.Radius.Control)).background(if (failed) Tokens.Color.Danger.copy(alpha = .08f) else if (active) Tokens.Color.AccentSoft else Tokens.Color.BgSunken), contentAlignment = Alignment.Center) {
-            Text(when (task.status) { DownloadStatus.COMPLETED -> "✓"; DownloadStatus.FAILED -> "!"; DownloadStatus.DOWNLOADING -> "↓"; else -> if (paused) "‖" else "·" }, color = if (failed) Tokens.Color.Danger else if (active) Tokens.Color.Accent else Tokens.Color.TextSecondary, fontSize = 20.sp)
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .hoverable(interaction)
+            .graphicsLayer { translationY = if (grouped) 0f else lift.value.dp.toPx() }
+            .then(
+                if (grouped) Modifier else Modifier
+                    .clip(RoundedCornerShape(Tokens.Radius.Card))
+                    .background(Tokens.Color.BgElevatedSolid)
+                    .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(Tokens.Radius.Card))
+            )
+            .padding(Tokens.Space.Md),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        val statusBg = when {
+            failed -> Tokens.Color.Danger
+            active -> Tokens.Color.Accent
+            completed -> Tokens.Color.Success
+            else -> Tokens.Color.BgSunken
+        }
+        val statusIcon = when (task.status) {
+            DownloadStatus.COMPLETED -> DockIcons.Check
+            DownloadStatus.FAILED -> DockIcons.Alert
+            DownloadStatus.DOWNLOADING -> DockIcons.Download
+            DownloadStatus.QUEUED -> if (paused) DockIcons.Pause else DockIcons.History
+        }
+        val statusTint = when {
+            failed -> Color.White
+            active -> Tokens.Color.OnAccent
+            completed -> Color.White
+            else -> Tokens.Color.TextSecondary
+        }
+        Box(
+            Modifier
+                .size(36.dp)
+                .clip(RoundedCornerShape(Tokens.Radius.Control))
+                .background(statusBg),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = statusIcon,
+                contentDescription = null,
+                tint = statusTint,
+                modifier = Modifier.size(16.dp),
+            )
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(Tokens.Space.Xs)) {
             Text(task.chapterName, color = Tokens.Color.TextPrimary, fontSize = Tokens.Type.Body.size, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -1002,55 +1157,62 @@ internal fun DownloadTaskCard(
                 DownloadStatus.FAILED -> "失败 · ${task.error ?: "请重试"}"
             }
             Text("$source · $status", color = if (failed) Tokens.Color.Danger else Tokens.Color.TextSecondary, fontSize = Tokens.Type.Caption.size, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (active || task.status == DownloadStatus.QUEUED && task.downloadedPages > 0) LinearProgressIndicator(progress = { task.progress }, modifier = Modifier.fillMaxWidth().height(3.dp), color = Tokens.Color.Accent, trackColor = Tokens.Color.BgSunken)
+            if (active || task.status == DownloadStatus.QUEUED && task.downloadedPages > 0) LinearProgressIndicator(progress = { task.progress }, modifier = Modifier.fillMaxWidth().height(3.dp), color = Tokens.Color.Indicator, trackColor = Tokens.Color.BgSunken)
         }
-        if (canPauseOrResume && onPause != null && onResume != null) {
-            if (paused) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            if (canPauseOrResume && onPause != null && onResume != null) {
+                if (paused) {
+                    DownloadIconAction(
+                        icon = DockIcons.Play,
+                        tooltip = "开始下载",
+                        onClick = onResume,
+                        idleTint = Tokens.Color.AccentText,
+                        hoverTint = Tokens.Color.AccentText,
+                    )
+                } else {
+                    DownloadIconAction(
+                        icon = DockIcons.Pause,
+                        tooltip = "暂停下载",
+                        onClick = onPause,
+                        hoverTint = Tokens.Color.AccentText,
+                    )
+                }
+            }
+            if (completed) {
                 DownloadIconAction(
-                    icon = DockIcons.Play,
-                    tooltip = "开始下载",
-                    onClick = onResume,
-                    idleTint = Tokens.Color.Accent,
-                    hoverTint = Tokens.Color.Accent,
-                )
-            } else {
-                DownloadIconAction(
-                    icon = DockIcons.Pause,
-                    tooltip = "暂停下载",
-                    onClick = onPause,
-                    hoverTint = Tokens.Color.Accent,
+                    icon = DockIcons.Shelf,
+                    tooltip = "阅读",
+                    onClick = onRead,
+                    hoverTint = Tokens.Color.AccentText,
                 )
             }
-        }
-        if (task.status == DownloadStatus.COMPLETED && onExportCbz != null) {
+            if (completed && onExportCbz != null) {
+                DownloadIconAction(
+                    icon = DockIcons.Archive,
+                    tooltip = "导出 CBZ",
+                    onClick = onExportCbz,
+                )
+            }
+            if (failed) {
+                DownloadIconAction(
+                    icon = DockIcons.Refresh,
+                    tooltip = "重试",
+                    onClick = onRetry,
+                    hoverTint = Tokens.Color.AccentText,
+                )
+            }
             DownloadIconAction(
-                icon = DockIcons.Archive,
-                tooltip = "导出 CBZ",
-                onClick = onExportCbz,
+                icon = if (completed) DockIcons.Trash else DockIcons.Close,
+                tooltip = if (completed) "删除" else "取消",
+                onClick = onDelete,
+                idleTint = Tokens.Color.TextSecondary,
+                hoverTint = Tokens.Color.TextPrimary,
+                danger = false,
             )
         }
-        if (task.status == DownloadStatus.COMPLETED) {
-            DownloadIconAction(
-                icon = DockIcons.Shelf,
-                tooltip = "阅读",
-                onClick = onRead,
-                hoverTint = Tokens.Color.Accent,
-            )
-        }
-        if (failed) {
-            DownloadIconAction(
-                icon = DockIcons.Refresh,
-                tooltip = "重试",
-                onClick = onRetry,
-                hoverTint = Tokens.Color.Accent,
-            )
-        }
-        DownloadIconAction(
-            icon = if (task.status == DownloadStatus.COMPLETED) DockIcons.Trash else DockIcons.Close,
-            tooltip = if (task.status == DownloadStatus.COMPLETED) "删除" else "取消",
-            onClick = onDelete,
-            danger = true,
-        )
     }
     }
 }
@@ -1067,14 +1229,7 @@ private fun readDownloaded(
     onRead: (ReaderTarget) -> Unit,
 ) {
     val type = DownloadManager.sourceTypeOf(task.mangaId) ?: return
-    val chapters = repository.chaptersOf(task.mangaId).map { ch ->
-        SourceChapter(
-            id = LibraryRepository.sourceChapterIdOf(ch.id),
-            name = ch.name,
-            index = ch.index,
-            pageCount = ch.pageCount,
-        )
-    }
+    val chapters = repository.sourceChaptersOf(task.mangaId)
     if (chapters.isEmpty()) return // 漫画已不在书架（孤儿任务，等清理）
     // **两边都是源站 id，直接比**（修正）：
     // `enqueue()` 存进 DownloadTask 的 `chapterId` 就是**源站 id**（`guimiezhiren#<uuid>`），

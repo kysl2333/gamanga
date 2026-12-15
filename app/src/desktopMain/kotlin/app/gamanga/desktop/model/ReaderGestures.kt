@@ -16,7 +16,7 @@ internal fun fitHeightColumnWidth(viewportWidth: Float, viewportHeight: Float, r
 internal const val STRIP_MIN_WIDTH_FRACTION = 0.4f
 
 /** Compose 桌面端每格滚轮（1.0 行）在条漫模式下对应的滚动像素。 */
-internal const val WHEEL_SCROLL_PX_PER_LINE = 300f
+internal const val WHEEL_SCROLL_PX_PER_LINE = 380f
 
 /** 沉浸模式中心轻点带占画面宽度的比例。 */
 internal const val CENTER_TAP_FRACTION = 0.3f
@@ -42,10 +42,10 @@ internal const val FLING_MAX_VELOCITY = 3200f
 internal const val FLING_MAX_MS = 920L
 
 /** 平滑滚轮指数追赶时间常数（秒）、快速连续滚轮加速下限与收尾吸附阈值（px）。 */
-internal const val WHEEL_SMOOTH_TAU_SECONDS = 0.045f
-internal const val WHEEL_SMOOTH_FAST_TAU_SECONDS = 0.022f
-internal const val WHEEL_SMOOTH_SNAP_PX = 1.5f
-internal const val WHEEL_PENDING_MAX_PX = 6000f
+internal const val WHEEL_SMOOTH_TAU_SECONDS = 0.075f
+internal const val WHEEL_SMOOTH_FAST_TAU_SECONDS = 0.038f
+internal const val WHEEL_SMOOTH_SNAP_PX = 0.5f
+internal const val WHEEL_PENDING_MAX_PX = 8000f
 internal const val PAGE_WHEEL_ACCUM_THRESHOLD = 0.8f
 
 internal fun flingDecayFactor(frictionPerSecond: Float, dtSeconds: Float): Float =
@@ -132,11 +132,14 @@ internal fun pageChapterEdge(currentIndex: Int, lastIndex: Int, forward: Boolean
     else -> ChapterEdge.NONE
 }
 
-/** Ctrl+滚轮或鼠标侧滚轮的缩放增量；普通纵向滚轮返回 null。 */
-internal fun wheelZoomStep(scrollY: Float, scrollX: Float, ctrl: Boolean, step: Float): Float? = when {
-    ctrl && scrollY != 0f -> if (scrollY < 0f) step else -step
-    !ctrl && scrollX != 0f -> if (scrollX > 0f) step else -step
-    else -> null
+/** Ctrl+滚轮或鼠标侧滚轮的缩放增量（支持触控板/高精度滚轮无级微调）；普通纵向滚轮返回 null。 */
+internal fun wheelZoomStep(scrollY: Float, scrollX: Float, ctrl: Boolean, step: Float): Float? {
+    val raw = when {
+        ctrl && scrollY != 0f -> -scrollY
+        !ctrl && scrollX != 0f -> scrollX
+        else -> return null
+    }
+    return if (abs(raw) < 1f) raw * step else if (raw > 0f) step else -step
 }
 
 /**

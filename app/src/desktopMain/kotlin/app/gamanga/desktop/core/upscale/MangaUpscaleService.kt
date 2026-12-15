@@ -39,6 +39,12 @@ sealed interface UpscalePageStatus {
     data object Failed : UpscalePageStatus
 }
 
+data class UpscaleVramNotice(
+    val model: UpscaleModelId,
+    val availableVramMb: Long?,
+    val seq: Long,
+)
+
 /**
  * 漫画页 2× AI 超分辨率调度与有界内存 LRU 缓存。
  *
@@ -67,6 +73,22 @@ object MangaUpscaleService {
 
     private val _pageStatus = MutableStateFlow<Map<String, UpscalePageStatus>>(emptyMap())
     val pageStatus: StateFlow<Map<String, UpscalePageStatus>> = _pageStatus.asStateFlow()
+
+    private val vramNoticeSeq = java.util.concurrent.atomic.AtomicLong(0L)
+    private val _vramFallbackNotice = MutableStateFlow<UpscaleVramNotice?>(null)
+    val vramFallbackNotice: StateFlow<UpscaleVramNotice?> = _vramFallbackNotice.asStateFlow()
+
+    private fun reportVramFallback(model: UpscaleModelId, availableVramMb: Long?) {
+        _vramFallbackNotice.value = UpscaleVramNotice(
+            model = model,
+            availableVramMb = availableVramMb,
+            seq = vramNoticeSeq.incrementAndGet(),
+        )
+    }
+
+    private fun clearVramFallback(model: UpscaleModelId) {
+        _vramFallbackNotice.update { if (it?.model == model) null else it }
+    }
 
     private class Flight(
         val model: UpscaleModelId,
@@ -267,9 +289,13 @@ object MangaUpscaleService {
         toCancel.forEach { it.cancel() }
         if (keepModel == null) {
             _pageStatus.value = emptyMap()
+            _vramFallbackNotice.value = null
         } else {
             val suffix = "|m=${keepModel.id}"
             _pageStatus.update { cur -> cur.filterKeys { it.endsWith(suffix) } }
+            if (_vramFallbackNotice.value?.model != keepModel) {
+                _vramFallbackNotice.value = null
+            }
         }
     }
 
@@ -283,6 +309,7 @@ object MangaUpscaleService {
             nonEmpty
         }
         _pageStatus.value = emptyMap()
+        _vramFallbackNotice.value = null
         if (hadEntries) {
             ImageCache.requestNativeReclaim()
         }
@@ -553,6 +580,11 @@ object MangaUpscaleService {
                 UpscalePageStatus.Applied
             }
             updateStatus(url, model, finalStatus)
+            if (report.vramFallback) {
+                reportVramFallback(model, report.availableVramMb)
+            } else {
+                clearVramFallback(model)
+            }
             val sizeDesc = if (downscaledFrom != null) {
                 "downscale=${downscaledFrom.first}x${downscaledFrom.second}->${dims.first}x${dims.second}->${report.width}x${report.height}"
             } else {
@@ -653,6 +685,11 @@ object MangaUpscaleService {
                 UpscalePageStatus.Applied
             }
             updateStatus(url, model, finalStatus)
+            if (report.vramFallback) {
+                reportVramFallback(model, report.availableVramMb)
+            } else {
+                clearVramFallback(model)
+            }
             val sizeDesc = if (downscaledFrom != null) {
                 "downscale=${downscaledFrom.first}x${downscaledFrom.second}->${report.inputWidth}x${report.inputHeight}->${report.width}x${report.height}"
             } else {

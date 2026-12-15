@@ -515,12 +515,12 @@ private fun CandidateRow(
         label = "migrateRowBg",
     )
     val titleColor by animateColorAsState(
-        targetValue = if (selected) Tokens.Color.Accent else Tokens.Color.TextPrimary,
+        targetValue = if (selected) Tokens.Color.AccentText else Tokens.Color.TextPrimary,
         animationSpec = spec,
         label = "migrateRowTitle",
     )
     val tagColor by animateColorAsState(
-        targetValue = if (selected) Tokens.Color.Accent else Tokens.Color.TextTertiary,
+        targetValue = if (selected) Tokens.Color.AccentText else Tokens.Color.TextTertiary,
         animationSpec = spec,
         label = "migrateRowTag",
     )

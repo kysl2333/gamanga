@@ -15,6 +15,15 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
 
+internal data class GpuVramInfo(
+    val budgetBytes: Long,
+    val currentUsageBytes: Long,
+    val dedicatedTotalBytes: Long,
+) {
+    val availableBytes: Long
+        get() = (budgetBytes - currentUsageBytes).coerceAtLeast(0L)
+}
+
 /**
  * JDK 25 Panama FFM (`java.lang.foreign`) 底层互操作工具与 Windows Win32 原生绑定。
  *
@@ -62,6 +71,179 @@ internal object Win32FfmInterop {
 
     private val mprLookup: SymbolLookup by lazy {
         loadSystem32Library("mpr.dll")
+    }
+
+    private val user32Lookup: SymbolLookup by lazy {
+        loadSystem32Library("user32.dll")
+    }
+
+    private val advapi32Lookup: SymbolLookup? by lazy {
+        runCatching { loadSystem32Library("advapi32.dll") }.getOrNull()
+    }
+
+    private val dwmapiLookup: SymbolLookup? by lazy {
+        runCatching { loadSystem32Library("dwmapi.dll") }.getOrNull()
+    }
+
+    private val dxgiLookup: SymbolLookup? by lazy {
+        runCatching { loadSystem32Library("dxgi.dll") }.getOrNull()
+    }
+
+    private val createDxgiFactory1Handle: MethodHandle? by lazy {
+        val lookup = dxgiLookup ?: return@lazy null
+        bindOptional(
+            lookup,
+            "CreateDXGIFactory1",
+            FunctionDescriptor.of(
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+            ),
+        )
+    }
+
+    // IID_IDXGIFactory1 = {770aae78-f26f-4dba-a829-253c83d1b387}
+    private val IID_IDXGIFACTORY1 = byteArrayOf(
+        0x78, 0xae.toByte(), 0x0a, 0x77,
+        0x6f, 0xf2.toByte(),
+        0xba.toByte(), 0x4d,
+        0xa8.toByte(), 0x29, 0x25, 0x3c, 0x83.toByte(), 0xd1.toByte(), 0xb3.toByte(), 0x87.toByte(),
+    )
+
+    // IID_IDXGIAdapter3 = {645967a4-1392-4310-a798-8053ce3e93fd}
+    private val IID_IDXGIADAPTER3 = byteArrayOf(
+        0xa4.toByte(), 0x67, 0x59, 0x64,
+        0x92.toByte(), 0x13,
+        0x10, 0x43,
+        0xa7.toByte(), 0x98.toByte(), 0x80.toByte(), 0x53, 0xce.toByte(), 0x3e, 0x93.toByte(), 0xfd.toByte(),
+    )
+
+    private const val DXGI_ADAPTER_FLAG_SOFTWARE = 0x2
+    private const val DXGI_MEMORY_SEGMENT_GROUP_LOCAL = 0
+    private const val DXGI_ADAPTER_DESC1_SIZE = 312L
+    private const val DXGI_ADAPTER_DESC1_DEDICATED_OFFSET = 272L
+    private const val DXGI_ADAPTER_DESC1_FLAGS_OFFSET = 304L
+    private const val DXGI_QUERY_VIDEO_MEMORY_INFO_SIZE = 32L
+
+    private const val SPI_GETCLIENTAREAANIMATION = 0x1042
+    private const val RRF_RT_REG_DWORD = 0x00000010
+    private const val KEY_NOTIFY = 0x0010
+    private const val REG_NOTIFY_CHANGE_LAST_SET = 0x00000001
+    private const val DWMWA_USE_IMMERSIVE_DARK_MODE = 20
+    private const val DWMWA_USE_IMMERSIVE_DARK_MODE_LEGACY = 19
+    private const val PERSONALIZE_SUBKEY = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
+    private const val APPS_USE_LIGHT_THEME_VALUE = "AppsUseLightTheme"
+    private val HKEY_CURRENT_USER: MemorySegment = MemorySegment.ofAddress(-0x7fffffffL)
+    private val themeWatcherStarted = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    private val regGetValueWHandle: MethodHandle? by lazy {
+        val lookup = advapi32Lookup ?: return@lazy null
+        bindOptional(
+            lookup,
+            "RegGetValueW",
+            FunctionDescriptor.of(
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+            ),
+        )
+    }
+
+    private val regOpenKeyExWHandle: MethodHandle? by lazy {
+        val lookup = advapi32Lookup ?: return@lazy null
+        bindOptional(
+            lookup,
+            "RegOpenKeyExW",
+            FunctionDescriptor.of(
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                ValueLayout.JAVA_INT,
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+            ),
+        )
+    }
+
+    private val regNotifyChangeKeyValueHandle: MethodHandle? by lazy {
+        val lookup = advapi32Lookup ?: return@lazy null
+        bindOptional(
+            lookup,
+            "RegNotifyChangeKeyValue",
+            FunctionDescriptor.of(
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+                ValueLayout.JAVA_INT,
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+                ValueLayout.JAVA_INT,
+            ),
+        )
+    }
+
+    private val regCloseKeyHandle: MethodHandle? by lazy {
+        val lookup = advapi32Lookup ?: return@lazy null
+        bindOptional(
+            lookup,
+            "RegCloseKey",
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS),
+        )
+    }
+
+    private val findWindowExWHandle: MethodHandle? by lazy {
+        bindOptional(
+            user32Lookup,
+            "FindWindowExW",
+            FunctionDescriptor.of(
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+            ),
+        )
+    }
+
+    private val getWindowThreadProcessIdHandle: MethodHandle? by lazy {
+        bindOptional(
+            user32Lookup,
+            "GetWindowThreadProcessId",
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS),
+        )
+    }
+
+    private val dwmSetWindowAttributeHandle: MethodHandle? by lazy {
+        val lookup = dwmapiLookup ?: return@lazy null
+        bindOptional(
+            lookup,
+            "DwmSetWindowAttribute",
+            FunctionDescriptor.of(
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+                ValueLayout.JAVA_INT,
+            ),
+        )
+    }
+
+    private val systemParametersInfoWHandle: MethodHandle? by lazy {
+        bindOptional(
+            user32Lookup,
+            "SystemParametersInfoW",
+            FunctionDescriptor.of(
+                ValueLayout.JAVA_INT,
+                ValueLayout.JAVA_INT,
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+                ValueLayout.JAVA_INT,
+            ),
+        )
     }
 
     private val NETRESOURCEW_LAYOUT = MemoryLayout.structLayout(
@@ -167,6 +349,304 @@ internal object Win32FfmInterop {
 
     fun isWindows(): Boolean =
         System.getProperty("os.name").orEmpty().lowercase().contains("win")
+
+    private const val VRAM_CACHE_TTL_MS = 2_000L
+    @Volatile
+    private var cachedVramSample: Pair<Long, GpuVramInfo?>? = null
+
+    /**
+     * 通过 Windows DXGI 1.4 (`IDXGIAdapter3::QueryVideoMemoryInfo`) 查询主硬件显卡当前进程的可用本地显存。
+     *
+     * CONSTRAINT: `Budget` 由 WDDM VidMm 按全系统其他进程的实时显存占用动态计算，
+     * `Budget - CurrentUsage` 反映本进程真正可分配的本地显存余量；优先查询 adapter 0 以对齐 DirectML 默认设备，
+     * 非 64 位 Windows 或调用失败时安全返回 null。
+     */
+    fun queryPrimaryGpuVramInfo(): GpuVramInfo? {
+        if (!isWindows() || ValueLayout.ADDRESS.byteSize() != 8L) return null
+        val nowMs = System.currentTimeMillis()
+        cachedVramSample?.let { (ts, info) ->
+            if (nowMs - ts in 0L until VRAM_CACHE_TTL_MS) return info
+        }
+        val createFactory = createDxgiFactory1Handle ?: return null
+        val queried = runCatching {
+            Arena.ofConfined().use { arena ->
+                val iidFactory = allocBytes(arena, IID_IDXGIFACTORY1)
+                val iidAdapter3 = allocBytes(arena, IID_IDXGIADAPTER3)
+                val factoryOut = arena.allocate(ValueLayout.ADDRESS)
+                factoryOut.set(ValueLayout.ADDRESS, 0L, MemorySegment.NULL)
+                val hrFactory = createFactory.invokeExact(iidFactory, factoryOut) as Int
+                if (hrFactory < 0) return@use null
+                val factory = factoryOut.get(ValueLayout.ADDRESS, 0L)
+                if (factory == MemorySegment.NULL) return@use null
+                try {
+                    val enumAdapters1 = comVtableHandle(
+                        factory,
+                        12,
+                        FunctionDescriptor.of(
+                            ValueLayout.JAVA_INT,
+                            ValueLayout.ADDRESS,
+                            ValueLayout.JAVA_INT,
+                            ValueLayout.ADDRESS,
+                        ),
+                    )
+                    val adapterOut = arena.allocate(ValueLayout.ADDRESS)
+                    val adapter3Out = arena.allocate(ValueLayout.ADDRESS)
+                    val desc1 = arena.allocate(DXGI_ADAPTER_DESC1_SIZE, 8L)
+                    val memInfo = arena.allocate(DXGI_QUERY_VIDEO_MEMORY_INFO_SIZE, 8L)
+                    var bestDedicated = 0L
+                    var bestInfo: GpuVramInfo? = null
+                    for (idx in 0 until 16) {
+                        adapterOut.set(ValueLayout.ADDRESS, 0L, MemorySegment.NULL)
+                        val hrEnum = enumAdapters1.invokeExact(factory, idx, adapterOut) as Int
+                        if (hrEnum < 0) break
+                        val adapter1 = adapterOut.get(ValueLayout.ADDRESS, 0L)
+                        if (adapter1 == MemorySegment.NULL) break
+                        try {
+                            desc1.fill(0)
+                            val getDesc1 = comVtableHandle(
+                                adapter1,
+                                10,
+                                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS),
+                            )
+                            val hrDesc = getDesc1.invokeExact(adapter1, desc1) as Int
+                            if (hrDesc < 0) continue
+                            val flags = desc1.get(ValueLayout.JAVA_INT, DXGI_ADAPTER_DESC1_FLAGS_OFFSET)
+                            if ((flags and DXGI_ADAPTER_FLAG_SOFTWARE) != 0) continue
+                            val dedicated = desc1.get(ValueLayout.JAVA_LONG, DXGI_ADAPTER_DESC1_DEDICATED_OFFSET)
+                            if (dedicated <= 0L) continue
+                            if (idx > 0 && dedicated <= bestDedicated) continue
+
+                            adapter3Out.set(ValueLayout.ADDRESS, 0L, MemorySegment.NULL)
+                            val qi = comVtableHandle(
+                                adapter1,
+                                0,
+                                FunctionDescriptor.of(
+                                    ValueLayout.JAVA_INT,
+                                    ValueLayout.ADDRESS,
+                                    ValueLayout.ADDRESS,
+                                    ValueLayout.ADDRESS,
+                                ),
+                            )
+                            val hrQi = qi.invokeExact(adapter1, iidAdapter3, adapter3Out) as Int
+                            if (hrQi < 0) continue
+                            val adapter3 = adapter3Out.get(ValueLayout.ADDRESS, 0L)
+                            if (adapter3 == MemorySegment.NULL) continue
+                            try {
+                                memInfo.fill(0)
+                                val queryMem = comVtableHandle(
+                                    adapter3,
+                                    14,
+                                    FunctionDescriptor.of(
+                                        ValueLayout.JAVA_INT,
+                                        ValueLayout.ADDRESS,
+                                        ValueLayout.JAVA_INT,
+                                        ValueLayout.JAVA_INT,
+                                        ValueLayout.ADDRESS,
+                                    ),
+                                )
+                                val hrMem = queryMem.invokeExact(
+                                    adapter3,
+                                    0,
+                                    DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+                                    memInfo,
+                                ) as Int
+                                if (hrMem >= 0) {
+                                    val budget = memInfo.get(ValueLayout.JAVA_LONG, 0L).coerceAtLeast(0L)
+                                    val usage = memInfo.get(ValueLayout.JAVA_LONG, 8L).coerceAtLeast(0L)
+                                    val info = GpuVramInfo(
+                                        budgetBytes = budget,
+                                        currentUsageBytes = usage,
+                                        dedicatedTotalBytes = dedicated,
+                                    )
+                                    if (idx == 0) return@use info
+                                    bestDedicated = dedicated
+                                    bestInfo = info
+                                }
+                            } finally {
+                                comRelease(adapter3)
+                            }
+                        } finally {
+                            comRelease(adapter1)
+                        }
+                    }
+                    bestInfo
+                } finally {
+                    comRelease(factory)
+                }
+            }
+        }.getOrNull()
+        cachedVramSample = nowMs to queried
+        return queried
+    }
+
+    private fun comVtableHandle(
+        comPtr: MemorySegment,
+        slotIndex: Int,
+        desc: FunctionDescriptor,
+    ): MethodHandle {
+        val vtable = comPtr.reinterpret(8L).get(ValueLayout.ADDRESS, 0L)
+        val fnPtr = vtable.reinterpret((slotIndex + 1).toLong() * 8L)
+            .get(ValueLayout.ADDRESS, slotIndex.toLong() * 8L)
+        return linker.downcallHandle(fnPtr, desc)
+    }
+
+    private fun comRelease(comPtr: MemorySegment) {
+        if (comPtr == MemorySegment.NULL) return
+        runCatching {
+            val release = comVtableHandle(
+                comPtr,
+                2,
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS),
+            )
+            release.invokeExact(comPtr) as Int
+        }
+    }
+
+    /**
+     * 读取 Windows 系统「动画效果」无障碍设置（SPI_GETCLIENTAREAANIMATION = 0x1042）。
+     * 非 Windows 或调用失败时安全返回 true（默认保留动画）。
+     */
+    fun isWindowsClientAreaAnimationEnabled(): Boolean {
+        if (!isWindows()) return true
+        return runCatching {
+            val handle = systemParametersInfoWHandle ?: return@runCatching true
+            Arena.ofConfined().use { arena ->
+                val outBool = arena.allocate(ValueLayout.JAVA_INT)
+                outBool.set(ValueLayout.JAVA_INT, 0L, 1)
+                val ok = handle.invokeExact(SPI_GETCLIENTAREAANIMATION, 0, outBool, 0) as Int
+                if (ok == 0) true else outBool.get(ValueLayout.JAVA_INT, 0L) != 0
+            }
+        }.getOrDefault(true)
+    }
+
+    /**
+     * 读取 Windows 系统应用主题（HKCU\...\Personalize\AppsUseLightTheme）。
+     * 非 Windows 或失败时安全返回 true（亮色）。
+     */
+    fun isWindowsAppsUseLightTheme(): Boolean {
+        if (!isWindows()) return true
+        return runCatching {
+            val handle = regGetValueWHandle ?: return@runCatching true
+            Arena.ofConfined().use { arena ->
+                val subKeySeg = allocUtf16CString(arena, PERSONALIZE_SUBKEY)
+                val valueSeg = allocUtf16CString(arena, APPS_USE_LIGHT_THEME_VALUE)
+                val outVal = arena.allocate(ValueLayout.JAVA_INT)
+                val cbData = arena.allocate(ValueLayout.JAVA_INT)
+                outVal.set(ValueLayout.JAVA_INT, 0L, 1)
+                cbData.set(ValueLayout.JAVA_INT, 0L, 4)
+                val rc = handle.invokeExact(
+                    HKEY_CURRENT_USER,
+                    subKeySeg,
+                    valueSeg,
+                    RRF_RT_REG_DWORD,
+                    MemorySegment.NULL,
+                    outVal,
+                    cbData,
+                ) as Int
+                if (rc != 0) true else outVal.get(ValueLayout.JAVA_INT, 0L) != 0
+            }
+        }.getOrDefault(true)
+    }
+
+    /**
+     * 启动单实例守护线程监听 Windows 深浅色注册表变化，事件驱动零轮询回调 [onLightThemeChanged]。
+     */
+    fun startWindowsThemeWatcher(onLightThemeChanged: (Boolean) -> Unit) {
+        if (!isWindows()) return
+        if (!themeWatcherStarted.compareAndSet(false, true)) return
+        val openHandle = regOpenKeyExWHandle ?: return
+        val notifyHandle = regNotifyChangeKeyValueHandle ?: return
+        val closeHandle = regCloseKeyHandle ?: return
+
+        val t = Thread({
+            var lastLight = isWindowsAppsUseLightTheme()
+            runCatching {
+                Arena.ofConfined().use { arena ->
+                    val subKeySeg = allocUtf16CString(arena, PERSONALIZE_SUBKEY)
+                    val phKey = arena.allocate(ValueLayout.ADDRESS)
+                    val openRc = openHandle.invokeExact(
+                        HKEY_CURRENT_USER,
+                        subKeySeg,
+                        0,
+                        KEY_NOTIFY,
+                        phKey,
+                    ) as Int
+                    if (openRc != 0) return@use
+                    val keyHandle = phKey.get(ValueLayout.ADDRESS, 0L)
+                    if (keyHandle == MemorySegment.NULL) return@use
+                    try {
+                        while (!Thread.currentThread().isInterrupted) {
+                            val waitRc = notifyHandle.invokeExact(
+                                keyHandle,
+                                0,
+                                REG_NOTIFY_CHANGE_LAST_SET,
+                                MemorySegment.NULL,
+                                0,
+                            ) as Int
+                            if (waitRc != 0) break
+                            val nowLight = isWindowsAppsUseLightTheme()
+                            if (nowLight != lastLight) {
+                                lastLight = nowLight
+                                runCatching { onLightThemeChanged(nowLight) }
+                            }
+                        }
+                    } finally {
+                        runCatching { closeHandle.invokeExact(keyHandle) as Int }
+                    }
+                }
+            }
+        }, "gamanga-win-theme-watcher")
+        t.isDaemon = true
+        t.start()
+    }
+
+    /**
+     * 通过 `dwmapi.dll!DwmSetWindowAttribute` 同步当前进程全部顶层窗口的暗色标题栏/边框帧。
+     */
+    fun applyWindowsDarkModeToProcessWindows(dark: Boolean) {
+        if (!isWindows()) return
+        runCatching {
+            val findWin = findWindowExWHandle ?: return@runCatching
+            val getPid = getWindowThreadProcessIdHandle ?: return@runCatching
+            val setAttr = dwmSetWindowAttributeHandle ?: return@runCatching
+            val currentPid = ProcessHandle.current().pid().toInt()
+            Arena.ofConfined().use { arena ->
+                val pidOut = arena.allocate(ValueLayout.JAVA_INT)
+                val attrVal = arena.allocate(ValueLayout.JAVA_INT)
+                attrVal.set(ValueLayout.JAVA_INT, 0L, if (dark) 1 else 0)
+                var child = MemorySegment.NULL
+                var guard = 0
+                while (guard++ < 4096) {
+                    val hwnd = findWin.invokeExact(
+                        MemorySegment.NULL,
+                        child,
+                        MemorySegment.NULL,
+                        MemorySegment.NULL,
+                    ) as MemorySegment
+                    if (hwnd == MemorySegment.NULL || hwnd.address() == 0L) break
+                    child = hwnd
+                    pidOut.set(ValueLayout.JAVA_INT, 0L, 0)
+                    getPid.invokeExact(hwnd, pidOut) as Int
+                    if (pidOut.get(ValueLayout.JAVA_INT, 0L) == currentPid) {
+                        val hr = setAttr.invokeExact(
+                            hwnd,
+                            DWMWA_USE_IMMERSIVE_DARK_MODE,
+                            attrVal,
+                            4,
+                        ) as Int
+                        if (hr < 0) {
+                            setAttr.invokeExact(
+                                hwnd,
+                                DWMWA_USE_IMMERSIVE_DARK_MODE_LEGACY,
+                                attrVal,
+                                4,
+                            ) as Int
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     fun setDllDirectory(binDir: File?) {
         if (!isWindows()) return

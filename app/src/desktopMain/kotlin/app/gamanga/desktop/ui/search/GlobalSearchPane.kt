@@ -96,6 +96,7 @@ import app.gamanga.desktop.ui.shell.DockIcons
 import app.gamanga.desktop.ui.shell.DragStripHeight
 import app.gamanga.desktop.ui.shell.WaveIconButton
 import app.gamanga.desktop.ui.theme.AppFont
+import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
 import kotlinx.coroutines.delay
@@ -327,7 +328,7 @@ private fun ExpandBadge(hidden: Int, onClick: () -> Unit) {
             .fillMaxWidth()
             .aspectRatio(3f / 4f)
             .clip(RoundedCornerShape(Tokens.Radius.Card))
-            .background(if (hovered) Tokens.Color.BgSunken else Color(0xCCFFFFFF))
+            .background(if (hovered) Tokens.Color.BgSunken else Tokens.Color.BgElevatedSolid)
             .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(Tokens.Radius.Card))
             .hoverable(interaction)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick),
@@ -336,7 +337,7 @@ private fun ExpandBadge(hidden: Int, onClick: () -> Unit) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             MixText(
                 text = "+$hidden",
-                color = Tokens.Color.Accent,
+                color = Tokens.Color.AccentText,
                 fontSize = Tokens.Type.Subtitle.size,
                 style = Tokens.Type.Subtitle.copy(weight = FontWeight.SemiBold).toTextStyle()
                     .copy(fontFeatureSettings = "tnum"),
@@ -524,7 +525,7 @@ private fun SourceSectionTitle(
                 style = Tokens.Type.Micro.toTextStyle(),
             )
             state is SourceSearchState.Loading -> Row(verticalAlignment = Alignment.CenterVertically) {
-                CircularProgressIndicator(Modifier.size(13.dp), strokeWidth = 1.6.dp, color = Tokens.Color.Accent)
+                CircularProgressIndicator(Modifier.size(13.dp), strokeWidth = 1.6.dp, color = Tokens.Color.Indicator)
                 Spacer(Modifier.width(6.dp))
                 MixText(
                     text = "搜索中",
@@ -636,7 +637,7 @@ internal fun SearchCard(
                 )
                 .clip(RoundedCornerShape(Tokens.Radius.Card))
                 .then(
-                    if (picked) Modifier.border(3.dp, Tokens.Color.Accent, RoundedCornerShape(Tokens.Radius.Card))
+                    if (picked) Modifier.border(3.dp, Tokens.Color.Indicator, RoundedCornerShape(Tokens.Radius.Card))
                     else Modifier
                 )
                 .aspectRatio(3f / 4f)
@@ -659,10 +660,10 @@ internal fun SearchCard(
                         .size(24.dp)
                         .shadow(2.dp, CircleShape)
                         .clip(CircleShape)
-                        .background(if (picked) Tokens.Color.Accent else Color(0xEBFFFFFF))
+                        .background(if (picked) Tokens.Color.Accent else Tokens.Color.BgElevatedSolid.copy(alpha = 0.92f))
                         .border(
                             width = 1.5.dp,
-                            color = if (picked) Tokens.Color.Accent else Color(0x2E000000),
+                            color = if (picked) Tokens.Color.Indicator else Tokens.Color.BorderHairline,
                             shape = CircleShape,
                         ),
                     contentAlignment = Alignment.Center,
@@ -729,16 +730,21 @@ fun SuccessCheckBadge(
     animationKey: Any? = Unit,
     modifier: Modifier = Modifier,
 ) {
-    val progress = remember { Animatable(0f) }
-    LaunchedEffect(animationKey) {
-        progress.snapTo(0f)
-        progress.animateTo(
-            targetValue = 1f,
-            animationSpec = spring(
-                dampingRatio = 0.62f,
-                stiffness = Spring.StiffnessMediumLow,
-            ),
-        )
+    val reduced = LocalReduceMotion.current
+    val progress = remember { Animatable(if (reduced) 1f else 0f) }
+    LaunchedEffect(animationKey, reduced) {
+        if (reduced) {
+            progress.snapTo(1f)
+        } else {
+            progress.snapTo(0f)
+            progress.animateTo(
+                targetValue = 1f,
+                animationSpec = spring(
+                    dampingRatio = 0.62f,
+                    stiffness = Spring.StiffnessMediumLow,
+                ),
+            )
+        }
     }
     val p = progress.value
     Box(
@@ -813,6 +819,8 @@ fun CopyTitleIconButton(
     Box(modifier, contentAlignment = Alignment.Center) {
         if (hovered || copied) {
             val bubbleShape = RoundedCornerShape(6.dp)
+            val bubbleBg = if (Tokens.Color.IsDark) Tokens.Color.BgSunken else Tokens.Color.TextPrimary
+            val bubbleFg = if (Tokens.Color.IsDark) Tokens.Color.TextPrimary else Color.White
             Popup(
                 alignment = Alignment.TopCenter,
                 offset = IntOffset(0, with(density) { (-(buttonSize.value + 8f)).dp.roundToPx() }),
@@ -822,12 +830,13 @@ fun CopyTitleIconButton(
                     Modifier
                         .shadow(6.dp, bubbleShape, clip = false)
                         .clip(bubbleShape)
-                        .background(Tokens.Color.TextPrimary)
+                        .background(bubbleBg)
+                        .border(1.dp, Tokens.Color.BorderHairline, bubbleShape)
                         .padding(horizontal = 7.dp, vertical = 3.dp),
                 ) {
                     MixText(
                         text = if (copied) "已复制" else "复制书名",
-                        color = Color.White,
+                        color = bubbleFg,
                         fontSize = Tokens.Type.Micro.size,
                         style = Tokens.Type.Micro.toTextStyle(),
                     )
@@ -923,6 +932,7 @@ fun SearchTopBar(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
+    val focusIndicator = if (accent == Tokens.Color.Accent) Tokens.Color.Indicator else accent
     val focusRequester = remember { FocusRequester() }
     var fieldValue by remember {
         mutableStateOf(TextFieldValue(text = query, selection = TextRange(query.length)))
@@ -955,7 +965,7 @@ fun SearchTopBar(
                     .background(Tokens.Color.BgElevatedSolid)
                     .border(
                         width = 1.dp,
-                        color = if (focused) accent.copy(alpha = 0.45f) else Tokens.Color.BorderHairline,
+                        color = if (focused) focusIndicator.copy(alpha = 0.55f) else Tokens.Color.BorderHairline,
                         shape = RoundedCornerShape(Tokens.Radius.Capsule),
                     )
                     .padding(horizontal = 16.dp),
@@ -987,7 +997,7 @@ fun SearchTopBar(
                         },
                         singleLine = true,
                         textStyle = Tokens.Type.Body.toTextStyle(AppFont.Ui).copy(color = Tokens.Color.TextPrimary),
-                        cursorBrush = SolidColor(accent),
+                        cursorBrush = SolidColor(focusIndicator),
                         interactionSource = interaction,
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                         keyboardActions = KeyboardActions(onSearch = {

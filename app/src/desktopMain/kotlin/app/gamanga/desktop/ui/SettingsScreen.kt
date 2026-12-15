@@ -312,7 +312,7 @@ private fun SettingsSearchResultRow(
     ) {
         MixText(
             item.title,
-            color = if (active) Tokens.Color.Accent else Tokens.Color.TextPrimary,
+            color = if (active) Tokens.Color.AccentText else Tokens.Color.TextPrimary,
             fontSize = 12.5.sp,
             maxLines = 1,
         )
@@ -335,7 +335,7 @@ private fun SettingsSearchField(value: String, onValueChange: (String) -> Unit) 
         Modifier.fillMaxWidth().height(34.dp)
             .clip(shape)
             .background(Tokens.Color.BgSunken)
-            .border(1.dp, if (focused) Tokens.Color.Accent.copy(alpha = .45f) else Color.Transparent, shape)
+            .border(1.dp, if (focused) Tokens.Color.Indicator.copy(alpha = .5f) else Color.Transparent, shape)
             .padding(horizontal = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -350,14 +350,14 @@ private fun SettingsSearchField(value: String, onValueChange: (String) -> Unit) 
                 onValueChange = onValueChange,
                 singleLine = true,
                 textStyle = TextStyle(fontSize = 12.sp, color = Tokens.Color.TextPrimary, fontFamily = AppFont.Ui),
-                cursorBrush = SolidColor(Tokens.Color.Accent),
+                cursorBrush = SolidColor(Tokens.Color.Indicator),
                 interactionSource = interaction,
                 modifier = Modifier.fillMaxWidth(),
             )
         }
         if (value.isNotEmpty()) {
             Box(
-                Modifier.size(16.dp).clip(CircleShape).background(Color(0x14000000))
+                Modifier.size(16.dp).clip(CircleShape).background(Tokens.Color.BorderHairline)
                     .primaryPress { onValueChange("") },
                 contentAlignment = Alignment.Center,
             ) { MixText("×", color = Tokens.Color.TextSecondary, fontSize = 11.sp) }

@@ -1741,6 +1741,8 @@ object AiTranslateCache {
             size > MAX_ENTRIES
     }
 
+    private const val KEY_SEP = '\u0000'
+
     fun key(
         pageUrl: String,
         mode: AiTranslateMode,
@@ -1748,9 +1750,20 @@ object AiTranslateCache {
         targetLang: TranslateTargetLang,
         model: String,
         effort: AiReasoningEffort = AiReasoningEffort.LOW,
+        provider: String = "",
+        textDirection: TranslateTextDirection = TranslateTextDirection.AUTO,
     ): String {
         val cropKey = if (crop == null) "full" else "%.2f,%.2f,%.2f,%.2f".format(crop.left, crop.top, crop.right, crop.bottom)
-        return "$pageUrl|${mode.name}|$cropKey|${targetLang.code}|$model|${effort.apiValue}"
+        return listOf(
+            pageUrl,
+            mode.name,
+            cropKey,
+            targetLang.code,
+            provider,
+            model,
+            effort.apiValue,
+            textDirection.id,
+        ).joinToString(KEY_SEP.toString())
     }
 
     @Synchronized
@@ -1759,6 +1772,18 @@ object AiTranslateCache {
     @Synchronized
     fun put(key: String, value: AiTranslateResult) {
         map[key] = value
+    }
+
+    @Synchronized
+    fun removeByPageUrls(pageUrls: Set<String>) {
+        if (pageUrls.isEmpty()) return
+        val iter = map.keys.iterator()
+        while (iter.hasNext()) {
+            val url = iter.next().substringBefore(KEY_SEP)
+            if (url in pageUrls) {
+                iter.remove()
+            }
+        }
     }
 
     @Synchronized

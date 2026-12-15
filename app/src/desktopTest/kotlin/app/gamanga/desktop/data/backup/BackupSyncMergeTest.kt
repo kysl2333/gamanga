@@ -149,7 +149,7 @@ class BackupSyncMergeTest {
         assertTrue(syncA1.uploadedMerged)
         assertEquals(1, fakeCloud.uploadCount)
 
-        // 设备 B 独立数据（另一本书 + k:100 的新书签 + 不同本地路径）
+        // 设备 B 独立数据（另一本书 + g:200 的新书签 + 不同本地路径）
         val dbB = newDb()
         val repoB = LibraryRepository(dbB)
         val mgrB = BackupManager(dbB, repoB)
@@ -157,7 +157,7 @@ class BackupSyncMergeTest {
         dbB.mangaQueries.insertChapter("g:200#c1", "g:200", "第1话", 0, 0, 16, 0)
         dbB.mangaQueries.upsertProgress("g:200", "g:200#c1", 4, 16, 2000L)
         repoB.setPref(LibraryRepository.PREF_LOCAL_LIBRARY_ROOT, "D:/DeviceB/Books")
-        repoB.toggleBookmark("k:100", "k:100#c1", "第1话", 10)
+        repoB.toggleBookmark("g:200", "g:200#c1", "第1话", 10)
 
         // B 双向同步 -> 拿到 A 的书与进度、保留自己路径不被 A 覆盖、把两本全集回推云端并留 prev
         val syncB1 = mgrB.syncWithTransport(fakeCloud)
@@ -174,7 +174,7 @@ class BackupSyncMergeTest {
         assertNotNull(dbA.mangaQueries.selectMangaById("g:200").executeAsOneOrNull())
         assertEquals(4, repoA.progressOf("g:200")?.page)
         assertEquals("C:/DeviceA/Books", repoA.getPref(LibraryRepository.PREF_LOCAL_LIBRARY_ROOT))
-        assertEquals(1, dbA.mangaQueries.selectBookmarksByManga("k:100").executeAsList().size)
+        assertEquals(1, dbA.mangaQueries.selectBookmarksByManga("g:200").executeAsList().size)
 
         // B 再次同步（双方已完全收敛）-> 不再触发重复上传
         val prevUploads = fakeCloud.uploadCount

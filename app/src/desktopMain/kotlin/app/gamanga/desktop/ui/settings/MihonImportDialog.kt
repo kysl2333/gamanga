@@ -476,7 +476,7 @@ private fun ImportRow(
                     onValueChange = onAlias,
                     singleLine = true,
                     textStyle = Tokens.Type.Caption.toTextStyle().copy(color = Tokens.Color.TextPrimary),
-                    cursorBrush = SolidColor(Tokens.Color.Accent),
+                    cursorBrush = SolidColor(Tokens.Color.Indicator),
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
@@ -541,7 +541,7 @@ private fun SearchButton(searching: Boolean, found: Int, enabled: Boolean, onCli
             )
             .border(
                 1.dp,
-                if (searching) Tokens.Color.Accent.copy(alpha = 0.35f)
+                if (searching) Tokens.Color.Indicator.copy(alpha = 0.45f)
                 else Tokens.Color.BorderHairline,
                 RoundedCornerShape(Tokens.Radius.Capsule),
             )
@@ -562,7 +562,7 @@ private fun SearchButton(searching: Boolean, found: Int, enabled: Boolean, onCli
         MixText(
             text,
             color = when {
-                searching -> Tokens.Color.Accent
+                searching -> Tokens.Color.AccentText
                 hovered && enabled -> Tokens.Color.TextPrimary
                 else -> Tokens.Color.TextSecondary
             },
@@ -654,7 +654,7 @@ private fun ImportProgressRow(p: MihonImportProgress) {
                     .fillMaxWidth(ratio)
                     .height(4.dp)
                     .clip(RoundedCornerShape(Tokens.Radius.Capsule))
-                    .background(Tokens.Color.Accent),
+                    .background(Tokens.Color.Indicator),
             )
         }
     }
@@ -670,9 +670,10 @@ private fun InlineSpinner(size: Dp = 12.dp) {
         animationSpec = infiniteRepeatable(tween(800, easing = LinearEasing)),
         label = "searchAngle",
     )
+    val spinnerColor = Tokens.Color.Indicator
     Canvas(Modifier.size(size).graphicsLayer { rotationZ = angle }) {
         drawArc(
-            color = Tokens.Color.Accent,
+            color = spinnerColor,
             startAngle = -90f,
             sweepAngle = 270f,
             useCenter = false,
@@ -700,7 +701,7 @@ private fun StatusBadge(status: MihonRowStatus) {
 
 @Composable
 private fun CheckDot(checked: Boolean, enabled: Boolean, onClick: () -> Unit) {
-    val tint = if (checked) Tokens.Color.Accent else Tokens.Color.TextTertiary
+    val tint = if (checked) Tokens.Color.Indicator else Tokens.Color.TextTertiary
     Box(
         Modifier
             .size(22.dp)
@@ -716,6 +717,7 @@ private fun CheckDot(checked: Boolean, enabled: Boolean, onClick: () -> Unit) {
         contentAlignment = Alignment.Center,
     ) {
         if (checked) {
+            val checkInk = Tokens.Color.OnAccent
             Canvas(Modifier.size(11.dp)) {
                 val p = androidx.compose.ui.graphics.Path().apply {
                     moveTo(size.width * 0.12f, size.height * 0.55f)
@@ -724,7 +726,7 @@ private fun CheckDot(checked: Boolean, enabled: Boolean, onClick: () -> Unit) {
                 }
                 drawPath(
                     p,
-                    color = Tokens.Color.OnAccent,
+                    color = checkInk,
                     style = Stroke(width = 2f, cap = StrokeCap.Round),
                 )
             }
@@ -794,7 +796,7 @@ private fun SmallAction(text: String, enabled: Boolean = true, onClick: () -> Un
         text,
         color = when {
             !enabled -> Tokens.Color.TextTertiary
-            hovered -> Tokens.Color.Accent
+            hovered -> Tokens.Color.AccentText
             else -> Tokens.Color.TextSecondary
         },
         fontSize = Tokens.Type.Caption.size,
@@ -855,7 +857,7 @@ private fun CandidateRow(candidate: MihonCandidate, onClick: () -> Unit) {
     ) {
         MixText(
             "用这本",
-            color = Tokens.Color.Accent,
+            color = Tokens.Color.AccentText,
             fontSize = Tokens.Type.Micro.size,
             style = Tokens.Type.Micro.toTextStyle(),
         )

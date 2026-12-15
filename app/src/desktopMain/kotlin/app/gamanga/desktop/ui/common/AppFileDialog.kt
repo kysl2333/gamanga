@@ -43,6 +43,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -461,7 +462,7 @@ private fun AppFileDialogBody(
                     .background(Tokens.Color.AccentSoft),
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(headerIcon, contentDescription = null, tint = Tokens.Color.Accent, modifier = Modifier.size(16.dp))
+                Icon(headerIcon, contentDescription = null, tint = Tokens.Color.AccentText, modifier = Modifier.size(16.dp))
             }
             Spacer(Modifier.width(Tokens.Space.Md))
             Column {
@@ -612,7 +613,7 @@ private fun AppFileDialogBody(
                                 .background(Tokens.Color.BgSunken)
                                 .border(
                                     1.dp,
-                                    if (editingPath) Tokens.Color.Accent.copy(alpha = 0.5f) else Tokens.Color.BorderHairline,
+                                    if (editingPath) Tokens.Color.Indicator.copy(alpha = 0.5f) else Tokens.Color.BorderHairline,
                                     RoundedCornerShape(8.dp),
                                 )
                                 .clickable(
@@ -631,7 +632,7 @@ private fun AppFileDialogBody(
                                     onValueChange = { pathDraft = it },
                                     singleLine = true,
                                     textStyle = Tokens.Type.Caption.toTextStyle(AppFont.Ui).copy(color = Tokens.Color.TextPrimary),
-                                    cursorBrush = SolidColor(Tokens.Color.Accent),
+                                    cursorBrush = SolidColor(Tokens.Color.Indicator),
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .onPreviewKeyEvent { e ->
@@ -734,7 +735,7 @@ private fun AppFileDialogBody(
                                     onValueChange = { filterQuery = it },
                                     singleLine = true,
                                     textStyle = Tokens.Type.Caption.toTextStyle(AppFont.Ui).copy(color = Tokens.Color.TextPrimary),
-                                    cursorBrush = SolidColor(Tokens.Color.Accent),
+                                    cursorBrush = SolidColor(Tokens.Color.Indicator),
                                     modifier = Modifier.fillMaxWidth(),
                                 )
                             }
@@ -742,7 +743,7 @@ private fun AppFileDialogBody(
                                 MixText(
                                     text = "清空",
                                     style = Tokens.Type.Micro.toTextStyle(),
-                                    color = Tokens.Color.Accent,
+                                    color = Tokens.Color.AccentText,
                                     modifier = Modifier.clickable { filterQuery = "" },
                                 )
                             }
@@ -791,7 +792,7 @@ private fun AppFileDialogBody(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            MixText("新建文件夹：", style = Tokens.Type.Caption.toTextStyle(), color = Tokens.Color.Accent)
+                            MixText("新建文件夹：", style = Tokens.Type.Caption.toTextStyle(), color = Tokens.Color.AccentText)
                             Box(
                                 Modifier
                                     .weight(1f)
@@ -809,7 +810,7 @@ private fun AppFileDialogBody(
                                     onValueChange = { newFolderName = it },
                                     singleLine = true,
                                     textStyle = Tokens.Type.Caption.toTextStyle(AppFont.Ui).copy(color = Tokens.Color.TextPrimary),
-                                    cursorBrush = SolidColor(Tokens.Color.Accent),
+                                    cursorBrush = SolidColor(Tokens.Color.Indicator),
                                     modifier = Modifier.fillMaxWidth(),
                                 )
                             }
@@ -952,7 +953,7 @@ private fun AppFileDialogBody(
                         onValueChange = { fileNameInput = it; localError = null },
                         singleLine = true,
                         textStyle = Tokens.Type.Body.toTextStyle(AppFont.Ui).copy(color = Tokens.Color.TextPrimary),
-                        cursorBrush = SolidColor(Tokens.Color.Accent),
+                        cursorBrush = SolidColor(Tokens.Color.Indicator),
                         modifier = Modifier
                             .fillMaxWidth()
                             .onPreviewKeyEvent { e ->
@@ -1054,7 +1055,7 @@ private fun PreviewInspectorPane(
                     Icon(
                         imageVector = iconForFile(selected),
                         contentDescription = null,
-                        tint = Tokens.Color.Accent,
+                        tint = Tokens.Color.AccentText,
                         modifier = Modifier.size(34.dp),
                     )
                     Spacer(Modifier.height(8.dp))
@@ -1104,7 +1105,7 @@ private fun PreviewInspectorPane(
             )
             preview.subtitle?.let {
                 Spacer(Modifier.height(2.dp))
-                MixText(it, style = Tokens.Type.Micro.toTextStyle(), color = Tokens.Color.Accent)
+                MixText(it, style = Tokens.Type.Micro.toTextStyle(), color = Tokens.Color.AccentText)
             }
             preview.detail?.let {
                 Spacer(Modifier.height(2.dp))
@@ -1152,7 +1153,7 @@ private fun EntryGridCard(
         targetValue = when {
             selected -> Tokens.Color.AccentSoft
             hovered -> Tokens.Color.BgElevatedSolid
-            else -> Color(0x88FFFFFF)
+            else -> Tokens.Color.BgElevatedSolid.copy(alpha = 0.72f)
         },
         animationSpec = tween(140),
         label = "gridCardBg",
@@ -1164,7 +1165,7 @@ private fun EntryGridCard(
             .background(bg)
             .border(
                 width = if (selected) 1.5.dp else 1.dp,
-                color = if (selected) Tokens.Color.Accent else Tokens.Color.BorderHairline,
+                color = if (selected) Tokens.Color.Indicator else Tokens.Color.BorderHairline,
                 shape = shape,
             )
             .hoverable(interaction)
@@ -1200,7 +1201,7 @@ private fun EntryGridCard(
                 Icon(
                     imageVector = iconForFile(file),
                     contentDescription = null,
-                    tint = if (file.isDirectory) Tokens.Color.Accent else Tokens.Color.TextSecondary,
+                    tint = if (file.isDirectory) Tokens.Color.AccentText else Tokens.Color.TextSecondary,
                     modifier = Modifier.size(28.dp),
                 )
             }
@@ -1209,7 +1210,7 @@ private fun EntryGridCard(
         MixText(
             text = file.name,
             style = Tokens.Type.Micro.toTextStyle().copy(fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal),
-            color = if (selected) Tokens.Color.Accent else Tokens.Color.TextPrimary,
+            color = if (selected) Tokens.Color.AccentText else Tokens.Color.TextPrimary,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
             textAlign = TextAlign.Center,
@@ -1262,14 +1263,14 @@ private fun EntryListRow(
         Icon(
             imageVector = iconForFile(file),
             contentDescription = null,
-            tint = if (file.isDirectory) Tokens.Color.Accent else Tokens.Color.TextTertiary,
+            tint = if (file.isDirectory) Tokens.Color.AccentText else Tokens.Color.TextTertiary,
             modifier = Modifier.size(15.dp),
         )
         Spacer(Modifier.width(Tokens.Space.Sm))
         MixText(
             text = file.name,
             style = Tokens.Type.Caption.toTextStyle(),
-            color = if (selected) Tokens.Color.Accent else Tokens.Color.TextPrimary,
+            color = if (selected) Tokens.Color.AccentText else Tokens.Color.TextPrimary,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
@@ -1323,7 +1324,7 @@ private fun SidebarPlaceRow(place: QuickPlace, active: Boolean, onClick: () -> U
         Icon(
             imageVector = place.icon,
             contentDescription = null,
-            tint = if (active) Tokens.Color.Accent else Tokens.Color.TextTertiary,
+            tint = if (active) Tokens.Color.AccentText else Tokens.Color.TextTertiary,
             modifier = Modifier.size(14.dp),
         )
         MixText(
@@ -1564,6 +1565,13 @@ private fun UrlCoverPane(url: String, onUrlChange: (String) -> Unit, modifier: M
                 onValueChange = onUrlChange,
                 singleLine = true,
                 placeholder = { Text("https://example.com/cover.jpg", fontSize = 13.sp) },
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = Tokens.Color.Indicator,
+                    unfocusedBorderColor = Tokens.Color.BorderHairline,
+                    cursorColor = Tokens.Color.Indicator,
+                    focusedTextColor = Tokens.Color.TextPrimary,
+                    unfocusedTextColor = Tokens.Color.TextPrimary,
+                ),
                 modifier = Modifier.fillMaxWidth(),
             )
         }

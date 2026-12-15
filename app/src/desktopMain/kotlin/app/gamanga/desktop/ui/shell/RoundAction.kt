@@ -1,7 +1,6 @@
 package app.gamanga.desktop.ui.shell
 
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -27,6 +26,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.Tokens
 
 /**
@@ -51,11 +51,12 @@ internal fun RoundAction(
     badge: String?,
     onClick: () -> Unit,
 ) {
+    val reduced = LocalReduceMotion.current
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val scale by animateFloatAsState(
-        targetValue = if (hovered && enabled) 1.04f else 1f,
-        animationSpec = tween(140),
+        targetValue = if (hovered && enabled && !reduced) 1.04f else 1f,
+        animationSpec = Tokens.Motion.tweenOrSnap(140, reduced),
         label = "roundScale",
     )
     Box(

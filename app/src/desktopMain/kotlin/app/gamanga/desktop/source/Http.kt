@@ -180,6 +180,12 @@ object Http {
 
     private fun clientFor(type: SourceType?, url: String? = null): HttpClient = resolveClient(type, url)
 
+    private data class Socks5DetailedResponse(
+        val status: Int,
+        val bytes: ByteArray,
+        val etag: String?,
+    )
+
     /**
      * 通过原生 HttpURLConnection + Proxy.Type.SOCKS 执行可取消请求。
      *
@@ -195,6 +201,19 @@ object Http {
         timeoutMillis: Long,
         discardBody: Boolean = false,
     ): Pair<Int, ByteArray> {
+        val detailed = sendViaSocks5Detailed(endpoint, url, headers, body, type, timeoutMillis, discardBody)
+        return detailed.status to detailed.bytes
+    }
+
+    private suspend fun sendViaSocks5Detailed(
+        endpoint: ProxyEndpoint,
+        url: String,
+        headers: Map<String, String>,
+        body: String?,
+        type: SourceType?,
+        timeoutMillis: Long,
+        discardBody: Boolean = false,
+    ): Socks5DetailedResponse {
         val mergedHeaders = buildMergedHeaders(url, headers, type)
         val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress(endpoint.host, endpoint.port))
         return withContext(Dispatchers.IO) {
@@ -233,8 +252,9 @@ object Http {
                             ""
                         }
                         if (loc.isNotEmpty()) {
-                            Triple(status, ByteArray(0), loc)
+                            Triple(status, ByteArray(0) to null, loc)
                         } else {
+                            val respEtag = conn.getHeaderField("ETag")?.trim()?.takeIf { it.isNotEmpty() }
                             val stream = if (status in 200..299) conn.inputStream else conn.errorStream
                             val bytes = if (discardBody) {
                                 runCatching { stream?.use { it.readBytes() } }
@@ -242,7 +262,7 @@ object Http {
                             } else {
                                 stream?.use { it.readBytes() } ?: ByteArray(0)
                             }
-                            Triple(status, bytes, "")
+                            Triple(status, bytes to respEtag, "")
                         }
                     } catch (e: Throwable) {
                         kotlinx.coroutines.currentCoroutineContext().ensureActive()
@@ -252,10 +272,11 @@ object Http {
                         runCatching { conn.disconnect() }
                     }
                 }
-                val (status, bytes, loc) = step
+                val (status, payloadPair, loc) = step
+                val (bytes, respEtag) = payloadPair
                 if (loc.isNotEmpty()) {
                     val nextUri = runCatching { URI.create(currentUrl).resolve(loc) }.getOrNull()
-                        ?: return@withContext status to ByteArray(0)
+                        ?: return@withContext Socks5DetailedResponse(status, ByteArray(0), respEtag)
                     val nextUrl = nextUri.toString()
                     // 遵循 Redirect.NORMAL：仅允许 http/https 且拒绝 https -> http 降级重定向
                     val curScheme = URI.create(currentUrl).scheme?.lowercase()
@@ -263,7 +284,7 @@ object Http {
                     if ((nextScheme != "http" && nextScheme != "https") ||
                         (curScheme == "https" && nextScheme == "http")
                     ) {
-                        return@withContext status to ByteArray(0)
+                        return@withContext Socks5DetailedResponse(status, ByteArray(0), respEtag)
                     }
                     if (!isSameOriginUrl(currentUrl, nextUrl)) {
                         currentHeaders = currentHeaders.filterKeys { k ->
@@ -280,10 +301,10 @@ object Http {
                     redirects++
                     continue
                 }
-                return@withContext status to bytes
+                return@withContext Socks5DetailedResponse(status, bytes, respEtag)
             }
             @Suppress("UNREACHABLE_CODE")
-            error("unreachable")
+            Socks5DetailedResponse(0, ByteArray(0), null)
         }
     }
 
@@ -402,6 +423,61 @@ object Http {
         is java.net.UnknownHostException -> "地址解析不了"
         is javax.net.ssl.SSLException -> "SSL 握手失败"
         else -> e.message?.take(80) ?: (e::class.simpleName ?: "未知错误")
+    }
+
+    data class ConditionalTextResponse(
+        val status: Int,
+        val body: String,
+        val etag: String?,
+    )
+
+    /** GET 文本（支持 If-None-Match 条件请求，304 正常返回且不抛异常）。 */
+    internal suspend fun getTextConditional(
+        url: String,
+        headers: Map<String, String> = emptyMap(),
+        etag: String? = null,
+        sourceType: SourceType? = null,
+        timeoutMillis: Long = 15_000L,
+    ): ConditionalTextResponse {
+        val merged = if (!etag.isNullOrBlank()) headers + ("If-None-Match" to etag.trim()) else headers
+        val resolvedType = sourceType ?: inferSourceType(url, merged)
+        RateLimiterRegistry.acquire(resolvedType)
+        val socks = resolveEffectiveProxyEndpoint(resolvedType, url)?.takeIf { it.protocol == "SOCKS5" }
+        if (socks != null) {
+            return withTransferDeadline(timeoutMillis) {
+                val res = sendViaSocks5Detailed(socks, url, merged, null, resolvedType, timeoutMillis)
+                if (res.status == 304) {
+                    return@withTransferDeadline ConditionalTextResponse(304, "", res.etag ?: etag)
+                }
+                val text = res.bytes.decodeToString()
+                if (res.status !in 200..299 || res.status == 210) {
+                    throw HttpException(url, res.status, text.take(300))
+                }
+                ConditionalTextResponse(res.status, text, res.etag)
+            }
+        }
+        return withTransferDeadline(timeoutMillis) {
+            kotlinx.coroutines.suspendCancellableCoroutine { continuation ->
+                val request = buildRequest(url, merged, null, resolvedType, Duration.ofMillis(timeoutMillis))
+                val future = clientFor(resolvedType, url).sendAsync(request, HttpResponse.BodyHandlers.ofString(Charsets.UTF_8))
+                continuation.invokeOnCancellation { future.cancel(true) }
+                future.whenComplete { response, error ->
+                    if (error != null) {
+                        continuation.resumeWith(Result.failure(error.cause ?: error))
+                        return@whenComplete
+                    }
+                    val status = response.statusCode()
+                    val respEtag = response.headers().firstValue("ETag").orElse(null)?.trim()?.takeIf { it.isNotEmpty() }
+                    if (status == 304) {
+                        continuation.resumeWith(Result.success(ConditionalTextResponse(304, "", respEtag ?: etag)))
+                    } else if (status !in 200..299 || status == 210) {
+                        continuation.resumeWith(Result.failure(HttpException(url, status, response.body().orEmpty().take(300))))
+                    } else {
+                        continuation.resumeWith(Result.success(ConditionalTextResponse(status, response.body().orEmpty(), respEtag)))
+                    }
+                }
+            }
+        }
     }
 
     /** GET 文本（UT）。 */

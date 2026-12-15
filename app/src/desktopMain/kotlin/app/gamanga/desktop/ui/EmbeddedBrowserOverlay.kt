@@ -15,11 +15,13 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
@@ -63,6 +65,7 @@ import app.gamanga.desktop.core.AppLog
 import app.gamanga.desktop.core.suspendRunCatching
 import app.gamanga.desktop.core.webview.CefRuntime
 import app.gamanga.desktop.core.webview.JcefWebViewHost
+import app.gamanga.desktop.ui.theme.Tokens
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -128,7 +131,10 @@ fun EmbeddedBrowserOverlay(
                     textAlign = TextAlign.Center
                 )
                 Spacer(Modifier.height(16.dp))
-                OutlinedButton(onClick = onClose) { Text("关闭（返回）") }
+                OutlinedButton(
+                    onClick = onClose,
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = Tokens.Color.TextPrimary),
+                ) { Text("关闭（返回）") }
             }
 
             !ready -> Column(
@@ -147,7 +153,10 @@ fun EmbeddedBrowserOverlay(
                 Spacer(Modifier.height(16.dp))
                 // CEF 起不来时原来只能干等（用户实测「卡在准备中、无法操作」）。
                 // 给一个明确的退出口——至少能回到阅读器/书架。
-                OutlinedButton(onClick = onClose) { Text("取消（返回）") }
+                OutlinedButton(
+                    onClick = onClose,
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = Tokens.Color.TextPrimary),
+                ) { Text("取消（返回）") }
             }
 
             else -> BrowserContent(url, domain, onClose, onCookiesExported, initialCookies)
@@ -221,8 +230,17 @@ private fun BrowserContent(
             )
             Spacer(Modifier.height(16.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Button(onClick = { attempt += 1 }) { Text("重试") }
-                OutlinedButton(onClick = onClose) { Text("关闭浏览器") }
+                Button(
+                    onClick = { attempt += 1 },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Tokens.Color.Accent,
+                        contentColor = Tokens.Color.OnAccent,
+                    ),
+                ) { Text("重试") }
+                OutlinedButton(
+                    onClick = onClose,
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = Tokens.Color.TextPrimary),
+                ) { Text("关闭浏览器") }
             }
         }
 
@@ -235,7 +253,10 @@ private fun BrowserContent(
             Spacer(Modifier.height(12.dp))
             Text("正在创建浏览器…", fontSize = 14.sp)
             Spacer(Modifier.height(12.dp))
-            OutlinedButton(onClick = onClose) { Text("取消（返回）") }
+            OutlinedButton(
+                onClick = onClose,
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = Tokens.Color.TextPrimary),
+            ) { Text("取消（返回）") }
         }
 
         else -> BrowserBody(ready, url, domain, onClose, onCookiesExported)
@@ -319,22 +340,27 @@ private fun BrowserBody(
     }
 
     Column(Modifier.fillMaxSize()) {
+        val textBtnColors = ButtonDefaults.textButtonColors(contentColor = Tokens.Color.AccentText)
+        val primaryBtnColors = ButtonDefaults.buttonColors(
+            containerColor = Tokens.Color.Accent,
+            contentColor = Tokens.Color.OnAccent,
+        )
         // ---- 顶栏 ----
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            TextButton(onClick = { host.goBack() }, enabled = uiState.canGoBack) { Text("←") }
-            TextButton(onClick = { host.goForward() }, enabled = uiState.canGoForward) { Text("→") }
-            TextButton(onClick = { host.reload() }) { Text("⟳") }
+            TextButton(onClick = { host.goBack() }, enabled = uiState.canGoBack, colors = textBtnColors) { Text("←") }
+            TextButton(onClick = { host.goForward() }, enabled = uiState.canGoForward, colors = textBtnColors) { Text("→") }
+            TextButton(onClick = { host.reload() }, colors = textBtnColors) { Text("⟳") }
             // 站点首页 + 登录：Komiic 从漫画详情页弹出的登录框会报"密码错误"，
             // 但从首页登录页登录是正常的（实测）。所以这里直接把用户送到能登的那条路上，
             // 而不是让他自己在站内找入口。没有登录的站点（如 G社）不显示登录键——
             // 盗版聚合站不该登录。
-            TextButton(onClick = { host.open("https://$domain/") }) { Text("首页") }
+            TextButton(onClick = { host.open("https://$domain/") }, colors = textBtnColors) { Text("首页") }
             app.gamanga.desktop.source.LoginUrls.forDomain(domain)?.let { loginUrl ->
-                TextButton(onClick = { host.open(loginUrl) }) { Text("登录") }
+                TextButton(onClick = { host.open(loginUrl) }, colors = textBtnColors) { Text("登录") }
             }
             OutlinedTextField(
                 value = address,
@@ -346,29 +372,42 @@ private fun BrowserBody(
                     // 地址栏一拿到焦点就把键盘让回去，否则打字会同时进页面和输入框
                     .onFocusChanged { if (it.isFocused) pageHasKeys = false },
                 textStyle = androidx.compose.ui.text.TextStyle(fontSize = 14.sp),
-                placeholder = { Text("输入网址", fontSize = 13.sp) }
+                placeholder = { Text("输入网址", fontSize = 13.sp) },
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = Tokens.Color.Indicator,
+                    unfocusedBorderColor = Tokens.Color.BorderHairline,
+                    cursorColor = Tokens.Color.Indicator,
+                    focusedTextColor = Tokens.Color.TextPrimary,
+                    unfocusedTextColor = Tokens.Color.TextPrimary,
+                ),
             )
-            Button(onClick = { host.open(address) }) { Text("前往", fontSize = 13.sp) }
-            Button(onClick = {
-                scope.launch {
-                    val cookies = withContext(Dispatchers.IO) { host.exportCookies(domain) }
-                    onCookiesExported(cookies)
-                    snackbarHostState.showSnackbar("已导出 ${cookies.size} 个 Cookie（$domain）")
-                }
-            }) { Text("导出 Cookie", fontSize = 13.sp) }
-            TextButton(onClick = {
-                // 关闭时自动导出 cookie：登录一次就长期生效，不用每次记得点「导出 Cookie」。
-                // 但**必须立刻关**：导出最长要等 3 秒，之前把 onClose 放在导出之后，
-                // 用户点了没反应就会连点，每个点击又起一个协程，表现得像"点很多次才响应"。
-                if (closing) return@TextButton
-                closing = true
-                scope.launch {
-                    // 800ms 足够读到已有 cookie；没登录的域不必干等 3 秒
-                    val cookies = withContext(Dispatchers.IO) { host.exportCookies(domain, 800) }
-                    if (cookies.isNotEmpty()) onCookiesExported(cookies)
-                    onClose()
-                }
-            }) { Text(if (closing) "关闭中…" else "✕") }
+            Button(onClick = { host.open(address) }, colors = primaryBtnColors) { Text("前往", fontSize = 13.sp) }
+            Button(
+                onClick = {
+                    scope.launch {
+                        val cookies = withContext(Dispatchers.IO) { host.exportCookies(domain) }
+                        onCookiesExported(cookies)
+                        snackbarHostState.showSnackbar("已导出 ${cookies.size} 个 Cookie（$domain）")
+                    }
+                },
+                colors = primaryBtnColors,
+            ) { Text("导出 Cookie", fontSize = 13.sp) }
+            TextButton(
+                onClick = {
+                    // 关闭时自动导出 cookie：登录一次就长期生效，不用每次记得点「导出 Cookie」。
+                    // 但**必须立刻关**：导出最长要等 3 秒，之前把 onClose 放在导出之后，
+                    // 用户点了没反应就会连点，每个点击又起一个协程，表现得像"点很多次才响应"。
+                    if (closing) return@TextButton
+                    closing = true
+                    scope.launch {
+                        // 800ms 足够读到已有 cookie；没登录的域不必干等 3 秒
+                        val cookies = withContext(Dispatchers.IO) { host.exportCookies(domain, 800) }
+                        if (cookies.isNotEmpty()) onCookiesExported(cookies)
+                        onClose()
+                    }
+                },
+                colors = textBtnColors,
+            ) { Text(if (closing) "关闭中…" else "✕") }
         }
         // 进度条别一直转（实测在跑，不知道有什么没加载」）：
         // 站点常有永不结束的统计/广告请求，isLoading 可能长期为 true。超过 15 秒就
@@ -382,7 +421,11 @@ private fun BrowserBody(
             }
         }
         if (uiState.isLoading && !slowLoading) {
-            LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp))
+            LinearProgressIndicator(
+                modifier = Modifier.fillMaxWidth().height(2.dp),
+                color = Tokens.Color.Indicator,
+                trackColor = Tokens.Color.BgSunken,
+            )
         } else if (slowLoading) {
             Text(
                 "页面仍在加载（站点有资源未响应，通常不影响使用；点不动时先看这里）",
@@ -416,9 +459,10 @@ private fun BrowserBody(
                             }
                         }
                         host.dismissInterceptedDownload()
-                    }
+                    },
+                    colors = textBtnColors,
                 ) { Text("用系统浏览器下载", fontSize = 12.sp) }
-                TextButton(onClick = { host.dismissInterceptedDownload() }) { Text("关闭", fontSize = 12.sp) }
+                TextButton(onClick = { host.dismissInterceptedDownload() }, colors = textBtnColors) { Text("关闭", fontSize = 12.sp) }
             }
         }
 
@@ -427,7 +471,7 @@ private fun BrowserBody(
             Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .background(Color.White)
+                .background(Tokens.Color.BgElevatedSolid)
                 .onSizeChanged { size: IntSize -> host.resize(size.width, size.height) }
                 .focusRequester(focusRequester)
                 // onFocusChanged 必须排在 focusable() **之前**才能观察到该焦点目标的状态
@@ -555,7 +599,7 @@ private fun BrowserCanvas(
         )
     } else {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            CircularProgressIndicator(Modifier.size(32.dp))
+            CircularProgressIndicator(Modifier.size(32.dp), color = Tokens.Color.Indicator)
         }
     }
 }

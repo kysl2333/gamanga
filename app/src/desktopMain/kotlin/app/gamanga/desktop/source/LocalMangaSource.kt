@@ -532,7 +532,7 @@ object LocalMangaSource : SourceAdapter {
                                 name = child.name,
                                 index = 0,
                                 pageCount = imgs.size,
-                                kind = ChapterKind.CHAPTER,
+                                kind = chapterKindOf(child.name),
                             ),
                             imgs.first().toUri().toString(),
                         )
@@ -555,7 +555,7 @@ object LocalMangaSource : SourceAdapter {
                                 name = displayName,
                                 index = 0,
                                 pageCount = imgs.size,
-                                kind = ChapterKind.CHAPTER,
+                                kind = chapterKindOf(displayName),
                             ),
                             firstCover,
                         )
@@ -576,7 +576,7 @@ object LocalMangaSource : SourceAdapter {
                     name = dir.name.ifBlank { "第 1 话" },
                     index = 0,
                     pageCount = rootImages.size,
-                    kind = ChapterKind.CHAPTER,
+                    kind = chapterKindOf(dir.name.ifBlank { "第 1 话" }),
                 )
             ) to rootImages.first().toUri().toString()
         }
@@ -616,7 +616,7 @@ object LocalMangaSource : SourceAdapter {
                             name = label,
                             index = idx,
                             pageCount = imgs.size,
-                            kind = ChapterKind.CHAPTER,
+                            kind = chapterKindOf(label),
                         )
                     }
             } else {
@@ -626,7 +626,7 @@ object LocalMangaSource : SourceAdapter {
                         name = comicInfo?.title ?: archive.nameWithoutExtension,
                         index = 0,
                         pageCount = imageEntries.size,
-                        kind = ChapterKind.CHAPTER,
+                        kind = chapterKindOf(comicInfo?.title ?: archive.nameWithoutExtension),
                     )
                 )
             }
@@ -637,7 +637,7 @@ object LocalMangaSource : SourceAdapter {
                     name = comicInfo?.title ?: archive.nameWithoutExtension,
                     index = 0,
                     pageCount = imageEntries.size,
-                    kind = ChapterKind.CHAPTER,
+                    kind = chapterKindOf(comicInfo?.title ?: archive.nameWithoutExtension),
                 )
             )
         }

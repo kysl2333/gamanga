@@ -35,7 +35,7 @@ enum class ReaderDirection(val label: String) {
  *
  * [zoom] 是「适应高度」基准宽度的倍率：1.0 = 页面按视口高度完整显示（默认
  * 显示方式）。竖向连续模式下表现为列宽；单页/双页模式下经布局尺寸直接
- * 缩放图片本体。0.4×~2.0× 两种模式通用。
+ * 缩放图片本体。0.4×~4.0× 两种模式通用。
  */
 data class ReaderSettings(
     val mode: ReaderMode = ReaderMode.VERTICAL,
@@ -48,7 +48,7 @@ data class ReaderSettings(
 
     companion object {
         const val ZOOM_MIN = 0.4f
-        const val ZOOM_MAX = 2.0f
+        const val ZOOM_MAX = 4.0f
         const val ZOOM_STEP = 0.1f
 
         // prefs 的 key 都带 reader. 前缀，避免和别的设置撞

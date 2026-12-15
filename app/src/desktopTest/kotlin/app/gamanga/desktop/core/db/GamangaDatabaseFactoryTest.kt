@@ -342,8 +342,8 @@ class GamangaDatabaseFactoryTest {
         d.close()
 
         val db = GamangaDatabaseFactory.create(f)
-        assertEquals(11L, GamangaDatabaseFactory.latestMigrationVersion())
-        assertEquals(11L, userVersionOf(f))
+        assertEquals(12L, GamangaDatabaseFactory.latestMigrationVersion())
+        assertEquals(12L, userVersionOf(f))
         assertEquals(1, db.mangaQueries.selectLibraryWithUnread().executeAsList().size)
         db.mangaQueries.insertCategory("cat-1", "热血", 0L, 100L)
         db.mangaQueries.insertMangaCategory("komiic:10", "cat-1")

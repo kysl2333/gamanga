@@ -59,21 +59,40 @@ fun parseMihonBackup(gzipped: ByteArray): MihonBackupResult {
     val top = parseProtobuf(raw)
     val mangas = ArrayList<MihonManga>()
     val skipped = ArrayList<String>()
-    for (m in top.messages(1)) { // Backup.backupManga
-        // 字段号用「多候选」读——用户问「很早之前的备份还能用吗」，
-        // 历代 mihon / Tachiyomi 把缩略图、章节列表的字段号挪过位，硬读单一字段号
-        // 会把老备份读成「有书名没章节」。只要 url + title 还在，这一部就救得回来。
-        val url = m.stringAny(2, 1) ?: continue
+    var entryIndex = 0
+    for (field in top) {
+        if (field.number != 1) continue // Backup.backupManga
+        entryIndex++
+        val rawBytes = (field.value as? ProtoValue.Bytes)?.value
+        if (rawBytes == null) {
+            skipped += "条目 #$entryIndex"
+            continue
+        }
+        // CONSTRAINT: 单条 BackupManga 损坏时仅跳过该条目并记入 skipped，不能中断整份备份解析。
+        val m = runCatching { parseProtobuf(rawBytes) }.getOrElse {
+            skipped += "条目 #$entryIndex"
+            continue
+        }
+        val url = m.stringAny(2, 1)
+        if (url.isNullOrBlank()) {
+            skipped += m.stringAny(3)?.takeIf { it.isNotBlank() } ?: "条目 #$entryIndex"
+            continue
+        }
         val title = m.stringAny(3) ?: url
-        val chapters = m.messagesAny(16, 12).mapNotNull { c ->
-            val cUrl = c.stringAny(1, 2) ?: return@mapNotNull null
-            MihonChapter(
-                url = cUrl,
-                name = c.stringAny(2, 3) ?: cUrl,
-                read = c.bool(4) ?: false,
-                lastPageRead = c.longAny(6, 5) ?: 0L,
-                chapterNumber = c.float(9) ?: 0f
-            )
+        val chapters = runCatching {
+            m.messagesAny(16, 12).mapNotNull { c ->
+                val cUrl = c.stringAny(1, 2) ?: return@mapNotNull null
+                MihonChapter(
+                    url = cUrl,
+                    name = c.stringAny(2, 3) ?: cUrl,
+                    read = c.bool(4) ?: false,
+                    lastPageRead = c.longAny(6, 5) ?: 0L,
+                    chapterNumber = c.float(9) ?: 0f
+                )
+            }
+        }.getOrElse {
+            skipped += title.ifBlank { "条目 #$entryIndex" }
+            continue
         }
         mangas += MihonManga(
             url = url,
@@ -82,9 +101,7 @@ fun parseMihonBackup(gzipped: ByteArray): MihonBackupResult {
             thumbnailUrl = m.stringAny(9, 13, 14),
             dateAdded = m.longAny(13, 11, 16) ?: 0L,
             chapters = chapters,
-            // 备份里若带封面图（非正典格式），原样留下；导入时直接当自定义封面写盘
             coverBytes = m.byteBlobs().firstOrNull(::looksLikeImage),
-            // 书架标志：mihon 的 `favorite`。字段号 100 是正典格式；老备份没有就按「在书架」处理
             inLibrary = m.bool(100) ?: true,
             hasHistory = chapters.any { it.read || it.lastPageRead > 0L },
         )

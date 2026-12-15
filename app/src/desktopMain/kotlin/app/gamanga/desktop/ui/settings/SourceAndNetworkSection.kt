@@ -163,7 +163,7 @@ private fun ChapterRefreshCard(
                         Icon(
                             imageVector = DockIcons.Check,
                             contentDescription = "当前选择",
-                            tint = Tokens.Color.Accent,
+                            tint = Tokens.Color.AccentText,
                             modifier = Modifier.size(16.dp),
                         )
                     } else {
@@ -194,7 +194,7 @@ private fun ChapterRefreshCard(
                         }
                     },
                 ) { MixText("立即刷新", fontSize = 12.5.sp) }
-                if (refreshing) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Accent)
+                if (refreshing) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Indicator)
             }
         }
         if (pending.isNotEmpty()) {
@@ -298,7 +298,7 @@ private fun KomiicQuotaCard(
 
     val quotaBanner = formatKomiicQuotaBanner(quota)
     val statusColor = when (quota.level) {
-        KomiicQuotaLevel.NORMAL -> Tokens.Color.Accent
+        KomiicQuotaLevel.NORMAL -> Tokens.Color.Indicator
         KomiicQuotaLevel.WARNING -> Tokens.Color.Warning
         KomiicQuotaLevel.EXHAUSTED -> Tokens.Color.Danger
     }
@@ -468,7 +468,7 @@ private fun SourceEndpointsCard(onNotice: (String, Boolean) -> Unit) {
                     }
                 },
             ) {
-                MixText(if (checkingAll) "检测中…" else "健康自检", color = Tokens.Color.Accent, fontSize = 12.sp)
+                MixText(if (checkingAll) "检测中…" else "健康自检", color = Tokens.Color.AccentText, fontSize = 12.sp)
             }
         },
     ) {
@@ -549,7 +549,7 @@ private fun SourceEndpointsCard(onNotice: (String, Boolean) -> Unit) {
                     SettingsTextButton(
                         onClick = { expanded = if (more) expanded - type else expanded + type },
                     ) { MixText(if (more) "收起" else "更多", color = Tokens.Color.TextSecondary, fontSize = 12.5.sp) }
-                    if (testing == type) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Accent)
+                    if (testing == type) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Indicator)
                 }
                 if (more) {
                     Spacer(Modifier.height(10.dp))
@@ -593,8 +593,8 @@ private fun SourceEndpointsCard(onNotice: (String, Boolean) -> Unit) {
                     primary = true,
                     enabled = !saving && builtInDirty,
                     onClick = ::saveAllEndpoints,
-                ) { MixText("保存", color = Color.White, fontSize = 12.5.sp) }
-                if (saving) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Accent)
+                ) { MixText("保存", color = Tokens.Color.OnAccent, fontSize = 12.5.sp) }
+                if (saving) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Indicator)
             }
         }
     }
@@ -693,7 +693,7 @@ private fun SourceEndpointsCard(onNotice: (String, Boolean) -> Unit) {
                             onClick = { expanded = if (more) expanded - type else expanded + type },
                         ) { MixText(if (more) "收起账号密码" else "账号密码", color = Tokens.Color.TextSecondary, fontSize = 12.5.sp) }
                     }
-                    if (testing == type) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Accent)
+                    if (testing == type) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Indicator)
                 }
                 if (more && type != SourceType.KAVITA) {
                     Spacer(Modifier.height(10.dp))
@@ -733,8 +733,8 @@ private fun SourceEndpointsCard(onNotice: (String, Boolean) -> Unit) {
                     primary = true,
                     enabled = !saving && selfHostedDirty,
                     onClick = ::saveAllEndpoints,
-                ) { MixText("保存", color = Color.White, fontSize = 12.5.sp) }
-                if (saving) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Accent)
+                ) { MixText("保存", color = Tokens.Color.OnAccent, fontSize = 12.5.sp) }
+                if (saving) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Indicator)
             }
         }
     }
@@ -889,7 +889,7 @@ private fun ProxySettingsCard(
                         }
                     },
                 ) { MixText("测试", fontSize = 12.5.sp) }
-                if (proxyTesting) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Accent)
+                if (proxyTesting) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Indicator)
             }
         }
 
@@ -974,7 +974,7 @@ private fun ProxySettingsCard(
                             },
                         ) { MixText("测试", fontSize = 12.sp) }
                         if (customTestingSource == adapter.type) {
-                            CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Accent)
+                            CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Indicator)
                         }
                     }
                 }
@@ -1023,7 +1023,7 @@ private fun ProxySettingsCard(
                             false,
                         )
                     },
-                ) { MixText("保存", color = Color.White, fontSize = 12.5.sp) }
+                ) { MixText("保存", color = Tokens.Color.OnAccent, fontSize = 12.5.sp) }
             }
         }
     }

@@ -91,6 +91,9 @@ internal fun AboutSettingsSection(
     val updateScope = rememberCoroutineScope()
     var checkingUpdate by remember { mutableStateOf(false) }
     var updateOutcome by remember { mutableStateOf<UpdateCheckOutcome?>(null) }
+    var autoCheckUpdate by remember(repository) {
+        mutableStateOf(repository.getPref(UpdateChecker.PREF_AUTO_CHECK) != "0")
+    }
     var lastCheckedLabel by remember {
         val ts = repository.getPref(UpdateChecker.PREF_LAST_CHECK_AT)?.toLongOrNull() ?: 0L
         val ver = repository.getPref(UpdateChecker.PREF_LAST_LATEST_VERSION)
@@ -139,6 +142,7 @@ internal fun AboutSettingsSection(
 
     val updateSubtitle = when (val o = updateOutcome) {
         is UpdateCheckOutcome.UpToDate -> "当前已是最新版本（v${o.latestVersion}）"
+        is UpdateCheckOutcome.NotModified -> "当前已是最新版本"
         is UpdateCheckOutcome.UpdateAvailable -> "发现新版本 v${o.latestVersion}${o.publishedAt?.let { " · $it" }.orEmpty()}"
         is UpdateCheckOutcome.Failed -> o.message
         null -> lastCheckedLabel ?: "未检查"
@@ -151,6 +155,24 @@ internal fun AboutSettingsSection(
         help = "检查 GitHub 公开 Release 是否有新版本，仅跳转浏览器下载，不保存任何账号凭据。",
         defaultExpanded = true,
     ) {
+        SettingsRow(
+            title = "启动时自动检查更新",
+            help = "默认开启。在正常联网模式下启动 3.5 秒后静默检查一次（24 小时冷却 + ETag 条件请求），发现新版本会在底部温和提醒；纯本地看书模式下自动跳过。",
+        ) {
+            SettingsSwitch(
+                checked = autoCheckUpdate,
+                onCheckedChange = { checked ->
+                    autoCheckUpdate = checked
+                    repository.setPrefAsync(UpdateChecker.PREF_AUTO_CHECK, if (checked) "1" else "0")
+                    onNotice(
+                        if (checked) "已开启启动时自动检查更新"
+                        else "已关闭启动时自动检查更新",
+                        false,
+                    )
+                },
+            )
+        }
+        SettingsDivider()
         SettingsStackRow(title = "检查新版本", desc = updateSubtitle) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 fun runUpdateCheck() {
@@ -165,6 +187,11 @@ internal fun AboutSettingsSection(
                                     repository.setPrefAsync(UpdateChecker.PREF_LAST_LATEST_VERSION, res.latestVersion)
                                     lastCheckedLabel = "上次检查：v${res.latestVersion}（已是最新）"
                                     onNotice("当前已是最新版本 v${res.latestVersion}", false)
+                                }
+                                is UpdateCheckOutcome.NotModified -> {
+                                    repository.setPrefAsync(UpdateChecker.PREF_LAST_CHECK_AT, res.checkedAt.toString())
+                                    lastCheckedLabel = "上次检查：已是最新"
+                                    onNotice("当前已是最新版本", false)
                                 }
                                 is UpdateCheckOutcome.UpdateAvailable -> {
                                     repository.setPrefAsync(UpdateChecker.PREF_LAST_CHECK_AT, res.checkedAt.toString())
@@ -188,7 +215,7 @@ internal fun AboutSettingsSection(
                             UpdateChecker.openReleasesPage(avail.releaseUrl)
                                 .onFailure { onNotice("打开浏览器失败：${it.message ?: "未知错误"}", true) }
                         },
-                    ) { MixText("前往发布页", color = Color.White, fontSize = 12.5.sp) }
+                    ) { MixText("前往发布页", color = Tokens.Color.OnAccent, fontSize = 12.5.sp) }
                 }
                 SettingsButton(
                     enabled = !checkingUpdate,
@@ -201,7 +228,7 @@ internal fun AboutSettingsSection(
                     },
                 ) { MixText("发布页", color = Tokens.Color.TextSecondary, fontSize = 12.5.sp) }
                 if (checkingUpdate) {
-                    CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Accent)
+                    CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Indicator)
                 }
             }
             val avail = updateOutcome as? UpdateCheckOutcome.UpdateAvailable
@@ -391,7 +418,7 @@ internal fun AboutSettingsSection(
                     },
                 ) { MixText("导出诊断包", fontSize = 12.5.sp) }
                 if (exportingDiag) {
-                    CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Accent)
+                    CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Indicator)
                 }
             }
         }
@@ -429,7 +456,7 @@ internal fun AboutSettingsSection(
         AlertDialog(
             onDismissRequest = { showLicense = false },
             shape = RoundedCornerShape(20.dp),
-            containerColor = Color.White,
+            containerColor = Tokens.Color.BgElevatedSolid,
             tonalElevation = 0.dp,
             title = { MixText("Apache License 2.0", style = Tokens.Type.Subtitle.toTextStyle().copy(fontWeight = FontWeight.SemiBold)) },
             text = {
@@ -473,7 +500,7 @@ private fun AboutIdentity(version: String) {
             Modifier.clip(RoundedCornerShape(6.dp)).background(Tokens.Color.AccentSoft)
                 .padding(horizontal = 8.dp, vertical = 3.dp)
         ) {
-            MixText(version, color = Tokens.Color.Accent, fontSize = 11.sp)
+            MixText(version, color = Tokens.Color.AccentText, fontSize = 11.sp)
         }
     }
 }

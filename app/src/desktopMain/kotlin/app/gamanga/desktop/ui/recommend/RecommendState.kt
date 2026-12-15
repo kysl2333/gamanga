@@ -36,8 +36,6 @@ class RecommendState(
     }
     private val grids = mutableMapOf<String, LazyGridState>()
     val grid: LazyGridState get() = grids.getOrPut(tab) { LazyGridState() }
-    var reduceMotion by mutableStateOf(MotionPrefs.isReduced(prefs))
-    fun setReducedMotion(value: Boolean) { reduceMotion = value; MotionPrefs.setReduced(value, prefs) }
     var keyword by mutableStateOf("")
     var category by mutableStateOf("全部")
     var collectionType by mutableIntStateOf(0)

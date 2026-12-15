@@ -24,6 +24,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.gamanga.desktop.core.webview.CefRuntime
 import app.gamanga.desktop.data.AppGraph
+import app.gamanga.desktop.data.AutoCleanReadDownloads
 import app.gamanga.desktop.data.CacheUsage
 import app.gamanga.desktop.data.CoverCache
 import app.gamanga.desktop.data.CustomCoverStore
@@ -34,6 +35,7 @@ import app.gamanga.desktop.data.PageDiskCache
 import app.gamanga.desktop.ui.common.AppFileDialogMode
 import app.gamanga.desktop.ui.common.AppFileDialogRequest
 import app.gamanga.desktop.ui.common.LocalFileDialogState
+import app.gamanga.desktop.ui.reader.ReaderWindows
 import app.gamanga.desktop.ui.reader.resolveScreenshotDir
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
@@ -126,6 +128,19 @@ internal fun CacheSettingsSection(
     }
     var cacheBusy by remember { mutableStateOf(false) }
     var downloadsExpanded by remember { mutableStateOf(false) }
+    var autoCleanEnabled by remember(repository) {
+        mutableStateOf(repository.getPref(AutoCleanReadDownloads.PREF_ENABLED) == "1")
+    }
+    var autoCleanDays by remember(repository) {
+        mutableStateOf(
+            AutoCleanReadDownloads.normalizeRetentionDays(
+                repository.getPref(AutoCleanReadDownloads.PREF_DAYS)?.toIntOrNull(),
+            )
+        )
+    }
+    var autoCleanIncludeBookmarked by remember(repository) {
+        mutableStateOf(repository.getPref(AutoCleanReadDownloads.PREF_INCLUDE_BOOKMARKED) == "1")
+    }
 
     var localRootText by remember(repository) {
         mutableStateOf(LocalLibraryTransfer.localLibraryRoot(repository).toString())
@@ -222,6 +237,9 @@ internal fun CacheSettingsSection(
                 onClick = {
                     app.gamanga.desktop.data.backup.SettingsSectionDefaults.resetStorage(repository)
                     pageLimitMb = PageDiskCache.DEFAULT_MAX_MB
+                    autoCleanEnabled = false
+                    autoCleanDays = AutoCleanReadDownloads.DEFAULT_DAYS
+                    autoCleanIncludeBookmarked = false
                     say("已恢复「书库与存储」缓存与并发默认设置", false)
                 },
             ) {
@@ -439,7 +457,7 @@ internal fun CacheSettingsSection(
             desc = if (!downloadLoaded) "统计中…" else "${DownloadManager.formatBytes(totalBytes)} · ${cacheUsage.size} 部漫画",
         ) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (cacheBusy) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Accent)
+                if (cacheBusy) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Indicator)
                 if (downloadLoaded && cacheUsage.isNotEmpty()) {
                     SettingsTextButton(
                         enabled = !cacheBusy,
@@ -518,6 +536,95 @@ internal fun CacheSettingsSection(
                             },
                         ) { MixText("清理", color = Tokens.Color.Danger, fontSize = 12.5.sp) }
                     }
+                }
+            }
+        }
+
+        SettingsDivider()
+        SettingsRow(
+            title = "自动清理已读离线缓存",
+            help = "默认关闭。开启后，仅对已标为「已读」且超过保留天数的网络漫画已完成下载缓存自动清理（不删本地书库文件，默认保护带书签章节与当前正在阅读的章节）。",
+        ) {
+            SettingsSwitch(
+                checked = autoCleanEnabled,
+                onCheckedChange = { checked ->
+                    autoCleanEnabled = checked
+                    repository.setPrefAsync(AutoCleanReadDownloads.PREF_ENABLED, if (checked) "1" else "0")
+                    say(
+                        if (checked) "已开启自动清理已读离线缓存（保留 $autoCleanDays 天）"
+                        else "已关闭自动清理已读离线缓存",
+                        false,
+                    )
+                },
+            )
+        }
+        AnimatedVisibility(visible = autoCleanEnabled) {
+            Column(Modifier.fillMaxWidth().padding(start = 12.dp)) {
+                SettingsDivider()
+                SettingsRow(
+                    title = "已读保留天数",
+                    help = "章节标记为已读满指定天数后，在下次启动时自动清理对应离线缓存。",
+                ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        AutoCleanReadDownloads.DAY_OPTIONS.forEach { days ->
+                            SettingsSegmented(
+                                label = "${days}天",
+                                selected = autoCleanDays == days,
+                                onClick = {
+                                    autoCleanDays = days
+                                    repository.setPrefAsync(AutoCleanReadDownloads.PREF_DAYS, days.toString())
+                                    say("已读离线缓存保留天数已设为 $days 天", false)
+                                },
+                            )
+                        }
+                    }
+                }
+                SettingsDivider()
+                SettingsRow(
+                    title = "同时清理带书签章节",
+                    help = "默认关闭，保护添加过书签的章节不被自动清理。",
+                ) {
+                    SettingsSwitch(
+                        checked = autoCleanIncludeBookmarked,
+                        onCheckedChange = { checked ->
+                            autoCleanIncludeBookmarked = checked
+                            repository.setPrefAsync(
+                                AutoCleanReadDownloads.PREF_INCLUDE_BOOKMARKED,
+                                if (checked) "1" else "0",
+                            )
+                        },
+                    )
+                }
+                SettingsDivider()
+                SettingsRow(
+                    title = "执行一次清理检查",
+                    desc = "按当前保留规则立即扫描并清理到期已读缓存",
+                ) {
+                    SettingsButton(
+                        enabled = !cacheBusy,
+                        onClick = {
+                            cacheBusy = true
+                            scope.launch {
+                                try {
+                                    val activeIds = ReaderWindows.activeChapterLocalIds()
+                                    val report = withContext(Dispatchers.IO) {
+                                        AutoCleanReadDownloads.runCleanup(repository, dm, activeIds)
+                                    }
+                                    loadDownloadUsage()
+                                    say(
+                                        if (report.deletedChapters > 0) {
+                                            "已清理 ${report.deletedChapters} 话已读缓存（释放 ${DownloadManager.formatBytes(report.freedBytes)}）"
+                                        } else {
+                                            "暂无满足过期条件的已读离线缓存"
+                                        },
+                                        false,
+                                    )
+                                } finally {
+                                    cacheBusy = false
+                                }
+                            }
+                        },
+                    ) { MixText("立即清理", fontSize = 12.5.sp) }
                 }
             }
         }
@@ -663,7 +770,7 @@ internal fun CacheSettingsSection(
             help = "内核路径：${cefPath.ifBlank { "首次使用浏览器功能时自动下载" }}。删除后需登录或执行脚本的源将暂停，直到重新下载内核。",
         ) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (cefBusy) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Accent)
+                if (cefBusy) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Indicator)
                 SettingsTextButton(
                     enabled = !cefBusy,
                     onClick = {

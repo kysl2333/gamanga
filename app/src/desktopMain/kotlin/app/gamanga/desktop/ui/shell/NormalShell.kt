@@ -56,6 +56,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.gamanga.desktop.core.AppModeSettings
 import app.gamanga.desktop.core.visibleDockItemsFor
+import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.Tokens
 import kotlinx.coroutines.delay
 
@@ -227,29 +228,31 @@ private fun WindowCloseButton(
     returnsHome: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
+    val reduced = LocalReduceMotion.current
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val pressed by interaction.collectIsPressedAsState()
 
     // 0 → 360 是顺时针一圈；360 → 0 是逆时针一圈，正好是用户要的「移开反着转一圈」
     val rotation by animateFloatAsState(
-        targetValue = if (hovered) 360f else 0f,
-        animationSpec = tween(420, easing = Tokens.Motion.DrawerEasing),
+        targetValue = if (hovered && !reduced) 360f else 0f,
+        animationSpec = Tokens.Motion.tweenOrSnap(420, reduced, Tokens.Motion.DrawerEasing),
         label = "closeSpin",
     )
     val scale by animateFloatAsState(
         targetValue = when {
+            reduced -> 1f
             pressed -> 0.88f
             hovered -> 1.12f
             else -> 1f
         },
-        animationSpec = tween(Tokens.Motion.HoverMs),
+        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
         label = "closeScale",
     )
     val activeTint = if (returnsHome) Tokens.Color.TextPrimary else Tokens.Color.Danger
     val tint by animateColorAsState(
         targetValue = if (hovered || pressed) activeTint else Tokens.Color.TextTertiary,
-        animationSpec = tween(140),
+        animationSpec = Tokens.Motion.tweenOrSnap(140, reduced),
         label = "closeTint",
     )
 
@@ -303,17 +306,19 @@ private fun BottomDock(
         DockButtonSize * visibleItems.size +
         DockGap * (visibleItems.size - 1).coerceAtLeast(0)
     // 下载中状态：dock 的「下载」图标要变成动的。
-    // 只要有 QUEUED / DOWNLOADING 的任务就算「下载中」——排队也是在进行，
-    // 用户点完下载立刻能看到反馈，不用等第一页真的开始。
+    // 仅当存在未被暂停的 QUEUED / DOWNLOADING 任务时才显示下载动效；
+    // 全部暂停或所有活跃任务都被单话暂停时，不显示下载中动效。
     val downloadTasks by app.gamanga.desktop.data.AppGraph.downloadManager.tasks.collectAsState()
+    val pausedDownloadTasks by app.gamanga.desktop.data.AppGraph.downloadManager.pausedTasks.collectAsState()
+    val allDownloadsPaused by app.gamanga.desktop.data.AppGraph.downloadManager.pausedState.collectAsState()
     val filteredDownloadTasks = remember(downloadTasks, appMode.pureLocalMode) {
         app.gamanga.desktop.core.filterDownloadTasksForMode(downloadTasks, appMode.pureLocalMode)
     }
-    val downloading = remember(filteredDownloadTasks) {
-        filteredDownloadTasks.values.any {
-            it.status == app.gamanga.desktop.data.DownloadStatus.QUEUED ||
-                it.status == app.gamanga.desktop.data.DownloadStatus.DOWNLOADING
-        }
+    val downloading = remember(filteredDownloadTasks, pausedDownloadTasks, allDownloadsPaused) {
+        isDockDownloading(filteredDownloadTasks, pausedDownloadTasks, allDownloadsPaused)
+    }
+    val hasPausedActiveDownloads = remember(filteredDownloadTasks, pausedDownloadTasks, allDownloadsPaused) {
+        hasPausedActiveDownloadTasks(filteredDownloadTasks, pausedDownloadTasks, allDownloadsPaused)
     }
     val completedDownloadIds = remember(filteredDownloadTasks) {
         filteredDownloadTasks.values
@@ -343,8 +348,13 @@ private fun BottomDock(
     var showDone by remember { mutableStateOf(false) }
     var doneSeq by remember { mutableIntStateOf(0) }
     var doneTracker by remember { mutableStateOf(DockDownloadDoneState()) }
-    LaunchedEffect(downloading, completedDownloadIds) {
-        val next = reduceDockDownloadDoneState(doneTracker, downloading, completedDownloadIds)
+    LaunchedEffect(downloading, hasPausedActiveDownloads, completedDownloadIds) {
+        val next = reduceDockDownloadDoneState(
+            prev = doneTracker,
+            downloading = downloading,
+            completedIds = completedDownloadIds,
+            hasPausedActive = hasPausedActiveDownloads,
+        )
         doneTracker = next
         if (downloading) {
             showDone = false
@@ -373,14 +383,15 @@ private fun BottomDock(
     }
 
     // 浮标左边缘 = 按钮中心 − 半个浮标宽；按钮中心 = padding + i*step + 半个按钮
+    val reduced = LocalReduceMotion.current
     val bubbleWidth = 80.dp
     val bubbleIndex = visibleItems.indexOf(bubbleItem).coerceAtLeast(0)
     val bubbleX = DockPadding + DockStep * bubbleIndex + DockButtonSize / 2 - bubbleWidth / 2
-    val x by animateDpAsState(bubbleX, tween(200, easing = Tokens.Motion.DrawerEasing), label = "bubbleX")
-    // 出现/消失：淡入 + 从 92% 放大 + 从下方 6dp 浮上来（消失时反向）
+    val x by animateDpAsState(bubbleX, Tokens.Motion.tweenOrSnap(200, reduced, Tokens.Motion.DrawerEasing), label = "bubbleX")
+    // 出现/消失：淡入 + 从 92% 放大 + 从下方 6dp 浮上来（减弱动效时直接瞬显瞬隐，无缩放与位移）
     val appear by animateFloatAsState(
         targetValue = if (bubbleVisible) 1f else 0f,
-        animationSpec = tween(220, easing = Tokens.Motion.DrawerEasing),
+        animationSpec = Tokens.Motion.tweenOrSnap(220, reduced, Tokens.Motion.DrawerEasing),
         label = "bubbleAppear",
     )
     val liftPx = with(LocalDensity.current) { 6.dp.toPx() }
@@ -402,10 +413,10 @@ private fun BottomDock(
                 .height(30.dp)
                 .graphicsLayer {
                     alpha = appear
-                    val s = 0.92f + 0.08f * appear
+                    val s = if (reduced) 1f else 0.92f + 0.08f * appear
                     scaleX = s
                     scaleY = s
-                    translationY = (1f - appear) * liftPx
+                    translationY = if (reduced) 0f else (1f - appear) * liftPx
                 },
             contentAlignment = Alignment.Center,
         ) {
@@ -482,35 +493,38 @@ private fun RecommendButton(active: Boolean, onClick: () -> Unit) {
     val hovered by interaction.collectIsHoveredAsState()
     val pressed by interaction.collectIsPressedAsState()
 
-    // 视觉**和 dock 里的按钮完全一致**（「这个推荐按钮还是像其他菜单按钮
-    // 一样的图标风格吧」）。之前那套玻璃/渐变/内高光全部删掉——它既有白圈又和邻居不搭。
-    // 区别只剩三处：①它在 dock 框**外面**；②常态不涨水；③hover 只加阴影（用户最初的口径）。
+    val reduced = LocalReduceMotion.current
     val level by animateFloatAsState(
         targetValue = if (active || pressed) 1f else 0f,
-        animationSpec = tween(525, easing = Tokens.Motion.DrawerEasing),
+        animationSpec = Tokens.Motion.tweenOrSnap(525, reduced, Tokens.Motion.DrawerEasing),
         label = "recommendLevel",
     )
     val amplitude by animateFloatAsState(
-        targetValue = if (active) 0.04f else 0f,
-        animationSpec = tween(420, easing = Tokens.Motion.DrawerEasing),
+        targetValue = if (active && !reduced) 0.04f else 0f,
+        animationSpec = Tokens.Motion.tweenOrSnap(420, reduced, Tokens.Motion.DrawerEasing),
         label = "recommendAmplitude",
     )
     val elevation by animateDpAsState(
         targetValue = when {
+            reduced -> 6.dp
             pressed -> 4.dp
             hovered -> 14.dp
             else -> 6.dp
         },
-        animationSpec = tween(180),
+        animationSpec = Tokens.Motion.tweenOrSnap(180, reduced),
         label = "recommendShadow",
     )
     val tint by animateColorAsState(
-        targetValue = if (active) Color.White else Tokens.Color.TextSecondary,
-        animationSpec = tween(180),
+        targetValue = when {
+            active && reduced -> Tokens.Color.OnAccent
+            active -> Color.White
+            else -> Tokens.Color.TextSecondary
+        },
+        animationSpec = Tokens.Motion.tweenOrSnap(180, reduced),
         label = "recommendTint",
     )
-    val phaseState = rememberWavePhaseState(active = active)
-    val fillState = rememberCyclingColorState(active = active, stepMs = 1600L)
+    val phaseState = rememberWavePhaseState(active = active && !reduced)
+    val fillState = rememberCyclingColorState(active = active && !reduced, stepMs = 1600L)
 
     Box(
         Modifier
@@ -523,20 +537,28 @@ private fun RecommendButton(active: Boolean, onClick: () -> Unit) {
                 spotColor = Color(0x4D000000),
             )
             .clip(CircleShape)
-            .background(Tokens.Color.BgElevatedSolid)
+            .background(
+                if (reduced && hovered && !active) Tokens.Color.HoverNeutral else Tokens.Color.BgElevatedSolid,
+            )
             .border(1.dp, Tokens.Color.BorderHairline, CircleShape)
             .hoverable(interaction)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        WaveFill(
-            level = level,
-            phase = 0f,
-            phaseProvider = { phaseState.value },
-            amplitude = amplitude,
-            colorProvider = { fillState.value },
-            modifier = Modifier.fillMaxSize(),
-        )
+        if (reduced) {
+            if (active || pressed) {
+                Box(Modifier.fillMaxSize().background(Tokens.Color.Accent))
+            }
+        } else {
+            WaveFill(
+                level = level,
+                phase = 0f,
+                phaseProvider = { phaseState.value },
+                amplitude = amplitude,
+                colorProvider = { fillState.value },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
         Icon(
             imageVector = DockIcons.Sparkle,
             contentDescription = "推荐",
@@ -553,32 +575,38 @@ private fun LocalLibraryDockButton(active: Boolean, onClick: () -> Unit) {
     val hovered by interaction.collectIsHoveredAsState()
     val pressed by interaction.collectIsPressedAsState()
 
+    val reduced = LocalReduceMotion.current
     val level by animateFloatAsState(
         targetValue = if (active || pressed) 1f else 0f,
-        animationSpec = tween(525, easing = Tokens.Motion.DrawerEasing),
+        animationSpec = Tokens.Motion.tweenOrSnap(525, reduced, Tokens.Motion.DrawerEasing),
         label = "localLibLevel",
     )
     val amplitude by animateFloatAsState(
-        targetValue = if (active) 0.04f else 0f,
-        animationSpec = tween(420, easing = Tokens.Motion.DrawerEasing),
+        targetValue = if (active && !reduced) 0.04f else 0f,
+        animationSpec = Tokens.Motion.tweenOrSnap(420, reduced, Tokens.Motion.DrawerEasing),
         label = "localLibAmplitude",
     )
     val elevation by animateDpAsState(
         targetValue = when {
+            reduced -> 6.dp
             pressed -> 4.dp
             hovered -> 14.dp
             else -> 6.dp
         },
-        animationSpec = tween(180),
+        animationSpec = Tokens.Motion.tweenOrSnap(180, reduced),
         label = "localLibShadow",
     )
     val tint by animateColorAsState(
-        targetValue = if (active) Color.White else Tokens.Color.TextSecondary,
-        animationSpec = tween(180),
+        targetValue = when {
+            active && reduced -> Tokens.Color.OnAccent
+            active -> Color.White
+            else -> Tokens.Color.TextSecondary
+        },
+        animationSpec = Tokens.Motion.tweenOrSnap(180, reduced),
         label = "localLibTint",
     )
-    val phaseState = rememberWavePhaseState(active = active)
-    val fillState = rememberCyclingColorState(active = active, stepMs = 1600L)
+    val phaseState = rememberWavePhaseState(active = active && !reduced)
+    val fillState = rememberCyclingColorState(active = active && !reduced, stepMs = 1600L)
 
     Box(
         Modifier
@@ -591,20 +619,28 @@ private fun LocalLibraryDockButton(active: Boolean, onClick: () -> Unit) {
                 spotColor = Color(0x4D000000),
             )
             .clip(CircleShape)
-            .background(Tokens.Color.BgElevatedSolid)
+            .background(
+                if (reduced && hovered && !active) Tokens.Color.HoverNeutral else Tokens.Color.BgElevatedSolid,
+            )
             .border(1.dp, Tokens.Color.BorderHairline, CircleShape)
             .hoverable(interaction)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        WaveFill(
-            level = level,
-            phase = 0f,
-            phaseProvider = { phaseState.value },
-            amplitude = amplitude,
-            colorProvider = { fillState.value },
-            modifier = Modifier.fillMaxSize(),
-        )
+        if (reduced) {
+            if (active || pressed) {
+                Box(Modifier.fillMaxSize().background(Tokens.Color.Accent))
+            }
+        } else {
+            WaveFill(
+                level = level,
+                phase = 0f,
+                phaseProvider = { phaseState.value },
+                amplitude = amplitude,
+                colorProvider = { fillState.value },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
         Icon(
             imageVector = DockIcons.Folder,
             contentDescription = "书库浏览器",
@@ -636,15 +672,16 @@ private fun DockButton(
     val hovered by interaction.collectIsHoveredAsState()
     val pressed by interaction.collectIsPressedAsState()
 
+    val reduced = LocalReduceMotion.current
     val flooded = active || pressed
     val level by animateFloatAsState(
         targetValue = when {
             flooded -> 1f
-            hovered -> 0.42f
+            hovered && !reduced -> 0.42f
             else -> 0f
         },
         // 实测上涨降速 25%（320 → 400）
-        animationSpec = tween(400, easing = Tokens.Motion.DrawerEasing),
+        animationSpec = Tokens.Motion.tweenOrSnap(400, reduced, Tokens.Motion.DrawerEasing),
         label = "dockLevel",
     )
     // ---- 下载中动效----
@@ -659,8 +696,9 @@ private fun DockButton(
     // 完成态：进场 320ms（干脆），**退场 700ms + 缓出**（    // 「完成时的动效转换太过生硬」——上一版进退都是 400ms 线性，绿底「啪」地消失）
     val doneLevel by animateFloatAsState(
         targetValue = if (done) 1f else 0f,
-        animationSpec = tween(
-            durationMillis = if (done) 320 else 700,
+        animationSpec = Tokens.Motion.tweenOrSnap(
+            durationMs = if (done) 320 else 700,
+            reduced = reduced,
             easing = if (done) Tokens.Motion.DrawerEasing else androidx.compose.animation.core.FastOutSlowInEasing,
         ),
         label = "dockDoneLevel",
@@ -671,12 +709,12 @@ private fun DockButton(
     //   中间波浪带颜色变化」——hover 是固定的 0.42，所以搜索必须用「会呼吸的水位」区分开）
     val busyLevel by animateFloatAsState(
         targetValue = if (busy && !flooded) 1f else 0f,
-        animationSpec = tween(520, easing = Tokens.Motion.DrawerEasing),
+        animationSpec = Tokens.Motion.tweenOrSnap(520, reduced, Tokens.Motion.DrawerEasing),
         label = "dockBusyLevel",
     )
-    // CONSTRAINT: 仅在真正处于搜索/下载活动态时才挂接 rememberInfiniteTransition，
+    // CONSTRAINT: 仅在真正处于搜索/下载活动态且未减弱动效时才挂接 rememberInfiniteTransition，
     // 防止全部 5 颗 Dock 按钮在应用静止时以 60~240Hz 空转重组重绘。
-    val breathPhase: Float = if (searching && !done) {
+    val breathPhase: Float = if (!reduced && searching && !done) {
         val breath = rememberInfiniteTransition(label = "dockSearchBreath")
         breath.animateFloat(
             initialValue = 0f,
@@ -688,12 +726,12 @@ private fun DockButton(
         0f
     }
     val breathWave = ((kotlin.math.sin(breathPhase * 2.0 * Math.PI) + 1.0) / 2.0).toFloat()
-    val downloadLevel: Float = busyLevel * if (searching) {
+    val downloadLevel: Float = busyLevel * if (searching && !reduced) {
         0.30f + 0.42f * breathWave
     } else {
         0.55f
     }
-    val bouncePhase: Float = if (downloading && !done) {
+    val bouncePhase: Float = if (!reduced && downloading && !done) {
         val bounce = rememberInfiniteTransition(label = "dockDownloadBounce")
         bounce.animateFloat(
             initialValue = 0f,
@@ -704,18 +742,18 @@ private fun DockButton(
     } else {
         0f
     }
-    val iconDy = if (downloading && !done) {
+    val iconDy = if (!reduced && downloading && !done) {
         (kotlin.math.sin(bouncePhase * 2 * Math.PI) * 2.5).toFloat()
     } else {
         0f
     }
     // 搜索中的图标：脉冲 0.94~1.06 + **左右轻摆 ±12°**（放大镜在找东西的感觉）
-    val iconScale = if (searching && !done) {
+    val iconScale = if (!reduced && searching && !done) {
         (1f + breathWave * 0.12f - 0.06f)
     } else {
         1f
     }
-    val iconRotate: Float = if (searching && !done) {
+    val iconRotate: Float = if (!reduced && searching && !done) {
         (kotlin.math.sin(breathPhase * 2.0 * Math.PI) * 12.0).toFloat()
     } else {
         0f
@@ -727,17 +765,22 @@ private fun DockButton(
     // 跳到 5% —— 那就是的「还是有跳动，没有连贯」。相位连续不代表振幅连续。
     val amplitude by animateFloatAsState(
         targetValue = when {
+            reduced -> 0f
             hovered && !flooded -> 0.05f
             busy && !flooded -> 0.035f
             else -> 0f
         },
-        animationSpec = tween(420, easing = Tokens.Motion.DrawerEasing),
+        animationSpec = Tokens.Motion.tweenOrSnap(420, reduced, Tokens.Motion.DrawerEasing),
         label = "dockWaveAmplitude",
     )
     val tint by animateColorAsState(
-        // done 时整颗按钮被绿底淹满，图标必须转白（否则灰图标压在绿底上看不清）
-        targetValue = if (flooded || done) Color.White else Tokens.Color.TextSecondary,
-        animationSpec = tween(180),
+        // done 时整颗按钮被绿底淹满，图标必须转白；选中态跟随 OnAccent 适配薄荷绿等高明度主色
+        targetValue = when {
+            done -> Color.White
+            flooded -> Tokens.Color.OnAccent
+            else -> Tokens.Color.TextSecondary
+        },
+        animationSpec = Tokens.Motion.tweenOrSnap(180, reduced),
         label = "dockTint",
     )
 
@@ -753,16 +796,16 @@ private fun DockButton(
     // 图标是「放大镜缩小淡出 + 打勾放大淡入」，两者**反向旋转 80°**，用 spring 收尾带一点回弹。
     val doneColor = animateColorAsState(
         targetValue = if (done) Tokens.Color.Success else Tokens.Color.Accent,
-        animationSpec = tween(
-            durationMillis = if (done) 420 else 700,
-            easing = if (done) Tokens.Motion.DrawerEasing
-            else androidx.compose.animation.core.FastOutSlowInEasing,
+        animationSpec = Tokens.Motion.tweenOrSnap(
+            durationMs = if (done) 420 else 700,
+            reduced = reduced,
+            easing = if (done) Tokens.Motion.DrawerEasing else androidx.compose.animation.core.FastOutSlowInEasing,
         ),
         label = "dockDoneColor",
     )
     val swap by animateFloatAsState(
         targetValue = if (done) 1f else 0f,
-        animationSpec = spring(dampingRatio = 0.62f, stiffness = Spring.StiffnessMediumLow),
+        animationSpec = Tokens.Motion.springOrSnap(reduced, dampingRatio = 0.62f, stiffness = Spring.StiffnessMediumLow),
         label = "dockIconSwap",
     )
 
@@ -770,104 +813,175 @@ private fun DockButton(
         Modifier
             .size(DockButtonSize)
             .clip(CircleShape)
+            .then(
+                if (reduced) {
+                    val staticBg = when {
+                        done -> Tokens.Color.Success
+                        flooded -> Tokens.Color.Accent
+                        busy -> Tokens.Color.AccentSoft
+                        hovered -> Tokens.Color.HoverNeutral
+                        else -> Color.Transparent
+                    }
+                    Modifier.background(staticBg)
+                } else {
+                    Modifier
+                }
+            )
             .hoverable(interaction)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        // 下载中的水在下面（流动的柔和色），常态/完成的水在上面——
-        // 两层叠着，选中下载页时仍然看得出「正在下载」
-        if (downloadLevel > 0.001f) {
-            WaveFill(
-                level = downloadLevel,
-                phase = 0f,
-                phaseProvider = { phaseState.value },
-                amplitude = amplitude,
-                colorProvider = { downloadColorState.value },
-                modifier = Modifier.fillMaxSize(),
-            )
-        }
-        // 完成态整颗铺满（level 抬到 1），颜色由 doneColor 渐变；其余情况就是原来的水位
-        val fillLevel = maxOf(level, doneLevel)
-        if (fillLevel > 0.001f) {
-            WaveFill(
-                level = fillLevel,
-                phase = 0f,
-                phaseProvider = { phaseState.value },
-                amplitude = amplitude,
-                // draw 阶段取色：颜色动画每帧都在变，在 compose 层读会每帧重组整颗按钮
-                colorProvider = { doneColor.value },
-                modifier = Modifier.fillMaxSize(),
-            )
-        }
-        // 图标：放大镜 ⇄ 打勾（两个图标叠着做交叉换，不是 if/else 硬切）
-        Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
-            if (swap < 0.999f) {
-                Icon(
-                    imageVector = item.icon,
-                    contentDescription = item.label,
-                    tint = tint,
-                    modifier = Modifier
-                        .size(20.dp)
-                        .graphicsLayer {
-                            alpha = 1f - swap
-                            // 搜索中还有脉冲/摆动，完成时这两项自然收敛到 0
-                            val s = (1f - 0.42f * swap) * iconScale
-                            scaleX = s
-                            scaleY = s
-                            rotationZ = iconRotate - 80f * swap
-                            translationY = iconDy
-                        },
+        if (!reduced) {
+            // 下载中的水在下面（流动的柔和色），常态/完成的水在上面——
+            // 两层叠着，选中下载页时仍然看得出「正在下载」
+            if (downloadLevel > 0.001f) {
+                WaveFill(
+                    level = downloadLevel,
+                    phase = 0f,
+                    phaseProvider = { phaseState.value },
+                    amplitude = amplitude,
+                    colorProvider = { downloadColorState.value },
+                    modifier = Modifier.fillMaxSize(),
                 )
             }
-            if (swap > 0.001f) {
-                Icon(
-                    imageVector = DockIcons.Check,
-                    contentDescription = item.label,
-                    tint = Color.White,
-                    modifier = Modifier
-                        .size(20.dp)
-                        .graphicsLayer {
-                            alpha = swap
-                            val s = 0.55f + 0.45f * swap
-                            scaleX = s
-                            scaleY = s
-                            // 从另一侧转进来，和放大镜的退出方向对称
-                            rotationZ = 80f * (1f - swap)
-                        },
+            // 完成态整颗铺满（level 抬到 1），颜色由 doneColor 渐变；其余情况就是原来的水位
+            val fillLevel = maxOf(level, doneLevel)
+            if (fillLevel > 0.001f) {
+                WaveFill(
+                    level = fillLevel,
+                    phase = 0f,
+                    phaseProvider = { phaseState.value },
+                    amplitude = amplitude,
+                    // draw 阶段取色：颜色动画每帧都在变，在 compose 层读会每帧重组整颗按钮
+                    colorProvider = { doneColor.value },
+                    modifier = Modifier.fillMaxSize(),
                 )
+            }
+        }
+        // 图标：放大镜 ⇄ 打勾（减弱动效时直接静态切换，无旋转缩放动画）
+        Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
+            if (reduced) {
+                Icon(
+                    imageVector = if (done) DockIcons.Check else item.icon,
+                    contentDescription = item.label,
+                    tint = when {
+                        done -> Color.White
+                        flooded -> Tokens.Color.OnAccent
+                        busy -> Tokens.Color.Indicator
+                        else -> Tokens.Color.TextSecondary
+                    },
+                    modifier = Modifier.size(20.dp),
+                )
+            } else {
+                if (swap < 0.999f) {
+                    Icon(
+                        imageVector = item.icon,
+                        contentDescription = item.label,
+                        tint = tint,
+                        modifier = Modifier
+                            .size(20.dp)
+                            .graphicsLayer {
+                                alpha = 1f - swap
+                                // 搜索中还有脉冲/摆动，完成时这两项自然收敛到 0
+                                val s = (1f - 0.42f * swap) * iconScale
+                                scaleX = s
+                                scaleY = s
+                                rotationZ = iconRotate - 80f * swap
+                                translationY = iconDy
+                            },
+                    )
+                }
+                if (swap > 0.001f) {
+                    Icon(
+                        imageVector = DockIcons.Check,
+                        contentDescription = item.label,
+                        tint = Color.White,
+                        modifier = Modifier
+                            .size(20.dp)
+                            .graphicsLayer {
+                                alpha = swap
+                                val s = 0.55f + 0.45f * swap
+                                scaleX = s
+                                scaleY = s
+                                // 从另一侧转进来，和放大镜的退出方向对称
+                                rotationZ = 80f * (1f - swap)
+                            },
+                    )
+                }
             }
         }
     }
 }
 
+/** 菜单栏下载键是否应展示「下载中」动效：存在未暂停的排队/下载中任务时为 true，全部暂停时不播放动效。 */
+internal fun isDockDownloading(
+    tasks: Map<String, app.gamanga.desktop.data.DownloadTask>,
+    pausedTasks: Set<String>,
+    allPaused: Boolean,
+): Boolean {
+    if (allPaused) return false
+    return tasks.values.any { task ->
+        (task.status == app.gamanga.desktop.data.DownloadStatus.QUEUED ||
+            task.status == app.gamanga.desktop.data.DownloadStatus.DOWNLOADING) &&
+            task.id !in pausedTasks
+    }
+}
+
+/** 是否存在处于暂停态的未完成任务（用于阻止暂停中断批次时误触发绿色完成打勾）。 */
+internal fun hasPausedActiveDownloadTasks(
+    tasks: Map<String, app.gamanga.desktop.data.DownloadTask>,
+    pausedTasks: Set<String>,
+    allPaused: Boolean,
+): Boolean = tasks.values.any { task ->
+    (task.status == app.gamanga.desktop.data.DownloadStatus.QUEUED ||
+        task.status == app.gamanga.desktop.data.DownloadStatus.DOWNLOADING) &&
+        (allPaused || task.id in pausedTasks)
+}
+
 internal data class DockDownloadDoneState(
     val batchActive: Boolean = false,
     val baselineCompletedIds: Set<String> = emptySet(),
+    val lastCompletedIds: Set<String> = emptySet(),
     val shouldTriggerDone: Boolean = false,
 )
 
 /**
- * 归约 Dock 下载完成打勾状态：仅当活跃下载批次结束且存在相对批次起点新增的 COMPLETED 任务时才触发打勾，
- * 避免取消、删除或全部失败导致队列归零时误报「已完成」。
+ * 归约 Dock 下载完成打勾状态：
+ * - 单话下载完成、多话排队全部下载完成、或仅剩暂停任务时活跃下载全部完成 → 触发绿色打勾；
+ * - 取消、删除、全部失败或用户在下载中途主动点暂停（本帧无新完成任务）导致归零 → 不触发打勾。
  */
 internal fun reduceDockDownloadDoneState(
     prev: DockDownloadDoneState,
     downloading: Boolean,
     completedIds: Set<String>,
+    @Suppress("UNUSED_PARAMETER") hasPausedActive: Boolean = false,
 ): DockDownloadDoneState = when {
     downloading && !prev.batchActive -> DockDownloadDoneState(
         batchActive = true,
         baselineCompletedIds = completedIds,
+        lastCompletedIds = completedIds,
         shouldTriggerDone = false,
     )
-    downloading -> prev.copy(shouldTriggerDone = false)
-    prev.batchActive -> DockDownloadDoneState(
-        batchActive = false,
-        baselineCompletedIds = completedIds,
-        shouldTriggerDone = completedIds.any { it !in prev.baselineCompletedIds },
+    downloading -> prev.copy(
+        lastCompletedIds = completedIds,
+        shouldTriggerDone = false,
     )
+    prev.batchActive -> {
+        val anyCompletedInBatch = completedIds.any { it !in prev.baselineCompletedIds }
+        val justCompletedNow = completedIds.any { it !in prev.lastCompletedIds }
+        DockDownloadDoneState(
+            batchActive = false,
+            baselineCompletedIds = completedIds,
+            lastCompletedIds = completedIds,
+            // 仅在活跃队列归零当帧确实产生新完成任务时打勾：
+            // 覆盖单话完成、多话排队全部完成、以及仅剩暂停任务时活跃下载完成；
+            // 同时彻底避免「前序完成 + 末尾取消/失败/点暂停归零」误打勾。
+            shouldTriggerDone = anyCompletedInBatch && justCompletedNow,
+        )
+    }
     else -> prev.copy(
         baselineCompletedIds = completedIds,
+        lastCompletedIds = completedIds,
         shouldTriggerDone = false,
     )
 }

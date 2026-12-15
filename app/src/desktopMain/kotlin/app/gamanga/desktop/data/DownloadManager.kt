@@ -40,8 +40,19 @@ import java.net.URI
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
+import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
 import kotlin.math.absoluteValue
 
 /**
@@ -69,6 +80,12 @@ private const val PAGE_RETRY_BACKOFF_MS = 400L
 
 /** 下载速率采样窗（ms）：[DownloadManager.speedBps] 按这个窗口平均。 */
 private const val SPEED_WINDOW_MS = 3_000L
+
+/** 未完成章节的页面列表磁盘缓存（避免重启/暂停续传重复打开章节页）。 */
+private const val PAGES_CACHE_FILE = ".pages-cache.json"
+private const val PAGES_CACHE_TTL_MS = 6L * 60 * 60_000L
+
+private class StalePageCacheException(cause: Throwable) : Exception(cause)
 
 /**
  * 下载缓存目录的「归属标记」文件名。
@@ -146,7 +163,7 @@ class DownloadManager(
     private val copyDirectory: (Path, Path) -> Unit = { source, target ->
         check(source.toFile().copyRecursively(target.toFile(), overwrite = false)) { "复制失败：$source" }
     },
-    private val copymangaPageDelayMs: () -> Long = { kotlin.random.Random.nextLong(450L, 950L) },
+    private val copymangaPageDelayMs: () -> Long = { kotlin.random.Random.nextLong(230L, 500L) },
 ) {
 
     private val queries get() = db.downloadQueries
@@ -186,8 +203,14 @@ class DownloadManager(
      * 与暂停语义不符——暂停是为了限流/让网速，不是放弃进度）。
      * [pump] 见此标志直接返回；[resumeAll] 清零并补位。
      */
-    @Volatile
-    private var paused = false
+    private val _paused = MutableStateFlow(false)
+    val pausedState: StateFlow<Boolean> = _paused.asStateFlow()
+
+    private var paused: Boolean
+        get() = _paused.value
+        set(value) {
+            _paused.value = value
+        }
 
     /**
      * 下载速率采样窗（「每秒下载速度」）。
@@ -262,10 +285,7 @@ class DownloadManager(
         val row = withDb { queries.selectDownloadById(chapterLocalId).executeAsOneOrNull() } ?: return emptyList()
         if (row.status != DownloadStatus.COMPLETED.name) return emptyList()
         if (row.pageCount <= 0 || row.pageCount > Int.MAX_VALUE) return emptyList()
-        val files = chapterDir(row.mangaId, row.chapterId).toFile().listFiles()
-            ?.filter { it.isFile && it.length() > 0 && it.nameWithoutExtension.toIntOrNull() != null }
-            ?.sortedBy { it.nameWithoutExtension.toInt() }
-            ?: return emptyList()
+        val files = dedupIndexedPageFiles(chapterDir(row.mangaId, row.chapterId), maxPages = row.pageCount.toInt())
         if (files.size != row.pageCount.toInt() || files.withIndex().any { (index, file) ->
                 file.nameWithoutExtension.toInt() != index
             }) return emptyList()
@@ -302,6 +322,7 @@ class DownloadManager(
             if (existing != null && existing.status != DownloadStatus.FAILED.name) return@forEach
             if (existing != null) {
                 sourceTypeOf(mangaId)?.let { PageCache.invalidate(it, ch.id) }
+                deleteCachedPageList(chapterDir(mangaId, ch.id))
             }
             val task = DownloadTask(
                 id = id,
@@ -324,6 +345,7 @@ class DownloadManager(
         }
         if (added.isEmpty()) return
         _pausedTasks.update { it - added.toSet() }
+        persistPauseState()
         synchronized(queue) { added.forEach { queue.addLast(it) } }
         AppLog.i("Download", "enqueue ${added.size} chapter(s) for $mangaId (${mangaTitle.ifBlank { "?" }})")
         pump()
@@ -347,6 +369,10 @@ class DownloadManager(
         }
         _tasks.update { it - chapterLocalId }
         _pausedTasks.update { it - chapterLocalId }
+        if (_tasks.value.values.none { it.status == DownloadStatus.QUEUED || it.status == DownloadStatus.DOWNLOADING }) {
+            paused = false
+        }
+        persistPauseState()
         AppLog.i("Download", "delete $chapterLocalId")
     }
 
@@ -361,7 +387,9 @@ class DownloadManager(
             paused = false
         }
         _pausedTasks.update { it - chapterLocalId }
+        persistPauseState()
         sourceTypeOf(row.mangaId)?.let { PageCache.invalidate(it, row.chapterId) }
+        deleteCachedPageList(chapterDir(row.mangaId, row.chapterId))
         val task = row.toTask(resolveMangaTitle(row.mangaId, row.id)).copy(
             status = DownloadStatus.QUEUED,
             downloadedPages = 0,
@@ -390,21 +418,55 @@ class DownloadManager(
      * 只恢复未完成的任务；已完成的图片字节本来就在磁盘上，无需处理。
      */
     fun resumeInterrupted(onlyLocalOrSelfHosted: Boolean = false) {
+        val pausedSet = _pausedTasks.value
         val unfinished = withDb { queries.selectUnfinishedDownloads().executeAsList() }.filter { row ->
             !onlyLocalOrSelfHosted ||
                 sourceTypeOf(row.mangaId)?.let(::isLocalOrSelfHostedSource) == true
         }
         unfinished.forEach { row ->
             if (row.status == DownloadStatus.DOWNLOADING.name) {
+                val keepPausedProgress = paused || row.id in pausedSet
+                val keptPages = if (keepPausedProgress) {
+                    countValidDownloadedPages(chapterDir(row.mangaId, row.chapterId))
+                } else {
+                    0
+                }
                 update(
                     row.toTask(resolveMangaTitle(row.mangaId, row.id))
-                        .copy(status = DownloadStatus.QUEUED, downloadedPages = 0, error = null)
+                        .copy(status = DownloadStatus.QUEUED, downloadedPages = keptPages, error = null)
                 )
             }
         }
-        if (unfinished.isEmpty()) return
-        synchronized(queue) { unfinished.forEach { if (it.id !in queue) queue.addLast(it.id) } }
+        if (paused) return
+        val runnable = unfinished.filter { it.id !in pausedSet }
+        if (runnable.isEmpty()) return
+        synchronized(queue) { runnable.forEach { if (it.id !in queue) queue.addLast(it.id) } }
         pump()
+    }
+
+    /**
+     * 启动时冻结未完成任务：打开程序绝不自动开始下载。
+     * 无条件覆盖全部未完成任务（不区分纯本地/联网模式，防止切回联网后自动开跑），
+     * 先置暂停态再将遗留的 DOWNLOADING 行退回 QUEUED（保留磁盘已落盘页数且排除临时文件），
+     * 等待用户手动点击「开始 / 全部开始」。
+     */
+    fun pauseUnfinishedOnStartup() {
+        val unfinished = withDb { queries.selectUnfinishedDownloads().executeAsList() }
+        if (unfinished.isEmpty()) return
+        // 仅将全部未完成遗留任务写入 _pausedTasks 冻结（不锁死全局 paused），
+        // 既保证启动绝不自动下载，也允许用户后续直接点新章节下载或单话开始。
+        _pausedTasks.update { it + unfinished.map { row -> row.id } }
+        persistPauseState()
+        unfinished.forEach { row ->
+            if (row.status == DownloadStatus.DOWNLOADING.name) {
+                val keptPages = countValidDownloadedPages(chapterDir(row.mangaId, row.chapterId))
+                update(
+                    row.toTask(resolveMangaTitle(row.mangaId, row.id))
+                        .copy(status = DownloadStatus.QUEUED, downloadedPages = keptPages, error = null)
+                )
+            }
+        }
+        AppLog.i("Download", "pauseUnfinishedOnStartup: kept ${unfinished.size} unfinished task(s) paused")
     }
 
     // ---- 并发数设置（下载管理页）----
@@ -478,6 +540,7 @@ class DownloadManager(
         _tasks.value = emptyMap()
         _pausedTasks.value = emptySet()
         paused = false
+        persistPauseState()
         AppLog.i("Download", "clearAllCache: ${rows.size} row(s), dirs=${rows.map { it.mangaId }.distinct()}")
         return true
     }
@@ -614,11 +677,11 @@ class DownloadManager(
         val row = withDb { queries.selectDownloadById(chapterLocalId).executeAsOneOrNull() } ?: return
         if (row.status == DownloadStatus.COMPLETED.name) return
         _pausedTasks.update { it + chapterLocalId }
+        persistPauseState()
         jobs.remove(chapterLocalId)?.cancel()
         synchronized(queue) { queue.remove(chapterLocalId) }
         if (row.status == DownloadStatus.DOWNLOADING.name) {
-            val onDisk = chapterDir(row.mangaId, row.chapterId).toFile()
-                .listFiles()?.count { it.isFile && it.length() > 0 } ?: 0
+            val onDisk = countValidDownloadedPages(chapterDir(row.mangaId, row.chapterId))
             update(
                 row.toTask(resolveMangaTitle(row.mangaId, row.id)).copy(
                     status = DownloadStatus.QUEUED,
@@ -650,6 +713,7 @@ class DownloadManager(
             paused = false
         }
         _pausedTasks.update { it - chapterLocalId }
+        persistPauseState()
         synchronized(queue) {
             if (chapterLocalId !in queue) queue.addLast(chapterLocalId)
         }
@@ -668,12 +732,12 @@ class DownloadManager(
         synchronized(queue) { queue.clear() }
         val unfinished = withDb { queries.selectUnfinishedDownloads().executeAsList() }
         _pausedTasks.update { it + unfinished.map { row -> row.id } }
+        persistPauseState()
         unfinished.forEach { row ->
             if (row.status == DownloadStatus.DOWNLOADING.name) {
                 // 保留已下载进度：磁盘页数写回 DB——下载页显示
                 // 「已暂停 N/M 页」+ 停住的进度条，而不是归零显示「等待中」。
-                val onDisk = chapterDir(row.mangaId, row.chapterId).toFile()
-                    .listFiles()?.count { it.isFile && it.length() > 0 } ?: 0
+                val onDisk = countValidDownloadedPages(chapterDir(row.mangaId, row.chapterId))
                 update(
                     row.toTask(resolveMangaTitle(row.mangaId, row.id)).copy(
                         status = DownloadStatus.QUEUED,
@@ -700,8 +764,7 @@ class DownloadManager(
         withDb { queries.selectUnfinishedDownloads().executeAsList() }.forEach { row ->
             val isLocalOrLan = sourceTypeOf(row.mangaId)?.let(::isLocalOrSelfHostedSource) == true
             if (!isLocalOrLan && row.status == DownloadStatus.DOWNLOADING.name) {
-                val onDisk = chapterDir(row.mangaId, row.chapterId).toFile()
-                    .listFiles()?.count { it.isFile && it.length() > 0 } ?: 0
+                val onDisk = countValidDownloadedPages(chapterDir(row.mangaId, row.chapterId))
                 update(
                     row.toTask(resolveMangaTitle(row.mangaId, row.id)).copy(
                         status = DownloadStatus.QUEUED,
@@ -726,6 +789,7 @@ class DownloadManager(
             }
             .map { it.id }
         _pausedTasks.update { it - unfinished.toSet() }
+        persistPauseState()
         synchronized(queue) {
             unfinished.forEach { id -> if (id !in queue) queue.addLast(id) }
         }
@@ -738,127 +802,173 @@ class DownloadManager(
     private suspend fun downloadChapter(id: String) {
         val task = taskOf(id) ?: return
         try {
-            update(task.copy(status = DownloadStatus.DOWNLOADING, error = null))
+            if (!updateIfExists(task.copy(status = DownloadStatus.DOWNLOADING, error = null))) return
             val type = sourceTypeOf(task.mangaId)
                 ?: throw IllegalStateException("无法识别来源：${task.mangaId}")
-            // 1) 取图片列表：这一步决定 pageCount，也是配额/浏览器开销所在。
-            // 失败信息带上阶段——用户看到「取图片列表失败：HTTP 502」知道卡在
-            // 哪一步，而不是一句没头没尾的裸异常。
-            val pages = try {
-                withContext(Dispatchers.IO) { pagesOf(type, task.chapterId) }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                throw DownloadException("取图片列表失败：${e.message ?: e::class.simpleName}", e)
-            }
-            if (pages.isEmpty()) throw DownloadException("该话没有图片（源站返回空列表）")
             val dir = chapterDir(task.mangaId, task.chapterId)
-            val diskValidFileCount = dir.toFile().listFiles()
-                ?.count { f -> f.isFile && f.length() > 0 && f.nameWithoutExtension.toIntOrNull() != null }
-                ?: 0
-            val knownPageCount = maxOf(task.pageCount, diskValidFileCount)
-            if (isSuspiciouslyTruncatedPageList(fetchedCount = pages.size, knownPageCount = knownPageCount)) {
-                PageCache.invalidate(type, task.chapterId)
-                throw DownloadException(
-                    "获取到的页数异常偏少（仅 ${pages.size}/$knownPageCount 页），疑似网络中断导致加载不完整，请重试",
-                )
-            }
-            update(task.copy(status = DownloadStatus.DOWNLOADING, pageCount = pages.size))
-            // 2) 断点续传（用户实测「暂停后继续从 0 重新下载」）：
-            // **不清空目录**——扫已有完整页文件（页序零填充名），跳过已下的页，
-            // 只补缺失的。暂停/失败/重试/重启后续跑都只补剩余页。
-            // 旧实现 deleteRecursively 清空重下，半章进度全废。
-            Files.createDirectories(dir)
-            val existingFiles = dir.toFile().listFiles()
-                ?.filter { f ->
-                    f.isFile && f.length() > 0 &&
-                        f.nameWithoutExtension.toIntOrNull()?.let { it in 0 until pages.size } == true
-                } ?: emptyList()
-            val existing = existingFiles.mapTo(HashSet(existingFiles.size)) { it.name }
-            // 3) 下载正文图片：
-            // CONSTRAINT: 拷贝漫画风控极严，开启强制下载后必须模拟真人看漫滑屏——严格按页序单张串行下载并附加人类阅读节奏间隔。
-            val done = java.util.concurrent.atomic.AtomicInteger(existingFiles.size)
-            val bytes = java.util.concurrent.atomic.AtomicLong(existingFiles.sumOf { it.length() })
-            suspend fun downloadOnePage(i: Int, page: PageImage): Boolean {
-                if (!taskExists(id)) return false
-                val fileName = pageFileName(i, page.url)
-                if (fileName in existing) return false
-                val data = fetchPageWithRetry(page, i + 1, pages.size, type)
-                Files.write(
-                    dir.resolve(fileName),
-                    data,
-                    StandardOpenOption.CREATE,
-                    StandardOpenOption.TRUNCATE_EXISTING
-                )
-                bytes.addAndGet(data.size.toLong())
-                recordRate(data.size.toLong())
-                val n = done.incrementAndGet()
-                synchronized(dbLock) {
-                    if (taskExists(id)) {
-                        val cur = _tasks.value[id]
-                        if (cur != null && n > cur.downloadedPages) {
-                            update(
-                                cur.copy(
-                                    status = DownloadStatus.DOWNLOADING,
-                                    pageCount = pages.size,
-                                    downloadedPages = n,
-                                    totalBytes = bytes.get(),
-                                )
-                            )
-                        }
+            var retriedFromStaleCache = false
+            while (true) {
+                if (!taskExists(id)) return
+                val diskValidFileCount = countValidDownloadedPages(dir)
+                val knownPageCount = maxOf(task.pageCount, diskValidFileCount)
+                val cachedPages = if (!retriedFromStaleCache) {
+                    readCachedPageList(dir)?.takeIf { cached ->
+                        cached.size >= diskValidFileCount &&
+                            !isSuspiciouslyTruncatedPageList(fetchedCount = cached.size, knownPageCount = knownPageCount)
                     }
+                } else {
+                    null
                 }
-                return true
-            }
-            if (type == SourceType.COPYMANGA) {
-                var downloadedInRun = 0
-                for ((i, page) in pages.withIndex()) {
-                    if (!taskExists(id)) break
+                val usedDiskPageCache = cachedPages != null
+                // 1) 取图片列表：优先命中未完成章节的磁盘页面清单，避免重启/暂停续传再次打开源站章节页。
+                val pages = if (cachedPages != null) {
+                    cachedPages
+                } else {
+                    val fetched = try {
+                        withContext(Dispatchers.IO) { pagesOf(type, task.chapterId) }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        throw DownloadException("取图片列表失败：${e.message ?: e::class.simpleName}", e)
+                    }
+                    if (!taskExists(id)) return
+                    if (fetched.isEmpty()) throw DownloadException("该话没有图片（源站返回空列表）")
+                    if (isSuspiciouslyTruncatedPageList(fetchedCount = fetched.size, knownPageCount = knownPageCount)) {
+                        PageCache.invalidate(type, task.chapterId)
+                        throw DownloadException(
+                            "获取到的页数异常偏少（仅 ${fetched.size}/$knownPageCount 页），疑似网络中断导致加载不完整，请重试",
+                        )
+                    }
+                    writeCachedPageList(dir, fetched)
+                    fetched
+                }
+                val currentSnapshot = synchronized(dbLock) { _tasks.value[id] } ?: task
+                if (!updateIfExists(currentSnapshot.copy(status = DownloadStatus.DOWNLOADING, pageCount = pages.size))) return
+                // 2) 断点续传：按页序索引匹配并去重已落盘有效页，防止链接扩展名变更或历史混存重复下载。
+                Files.createDirectories(dir)
+                val existingFiles = dedupIndexedPageFiles(dir, maxPages = pages.size)
+                val existingIndices = existingFiles.mapNotNullTo(HashSet(existingFiles.size)) {
+                    it.nameWithoutExtension.toIntOrNull()
+                }
+                // 3) 下载正文图片：
+                // CONSTRAINT: 拷贝漫画风控极严，开启强制下载后必须模拟真人看漫滑屏——严格按页序单张串行下载并附加人类阅读节奏间隔。
+                val done = java.util.concurrent.atomic.AtomicInteger(existingFiles.size)
+                val bytes = java.util.concurrent.atomic.AtomicLong(existingFiles.sumOf { it.length() })
+                suspend fun downloadOnePage(i: Int, page: PageImage): Boolean {
+                    if (!taskExists(id)) return false
+                    if (i in existingIndices) return false
                     val fileName = pageFileName(i, page.url)
-                    if (fileName in existing) continue
-                    if (downloadedInRun > 0) {
-                        val paceMs = copymangaPageDelayMs().coerceAtLeast(0L)
-                        if (paceMs > 0L) delay(paceMs)
+                    val data = try {
+                        fetchPageWithRetry(page, i + 1, pages.size, type)
+                    } catch (e: DownloadException) {
+                        val rootCause = e.cause
+                        val authOrGone = rootCause != null && (
+                            rootCause.isGoneError ||
+                                (rootCause is HttpException && rootCause.status in setOf(403, 404, 410))
+                            )
+                        if (usedDiskPageCache && !retriedFromStaleCache && authOrGone) {
+                            throw StalePageCacheException(e)
+                        }
+                        throw e
                     }
-                    if (downloadOnePage(i, page)) {
-                        downloadedInRun++
-                    }
-                }
-            } else {
-                val gate = Semaphore(maxParallelPages)
-                coroutineScope {
-                    pages.mapIndexed { i, page ->
-                        async {
-                            gate.withPermit {
-                                downloadOnePage(i, page)
+                    Files.write(
+                        dir.resolve(fileName),
+                        data,
+                        StandardOpenOption.CREATE,
+                        StandardOpenOption.TRUNCATE_EXISTING
+                    )
+                    bytes.addAndGet(data.size.toLong())
+                    recordRate(data.size.toLong())
+                    val n = done.incrementAndGet()
+                    synchronized(dbLock) {
+                        if (taskExists(id)) {
+                            val cur = _tasks.value[id]
+                            if (cur != null && n > cur.downloadedPages) {
+                                update(
+                                    cur.copy(
+                                        status = DownloadStatus.DOWNLOADING,
+                                        pageCount = pages.size,
+                                        downloadedPages = n,
+                                        totalBytes = bytes.get(),
+                                    )
+                                )
                             }
                         }
-                    }.awaitAll()
+                    }
+                    return true
                 }
-            }
-            // 4) 完成前最后确认任务还在（delete 可能刚删了行）
-            if (!taskExists(id)) return
-            // 清理页序超界的残留文件：源站页数变少时，上一轮多下的页会混进
-            // localPages（按文件名排序）——删掉页序 >= 总数的
-            dir.toFile().listFiles()?.forEach { f ->
-                if (f.isFile && (f.nameWithoutExtension.toIntOrNull() ?: 0) >= pages.size) f.delete()
-            }
-            // 顺带回填章节页数（与阅读器同源，G社 唯一的页数来源）
-            withDb { db.mangaQueries.updateChapterPageCount(pages.size.toLong(), id) }
-            update(
-                task.copy(
-                    status = DownloadStatus.COMPLETED,
-                    pageCount = pages.size,
-                    downloadedPages = pages.size,
-                    totalBytes = bytes.get(),
-                    error = null,
+                try {
+                    if (type == SourceType.COPYMANGA) {
+                        var downloadedInRun = 0
+                        var delayBeforeFirstResumePage = !usedDiskPageCache && existingIndices.isNotEmpty()
+                        for ((i, page) in pages.withIndex()) {
+                            if (!taskExists(id)) break
+                            if (i in existingIndices) continue
+                            if (downloadedInRun > 0 || delayBeforeFirstResumePage) {
+                                val paceMs = copymangaPageDelayMs().coerceAtLeast(0L)
+                                if (paceMs > 0L) delay(paceMs)
+                                delayBeforeFirstResumePage = false
+                            }
+                            if (downloadOnePage(i, page)) {
+                                downloadedInRun++
+                            }
+                        }
+                    } else {
+                        val gate = Semaphore(maxParallelPages)
+                        coroutineScope {
+                            pages.mapIndexed { i, page ->
+                                async {
+                                    gate.withPermit {
+                                        downloadOnePage(i, page)
+                                    }
+                                }
+                            }.awaitAll()
+                        }
+                    }
+                } catch (e: StalePageCacheException) {
+                    if (!retriedFromStaleCache) {
+                        retriedFromStaleCache = true
+                        deleteCachedPageList(dir)
+                        PageCache.invalidate(type, task.chapterId)
+                        AppLog.i("Download", "stale page cache invalidated, refreshing list for ${task.id}")
+                        continue
+                    } else {
+                        throw (e.cause ?: e)
+                    }
+                }
+                // 4) 完成前最后确认任务还在（delete 可能刚删了行）
+                if (!taskExists(id)) return
+                // 清理页序超界或同页序多扩展名的冗余文件及页面列表缓存
+                val keeperPaths = dedupIndexedPageFiles(dir, maxPages = pages.size).mapTo(HashSet()) { it.absolutePath }
+                dir.toFile().listFiles()?.forEach { f ->
+                    if (f.isFile && f.nameWithoutExtension.toIntOrNull() != null && f.absolutePath !in keeperPaths) {
+                        f.delete()
+                    }
+                }
+                deleteCachedPageList(dir)
+                // 顺带回填章节页数（与阅读器同源，G社 唯一的页数来源）
+                withDb {
+                    if (!taskExists(id)) return
+                    db.mangaQueries.updateChapterPageCount(pages.size.toLong(), id)
+                }
+                val finalSnapshot = synchronized(dbLock) { _tasks.value[id] } ?: task
+                if (!updateIfExists(
+                        finalSnapshot.copy(
+                            status = DownloadStatus.COMPLETED,
+                            pageCount = pages.size,
+                            downloadedPages = pages.size,
+                            totalBytes = bytes.get(),
+                            error = null,
+                        )
+                    )
+                ) return
+                AppLog.i(
+                    "Download",
+                    "completed ${task.mangaId}#${task.chapterId} '${task.chapterName}' " +
+                        "${pages.size} pages / ${bytes.get()} bytes"
                 )
-            )
-            AppLog.i(
-                "Download",
-                "completed ${task.mangaId}#${task.chapterId} '${task.chapterName}' " +
-                    "${pages.size} pages / ${bytes.get()} bytes"
-            )
+                break
+            }
         } catch (e: CancellationException) {
             // 取消（删除任务 / 应用退出）不是失败：原样抛出，不写任何状态。
             // 吞掉它会重演 僵尸协程——把 error 盖回已经不属于它的任务。
@@ -867,7 +977,7 @@ class DownloadManager(
             // 删除竞态：delete() 删行后协程才抛（如目录已删导致写文件失败），
             // 此时行已经没了——绝不能把 FAILED 写回去"复活"用户刚删掉的任务。
             if (!taskExists(id)) return
-            update(
+            updateIfExists(
                 task.copy(
                     status = DownloadStatus.FAILED,
                     error = e.displayMessage(task.chapterName),
@@ -968,6 +1078,10 @@ class DownloadManager(
         if (staleMirrorIds.isNotEmpty()) {
             _tasks.update { map -> map - staleMirrorIds.toSet() }
             _pausedTasks.update { set -> set - staleMirrorIds.toSet() }
+            if (_tasks.value.values.none { it.status == DownloadStatus.QUEUED || it.status == DownloadStatus.DOWNLOADING }) {
+                paused = false
+            }
+            persistPauseState()
         }
     }
 
@@ -998,6 +1112,13 @@ class DownloadManager(
         _tasks.update { it + (stamped.id to stamped) }
     }
 
+    /** 仅当任务仍在库中时原子更新状态与内存镜像，杜绝删除后被在飞协程复活。 */
+    private fun updateIfExists(task: DownloadTask): Boolean = synchronized(dbLock) {
+        if (!taskExists(task.id)) return@synchronized false
+        update(task)
+        true
+    }
+
     private fun persist(task: DownloadTask, now: Long) {
         // 章节内是 maxParallelPages 个协程并发下载，每下完一页都会走到这里；
         // 而 JdbcSqliteDriver **复用同一个 JDBC 连接**。多线程同时往一个 SQLite
@@ -1025,10 +1146,38 @@ class DownloadManager(
         queries.selectDownloadById(id).executeAsOneOrNull() != null
     }
 
+    private fun persistPauseState() {
+        runCatching {
+            withDb {
+                val isPaused = paused
+                val pausedIds = _pausedTasks.value
+                db.mangaQueries.upsertPref(PREF_DOWNLOAD_PAUSED, if (isPaused) "1" else "0")
+                db.mangaQueries.upsertPref(PREF_DOWNLOAD_PAUSED_TASKS, pausedIds.joinToString("\n"))
+            }
+        }
+    }
+
     private fun reloadFromDb() {
-        _tasks.value = withDb {
+        val loaded = withDb {
             queries.selectDownloadsWithTitle().executeAsList()
         }.associate { it.id to it.toTask() }
+        _tasks.value = loaded
+        val unfinishedIds = loaded.values
+            .filter { it.status == DownloadStatus.QUEUED || it.status == DownloadStatus.DOWNLOADING }
+            .mapTo(HashSet()) { it.id }
+        val savedPaused = runCatching {
+            withDb { db.mangaQueries.selectPref(PREF_DOWNLOAD_PAUSED).executeAsOneOrNull() }
+        }.getOrNull() == "1"
+        val savedPausedTasks = runCatching {
+            withDb { db.mangaQueries.selectPref(PREF_DOWNLOAD_PAUSED_TASKS).executeAsOneOrNull() }
+        }.getOrNull()
+            ?.lineSequence()
+            ?.map(String::trim)
+            ?.filter { it.isNotEmpty() && it in unfinishedIds }
+            ?.toSet()
+            ?: emptySet()
+        _paused.value = savedPaused && unfinishedIds.isNotEmpty()
+        _pausedTasks.value = savedPausedTasks
     }
 
     // ---- 路径与命名 ----
@@ -1061,7 +1210,110 @@ class DownloadManager(
     private fun pageFileName(index: Int, url: String): String =
         "%04d.%s".format(index, extensionOf(url))
 
+    internal fun countValidDownloadedPages(dir: Path): Int =
+        dedupIndexedPageFiles(dir).size
+
+    /** 按页序整数去重（同索引多扩展名混存时优先保留最新非空文件），并可选限定 `0 until maxPages`。 */
+    private fun dedupIndexedPageFiles(dir: Path, maxPages: Int? = null): List<java.io.File> {
+        val raw = dir.toFile().listFiles()
+            ?.mapNotNull { f ->
+                val idx = f.nameWithoutExtension.toIntOrNull()
+                if (!f.isFile || f.length() <= 0 || idx == null || idx < 0) null
+                else if (maxPages != null && idx >= maxPages) null
+                else idx to f
+            } ?: return emptyList()
+        if (raw.isEmpty()) return emptyList()
+        val byIndex = LinkedHashMap<Int, java.io.File>(raw.size)
+        for ((idx, file) in raw) {
+            val prev = byIndex[idx]
+            if (prev == null || file.lastModified() > prev.lastModified()) {
+                byIndex[idx] = file
+            }
+        }
+        return byIndex.entries.sortedBy { it.key }.map { it.value }
+    }
+
+    internal fun readCachedPageList(
+        dir: Path,
+        now: Long = System.currentTimeMillis(),
+    ): List<PageImage>? = try {
+        val file = dir.resolve(PAGES_CACHE_FILE)
+        if (!Files.isRegularFile(file)) {
+            null
+        } else {
+            val root = Json.parseToJsonElement(Files.readString(file)).jsonObject
+            val savedAt = root["savedAt"]?.jsonPrimitive?.longOrNull ?: 0L
+            if (savedAt <= 0L || now - savedAt > PAGES_CACHE_TTL_MS) {
+                null
+            } else {
+                val rawPages = root["pages"]?.jsonArray.orEmpty()
+                if (rawPages.isEmpty()) {
+                    null
+                } else {
+                    val parsed = rawPages.map { el ->
+                        val obj = el.jsonObject
+                        val url = obj["url"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                        if (!url.startsWith("http://") && !url.startsWith("https://")) {
+                            return null
+                        }
+                        PageImage(
+                            url = url,
+                            referer = obj["referer"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() },
+                            width = obj["width"]?.jsonPrimitive?.intOrNull ?: 0,
+                            height = obj["height"]?.jsonPrimitive?.intOrNull ?: 0,
+                        )
+                    }
+                    parsed
+                }
+            }
+        }
+    } catch (_: Throwable) {
+        null
+    }
+
+    internal fun writeCachedPageList(
+        dir: Path,
+        pages: List<PageImage>,
+        now: Long = System.currentTimeMillis(),
+    ) {
+        if (pages.isEmpty()) return
+        runCatching {
+            Files.createDirectories(dir)
+            val tmp = dir.resolve("$PAGES_CACHE_FILE.tmp")
+            val target = dir.resolve(PAGES_CACHE_FILE)
+            val root = buildJsonObject {
+                put("savedAt", now)
+                put(
+                    "pages",
+                    buildJsonArray {
+                        pages.forEach { p ->
+                            add(
+                                buildJsonObject {
+                                    put("url", p.url)
+                                    p.referer?.let { put("referer", it) }
+                                    if (p.width > 0) put("width", p.width)
+                                    if (p.height > 0) put("height", p.height)
+                                }
+                            )
+                        }
+                    },
+                )
+            }
+            Files.writeString(tmp, root.toString())
+            Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING)
+        }
+    }
+
+    internal fun deleteCachedPageList(dir: Path) {
+        runCatching {
+            Files.deleteIfExists(dir.resolve(PAGES_CACHE_FILE))
+            Files.deleteIfExists(dir.resolve("$PAGES_CACHE_FILE.tmp"))
+        }
+    }
+
     companion object {
+        private const val PREF_DOWNLOAD_PAUSED = "download.paused"
+        private const val PREF_DOWNLOAD_PAUSED_TASKS = "download.pausedTasks"
 
         /** 本地章节 id：与 chapter 表同构（"<mangaId>#<sourceChapterId>"）。 */
         fun chapterLocalId(mangaId: String, sourceChapterId: String) = "$mangaId#$sourceChapterId"

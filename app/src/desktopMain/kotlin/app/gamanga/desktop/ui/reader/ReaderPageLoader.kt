@@ -167,6 +167,12 @@ private fun CompactReaderPrefetch(
                         if (!ImageCache.hasTiles(page.url, headers, maxSide = maxDecodeSide, maxPixels = maxDecodePixels, allowVerticalTiling = mode == ReaderMode.VERTICAL)) {
                             delay(VISIBLE_IMAGE_SETTLE_MILLIS)
                         }
+                        // CONSTRAINT: 防抖结束后二次校验当前窗口，避免翻页瞬间旧页协程抢在 snapshotFlow 取消前重复发请求。
+                        if (mode != ReaderMode.VERTICAL) {
+                            val nowStart = currentPage().coerceIn(0, list.lastIndex)
+                            val nowVisible = (nowStart until minOf(list.size, nowStart + if (mode == ReaderMode.DOUBLE) 2 else 1)).toList()
+                            if (i !in compactReaderWindow(nowVisible, list.size)) return@launch
+                        }
                         ImageCache.loadTiles(
                             page.url,
                             headers,

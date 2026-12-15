@@ -1091,21 +1091,12 @@ internal fun DownloadGroupHeader(
                         },
                         delayMillis = 300,
                     ) {
-                        Box(
-                            Modifier
-                                .size(18.dp)
-                                .clip(CircleShape)
-                                .background(Tokens.Color.Warning.copy(alpha = 0.14f))
-                                .semantics { contentDescription = "有已暂停的章节：$title" },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                imageVector = DockIcons.Pause,
-                                contentDescription = null,
-                                tint = Tokens.Color.Warning,
-                                modifier = Modifier.size(11.dp),
-                            )
-                        }
+                        Icon(
+                            imageVector = DockIcons.Pause,
+                            contentDescription = "有已暂停的章节：$title",
+                            tint = Tokens.Color.TextSecondary,
+                            modifier = Modifier.size(14.dp),
+                        )
                     }
                 }
             }

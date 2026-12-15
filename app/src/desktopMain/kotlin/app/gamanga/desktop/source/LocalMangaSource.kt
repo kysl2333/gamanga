@@ -282,6 +282,12 @@ internal object LocalArchiveImageReader {
         return LocalArchiveContainer.readEntryBytes(archivePath, entryName)
     }
 
+    fun readBytesForThumbnail(url: String, maxSidePx: Int): ByteArray? {
+        val (archivePath, entryName) = parseUri(url) ?: return null
+        if (!Files.isRegularFile(archivePath)) return null
+        return LocalArchiveContainer.readEntryBytesForThumbnail(archivePath, entryName, maxSidePx)
+    }
+
     internal fun readZipEntryBytes(zipPath: Path, entryName: String): ByteArray =
         LocalArchiveContainer.readZipEntryBytesCached(zipPath, entryName)
 

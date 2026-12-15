@@ -2842,7 +2842,7 @@ fun ReaderScreen(
                                 )
                             },
                         )
-                        if (!settingsOpen && !chaptersOpen && !scrollController.autoScrollEnabled && pages.size > 1) {
+                        if (hudSettings.showSeekBar && !settingsOpen && !chaptersOpen && !scrollController.autoScrollEnabled && pages.size > 1) {
                             ReaderSeekBar(
                                 currentPage = currentPage,
                                 pages = pages,

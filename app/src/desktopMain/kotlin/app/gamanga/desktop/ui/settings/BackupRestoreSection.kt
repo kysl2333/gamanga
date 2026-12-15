@@ -416,7 +416,7 @@ internal fun BackupRestoreSection(
                     },
                     primary = true,
                     enabled = !webdavBusy && url.isNotBlank(),
-                ) { MixText("保存配置", color = Tokens.Color.OnAccent, fontSize = 12.5.sp) }
+                ) { MixText("保存配置", fontSize = 12.5.sp) }
                 SettingsButton(
                     onClick = {
                         webdavBusy = true
@@ -498,7 +498,7 @@ internal fun BackupRestoreSection(
                 },
                 primary = true,
                 enabled = !webdavBusy && url.isNotBlank(),
-            ) { MixText("合并同步", color = Tokens.Color.OnAccent, fontSize = 12.5.sp) }
+            ) { MixText("合并同步", fontSize = 12.5.sp) }
         }
         SettingsDivider()
         SettingsRow(

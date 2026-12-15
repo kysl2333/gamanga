@@ -158,6 +158,9 @@ fun BookshelfScreen(
     /** 跨页换源后切回主书架时自动打开的漫画本地 id。 */
     pendingOpenDetailId: String? = null,
     onPendingOpenDetailConsumed: () -> Unit = {},
+    /** 外部托管的更新流开关（正常模式下由顶栏右上角图标按钮触发）。 */
+    showUpdateFeed: Boolean? = null,
+    onShowUpdateFeedChange: ((Boolean) -> Unit)? = null,
 ) {
     val rawAll by repository.shelfItems.collectAsState()
     val all = remember(rawAll, pureLocalMode) {
@@ -180,7 +183,12 @@ fun BookshelfScreen(
 
     var query by remember { mutableStateOf("") }
     var selectedCategoryFilter by remember { mutableStateOf<ShelfCategoryFilter>(ShelfCategoryFilter.All) }
-    var showUpdateFeed by remember { mutableStateOf(false) }
+    var localShowUpdateFeed by remember { mutableStateOf(false) }
+    val effectiveShowUpdateFeed = showUpdateFeed ?: localShowUpdateFeed
+    fun setUpdateFeedVisible(visible: Boolean) {
+        if (onShowUpdateFeedChange != null) onShowUpdateFeedChange(visible)
+        else localShowUpdateFeed = visible
+    }
     var categoryManagerOpen by remember { mutableStateOf(false) }
     var assignCategoryTargetIds by remember { mutableStateOf<List<String>?>(null) }
     var multi by remember { mutableStateOf(false) }
@@ -198,7 +206,7 @@ fun BookshelfScreen(
         }
     }
     LaunchedEffect(pureLocalMode) {
-        if (pureLocalMode) showUpdateFeed = false
+        if (pureLocalMode) setUpdateFeedVisible(false)
     }
     /** 右键菜单：目标条目 + 按下点的窗口坐标（null = 关）。 */
     var ctx by remember { mutableStateOf<CtxTarget?>(null) }
@@ -256,7 +264,7 @@ fun BookshelfScreen(
     LaunchedEffect(pendingOpenDetailId) {
         val targetId = pendingOpenDetailId ?: return@LaunchedEffect
         onPendingOpenDetailConsumed()
-        showUpdateFeed = false
+        setUpdateFeedVisible(false)
         openDetailByLocalId(targetId, showMigratedHint = true)
     }
 
@@ -407,8 +415,8 @@ fun BookshelfScreen(
     val density = LocalDensity.current
     val topBarHidePx = remember(density) { with(density) { (SearchBarTopInset + 68.dp).toPx() } }
     var topBarOffsetPx by remember { mutableStateOf(0f) }
-    LaunchedEffect(showUpdateFeed, all.isEmpty(), filtered.isEmpty()) {
-        if (showUpdateFeed || all.isEmpty() || filtered.isEmpty()) topBarOffsetPx = 0f
+    LaunchedEffect(effectiveShowUpdateFeed, all.isEmpty(), filtered.isEmpty()) {
+        if (effectiveShowUpdateFeed || all.isEmpty() || filtered.isEmpty()) topBarOffsetPx = 0f
     }
     val topBarNestedScroll = remember(topBarHidePx) {
         object : NestedScrollConnection {
@@ -421,17 +429,23 @@ fun BookshelfScreen(
             }
         }
     }
+    LaunchedEffect(effectiveShowUpdateFeed) {
+        if (effectiveShowUpdateFeed) {
+            detail.close()
+            ctx = null
+        }
+    }
     val topBarAlpha = if (topBarHidePx > 0f) (1f + topBarOffsetPx / topBarHidePx).coerceIn(0f, 1f) else 1f
     Box(Modifier.fillMaxSize().dismissSearchFocusOnOutsidePress(searchBounds)) {
         // ---- 沉浸式布局----
         // 「菜单按钮是悬浮在主菜单的，现在漫画封面无法穿过底部和顶部；
         //   搜索栏和按钮是虚浮在书架上的，正常情况封面可以从他们下面经过」
         // 所以内容层**铺满整页**，顶栏是浮在上面的遮罩层，滚动时封面从它下面滑过。
-        if (showUpdateFeed) {
+        if (effectiveShowUpdateFeed) {
             UpdateFeedScreen(
                 entries = updateFeed,
                 refreshing = refreshing,
-                onBack = { showUpdateFeed = false },
+                onBack = { setUpdateFeedVisible(false) },
                 onRefresh = {
                     scope.launch {
                         val found = ChapterRefresh.run(repository, "更新流刷新")
@@ -515,8 +529,8 @@ fun BookshelfScreen(
                                 hasUnreadUpdates = chapterUpdates.isNotEmpty(),
                                 onSelect = { selectedCategoryFilter = it },
                                 onManageCategories = { categoryManagerOpen = true },
-                                onOpenUpdateFeed = { showUpdateFeed = true },
-                                showUpdateFeedButton = !pureLocalMode,
+                                onOpenUpdateFeed = { setUpdateFeedVisible(true) },
+                                showUpdateFeedButton = false,
                             )
                         }
                     } else {
@@ -619,7 +633,7 @@ fun BookshelfScreen(
         // 里 dock 的实测矩形决定（纵向 = dock 顶边 + 20dp，横向 = dock 中心线）。
         // dock 尺寸以后怎么改，这两个圆钮都不会再被盖住或偏一边。
         MultiActions(
-            visible = multi && !showUpdateFeed,
+            visible = multi && !effectiveShowUpdateFeed,
             count = picked.size,
             onAssignCategory = { assignCategoryTargetIds = picked.toList() },
             onDelete = { removeItems(picked.toList()) },

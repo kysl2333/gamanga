@@ -154,6 +154,7 @@ object SettingsConfigCodec {
         add(ReaderCropSettings.KEY_CROP_LOCK_V)
         add(ReaderCropSettings.KEY_CROP_LOCK_H)
         add(ReaderCropSettings.KEY_AUTO_WEBTOON)
+        add(ReaderHudSettings.KEY_SEEK_BAR)
         add(ReaderHudSettings.KEY_SEEK_THUMBNAIL)
         add(ReaderHudSettings.KEY_TOOLBAR_ORDER)
         add(ReaderHudSettings.KEY_TOOLBAR_HIDDEN)

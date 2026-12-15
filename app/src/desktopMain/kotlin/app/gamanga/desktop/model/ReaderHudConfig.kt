@@ -32,6 +32,7 @@ enum class ReaderToolbarButton(
  * 阅读器 HUD 与底部工具栏定制配置（全局持久化）。
  */
 data class ReaderHudSettings(
+    val showSeekBar: Boolean = true,
     val showSeekThumbnail: Boolean = true,
     val buttonOrder: List<ReaderToolbarButton> = ReaderToolbarButton.entries,
     val hiddenButtons: Set<ReaderToolbarButton> = emptySet(),
@@ -83,6 +84,7 @@ data class ReaderHudSettings(
         .joinToString(",") { it.id }
 
     companion object {
+        const val KEY_SEEK_BAR = "reader.hud.seekBar"
         const val KEY_SEEK_THUMBNAIL = "reader.hud.seekThumbnail"
         const val KEY_TOOLBAR_ORDER = "reader.hud.toolbarOrder"
         const val KEY_TOOLBAR_HIDDEN = "reader.hud.toolbarHidden"
@@ -103,10 +105,12 @@ data class ReaderHudSettings(
         }
 
         fun fromRepository(repository: LibraryRepository): ReaderHudSettings {
+            val showBar = repository.getPref(KEY_SEEK_BAR) != "0"
             val showThumb = repository.getPref(KEY_SEEK_THUMBNAIL) != "0"
             val order = decodeOrder(repository.getPref(KEY_TOOLBAR_ORDER))
             val hidden = decodeHidden(repository.getPref(KEY_TOOLBAR_HIDDEN))
             return ReaderHudSettings(
+                showSeekBar = showBar,
                 showSeekThumbnail = showThumb,
                 buttonOrder = order,
                 hiddenButtons = hidden,
@@ -147,6 +151,7 @@ object ReaderHudStore {
     }
 
     private fun persist(repository: LibraryRepository, value: ReaderHudSettings) {
+        repository.setPref(ReaderHudSettings.KEY_SEEK_BAR, if (value.showSeekBar) "1" else "0")
         repository.setPref(ReaderHudSettings.KEY_SEEK_THUMBNAIL, if (value.showSeekThumbnail) "1" else "0")
         repository.setPref(ReaderHudSettings.KEY_TOOLBAR_ORDER, value.encodeOrder())
         repository.setPref(ReaderHudSettings.KEY_TOOLBAR_HIDDEN, value.encodeHidden())

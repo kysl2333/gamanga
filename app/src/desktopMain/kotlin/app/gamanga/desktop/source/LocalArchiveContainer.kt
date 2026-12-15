@@ -580,6 +580,24 @@ internal object LocalArchiveContainer {
         }
     }
 
+    /**
+     * 专供进度条缩略图按需读取本地归档条目字节：
+     * - ZIP/EPUB 支持 O(1) 随机读；
+     * - PDF 直接按 [maxSidePx] 低分辨率渲染，避免全尺寸光栅化；
+     * - RAR/7z 仅命中已有内存缓冲时返回，避免悬停拖动触发固实归档 O(N) 顺序解压卡顿。
+     */
+    fun readEntryBytesForThumbnail(path: Path, entryName: String, maxSidePx: Int): ByteArray? {
+        val format = containerFormatOf(path) ?: return null
+        return when (format) {
+            LocalContainerFormat.ZIP, LocalContainerFormat.EPUB ->
+                runCatching { LocalArchiveImageReader.readZipEntryBytes(path, entryName) }.getOrNull()
+            LocalContainerFormat.PDF ->
+                runCatching { readPdfPageBytes(path, entryName, maxSidePx = maxSidePx, allowSolidCache = false) }.getOrNull()
+            LocalContainerFormat.RAR, LocalContainerFormat.SEVEN_Z ->
+                getCachedBytes(path, mtimeOf(path), entryName)
+        }
+    }
+
     private fun mtimeOf(path: Path): Long =
         runCatching { Files.getLastModifiedTime(path).toMillis() }.getOrDefault(0L)
 
@@ -842,13 +860,20 @@ internal object LocalArchiveContainer {
         return winner
     }
 
-    private fun readPdfPageBytes(path: Path, entryName: String): ByteArray {
+    private fun readPdfPageBytes(
+        path: Path,
+        entryName: String,
+        maxSidePx: Int = minOf(READER_DISPLAY_MAX_SIDE, 1720),
+        allowSolidCache: Boolean = true,
+    ): ByteArray {
         val pageIndex = entryName.removePrefix(PDF_ENTRY_PREFIX).toIntOrNull()
             ?: error("无效的 PDF 页码标识：$entryName")
         val mtime = runCatching { Files.getLastModifiedTime(path).toMillis() }.getOrDefault(0L)
-        getCachedBytes(path, mtime, entryName)?.let { return it }
+        if (allowSolidCache) {
+            getCachedBytes(path, mtime, entryName)?.let { return it }
+        }
 
-        val targetMaxPx = minOf(READER_DISPLAY_MAX_SIDE, 1720)
+        val targetMaxPx = maxSidePx.coerceIn(64, minOf(READER_DISPLAY_MAX_SIDE, 1720))
         // CONSTRAINT: Uncompressed GRGB frames are ~12-16 MB; ImageCache already caches decoded bitmaps,
         // so return directly without evicting compressed RAR/7z entries from solidCache.
         NativeArchiveBridge.renderPdfPageGrgb(path, pageIndex, targetMaxPx)?.let { grgbBytes ->
@@ -866,11 +891,13 @@ internal object LocalArchiveContainer {
                     }
                     val box = doc.getPage(pageIndex).cropBox ?: doc.getPage(pageIndex).mediaBox
                     val maxPt = maxOf(box.width, box.height).coerceAtLeast(1f)
-                    val dpi = (targetMaxPx.toFloat() * 72f / maxPt).coerceIn(72f, 200f)
+                    val dpi = (targetMaxPx.toFloat() * 72f / maxPt).coerceIn(24f, 200f)
                     val rendered = cached.renderer.renderImageWithDPI(pageIndex, dpi, ImageType.RGB)
                     encodeBufferedImage(rendered)
                 }
-                putCachedBytes(path, mtime, entryName, bytes)
+                if (allowSolidCache) {
+                    putCachedBytes(path, mtime, entryName, bytes)
+                }
                 return bytes
             } catch (e: IllegalStateException) {
                 if (attempt == 1 || e.message != "pdf handle closed") throw e

@@ -508,11 +508,17 @@ object ImageCache {
     /** 书架/详情/历史/浏览等封面缩略图的统一解码长边上限（3:4 封面约 0.75MB，HiDPI 下仍清晰且跨页共享缓存）。 */
     const val COVER_MAX_SIDE = 512
 
+    /** 阅读器进度条本地实时缩略图长边上限（3:4 约 130KB，独立池预算内可驻留 ~60 页）。 */
+    const val SEEK_THUMB_MAX_SIDE = 220
+
     /** 阅读器原图池预算（解码后字节，收紧至 120 MB 抑制超分并发时的堆外 Skia 峰值）。 */
     private const val PAGE_BUDGET_BYTES = 120L * 1024 * 1024
 
     /** 封面缩略图池预算（独立分账，避免被阅读器原图挤出，可装 40+ 张常用封面）。 */
     private const val COVER_BUDGET_BYTES = 32L * 1024 * 1024
+
+    /** 进度条实时缩略图独立内存池预算（8 MB 封顶，与原图/封面池完全隔离）。 */
+    private const val SEEK_THUMB_BUDGET_BYTES = 8L * 1024 * 1024
 
     private class Pool(val budgetBytes: Long, private val notifyGcOnEvict: Boolean = false) {
         val entries = object : LinkedHashMap<String, PageBitmapPayload>(64, 0.75f, true) {}
@@ -557,6 +563,7 @@ object ImageCache {
 
     private val pagePool = Pool(PAGE_BUDGET_BYTES, notifyGcOnEvict = true)
     private val coverPool = Pool(COVER_BUDGET_BYTES, notifyGcOnEvict = false)
+    private val seekThumbPool = Pool(SEEK_THUMB_BUDGET_BYTES, notifyGcOnEvict = false)
     private val lastGcAt = java.util.concurrent.atomic.AtomicLong(0L)
 
     // CONSTRAINT: ImageBitmap 持有 Skia Native 像素，JVM 堆对象极小，大量淘汰后需节流触发 GC 释放堆外内存。
@@ -577,10 +584,11 @@ object ImageCache {
 
     private val decodeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    /** 解码并发分通道：前景可见页独享 4 路确保秒出图，后台预加载限 2 路且不抢占前景，封面小图独立 4 路。 */
+    /** 解码并发分通道：前景可见页独享 4 路确保秒出图，后台预加载限 2 路且不抢占前景，封面小图独立 4 路，进度条缩略图独立 1 路。 */
     private val foregroundDecodePermits = Semaphore(4)
     private val prefetchDecodePermits = Semaphore(2)
     private val coverDecodePermits = Semaphore(4)
+    private val seekThumbPermits = Semaphore(1)
 
     /** 阅读器原图新解码入池版本号，供 AI 超分预调度在原图就绪瞬间自动唤醒。 */
     private val decodeVersionCounter = java.util.concurrent.atomic.AtomicLong(0L)
@@ -602,6 +610,176 @@ object ImageCache {
     }
 
     private fun tileKeyOf(baseKey: String): String = "$baseKey|tile=1"
+
+    fun isLocalSeekThumbSupported(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        return url.startsWith("file:", ignoreCase = true) ||
+            app.gamanga.desktop.source.LocalArchiveImageReader.isLocalArchiveUri(url)
+    }
+
+    fun peekSeekThumb(url: String?): ImageBitmap? {
+        if (url.isNullOrBlank()) return null
+        return synchronized(seekThumbPool) { seekThumbPool.entries[url]?.primary }
+    }
+
+    private const val SEEK_THUMB_TIMEOUT_MS = 3_000L
+    private const val SEEK_THUMB_MAX_FILE_BYTES = 32L * 1024L * 1024L
+
+    /**
+     * 专供本地阅读器进度条的实时轻量缩略图加载：仅读取本地文件或本地归档，严禁触发网络请求。
+     * 大尺寸 JPEG/PNG 在 ImageIO 解码期跳过多余像素行避免全尺寸峰值分配，PDF 由 PDFium 直接低分渲染。
+     */
+    suspend fun loadLocalSeekThumb(url: String?): ImageBitmap? {
+        if (url.isNullOrBlank() || !isLocalSeekThumbSupported(url)) return null
+        peekSeekThumb(url)?.let { return it }
+        return seekThumbPermits.withPermit {
+            peekSeekThumb(url)?.let { return@withPermit it }
+            kotlinx.coroutines.withTimeoutOrNull(SEEK_THUMB_TIMEOUT_MS) {
+                withContext(Dispatchers.IO) {
+                    try {
+                        val bytes = when {
+                            url.startsWith("file:", ignoreCase = true) -> {
+                                val path = java.nio.file.Paths.get(java.net.URI(url))
+                                if (!java.nio.file.Files.isRegularFile(path)) return@withContext null
+                                val size = java.nio.file.Files.size(path)
+                                if (size <= 0L || size > SEEK_THUMB_MAX_FILE_BYTES) return@withContext null
+                                java.nio.file.Files.readAllBytes(path)
+                            }
+                            app.gamanga.desktop.source.LocalArchiveImageReader.isLocalArchiveUri(url) ->
+                                app.gamanga.desktop.source.LocalArchiveImageReader.readBytesForThumbnail(url, SEEK_THUMB_MAX_SIDE)
+                            else -> null
+                        } ?: return@withContext null
+                        val bmp = decodeSeekThumbnail(bytes, SEEK_THUMB_MAX_SIDE)
+                        val payload = PageBitmapPayload(listOf(bmp), cappedByBudget = false)
+                        synchronized(seekThumbPool) {
+                            seekThumbPool.putLocked(url, payload)
+                        }
+                        bmp
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
+                        null
+                    }
+                }
+            }
+        }
+    }
+
+    internal fun jpegExifOrientation(bytes: ByteArray): Int {
+        if (bytes.size < 4 || bytes[0] != 0xFF.toByte() || bytes[1] != 0xD8.toByte()) return 1
+        fun u16BE(off: Int): Int = ((bytes[off].toInt() and 0xFF) shl 8) or (bytes[off + 1].toInt() and 0xFF)
+        fun u16(off: Int, le: Boolean): Int = if (le) {
+            (bytes[off].toInt() and 0xFF) or ((bytes[off + 1].toInt() and 0xFF) shl 8)
+        } else {
+            u16BE(off)
+        }
+        fun u32(off: Int, le: Boolean): Int = if (le) {
+            (bytes[off].toInt() and 0xFF) or
+                ((bytes[off + 1].toInt() and 0xFF) shl 8) or
+                ((bytes[off + 2].toInt() and 0xFF) shl 16) or
+                ((bytes[off + 3].toInt() and 0xFF) shl 24)
+        } else {
+            ((bytes[off].toInt() and 0xFF) shl 24) or
+                ((bytes[off + 1].toInt() and 0xFF) shl 16) or
+                ((bytes[off + 2].toInt() and 0xFF) shl 8) or
+                (bytes[off + 3].toInt() and 0xFF)
+        }
+        var pos = 2
+        while (pos + 2 <= bytes.size) {
+            if (bytes[pos] != 0xFF.toByte()) return 1
+            while (pos < bytes.size && bytes[pos] == 0xFF.toByte()) pos++
+            if (pos >= bytes.size) return 1
+            val marker = bytes[pos++].toInt() and 0xFF
+            if (marker == 0xDA || marker == 0xD9) return 1
+            if (marker == 0x01 || marker in 0xD0..0xD7) continue
+            if (pos + 2 > bytes.size) return 1
+            val segLen = u16BE(pos)
+            if (segLen < 2 || pos + segLen > bytes.size) return 1
+            if (marker == 0xE1 && segLen >= 16 &&
+                bytes[pos + 2] == 'E'.code.toByte() &&
+                bytes[pos + 3] == 'x'.code.toByte() &&
+                bytes[pos + 4] == 'i'.code.toByte() &&
+                bytes[pos + 5] == 'f'.code.toByte() &&
+                bytes[pos + 6] == 0.toByte() &&
+                bytes[pos + 7] == 0.toByte()
+            ) {
+                val tiffStart = pos + 8
+                val tiffEnd = pos + segLen
+                val le = when {
+                    bytes[tiffStart] == 'I'.code.toByte() && bytes[tiffStart + 1] == 'I'.code.toByte() -> true
+                    bytes[tiffStart] == 'M'.code.toByte() && bytes[tiffStart + 1] == 'M'.code.toByte() -> false
+                    else -> return 1
+                }
+                if (u16(tiffStart + 2, le) != 42) return 1
+                val ifdOffset = u32(tiffStart + 4, le)
+                val ifdPos = tiffStart + ifdOffset
+                if (ifdOffset < 8 || ifdPos < tiffStart || ifdPos + 2 > tiffEnd) return 1
+                val count = u16(ifdPos, le)
+                for (i in 0 until count) {
+                    val entry = ifdPos + 2 + i * 12
+                    if (entry + 12 > tiffEnd) break
+                    if (u16(entry, le) == 0x0112) {
+                        return u16(entry + 8, le).coerceIn(1, 8)
+                    }
+                }
+                return 1
+            }
+            pos += segLen
+        }
+        return 1
+    }
+
+    internal fun decodeSeekThumbnail(
+        bytes: ByteArray,
+        maxSide: Int = SEEK_THUMB_MAX_SIDE,
+    ): ImageBitmap {
+        val maxPixels = maxSide.toLong() * maxSide.toLong() * 2L
+        if (parseGrgbHeader(bytes) != null || app.gamanga.desktop.source.NativeArchiveBridge.isJxlBytes(bytes)) {
+            return decodeDownscaled(bytes, maxSide = maxSide, maxPixels = maxPixels)
+        }
+        decodeSubsampledViaImageIo(bytes, maxSide)?.let { return it }
+        return decodeDownscaled(bytes, maxSide = maxSide, maxPixels = maxPixels)
+    }
+
+    private fun decodeSubsampledViaImageIo(bytes: ByteArray, maxSide: Int): ImageBitmap? = runCatching {
+        // CONSTRAINT: JDK ImageIO ignores JPEG EXIF Orientation; fall back to Skia when rotated.
+        if (jpegExifOrientation(bytes) != 1) return@runCatching null
+        javax.imageio.ImageIO.createImageInputStream(java.io.ByteArrayInputStream(bytes)).use { iis ->
+            if (iis == null) return@runCatching null
+            val readers = javax.imageio.ImageIO.getImageReaders(iis)
+            if (!readers.hasNext()) return@runCatching null
+            val reader = readers.next()
+            try {
+                reader.input = iis
+                val w = reader.getWidth(0)
+                val h = reader.getHeight(0)
+                if (w <= 0 || h <= 0) return@runCatching null
+                val longSide = maxOf(w, h)
+                if (longSide <= maxSide * 2) return@runCatching null
+                val step = (longSide / (maxSide * 2)).coerceAtLeast(2)
+                val param = reader.defaultReadParam.apply {
+                    setSourceSubsampling(step, step, 0, 0)
+                }
+                val sampled = reader.read(0, param) ?: return@runCatching null
+                val target = decodeTargetSize(sampled.width, sampled.height, maxSide = maxSide, maxPixels = maxSide.toLong() * maxSide.toLong() * 2L)
+                if (sampled.width == target.width && sampled.height == target.height) {
+                    sampled.toComposeImageBitmap()
+                } else {
+                    val out = java.awt.image.BufferedImage(target.width, target.height, java.awt.image.BufferedImage.TYPE_INT_ARGB)
+                    val g = out.createGraphics()
+                    try {
+                        g.setRenderingHint(java.awt.RenderingHints.KEY_INTERPOLATION, java.awt.RenderingHints.VALUE_INTERPOLATION_BILINEAR)
+                        g.drawImage(sampled, 0, 0, target.width, target.height, null)
+                    } finally {
+                        g.dispose()
+                    }
+                    out.toComposeImageBitmap()
+                }
+            } finally {
+                reader.dispose()
+            }
+        }
+    }.getOrNull()
 
     fun peek(
         url: String?,
@@ -683,12 +861,17 @@ object ImageCache {
             recentRawBytes.clear()
             recentRawTotalBytes = 0L
         }
-        val hadEntries = synchronized(pagePool) {
+        val hadPages = synchronized(pagePool) {
             val nonEmpty = pagePool.entries.isNotEmpty()
             pagePool.clearLocked()
             nonEmpty
         }
-        if (hadEntries) maybeScheduleNativeReclaim()
+        val hadSeekThumbs = synchronized(seekThumbPool) {
+            val nonEmpty = seekThumbPool.entries.isNotEmpty()
+            seekThumbPool.clearLocked()
+            nonEmpty
+        }
+        if (hadPages || hadSeekThumbs) maybeScheduleNativeReclaim()
     }
 
     internal fun pageCachedBytesForTest(): Long = synchronized(pagePool) { pagePool.cachedBytes }
@@ -718,6 +901,7 @@ object ImageCache {
     internal fun clearAllForTest() {
         synchronized(pagePool) { pagePool.clearLocked() }
         synchronized(coverPool) { coverPool.clearLocked() }
+        synchronized(seekThumbPool) { seekThumbPool.clearLocked() }
         synchronized(recentRawLock) {
             recentRawBytes.clear()
             recentRawTotalBytes = 0L

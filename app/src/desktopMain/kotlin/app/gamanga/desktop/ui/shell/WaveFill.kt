@@ -93,6 +93,10 @@ internal fun WaveFill(
     Canvas(modifier) {
         if (level <= 0.001f) return@Canvas
         val paintColor = colorProvider?.invoke() ?: color
+        if (level >= 0.999f && amplitude <= 0.001f) {
+            drawRect(SolidColor(paintColor))
+            return@Canvas
+        }
         val paintPhase = phaseProvider?.invoke() ?: phase
         val w = size.width
         val h = size.height
@@ -100,19 +104,23 @@ internal fun WaveFill(
         val amp = h * amplitude
 
         val path = Path()
-        path.moveTo(0f, baseY)
+        path.moveTo(-1f, baseY)
         var x = 0f
-        while (x <= w) {
+        while (x < w) {
             val t = x / w
             // 主波（向前） + 副波（反向、频率 1.5 倍、幅度 45%）
             val y = baseY +
                 sin(t * 2f * PI.toFloat() + paintPhase) * amp +
-                sin(t * 3f * PI.toFloat() - phase * 0.72f) * amp * 0.45f
+                sin(t * 3f * PI.toFloat() - paintPhase * 0.72f) * amp * 0.45f
             path.lineTo(x, y)
             x += 1.5f
         }
-        path.lineTo(w, h)
-        path.lineTo(0f, h)
+        val endY = baseY +
+            sin(2f * PI.toFloat() + paintPhase) * amp +
+            sin(3f * PI.toFloat() - paintPhase * 0.72f) * amp * 0.45f
+        path.lineTo(w + 1f, endY)
+        path.lineTo(w + 1f, h + 1f)
+        path.lineTo(-1f, h + 1f)
         path.close()
 
         drawPath(path, SolidColor(paintColor))

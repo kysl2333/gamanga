@@ -564,7 +564,7 @@ internal fun PluginSettingsSection(
                     enabled = !testing,
                     modifier = Modifier.testTag("plugin-ai-save-btn"),
                     onClick = { saveDraft(showToast = true) },
-                ) { MixText("保存配置", color = Tokens.Color.OnAccent, fontSize = 12.5.sp) }
+                ) { MixText("保存配置", fontSize = 12.5.sp) }
             }
         }
     }

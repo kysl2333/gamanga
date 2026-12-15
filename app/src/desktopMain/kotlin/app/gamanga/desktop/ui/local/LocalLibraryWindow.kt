@@ -134,6 +134,7 @@ import app.gamanga.desktop.ui.detail.LocalCoverPreview
 import app.gamanga.desktop.ui.detail.rememberDetailHostState
 import app.gamanga.desktop.ui.library.CoverPickerDialog
 import app.gamanga.desktop.ui.reader.ReaderWindows
+import app.gamanga.desktop.ui.recommend.primaryPress
 import app.gamanga.desktop.ui.shell.DockIcons
 import app.gamanga.desktop.ui.shell.LocalComposeWindow
 import app.gamanga.desktop.ui.shell.MenuItemRow
@@ -2227,11 +2228,8 @@ internal fun LocalLibraryScreen(
                         if (canTrashAll) {
                             Row(
                                 Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(if (moveTrash) Tokens.Color.DangerSoft.copy(alpha = 0.45f) else Tokens.Color.BgSunken)
-                                    .clickable { deleteMoveToTrash = !deleteMoveToTrash }
-                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                    .primaryPress { deleteMoveToTrash = !deleteMoveToTrash }
+                                    .padding(vertical = 2.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {

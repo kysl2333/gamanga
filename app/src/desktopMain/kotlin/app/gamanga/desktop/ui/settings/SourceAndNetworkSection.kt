@@ -593,7 +593,7 @@ private fun SourceEndpointsCard(onNotice: (String, Boolean) -> Unit) {
                     primary = true,
                     enabled = !saving && builtInDirty,
                     onClick = ::saveAllEndpoints,
-                ) { MixText("保存", color = Tokens.Color.OnAccent, fontSize = 12.5.sp) }
+                ) { MixText("保存", fontSize = 12.5.sp) }
                 if (saving) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Indicator)
             }
         }
@@ -733,7 +733,7 @@ private fun SourceEndpointsCard(onNotice: (String, Boolean) -> Unit) {
                     primary = true,
                     enabled = !saving && selfHostedDirty,
                     onClick = ::saveAllEndpoints,
-                ) { MixText("保存", color = Tokens.Color.OnAccent, fontSize = 12.5.sp) }
+                ) { MixText("保存", fontSize = 12.5.sp) }
                 if (saving) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Indicator)
             }
         }
@@ -1023,7 +1023,7 @@ private fun ProxySettingsCard(
                             false,
                         )
                     },
-                ) { MixText("保存", color = Tokens.Color.OnAccent, fontSize = 12.5.sp) }
+                ) { MixText("保存", fontSize = 12.5.sp) }
             }
         }
     }

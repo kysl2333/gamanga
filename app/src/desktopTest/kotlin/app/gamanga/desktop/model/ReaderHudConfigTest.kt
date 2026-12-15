@@ -18,6 +18,7 @@ class ReaderHudConfigTest {
     @Test
     fun `default hud keeps all toolbar buttons visible and seek thumbnail enabled`() {
         val defaults = ReaderHudSettings()
+        assertTrue(defaults.showSeekBar)
         assertTrue(defaults.showSeekThumbnail)
         assertEquals(ReaderToolbarButton.entries, defaults.buttonOrder)
         assertTrue(defaults.hiddenButtons.isEmpty())
@@ -76,7 +77,7 @@ class ReaderHudConfigTest {
         val repo = LibraryRepository(db)
         ReaderHudStore.loadFrom(repo)
         ReaderHudStore.update(repo) {
-            it.copy(showSeekThumbnail = false)
+            it.copy(showSeekBar = false, showSeekThumbnail = false)
                 .toggleButton(ReaderToolbarButton.AI)
                 .moveButton(4, 1)
         }
@@ -85,8 +86,9 @@ class ReaderHudConfigTest {
         val db2 = GamangaDatabaseFactory.create(temp.newFile("hud2.db").toPath())
         val repo2 = LibraryRepository(db2)
         val report = SettingsConfigCodec.importToRepository(repo2, exported)
-        assertTrue(report.appliedCount >= 3)
+        assertTrue(report.appliedCount >= 4)
         val restored = ReaderHudStore.current()
+        assertFalse(restored.showSeekBar)
         assertFalse(restored.showSeekThumbnail)
         assertFalse(restored.isVisible(ReaderToolbarButton.AI))
         assertEquals(ReaderToolbarButton.AUTO_SCROLL, restored.buttonOrder[1])

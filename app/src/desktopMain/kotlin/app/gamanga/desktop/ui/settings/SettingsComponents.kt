@@ -44,9 +44,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -122,6 +124,7 @@ internal fun SettingsPageHeader(
             MixText(
                 title,
                 style = Tokens.Type.Title.toTextStyle().copy(fontWeight = FontWeight.SemiBold),
+                color = Tokens.Color.TextPrimary,
             )
             if (!help.isNullOrBlank()) {
                 SettingsHelpTip(help)
@@ -600,6 +603,12 @@ internal fun SettingsButton(
         animationSpec = Tokens.Motion.tweenOrSnap(140, reduced),
         label = "settingsButtonLift",
     )
+    val contentColor = when {
+        !enabled -> Tokens.Color.TextTertiary
+        danger -> Tokens.Color.Danger
+        primary -> Tokens.Color.OnAccent
+        else -> Tokens.Color.TextPrimary
+    }
     Row(
         modifier
             .height(32.dp)
@@ -626,8 +635,11 @@ internal fun SettingsButton(
             .padding(contentPadding),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
-        content = content,
-    )
+    ) {
+        CompositionLocalProvider(LocalContentColor provides contentColor) {
+            content()
+        }
+    }
 }
 
 @Composable
@@ -644,6 +656,7 @@ internal fun SettingsTextButton(
         animationSpec = tween(Tokens.Motion.HoverMs),
         label = "settingsTextBtnBg",
     )
+    val contentColor = if (enabled) Tokens.Color.TextSecondary else Tokens.Color.TextTertiary
     Row(
         modifier.height(32.dp)
             .clip(RoundedCornerShape(9.dp))
@@ -653,8 +666,11 @@ internal fun SettingsTextButton(
             .padding(horizontal = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
-        content = content,
-    )
+    ) {
+        CompositionLocalProvider(LocalContentColor provides contentColor) {
+            content()
+        }
+    }
 }
 
 @Composable

@@ -70,6 +70,7 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.zIndex
@@ -110,6 +111,7 @@ import app.gamanga.desktop.source.ChapterKind
 import app.gamanga.desktop.source.SourceChapter
 import app.gamanga.desktop.source.resolveChapterKinds
 import app.gamanga.desktop.ui.recommend.primaryPress
+import kotlinx.coroutines.delay
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.lazy.items
 import androidx.compose.ui.input.pointer.PointerEventType
@@ -824,7 +826,7 @@ private fun ReaderPanelTabChip(
 }
 
 /**
- * 底部可读页进度条与局部缓存缩略图气泡：仅读取内存缓存，严禁触发网络取图。
+ * 底部可读页进度条与缩略图气泡：优先命中内存缓存，本地文件/归档支持防抖按需轻量解码，在线源严禁触发网络取图。
  */
 @Composable
 internal fun ReaderSeekBar(
@@ -837,39 +839,59 @@ internal fun ReaderSeekBar(
 ) {
     if (pages.size <= 1) return
     val safeCurrent = currentPage.coerceIn(0, pages.lastIndex)
-    var hoverPage by remember { mutableStateOf<Int?>(null) }
-    var hoverFraction by remember { mutableStateOf(0f) }
-    var dragging by remember { mutableStateOf(false) }
+    var hoverPage by remember(pages) { mutableStateOf<Int?>(null) }
+    var hoverFraction by remember(pages) { mutableStateOf(0f) }
+    var dragging by remember(pages) { mutableStateOf(false) }
     var trackWidthPx by remember { mutableStateOf(1) }
+    var asyncThumb by remember(pages) { mutableStateOf<Pair<String, ImageBitmap>?>(null) }
     val density = LocalDensity.current
     val displayPage = hoverPage ?: safeCurrent
     val progress = displayPage.toFloat() / pages.lastIndex.coerceAtLeast(1)
+
+    val hoveredPreviewPage = hoverPage?.let { pages.getOrNull(it) }
+    val syncHoverBmp = if (showThumbnail && hoveredPreviewPage != null) {
+        remember(hoveredPreviewPage, mode) {
+            val headers = hoveredPreviewPage.requestHeaders()
+            val fullBmp = if (mode == ReaderMode.VERTICAL) {
+                ImageCache.peekTiles(
+                    hoveredPreviewPage.url,
+                    headers,
+                    maxSide = READER_DISPLAY_MAX_SIDE,
+                    maxPixels = READER_DISPLAY_MAX_PIXELS,
+                    allowVerticalTiling = true,
+                )?.primary
+            } else {
+                ImageCache.peek(
+                    hoveredPreviewPage.url,
+                    headers,
+                    maxSide = READER_DISPLAY_MAX_SIDE,
+                    maxPixels = READER_DISPLAY_MAX_PIXELS,
+                )
+            }
+            fullBmp ?: ImageCache.peekSeekThumb(hoveredPreviewPage.url)
+        }
+    } else {
+        null
+    }
+
+    LaunchedEffect(showThumbnail, hoveredPreviewPage?.url, syncHoverBmp) {
+        val targetUrl = hoveredPreviewPage?.url
+        if (!showThumbnail || targetUrl == null || syncHoverBmp != null || !ImageCache.isLocalSeekThumbSupported(targetUrl)) {
+            return@LaunchedEffect
+        }
+        if (asyncThumb?.first == targetUrl) return@LaunchedEffect
+        delay(55L)
+        val loaded = ImageCache.loadLocalSeekThumb(targetUrl)
+        if (loaded != null) {
+            asyncThumb = targetUrl to loaded
+        }
+    }
 
     Box(modifier.width(ReaderPanelWidth), contentAlignment = Alignment.BottomCenter) {
         hoverPage?.let { previewIdx ->
             val previewPage = pages.getOrNull(previewIdx)
             val cachedBmp = if (showThumbnail) {
-                remember(previewPage, mode) {
-                    previewPage?.let { p ->
-                        val headers = p.requestHeaders()
-                        if (mode == ReaderMode.VERTICAL) {
-                            ImageCache.peekTiles(
-                                p.url,
-                                headers,
-                                maxSide = READER_DISPLAY_MAX_SIDE,
-                                maxPixels = READER_DISPLAY_MAX_PIXELS,
-                                allowVerticalTiling = true,
-                            )?.primary
-                        } else {
-                            ImageCache.peek(
-                                p.url,
-                                headers,
-                                maxSide = READER_DISPLAY_MAX_SIDE,
-                                maxPixels = READER_DISPLAY_MAX_PIXELS,
-                            )
-                        }
-                    }
-                }
+                syncHoverBmp ?: asyncThumb?.takeIf { it.first == previewPage?.url }?.second
             } else {
                 null
             }
@@ -939,7 +961,7 @@ internal fun ReaderSeekBar(
                     .weight(1f)
                     .height(22.dp)
                     .onSizeChanged { trackWidthPx = it.width.coerceAtLeast(1) }
-                    .pointerInput(pages.size) {
+                    .pointerInput(pages) {
                         awaitPointerEventScope {
                             while (true) {
                                 val event = awaitPointerEvent()
@@ -1197,8 +1219,12 @@ internal fun ReaderSettingsPanel(
     }
     val toolbarSummary = remember(normalizedHud) {
         val countText = "${normalizedHud.visibleCount()}/${ReaderToolbarButton.entries.size} 图标"
-        val thumbText = if (normalizedHud.showSeekThumbnail) "缩略图开" else "缩略图关"
-        "$countText · $thumbText"
+        val seekText = when {
+            !normalizedHud.showSeekBar -> "进度条关"
+            normalizedHud.showSeekThumbnail -> "缩略图开"
+            else -> "缩略图关"
+        }
+        "$countText · $seekText"
     }
 
     Box(
@@ -1591,7 +1617,7 @@ internal fun ReaderSettingsPanel(
                 }
             }
 
-            // 分区 4：工具栏与界面（默认折叠，支持缩略图开关与底部图标点击显隐/拖拽排序）
+            // 分区 4：工具栏与界面（默认折叠，支持进度条/缩略图开关与底部图标点击显隐/拖拽排序）
             ReaderCollapsibleSectionCard(
                 title = "工具栏与界面",
                 summary = toolbarSummary,
@@ -1599,17 +1625,31 @@ internal fun ReaderSettingsPanel(
                 onToggle = { toolbarExpanded = !toolbarExpanded },
                 testTag = "reader-section-toolbar",
             ) {
-                ReaderSettingRow(label = "进度缩略图") {
+                ReaderSettingRow(label = "底部进度条") {
                     ReaderChoice(
                         text = "开启",
-                        selected = normalizedHud.showSeekThumbnail,
+                        selected = normalizedHud.showSeekBar,
                         modifier = Modifier.weight(1f),
-                    ) { onHudSettings(normalizedHud.copy(showSeekThumbnail = true)) }
+                    ) { onHudSettings(normalizedHud.copy(showSeekBar = true)) }
                     ReaderChoice(
                         text = "关闭",
-                        selected = !normalizedHud.showSeekThumbnail,
+                        selected = !normalizedHud.showSeekBar,
                         modifier = Modifier.weight(1f),
-                    ) { onHudSettings(normalizedHud.copy(showSeekThumbnail = false)) }
+                    ) { onHudSettings(normalizedHud.copy(showSeekBar = false)) }
+                }
+                if (normalizedHud.showSeekBar) {
+                    ReaderSettingRow(label = "进度缩略图") {
+                        ReaderChoice(
+                            text = "开启",
+                            selected = normalizedHud.showSeekThumbnail,
+                            modifier = Modifier.weight(1f),
+                        ) { onHudSettings(normalizedHud.copy(showSeekThumbnail = true)) }
+                        ReaderChoice(
+                            text = "关闭",
+                            selected = !normalizedHud.showSeekThumbnail,
+                            modifier = Modifier.weight(1f),
+                        ) { onHudSettings(normalizedHud.copy(showSeekThumbnail = false)) }
+                    }
                 }
                 ReaderToolbarCustomizer(
                     hudSettings = normalizedHud,

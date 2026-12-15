@@ -2,6 +2,8 @@ package app.gamanga.desktop.ui.shell
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.TooltipArea
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -25,6 +27,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -53,6 +57,91 @@ import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
 import kotlinx.coroutines.delay
+
+/**
+ * 正常模式专用：右上角关闭键左侧圆形「更新流」图标按钮，视觉规格与 [TopHistoryDropdown] 保持一致。
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+internal fun TopUpdateFeedButton(
+    active: Boolean,
+    hasUnreadUpdates: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val reduced = LocalReduceMotion.current
+    val btnBg by animateColorAsState(
+        targetValue = when {
+            active -> Tokens.Color.HoverNeutral
+            hovered -> Tokens.Color.HoverNeutral
+            else -> Tokens.Color.HoverNeutral.copy(alpha = 0f)
+        },
+        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
+        label = "topUpdateFeedBg",
+    )
+    val iconTint by animateColorAsState(
+        targetValue = when {
+            active -> Tokens.Color.AccentText
+            hovered -> Tokens.Color.TextPrimary
+            else -> Tokens.Color.TextTertiary
+        },
+        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
+        label = "topUpdateFeedTint",
+    )
+
+    TooltipArea(
+        tooltip = {
+            Surface(
+                shadowElevation = 4.dp,
+                shape = RoundedCornerShape(Tokens.Radius.Control),
+                color = Tokens.Color.BgElevatedSolid,
+                modifier = Modifier.border(
+                    1.dp,
+                    Tokens.Color.BorderHairline,
+                    RoundedCornerShape(Tokens.Radius.Control),
+                ),
+            ) {
+                Text(
+                    text = "更新流",
+                    color = Tokens.Color.TextPrimary,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                )
+            }
+        },
+        delayMillis = 300,
+        modifier = modifier,
+    ) {
+        Box(
+            Modifier
+                .size(32.dp)
+                .clip(CircleShape)
+                .background(btnBg)
+                .hoverable(interaction)
+                .clickable(interactionSource = interaction, indication = null, onClick = onClick),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = DockIcons.History,
+                contentDescription = "更新流",
+                tint = iconTint,
+                modifier = Modifier.size(16.dp),
+            )
+            if (hasUnreadUpdates) {
+                Box(
+                    Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(top = 6.dp, end = 6.dp)
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(Tokens.Color.Success),
+                )
+            }
+        }
+    }
+}
 
 /**
  * 纯本地看书模式专用：右上角圆形「历史」图标与纯白不透明 12dp 圆角下拉菜单。

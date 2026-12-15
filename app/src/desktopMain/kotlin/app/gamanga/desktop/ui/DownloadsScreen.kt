@@ -484,8 +484,17 @@ private fun DownloadsContent(
                         val title = resolveDownloadGroupTitle(mangaId, list, metadata)
                         val sourceName = DownloadManager.sourceTypeOf(mangaId)?.let(::sourceNameOf)
                         val completedChapters = list.count { it.status == DownloadStatus.COMPLETED }
+                        val hasDownloading = list.any {
+                            it.status == DownloadStatus.DOWNLOADING && !paused && it.id !in pausedTasks
+                        }
+                        val hasPaused = list.any {
+                            (it.status == DownloadStatus.DOWNLOADING || it.status == DownloadStatus.QUEUED) &&
+                                (paused || it.id in pausedTasks)
+                        }
                         DownloadGroupHeader(title, metadata[mangaId]?.coverUrl, list.size,
                             sourceName = sourceName,
+                            hasDownloading = hasDownloading,
+                            hasPaused = hasPaused,
                             expanded = collapsed[mangaId] != true,
                             onToggle = { collapsed[mangaId] = collapsed[mangaId] != true },
                             onOpenDetail = { onOpenDetail(mangaId, title) },
@@ -906,11 +915,8 @@ private fun ConfirmMoveToLocalLibrary(
                 }
                 Row(
                     Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(if (removeOriginal) Tokens.Color.DangerSoft.copy(alpha = 0.45f) else Tokens.Color.BgSunken)
                         .primaryClick { removeOriginal = !removeOriginal }
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                        .padding(vertical = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
@@ -943,6 +949,7 @@ private fun ConfirmMoveToLocalLibrary(
     )
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun DownloadGroupHeader(
     title: String,
@@ -955,6 +962,8 @@ internal fun DownloadGroupHeader(
     onExportAll: (() -> Unit)? = null,
     onMoveToLocal: (() -> Unit)? = null,
     sourceName: String? = null,
+    hasDownloading: Boolean = false,
+    hasPaused: Boolean = false,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
@@ -1018,6 +1027,86 @@ internal fun DownloadGroupHeader(
                             .background(Tokens.Color.BgSunken)
                             .padding(horizontal = 6.dp, vertical = 2.dp),
                     )
+                }
+                if (hasDownloading) {
+                    TooltipArea(
+                        tooltip = {
+                            Surface(
+                                shadowElevation = 4.dp,
+                                shape = RoundedCornerShape(Tokens.Radius.Control),
+                                color = Tokens.Color.BgElevatedSolid,
+                                modifier = Modifier.border(
+                                    1.dp,
+                                    Tokens.Color.BorderHairline,
+                                    RoundedCornerShape(Tokens.Radius.Control),
+                                ),
+                            ) {
+                                Text(
+                                    text = "正在下载",
+                                    color = Tokens.Color.TextPrimary,
+                                    fontSize = 12.sp,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                )
+                            }
+                        },
+                        delayMillis = 300,
+                    ) {
+                        if (reduced) {
+                            Icon(
+                                imageVector = DockIcons.Download,
+                                contentDescription = "正在下载：$title",
+                                tint = Tokens.Color.Indicator,
+                                modifier = Modifier.size(14.dp),
+                            )
+                        } else {
+                            LoadingArc(
+                                modifier = Modifier.semantics { contentDescription = "正在下载：$title" },
+                                size = 14.dp,
+                                color = Tokens.Color.Indicator,
+                                strokeWidth = 1.8.dp,
+                            )
+                        }
+                    }
+                }
+                if (hasPaused) {
+                    TooltipArea(
+                        tooltip = {
+                            Surface(
+                                shadowElevation = 4.dp,
+                                shape = RoundedCornerShape(Tokens.Radius.Control),
+                                color = Tokens.Color.BgElevatedSolid,
+                                modifier = Modifier.border(
+                                    1.dp,
+                                    Tokens.Color.BorderHairline,
+                                    RoundedCornerShape(Tokens.Radius.Control),
+                                ),
+                            ) {
+                                Text(
+                                    text = "有已暂停的章节",
+                                    color = Tokens.Color.TextPrimary,
+                                    fontSize = 12.sp,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                )
+                            }
+                        },
+                        delayMillis = 300,
+                    ) {
+                        Box(
+                            Modifier
+                                .size(18.dp)
+                                .clip(CircleShape)
+                                .background(Tokens.Color.Warning.copy(alpha = 0.14f))
+                                .semantics { contentDescription = "有已暂停的章节：$title" },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = DockIcons.Pause,
+                                contentDescription = null,
+                                tint = Tokens.Color.Warning,
+                                modifier = Modifier.size(11.dp),
+                            )
+                        }
+                    }
                 }
             }
             Row(

@@ -500,7 +500,7 @@ private fun RecommendButton(active: Boolean, onClick: () -> Unit) {
         label = "recommendLevel",
     )
     val amplitude by animateFloatAsState(
-        targetValue = if (active && !reduced) 0.04f else 0f,
+        targetValue = if ((active || pressed) && level < 0.99f && !reduced) 0.04f else 0f,
         animationSpec = Tokens.Motion.tweenOrSnap(420, reduced, Tokens.Motion.DrawerEasing),
         label = "recommendAmplitude",
     )
@@ -523,8 +523,9 @@ private fun RecommendButton(active: Boolean, onClick: () -> Unit) {
         animationSpec = Tokens.Motion.tweenOrSnap(180, reduced),
         label = "recommendTint",
     )
-    val phaseState = rememberWavePhaseState(active = active && !reduced)
+    val phaseState = rememberWavePhaseState(active = (active || pressed) && level < 0.99f && !reduced)
     val fillState = rememberCyclingColorState(active = active && !reduced, stepMs = 1600L)
+    val fullyFilled = (reduced && (active || pressed)) || (!reduced && level >= 0.999f && amplitude <= 0.001f)
 
     Box(
         Modifier
@@ -533,14 +534,19 @@ private fun RecommendButton(active: Boolean, onClick: () -> Unit) {
                 elevation = elevation,
                 shape = CircleShape,
                 clip = false,
-                ambientColor = Color(0x33000000),
-                spotColor = Color(0x4D000000),
+                ambientColor = Color(0x18000000),
+                spotColor = Color(0x28000000),
             )
             .clip(CircleShape)
+            // CONSTRAINT: 满水态去掉底层深色 BgElevatedSolid 与细描边，防止深色模式下 Skia 圆形边缘抗锯齿渗出黑边。
             .background(
-                if (reduced && hovered && !active) Tokens.Color.HoverNeutral else Tokens.Color.BgElevatedSolid,
+                when {
+                    fullyFilled -> Color.Transparent
+                    reduced && hovered && !active -> Tokens.Color.HoverNeutral
+                    else -> Tokens.Color.BgElevatedSolid
+                },
             )
-            .border(1.dp, Tokens.Color.BorderHairline, CircleShape)
+            .border(1.dp, if (fullyFilled) Color.Transparent else Tokens.Color.BorderHairline, CircleShape)
             .hoverable(interaction)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick),
         contentAlignment = Alignment.Center,
@@ -582,7 +588,7 @@ private fun LocalLibraryDockButton(active: Boolean, onClick: () -> Unit) {
         label = "localLibLevel",
     )
     val amplitude by animateFloatAsState(
-        targetValue = if (active && !reduced) 0.04f else 0f,
+        targetValue = if ((active || pressed) && level < 0.99f && !reduced) 0.04f else 0f,
         animationSpec = Tokens.Motion.tweenOrSnap(420, reduced, Tokens.Motion.DrawerEasing),
         label = "localLibAmplitude",
     )
@@ -605,8 +611,9 @@ private fun LocalLibraryDockButton(active: Boolean, onClick: () -> Unit) {
         animationSpec = Tokens.Motion.tweenOrSnap(180, reduced),
         label = "localLibTint",
     )
-    val phaseState = rememberWavePhaseState(active = active && !reduced)
+    val phaseState = rememberWavePhaseState(active = (active || pressed) && level < 0.99f && !reduced)
     val fillState = rememberCyclingColorState(active = active && !reduced, stepMs = 1600L)
+    val fullyFilled = (reduced && (active || pressed)) || (!reduced && level >= 0.999f && amplitude <= 0.001f)
 
     Box(
         Modifier
@@ -615,14 +622,19 @@ private fun LocalLibraryDockButton(active: Boolean, onClick: () -> Unit) {
                 elevation = elevation,
                 shape = CircleShape,
                 clip = false,
-                ambientColor = Color(0x33000000),
-                spotColor = Color(0x4D000000),
+                ambientColor = Color(0x18000000),
+                spotColor = Color(0x28000000),
             )
             .clip(CircleShape)
+            // CONSTRAINT: 满水态去掉底层深色 BgElevatedSolid 与细描边，防止深色模式下 Skia 圆形边缘抗锯齿渗出黑边。
             .background(
-                if (reduced && hovered && !active) Tokens.Color.HoverNeutral else Tokens.Color.BgElevatedSolid,
+                when {
+                    fullyFilled -> Color.Transparent
+                    reduced && hovered && !active -> Tokens.Color.HoverNeutral
+                    else -> Tokens.Color.BgElevatedSolid
+                },
             )
-            .border(1.dp, Tokens.Color.BorderHairline, CircleShape)
+            .border(1.dp, if (fullyFilled) Color.Transparent else Tokens.Color.BorderHairline, CircleShape)
             .hoverable(interaction)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick),
         contentAlignment = Alignment.Center,

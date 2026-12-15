@@ -42,6 +42,7 @@ import app.gamanga.desktop.core.UpdateChecker
 import app.gamanga.desktop.core.sanitizeNavForMode
 import app.gamanga.desktop.core.shouldRunOnlineBackgroundTasks
 import app.gamanga.desktop.data.AppGraph
+import app.gamanga.desktop.data.ChapterRefresh
 import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.source.SourceChapter
 import app.gamanga.desktop.source.SourceManga
@@ -63,17 +64,21 @@ import app.gamanga.desktop.ui.shell.DockIcons
 import app.gamanga.desktop.ui.shell.DockMetrics
 import app.gamanga.desktop.ui.shell.NavItem
 import app.gamanga.desktop.ui.shell.TopHistoryDropdown
+import app.gamanga.desktop.ui.shell.TopUpdateFeedButton
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
 
 @Composable
 fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
     val appMode by AppModeStore.settings.collectAsState()
+    val chapterUpdates by ChapterRefresh.pending.collectAsState()
     var selected by remember { mutableStateOf(NavItem.LIBRARY) }
+    var showUpdateFeed by remember { mutableStateOf(false) }
     var localSearchQuery by remember { mutableStateOf<String?>(null) }
     var browserTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
     LaunchedEffect(appMode) {
         selected = sanitizeNavForMode(selected, appMode)
+        if (appMode.pureLocalMode) showUpdateFeed = false
     }
     /** 主窗口句柄：阅读器窗口要「用浏览器查看」时把主窗口提到前面。 */
     val mainWindow = app.gamanga.desktop.ui.shell.LocalComposeWindow.current
@@ -256,8 +261,11 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
         AppShell(
             selected = selected,
             onSelect = { item ->
-                // 重复点「浏览」= 点一级菜单 → 让浏览页收起二级页（详情）
+                // 重复点「浏览」= 点一级菜单 → 让浏览页收起二级页（详情）；切离或回到「书架」时退出更新流
                 if (item == NavItem.BROWSE && selected == NavItem.BROWSE) browseNavClick++
+                if (showUpdateFeed) {
+                    showUpdateFeed = false
+                }
                 selected = item
             },
             // 无边框窗口没有系统关闭按钮：右上角那颗 X 走这条路；
@@ -293,7 +301,20 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
                     )
                 }
             } else {
-                null
+                {
+                    TopUpdateFeedButton(
+                        active = selected == NavItem.LIBRARY && showUpdateFeed,
+                        hasUnreadUpdates = chapterUpdates.isNotEmpty(),
+                        onClick = {
+                            if (selected == NavItem.LIBRARY && showUpdateFeed) {
+                                showUpdateFeed = false
+                            } else {
+                                selected = NavItem.LIBRARY
+                                showUpdateFeed = true
+                            }
+                        },
+                    )
+                }
             },
         ) {
             // 除书架外，其余页面统一在顶部让出拖拽带：
@@ -351,6 +372,8 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
                         showShelfCategories = appMode.showShelfCategories,
                         showRecommend = appMode.showRecommend,
                         pureLocalMode = appMode.pureLocalMode,
+                        showUpdateFeed = showUpdateFeed,
+                        onShowUpdateFeedChange = { showUpdateFeed = it },
                         onOpenLocalLibrary = {
                             if (appMode.pureLocalMode) selected = NavItem.LOCAL_LIBRARY
                             else LocalLibraryWindows.open()

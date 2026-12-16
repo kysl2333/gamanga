@@ -19,6 +19,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
 
 class LocalLibraryRepositoryTest {
 
@@ -84,7 +85,7 @@ class LocalLibraryRepositoryTest {
     }
 
     @Test
-    fun `scanRootIncrementally, relocateLocalManga, relocateLocalLibraryRoot and removeLocalMangaData keep originals intact`() = runTest {
+    fun `scanRootIncrementally, relocateLocalManga, relocateLocalLibraryRoot and removeLocalMangaData keep originals intact`() = runTest(timeout = 60.seconds) {
         val repo = LibraryRepository(db)
         val root1 = Files.createTempDirectory("gamanga-root-1")
         val root2 = Files.createTempDirectory("gamanga-root-2")

@@ -1093,11 +1093,11 @@ class DownloadManagerTest {
     }
 
     @Test
-    fun `copymanga downloads pages strictly one by one in page order with pacing`() = runBlocking {
+    fun `copymanga downloads pages in 2-page pairs in order with inter-pair pacing`() = runBlocking {
         repository.setCopymangaDownloadAllowed(true)
         repository.importFromSource(
             SourceType.COPYMANGA,
-            SourceManga(sourceId = "cp5", title = "顺序单张"),
+            SourceManga(sourceId = "cp5", title = "顺序双页节奏"),
             listOf(SourceChapter("c1", "第1话", 0)),
         )
         val inFlight = AtomicInteger(0)
@@ -1127,16 +1127,15 @@ class DownloadManagerTest {
             },
         )
 
-        m.enqueue("copymanga:cp5", listOf(SourceChapter("c1", "第1话", 0)), "顺序单张")
+        m.enqueue("copymanga:cp5", listOf(SourceChapter("c1", "第1话", 0)), "顺序双页节奏")
         awaitIdle(m)
 
-        assertEquals(1, maxInFlight.get(), "拷贝漫画强制下载必须严格单张串行，不得并发抓图")
-        assertEquals(
-            listOf("p0.jpg", "p1.jpg", "p2.jpg", "p3.jpg", "p4.jpg"),
-            fetchedOrder.toList(),
-            "拷贝漫画必须严格按页序依次下载",
-        )
-        assertEquals(4, pacingCalls.get(), "5 页顺序下载应在后 4 页之间触发 4 次节奏间隔")
+        assertTrue(maxInFlight.get() <= 2, "拷贝漫画强制下载每轮最多并发 2 页，不得按 maxParallelPages=4 并发")
+        assertEquals(5, fetchedOrder.size, "应完整下载全部 5 页")
+        assertEquals(setOf("p0.jpg", "p1.jpg"), fetchedOrder.subList(0, 2).toSet(), "第 1 组应先下载第 0~1 页")
+        assertEquals(setOf("p2.jpg", "p3.jpg"), fetchedOrder.subList(2, 4).toSet(), "第 2 组应接着下载第 2~3 页")
+        assertEquals("p4.jpg", fetchedOrder[4], "第 3 组应最后下载第 4 页")
+        assertEquals(2, pacingCalls.get(), "5 页按 2 页成组下载应在 3 组之间触发 2 次组间节奏间隔")
         assertEquals(DownloadStatus.COMPLETED, m.tasks.value["copymanga:cp5#c1"]?.status)
     }
 

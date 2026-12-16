@@ -456,7 +456,7 @@ class DownloadTruncatedAndDockDoneTest {
             Files.write(chapterDir.resolve("0000.jpg"), byteArrayOf(1, 2, 3))
 
             var pagesCalls = 0
-            val fetchedIndices = mutableListOf<String>()
+            val fetchedIndices = java.util.Collections.synchronizedList(mutableListOf<String>())
             val dm = DownloadManager(
                 db = db,
                 rootDir = tempRoot,
@@ -472,7 +472,7 @@ class DownloadTruncatedAndDockDoneTest {
                 },
                 fetchPage = { page, _ ->
                     fetchedIndices += page.url
-                    if (page.url.contains("stale-1")) {
+                    if (page.url.contains("stale-")) {
                         throw HttpException("https://cdn.example", 403, "expired")
                     }
                     byteArrayOf(7, 8, 9)

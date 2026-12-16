@@ -7,6 +7,7 @@ import app.gamanga.desktop.core.translate.LocalOcrPluginManager
 import app.gamanga.desktop.core.translate.PackDownloadState
 import app.gamanga.desktop.core.translate.PluginDownloadMirror
 import app.gamanga.desktop.source.Http
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -195,18 +196,31 @@ object MangaUpscalePluginManager {
         }
         val contentLength = resp.headers().firstValueAsLong("Content-Length").orElse(-1L)
         var readTotal = 0L
+        var lastReportMs = 0L
         try {
             resp.body().use { input ->
-                FileOutputStream(part).use { out ->
-                    val buf = ByteArray(64 * 1024)
-                    while (true) {
-                        coroutineContext.ensureActive()
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        out.write(buf, 0, n)
-                        readTotal += n
-                        onBytes(readTotal, contentLength)
+                val cancelHandle = coroutineContext[kotlinx.coroutines.Job]?.invokeOnCompletion { cause ->
+                    if (cause is CancellationException) runCatching { input.close() }
+                }
+                try {
+                    FileOutputStream(part).use { out ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            coroutineContext.ensureActive()
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            out.write(buf, 0, n)
+                            readTotal += n
+                            val now = System.currentTimeMillis()
+                            if (now - lastReportMs >= 120L || (contentLength > 0L && readTotal >= contentLength)) {
+                                lastReportMs = now
+                                onBytes(readTotal, contentLength)
+                            }
+                        }
                     }
+                    onBytes(readTotal, contentLength)
+                } finally {
+                    cancelHandle?.dispose()
                 }
             }
             if (part.length() <= 0L) {

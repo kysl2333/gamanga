@@ -74,8 +74,10 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -139,6 +141,7 @@ import app.gamanga.desktop.model.locateStripRow
 import app.gamanga.desktop.model.planSpreads
 import app.gamanga.desktop.model.spreadChapterEdge
 import app.gamanga.desktop.model.spreadRangeForPage
+import app.gamanga.desktop.model.spreadShiftPage
 import app.gamanga.desktop.model.shouldKeepEndPanelVisible
 import app.gamanga.desktop.model.stepSpreadStart
 import app.gamanga.desktop.model.trimStripChunks
@@ -153,6 +156,7 @@ import app.gamanga.desktop.source.requestHeaders
 import app.gamanga.desktop.source.resolveChapterKinds
 import app.gamanga.desktop.ui.detail.DetailHost
 import app.gamanga.desktop.ui.detail.rememberDetailHostState
+import app.gamanga.desktop.ui.reader.AiIslandPopover
 import app.gamanga.desktop.ui.reader.PageBubbleOverlay
 import app.gamanga.desktop.ui.reader.PageTranslateSlot
 import app.gamanga.desktop.ui.reader.ReaderRegionSelectOverlay
@@ -174,6 +178,9 @@ import app.gamanga.desktop.ui.reader.ReaderFullscreenButton
 import app.gamanga.desktop.ui.reader.ReaderMagnifierHost
 import app.gamanga.desktop.ui.reader.ReaderPanelMotion
 import app.gamanga.desktop.ui.reader.ReaderPrefetch
+import app.gamanga.desktop.ui.reader.READER_CURSOR_IDLE_MS
+import app.gamanga.desktop.ui.reader.READER_HIDDEN_CURSOR
+import app.gamanga.desktop.ui.reader.shouldHideReaderCursor
 import app.gamanga.desktop.ui.reader.ReaderScrollController
 import app.gamanga.desktop.ui.reader.ReaderSeekBar
 import app.gamanga.desktop.ui.reader.ReaderSettingsPanel
@@ -290,19 +297,23 @@ fun ReaderScreen(
             ?.coerceIn(ReaderSettings.ZOOM_MIN, ReaderSettings.ZOOM_MAX) ?: 1f,
         direction = ReaderDirection.of(repository.getPref(ReaderSettings.KEY_DIRECTION)),
         coverOffset = repository.getPref(ReaderSettings.KEY_COVER_OFFSET) == "1",
+        doublePageGapDp = repository.getPref(ReaderSettings.KEY_DOUBLE_PAGE_GAP)?.toIntOrNull()
+            ?.let(ReaderSettings::normalizeDoublePageGap) ?: ReaderSettings.DEFAULT_DOUBLE_PAGE_GAP_DP,
+        antiMoire = repository.getPref(ReaderSettings.KEY_ANTI_MOIRE) != "0",
     )
     var perManga by remember(mangaPrefKey) { mutableStateOf(repository.readerPrefOf(mangaPrefKey) != null) }
     var settings by remember(mangaPrefKey) {
         mutableStateOf(repository.readerPrefOf(mangaPrefKey) ?: readGlobalSettings())
     }
+    var spreadShiftOdd by remember(index) { mutableStateOf(false) }
     val pageRatios = remember(index, pages) { mutableStateMapOf<Int, Float>() }
-    val spreads = remember(pages, pageRatios.toMap(), settings.mode, settings.coverOffset) {
+    val spreads = remember(pages, pageRatios.toMap(), settings.mode, settings.coverOffset, spreadShiftOdd) {
         if (settings.mode == ReaderMode.VERTICAL) return@remember emptyList()
         val ratioList = pages.indices.map { i ->
             val p = pages[i]
             if (p.width > 0 && p.height > 0) p.width.toFloat() / p.height else pageRatios[i]
         }
-        planSpreads(ratioList, settings.mode, settings.coverOffset)
+        planSpreads(ratioList, settings.mode, settings.coverOffset, shiftOdd = spreadShiftOdd)
     }
     var zoomPrefJob by remember { mutableStateOf<Job?>(null) }
     val latestSettings by rememberUpdatedState(settings)
@@ -328,7 +339,7 @@ fun ReaderScreen(
                 val p = pages[i]
                 if (p.width > 0 && p.height > 0) p.width.toFloat() / p.height else pageRatios[i]
             }
-            val newSpreads = planSpreads(ratioList, next.mode, next.coverOffset)
+            val newSpreads = planSpreads(ratioList, next.mode, next.coverOffset, shiftOdd = spreadShiftOdd)
             val sp = spreadRangeForPage(newSpreads, pageIndex) ?: 0..0
             val rangeText = if (sp.first == sp.last) "第 ${sp.first + 1} 页（单页）" else "第 ${sp.first + 1}–${sp.last + 1} 页"
             chapterToast = (if (next.coverOffset) "首页单页已开启" else "首页单页已关闭") + " · 当前$rangeText"
@@ -349,6 +360,18 @@ fun ReaderScreen(
         if (next.direction != prev.direction) repository.setPrefAsync(ReaderSettings.KEY_DIRECTION, next.direction.name)
         if (next.coverOffset != prev.coverOffset) {
             repository.setPrefAsync(ReaderSettings.KEY_COVER_OFFSET, if (next.coverOffset) "1" else "0")
+        }
+        if (next.doublePageGapDp != prev.doublePageGapDp) {
+            repository.setPrefAsync(
+                ReaderSettings.KEY_DOUBLE_PAGE_GAP,
+                ReaderSettings.normalizeDoublePageGap(next.doublePageGapDp).toString(),
+            )
+        }
+        if (next.antiMoire != prev.antiMoire) {
+            repository.setPrefAsync(
+                ReaderSettings.KEY_ANTI_MOIRE,
+                if (next.antiMoire) "1" else "0",
+            )
         }
         if (next.zoom != prev.zoom) {
             zoomPrefJob?.cancel()
@@ -450,6 +473,8 @@ fun ReaderScreen(
     }
     var translateOpen by remember { mutableStateOf(false) }
     var translateMinimized by remember { mutableStateOf(false) }
+    var translateDragOffset by remember { mutableStateOf(Offset.Zero) }
+    var translateActivePopover by remember { mutableStateOf<AiIslandPopover?>(null) }
     var translateRegionSelecting by remember { mutableStateOf(false) }
     var translateOverlayOnPage by remember { mutableStateOf(true) }
     var continuousSessionActive by remember { mutableStateOf(false) }
@@ -464,7 +489,7 @@ fun ReaderScreen(
     val pageTranslateErrors = remember(index) { mutableStateMapOf<Int, String?>() }
     var readerRootOrigin by remember { mutableStateOf(Offset.Zero) }
     var readerViewportSize by remember { mutableStateOf(IntSize.Zero) }
-    val pageBoundsInRoot = remember { mutableStateMapOf<Int, Rect>() }
+    val pageBoundsInRoot = remember { HashMap<Int, Rect>() }
     var verticalVisiblePages by remember(index) { mutableStateOf<List<Int>>(emptyList()) }
 
     fun visibleTranslatePagesNow(): List<Int> {
@@ -595,7 +620,8 @@ fun ReaderScreen(
         }
         val cfg = cfgOverride ?: aiSettings
         val ocrCfg = localOcrSettings
-        val useLocalOcr = mode == AiTranslateMode.FULL_PAGE && LocalOcrClient.canActivate(aiSettings = cfg, ocrSettings = ocrCfg)
+        val useLocalOcr = (mode == AiTranslateMode.FULL_PAGE || (mode == AiTranslateMode.REGION && cropRect != null)) &&
+            LocalOcrClient.canActivate(aiSettings = cfg, ocrSettings = ocrCfg)
         val cacheModelKey = if (useLocalOcr) {
             "${cfg.model}|ocr:${ocrCfg.detectorTier.id}:${ocrCfg.recognizerTier.id}:${ocrCfg.inpaintEnabled}"
         } else {
@@ -669,8 +695,10 @@ fun ReaderScreen(
                             app.gamanga.desktop.core.translate.LocalOcrNativeBridge.supportsMemoryApi()
                     }
                     val ocrReport = if (useMemOcr) {
-                        val pngBytes = runCatching {
-                            withContext(Dispatchers.Default) { AiTranslateClient.encodeBitmapToPngBytes(bmp) }
+                        val pngBytes = app.gamanga.desktop.core.suspendRunCatching {
+                            withContext(Dispatchers.Default) {
+                                AiTranslateClient.encodeBitmapToPngBytes(bmp, cropNormalized = cropRect)
+                            }
                         }.getOrNull()
                         if (pngBytes != null) {
                             LocalOcrClient.analyzePageMem(pngBytes, ocrSettings = ocrCfg, isPrefetch = isPrefetch).getOrNull()
@@ -678,8 +706,10 @@ fun ReaderScreen(
                             null
                         }
                     } else {
-                        val tempPng = runCatching {
-                            withContext(Dispatchers.IO) { AiTranslateClient.writeBitmapToTempPng(bmp) }
+                        val tempPng = app.gamanga.desktop.core.suspendRunCatching {
+                            withContext(Dispatchers.IO) {
+                                AiTranslateClient.writeBitmapToTempPng(bmp, cropNormalized = cropRect)
+                            }
                         }.getOrNull()
                         if (tempPng != null) {
                             try {
@@ -693,26 +723,33 @@ fun ReaderScreen(
                     }
                     if (ocrReport != null) {
                         if (ocrReport.regions.isEmpty()) {
-                            ocrHandled = true
-                            val emptyResult = app.gamanga.desktop.core.translate.AiTranslateResult(
-                                items = emptyList(),
-                                rawText = "本页未检测到需要翻译的对白气泡",
-                                elapsedMs = ocrReport.elapsedMs.coerceAtLeast(1L),
-                                model = "${cfg.model.trim()} + OCR(${ocrReport.providerUsed})",
-                            )
-                            if (isCurrentJob()) {
-                                AiTranslateCache.put(cacheKey, emptyResult)
-                                chapterTranslations[pageIdx] = emptyResult
-                                pageTranslateErrors[pageIdx] = null
+                            if (mode == AiTranslateMode.FULL_PAGE) {
+                                ocrHandled = true
+                                val emptyResult = app.gamanga.desktop.core.translate.AiTranslateResult(
+                                    items = emptyList(),
+                                    rawText = "本页未检测到需要翻译的对白气泡",
+                                    elapsedMs = ocrReport.elapsedMs.coerceAtLeast(1L),
+                                    model = "${cfg.model.trim()} + OCR(${ocrReport.providerUsed})",
+                                )
+                                if (isCurrentJob()) {
+                                    AiTranslateCache.put(cacheKey, emptyResult)
+                                    chapterTranslations[pageIdx] = emptyResult
+                                    pageTranslateErrors[pageIdx] = null
+                                }
                             }
                         } else if (ocrReport.regions.isNotEmpty()) {
                             ocrHandled = true
+                            val remappedRegions = if (cropRect != null) {
+                                ocrReport.regions.map { reg -> reg.copy(box = reg.box.remapFromCrop(cropRect)) }
+                            } else {
+                                ocrReport.regions
+                            }
                             waitBeforeLlm?.await()
                             if (waitBeforeLlm != null) delay(25L)
                             signalEnteredLlm?.complete(Unit)
                             val res = AiTranslateClient.translateOcrRegionsStream(
                                 settings = cfg,
-                                regions = ocrReport.regions,
+                                regions = remappedRegions,
                                 readingOrderRtl = readingOrderRtl,
                                 ocrElapsedMs = ocrReport.elapsedMs,
                                 providerLabel = ocrReport.providerUsed,
@@ -732,7 +769,7 @@ fun ReaderScreen(
                                         val (inpaintItems, plainItems) = ok.items.partition { it.inpaintPatchPath != null }
                                         val refinedPlain = if (plainItems.isNotEmpty()) {
                                             AiTranslateClient.resolveOverlappingBoxes(
-                                                AiTranslateClient.refineItemsWithBitmap(plainItems, bmp),
+                                                AiTranslateClient.refineItemsWithBitmap(plainItems, bmp, cropBounds = cropRect),
                                             )
                                         } else {
                                             emptyList()
@@ -1825,8 +1862,6 @@ fun ReaderScreen(
     val rtl = settings.direction == ReaderDirection.RTL && settings.mode != ReaderMode.VERTICAL
     val currentSettings by rememberUpdatedState(settings)
     val currentSpreads by rememberUpdatedState(spreads)
-    // CONSTRAINT: 边界下标必须调用时现算，避免被长生命周期手势闭包捕获空章时的 0。
-    fun activeSpreadNow(): IntRange = spreadRangeForPage(currentSpreads, pageIndex) ?: 0..0
 
     fun goPrev() {
         showEndPanel = false
@@ -1929,6 +1964,47 @@ fun ReaderScreen(
         }
     }
 
+    fun shiftDoublePageSpread(delta: Int) {
+        if (settings.mode != ReaderMode.DOUBLE || pages.isEmpty()) return
+        val ratioList = pages.indices.map { i ->
+            val p = pages[i]
+            if (p.width > 0 && p.height > 0) p.width.toFloat() / p.height else pageRatios[i]
+        }
+        val currentSpreads = planSpreads(ratioList, settings.mode, settings.coverOffset, shiftOdd = spreadShiftOdd)
+        val curRange = spreadRangeForPage(currentSpreads, currentPage)
+        if (delta < 0 && currentPage == 0 && curRange != null && curRange.first == 0 && curRange.last == 0) {
+            chapterToast = "已在首页单页"
+            return
+        }
+        val nextShift = !spreadShiftOdd
+        val nextTargetPage = spreadShiftPage(currentPage, pages.size, delta)
+        val newSpreads = planSpreads(ratioList, settings.mode, settings.coverOffset, shiftOdd = nextShift)
+        val sp = spreadRangeForPage(newSpreads, nextTargetPage) ?: 0..0
+        spreadShiftOdd = nextShift
+        pageIndex = sp.first
+        currentPage = sp.first
+        val rangeText = if (sp.first == sp.last) "第 ${sp.first + 1} 页（单页）" else "第 ${sp.first + 1}–${sp.last + 1} 页"
+        val dirLabel = if (delta >= 0) "+1 页" else "-1 页"
+        chapterToast = "双页偏移 $dirLabel · 当前$rangeText"
+    }
+
+    fun resetDoublePageSpread() {
+        if (!spreadShiftOdd) return
+        spreadShiftOdd = false
+        if (settings.mode == ReaderMode.DOUBLE && pages.isNotEmpty()) {
+            val ratioList = pages.indices.map { i ->
+                val p = pages[i]
+                if (p.width > 0 && p.height > 0) p.width.toFloat() / p.height else pageRatios[i]
+            }
+            val newSpreads = planSpreads(ratioList, settings.mode, settings.coverOffset, shiftOdd = false)
+            val sp = spreadRangeForPage(newSpreads, currentPage) ?: 0..0
+            pageIndex = sp.first
+            currentPage = sp.first
+            val rangeText = if (sp.first == sp.last) "第 ${sp.first + 1} 页（单页）" else "第 ${sp.first + 1}–${sp.last + 1} 页"
+            chapterToast = "双页偏移已复位 · 当前$rangeText"
+        }
+    }
+
     fun wheelPageTurn(forward: Boolean) {
         if (pages.isEmpty()) return
         val now = System.currentTimeMillis()
@@ -1956,8 +2032,13 @@ fun ReaderScreen(
                     translateRegionSelecting = false
                     focus.requestFocus()
                 }
+                translateOpen && !translateMinimized && translateActivePopover != null -> {
+                    translateActivePopover = null
+                    focus.requestFocus()
+                }
                 translateOpen -> {
                     cancelAiTranslate()
+                    translateActivePopover = null
                     translateOpen = false
                     translateMinimized = false
                     focus.requestFocus()
@@ -2004,6 +2085,20 @@ fun ReaderScreen(
                     if (prevChapterIdx >= 0) jumpChapter(-1, ChapterEdge.PREV)
                     return true
                 }
+                ShortcutAction.SPREAD_SHIFT_PREV -> {
+                    if (settings.mode == ReaderMode.DOUBLE) {
+                        shiftDoublePageSpread(-1)
+                        return true
+                    }
+                    return false
+                }
+                ShortcutAction.SPREAD_SHIFT_NEXT -> {
+                    if (settings.mode == ReaderMode.DOUBLE) {
+                        shiftDoublePageSpread(+1)
+                        return true
+                    }
+                    return false
+                }
                 ShortcutAction.TOGGLE_AUTO_SCROLL -> {
                     if (settings.mode == ReaderMode.VERTICAL) {
                         if (scrollController.autoScrollEnabled) scrollController.toggleAutoScrollPause()
@@ -2041,6 +2136,7 @@ fun ReaderScreen(
                     } else {
                         translateOpen = !translateOpen
                         if (!translateOpen) {
+                            translateActivePopover = null
                             translateMinimized = false
                             translateRegionSelecting = false
                             cancelAiTranslate()
@@ -2112,9 +2208,64 @@ fun ReaderScreen(
         }
     }
 
+    val lastPointerActivityNs = remember { longArrayOf(System.nanoTime()) }
+    var cursorHidden by remember { mutableStateOf(false) }
+    val pointerOverlayOpen = chromeVisible || settingsOpen || chaptersOpen || translateOpen || detail.selected != null || showEndPanel || pageEditing
+    LaunchedEffect(pointerOverlayOpen, pages.isNotEmpty(), error) {
+        if (pointerOverlayOpen || pages.isEmpty() || error != null) {
+            cursorHidden = false
+            return@LaunchedEffect
+        }
+        lastPointerActivityNs[0] = System.nanoTime()
+        while (true) {
+            val idleMs = ((System.nanoTime() - lastPointerActivityNs[0]) / 1_000_000L).coerceAtLeast(0L)
+            if (shouldHideReaderCursor(
+                    idleMillis = idleMs,
+                    hasPages = true,
+                    hasError = false,
+                    overlayOpen = false,
+                )
+            ) {
+                cursorHidden = true
+                delay(READER_CURSOR_IDLE_MS)
+            } else {
+                val remaining = (READER_CURSOR_IDLE_MS - idleMs).coerceAtLeast(100L)
+                delay(remaining)
+            }
+        }
+    }
+    LaunchedEffect(composeWindow, cursorHidden) {
+        val w = composeWindow ?: return@LaunchedEffect
+        w.cursor = if (cursorHidden) READER_HIDDEN_CURSOR else java.awt.Cursor.getDefaultCursor()
+    }
+    DisposableEffect(composeWindow) {
+        val w = composeWindow
+        onDispose {
+            if (w != null) {
+                w.cursor = java.awt.Cursor.getDefaultCursor()
+            }
+        }
+    }
+
     Box(
         Modifier
             .fillMaxSize()
+            .then(
+                if (cursorHidden) {
+                    Modifier.pointerHoverIcon(PointerIcon(READER_HIDDEN_CURSOR), overrideDescendants = true)
+                } else {
+                    Modifier
+                },
+            )
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        awaitPointerEvent(PointerEventPass.Initial)
+                        lastPointerActivityNs[0] = System.nanoTime()
+                        if (cursorHidden) cursorHidden = false
+                    }
+                }
+            }
             .onGloballyPositioned { coords ->
                 readerRootOrigin = coords.positionInRoot()
                 readerViewportSize = coords.size
@@ -2182,6 +2333,7 @@ fun ReaderScreen(
                         )
                     },
                     pageRangeLabel = rangeLabel,
+                    chromeVisible = chromeVisible,
                     onPageEditingChanged = { pageEditing = it },
                     showBrowser = target.type != SourceType.LOCAL,
                     onOpenLocalFolder = if (target.type == SourceType.LOCAL) {
@@ -2428,6 +2580,7 @@ fun ReaderScreen(
                                                     upscaleModel = activeUpscaleModel,
                                                     upscaleGpu = upscaleSettings.gpuAcceleration,
                                                     upscaleRevision = upscaleRevision,
+                                                    antiMoire = currentSettings.antiMoire,
                                                     onRatioKnown = { real ->
                                                         if (row.chapterIndex == index &&
                                                             learnedRatio <= 0f &&
@@ -2485,6 +2638,7 @@ fun ReaderScreen(
                                             upscaleModel = activeUpscaleModel,
                                             upscaleGpu = upscaleSettings.gpuAcceleration,
                                             upscaleRevision = upscaleRevision,
+                                            antiMoire = currentSettings.antiMoire,
                                             onRatioKnown = { real ->
                                                 // CONSTRAINT: 仅在顶部区域学习占位比例，滑到中后段再改会导致整列高度变化引发跳页。
                                                 if (learnedRatio <= 0f &&
@@ -2651,6 +2805,7 @@ fun ReaderScreen(
                             count = activeSpread.last - activeSpread.first + 1,
                             rtl = settings.direction == ReaderDirection.RTL,
                             zoom = settings.zoom,
+                            doublePageGapDp = settings.doublePageGapDp,
                             loadDelayMillis = if (visibleOnly) imageLoadDelay else if (rapidPageTurn) 45L else 0L,
                             knownRatios = pageRatios,
                             colorFilter = activeColorFilter,
@@ -2659,6 +2814,7 @@ fun ReaderScreen(
                             upscaleModel = activeUpscaleModel,
                             upscaleGpu = upscaleSettings.gpuAcceleration,
                             upscaleRevision = upscaleRevision,
+                            antiMoire = settings.antiMoire,
                             onPageBoundsChanged = { pIdx, rect ->
                                 pageBoundsInRoot[pIdx] = rect
                             },
@@ -2808,6 +2964,9 @@ fun ReaderScreen(
                                     onSettings = ::updateSettings,
                                     perMangaEnabled = perManga,
                                     onTogglePerManga = ::togglePerManga,
+                                    spreadShiftOdd = spreadShiftOdd,
+                                    onShiftSpread = ::shiftDoublePageSpread,
+                                    onResetSpreadShift = ::resetDoublePageSpread,
                                     visual = visual,
                                     onVisual = ::updateVisual,
                                     autoNextChapter = autoNextChapter,
@@ -2887,6 +3046,7 @@ fun ReaderScreen(
                                 } else {
                                     translateOpen = !translateOpen
                                     if (!translateOpen) {
+                                        translateActivePopover = null
                                         translateMinimized = false
                                         translateRegionSelecting = false
                                         cancelAiTranslate()
@@ -2987,21 +3147,14 @@ fun ReaderScreen(
             )
         }
 
-        val visibleBoundsLocal = remember(
-            visibleTranslatePages,
-            pageBoundsInRoot.toMap(),
-            readerRootOrigin,
-        ) {
-            buildMap {
+        if (translateRegionSelecting) {
+            val visibleBoundsLocal = buildMap {
                 visibleTranslatePages.forEach { pIdx ->
                     pageBoundsInRoot[pIdx]?.let { rect ->
                         put(pIdx, rect.translate(-readerRootOrigin.x, -readerRootOrigin.y))
                     }
                 }
             }
-        }
-
-        if (translateRegionSelecting) {
             ReaderRegionSelectOverlay(
                 pageBoundsMap = visibleBoundsLocal,
                 fallbackPageIndex = visibleTranslatePages.firstOrNull() ?: currentPage.coerceIn(0, maxOf(0, pages.lastIndex)),
@@ -3096,7 +3249,10 @@ fun ReaderScreen(
                         chapterToast = "超分辨率已切换：${chosen.label}"
                     }
                 },
-                onToggleMinimized = { translateMinimized = !translateMinimized },
+                onToggleMinimized = {
+                    translateActivePopover = null
+                    translateMinimized = !translateMinimized
+                },
                 onToggleOverlayOnPage = { translateOverlayOnPage = !translateOverlayOnPage },
                 onSwitchTranslateMode = { useFree ->
                     handleTranslateOptionChanged(aiSettings.switchMode(useFree))
@@ -3143,20 +3299,25 @@ fun ReaderScreen(
                 onStartRegionSelect = {
                     settingsOpen = false
                     chaptersOpen = false
+                    translateActivePopover = null
                     translateMinimized = false
                     translateRegionSelecting = true
                 },
                 onCancel = ::cancelAiTranslate,
                 onClose = {
                     translateRegionSelecting = false
+                    translateActivePopover = null
                     translateMinimized = false
                     translateOpen = false
                     cancelAiTranslate()
                     focus.requestFocus()
                 },
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(top = 60.dp, end = 16.dp),
+                initialTopPadding = 58.dp,
+                dragOffset = translateDragOffset,
+                onDragOffsetChange = { translateDragOffset = it },
+                activePopover = translateActivePopover,
+                onActivePopoverChange = { translateActivePopover = it },
+                modifier = Modifier.fillMaxSize(),
             )
         }
 

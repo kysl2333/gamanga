@@ -159,11 +159,12 @@ object BrowserProbe {
         reusePage: Boolean = false,
     ): String? =
         withContext(Dispatchers.IO) {
-            laneLocks[lane.coerceIn(0, LANES - 1)].withLock {
+            val safeLane = lane.coerceIn(0, LANES - 1)
+            laneLocks[safeLane].withLock {
                 // 排队期间调用方可能已被取消（用户又切话了）——别为废弃请求建浏览器
                 currentCoroutineContext().ensureActive()
                 CefRuntime.ensureStarted()
-                val reused = takeSession(lane)
+                val reused = takeSession(safeLane)
                 val host = reused ?: createOnEdt(url) ?: return@withLock null
                 val deadline = System.currentTimeMillis() + timeoutMs
                 var reusable = true
@@ -262,7 +263,11 @@ object BrowserProbe {
                         host.executeJavaScript(
                             "document.title='$OK$tag'+window.__gaP.substr($offset,$CHUNK)"
                         )
-                        val t = host.awaitProbeTitleWith(OK + tag, deadline) ?: break
+                        val t = host.awaitProbeTitleWith(OK + tag, deadline)
+                        if (t == null) {
+                            reusable = false
+                            return@withLock null
+                        }
                         sb.append(t.removePrefix(OK + tag))
                         offset += CHUNK
                         seq++
@@ -274,9 +279,9 @@ object BrowserProbe {
                     if (!reusable || !currentCoroutineContext().isActive) {
                         // 已取消请求不再留着网页继续加载；下一次重新创建。
                         runCatching { host.close() }
-                        if (sessionHosts[lane] === host) sessionHosts[lane] = null
+                        if (sessionHosts[safeLane] === host) sessionHosts[safeLane] = null
                     } else {
-                        keepSession(lane, host)
+                        keepSession(safeLane, host)
                     }
                 }
             }

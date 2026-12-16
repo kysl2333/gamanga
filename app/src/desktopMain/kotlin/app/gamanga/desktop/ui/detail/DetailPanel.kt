@@ -43,6 +43,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.style.TextOverflow
+import app.gamanga.desktop.ui.common.CopyTitleIconButton
+import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import app.gamanga.desktop.data.DownloadStatus
@@ -59,7 +61,6 @@ import app.gamanga.desktop.source.sourceNameOf
 import app.gamanga.desktop.ui.ChapterRow
 import app.gamanga.desktop.ui.ReaderTarget
 import app.gamanga.desktop.ui.SmoothLoadingArc
-import app.gamanga.desktop.ui.chapterDisplayIndex
 import app.gamanga.desktop.ui.chapterRows
 import app.gamanga.desktop.ui.rowIndexOfChapter
 import app.gamanga.desktop.ui.shell.DockIcons
@@ -178,30 +179,86 @@ internal fun DetailPanel(
     }
     val savedIndex = saved?.let { p -> kindChapters.indexOfFirst { "$localId#${it.id}" == p.chapterId } } ?: -1
     val startAt = savedIndex.coerceAtLeast(0)
-    val savedDisplayIndex = remember(baseChapters, saved, chapterDesc) {
-        val inBase = baseChapters.indexOfFirst { "$localId#${it.id}" == saved?.chapterId }
-        if (inBase < 0) -1 else chapterDisplayIndex(inBase, baseChapters.size, chapterDesc)
+    val uniqueDisplayChapters = remember(baseChapters, chapterDesc) {
+        // CONSTRAINT: 源站可能解析出重复章节 id，必须先 distinctBy 再分段与定位，防 LazyVerticalGrid key 冲突与下标漂移。
+        val ordered = if (chapterDesc) baseChapters.asReversed() else baseChapters
+        ordered.distinctBy { it.id }
     }
-    val displayChapters = remember(baseChapters, chapterDesc) {
-        if (chapterDesc) baseChapters.asReversed() else baseChapters
+    val savedDisplayIndex = remember(uniqueDisplayChapters, saved, localId) {
+        val targetId = saved?.chapterId ?: return@remember -1
+        uniqueDisplayChapters.indexOfFirst { "$localId#${it.id}" == targetId }
     }
-    val chapterRowList = remember(displayChapters) {
-        // CONSTRAINT: 源站可能解析出重复章节 id，必须 distinctBy 防 LazyVerticalGrid key 冲突崩溃。
-        chapterRows(displayChapters.distinctBy { it.id })
+    val segmentUnitLabel = if (showVolumes || (volumeCount > 0 && chapterCount == 0)) "卷" else "话"
+    val chapterSegments = remember(uniqueDisplayChapters, chapterDesc) {
+        buildChapterSegments(
+            chapters = uniqueDisplayChapters,
+            descending = chapterDesc,
+        )
     }
-    val savedRowIndex = rowIndexOfChapter(chapterRowList, savedDisplayIndex)
+    val savedSegmentIndex = remember(chapterSegments, savedDisplayIndex) {
+        segmentIndexForDisplay(chapterSegments, savedDisplayIndex)
+    }
+    var userPickedSegment by remember(localId, showVolumes, chapterDesc) { mutableStateOf(false) }
+    var selectedSegmentIndex by remember(localId, showVolumes, chapterDesc) {
+        mutableStateOf(defaultSegmentIndex(chapterSegments, savedDisplayIndex))
+    }
+    LaunchedEffect(localId, showVolumes, chapterDesc, chapterSegments.size, savedDisplayIndex) {
+        if (chapterSegments.isEmpty()) {
+            selectedSegmentIndex = 0
+        } else if (!userPickedSegment) {
+            selectedSegmentIndex = defaultSegmentIndex(chapterSegments, savedDisplayIndex)
+        } else if (selectedSegmentIndex !in chapterSegments.indices) {
+            selectedSegmentIndex = selectedSegmentIndex.coerceIn(0, chapterSegments.lastIndex)
+        }
+    }
+    val safeSegmentIndex = if (chapterSegments.isEmpty()) 0 else selectedSegmentIndex.coerceIn(0, chapterSegments.lastIndex)
+    val activeSegment = chapterSegments.getOrNull(safeSegmentIndex)
+    val fullChapterRows = remember(uniqueDisplayChapters) {
+        chapterRows(uniqueDisplayChapters)
+    }
+    val fullGaps = remember(fullChapterRows) {
+        fullChapterRows.filterIsInstance<ChapterRow.Gap>()
+    }
+    val chapterRowList = remember(fullChapterRows, activeSegment) {
+        if (activeSegment == null) fullChapterRows
+        else sliceChapterRows(fullChapterRows, activeSegment.startInclusive, activeSegment.endExclusive)
+    }
+    val savedIndexInVisible = remember(savedDisplayIndex, activeSegment) {
+        when {
+            savedDisplayIndex < 0 -> -1
+            activeSegment == null -> savedDisplayIndex
+            activeSegment.containsDisplayIndex(savedDisplayIndex) -> savedDisplayIndex - activeSegment.startInclusive
+            else -> -1
+        }
+    }
+    val savedRowIndex = remember(chapterRowList, savedIndexInVisible) {
+        rowIndexOfChapter(chapterRowList, savedIndexInVisible)
+    }
 
     val gridState = rememberLazyGridState()
-    LaunchedEffect(chapters, chapterDesc, savedRowIndex) {
-        if (savedRowIndex >= 0) gridState.scrollToItem(savedRowIndex)
+    var pendingLocateToSaved by remember(localId, showVolumes, chapterDesc) { mutableStateOf(true) }
+    var locateRequestNonce by remember(localId) { mutableStateOf(0) }
+    var segmentScrollNonce by remember(localId) { mutableStateOf(0) }
+    LaunchedEffect(localId, showVolumes, chapterDesc, selectedSegmentIndex, savedRowIndex, locateRequestNonce) {
+        if (pendingLocateToSaved && savedRowIndex >= 0) {
+            gridState.scrollToItem(savedRowIndex)
+            pendingLocateToSaved = false
+        }
+    }
+    LaunchedEffect(segmentScrollNonce) {
+        if (segmentScrollNonce > 0) {
+            gridState.scrollToItem(0)
+        }
     }
 
+    val reduced = LocalReduceMotion.current
     val floatDriver = remember { CoverFloatDriver() }
     LaunchedEffect(floatDriver) { floatDriver.runLoop() }
     val panelInteraction = remember { MutableInteractionSource() }
     val panelHovered by panelInteraction.collectIsHoveredAsState()
-    LaunchedEffect(panelHovered) {
-        if (!panelHovered) floatDriver.reset()
+    LaunchedEffect(panelHovered, reduced) {
+        if (reduced) floatDriver.snapReset()
+        else if (!panelHovered) floatDriver.reset()
     }
 
     var menuChapterId by remember { mutableStateOf<String?>(null) }
@@ -243,7 +300,8 @@ internal fun DetailPanel(
         Modifier
             .fillMaxSize()
             .hoverable(panelInteraction)
-            .pointerInput(floatDriver) {
+            .pointerInput(floatDriver, reduced) {
+                if (reduced) return@pointerInput
                 awaitPointerEventScope {
                     while (true) {
                         val e = awaitPointerEvent()
@@ -264,6 +322,7 @@ internal fun DetailPanel(
                 .padding(top = 10.dp, bottom = DockSafeInset)
         ) {
             val onSearchBangumi = LocalBangumiSearch.current
+            val pureLocalMode = app.gamanga.desktop.core.AppModeStore.settings.collectAsState().value.pureLocalMode
             Row(Modifier.fillMaxWidth().height(48.dp), verticalAlignment = Alignment.CenterVertically) {
                 DetailBackButton(onClick = { state.close() })
                 Spacer(Modifier.width(12.dp))
@@ -299,7 +358,6 @@ internal fun DetailPanel(
                             },
                         )
                     }
-                    val pureLocalMode = app.gamanga.desktop.core.AppModeStore.settings.collectAsState().value.pureLocalMode
                     if (!isLocal && !pureLocalMode) {
                         DetailHeaderIconButton(
                             icon = DockIcons.Globe,
@@ -338,13 +396,26 @@ internal fun DetailPanel(
                         color = Tokens.Color.TextSecondary,
                     )
                     Spacer(Modifier.height(6.dp))
-                    MixText(
-                        text = manga.title,
-                        style = Tokens.Type.Title.toTextStyle(),
-                        color = Tokens.Color.TextPrimary,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        MixText(
+                            text = manga.title,
+                            style = Tokens.Type.Title.toTextStyle(),
+                            color = Tokens.Color.TextPrimary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        if (manga.title.isNotBlank()) {
+                            CopyTitleIconButton(
+                                title = manga.title,
+                                buttonSize = 24.dp,
+                                iconSize = 13.dp,
+                            )
+                        }
+                    }
                     Spacer(Modifier.height(6.dp))
                     MixText(
                         text = listOfNotNull(manga.author, manga.year?.toString()).joinToString(" · ").ifBlank { "-" },
@@ -372,7 +443,6 @@ internal fun DetailPanel(
                         )
                     }
                     Spacer(Modifier.height(14.dp))
-                    val pureLocalModeForActions = app.gamanga.desktop.core.AppModeStore.settings.collectAsState().value.pureLocalMode
                     DetailActions(
                         inShelf = inShelf,
                         hasChapters = chapters.isNotEmpty(),
@@ -380,7 +450,7 @@ internal fun DetailPanel(
                         downloadMode = downloadMode,
                         continueLabel = if (savedIndex >= 0) "继续阅读 · ${kindChapters[savedIndex].name}" else "开始阅读",
                         isLocal = isLocal,
-                        showMigrate = !isLocal && !pureLocalModeForActions,
+                        showMigrate = !isLocal && !pureLocalMode,
                         onRead = { onRead(targetFor(startAt)) },
                         onAdd = { state.addToShelf() },
                         onRemove = { state.removeFromShelf() },
@@ -388,12 +458,11 @@ internal fun DetailPanel(
                         onCancelDownload = { state.exitDownloadMode() },
                         onMigrate = { state.requestMigrate() },
                     )
-                    val gaps = remember(chapterRowList) { chapterRowList.filterIsInstance<ChapterRow.Gap>() }
-                    if (gaps.isNotEmpty()) {
+                    if (fullGaps.isNotEmpty()) {
                         Spacer(Modifier.height(8.dp))
                         MixText(
-                            text = "缺 ${gaps.size} 处章节：" +
-                                gaps.joinToString("、") { it.text.removePrefix("此处缺失 ") },
+                            text = "缺 ${fullGaps.size} 处章节：" +
+                                fullGaps.joinToString("、") { it.text.removePrefix("此处缺失 ") },
                             style = Tokens.Type.Caption.toTextStyle(),
                             color = Tokens.Color.TextTertiary,
                             maxLines = 2,
@@ -484,6 +553,30 @@ internal fun DetailPanel(
                     text = if (chapterDesc) "倒序 ↓" else "正序 ↑",
                     onClick = { state.toggleOrder() },
                     idleColor = Tokens.Color.AccentText,
+                )
+            }
+            if (chapterSegments.size > 1) {
+                ChapterSegmentBar(
+                    segments = chapterSegments,
+                    selectedIndex = safeSegmentIndex,
+                    savedSegmentIndex = savedSegmentIndex,
+                    unitLabel = segmentUnitLabel,
+                    onSelect = { idx ->
+                        if (idx != safeSegmentIndex) {
+                            userPickedSegment = true
+                            pendingLocateToSaved = false
+                            selectedSegmentIndex = idx
+                            segmentScrollNonce++
+                        }
+                    },
+                    onLocateCurrent = {
+                        if (savedSegmentIndex >= 0) {
+                            userPickedSegment = true
+                            selectedSegmentIndex = savedSegmentIndex
+                            pendingLocateToSaved = true
+                            locateRequestNonce++
+                        }
+                    },
                 )
             }
             if (downloadMode) {

@@ -426,4 +426,46 @@ class LibraryRepositoryTest {
         assertEquals(chapter.name, chapterAfter.name, "章节名不能被覆盖")
         assertTrue(chapterAfter.read, "已读状态不能被重置")
     }
+
+    @Test
+    fun `syncChapters is idempotent on unchanged list and preserves metadata on diff update`() = runTest {
+        val r = repo()
+        val initial = listOf(
+            SourceChapter("c1", "第 1 话", 0),
+            SourceChapter("c2", "第 2 话", 1),
+        )
+        r.importFromSource(SourceType.KOMIIC, SourceManga("500", "同步测试"), initial)
+        r.setChapterRead("komiic:500#c1", true)
+        r.setChapterOpened("komiic:500#c1")
+        r.updateChapterPageCount("komiic:500#c1", 15)
+        val beforeC1 = r.chaptersOf("komiic:500").first { it.id == "komiic:500#c1" }
+
+        // 完全一致的章节列表应走无 diff 跳过路径，不破坏已读、打开时间与页数
+        r.syncChapters("komiic:500", initial)
+        val afterNoOp = r.chaptersOf("komiic:500").first { it.id == "komiic:500#c1" }
+        assertTrue(afterNoOp.read)
+        assertEquals(beforeC1.lastOpenedAt, afterNoOp.lastOpenedAt)
+        assertEquals(15, afterNoOp.pageCount)
+
+        // 变更第 2 话名称后应正常更新，且保留第 1 话状态
+        r.syncChapters(
+            "komiic:500",
+            listOf(
+                SourceChapter("c1", "第 1 话", 0),
+                SourceChapter("c2", "第 2 话（修订）", 1),
+            ),
+        )
+        val updated = r.chaptersOf("komiic:500")
+        assertEquals("第 2 话（修订）", updated.first { it.id == "komiic:500#c2" }.name)
+        assertTrue(updated.first { it.id == "komiic:500#c1" }.read)
+        assertEquals(15, updated.first { it.id == "komiic:500#c1" }.pageCount)
+    }
+
+    @Test
+    fun `sortByPinned orders pinned items by pin order and preserves unpinned relative order`() {
+        val items = listOf("a", "b", "c", "d", "e")
+        val sorted = sortByPinned(items, pinnedIds = listOf("d", "missing", "b")) { it }
+        assertEquals(listOf("d", "b", "a", "c", "e"), sorted)
+        assertEquals(items, sortByPinned(items, pinnedIds = emptyList()) { it })
+    }
 }

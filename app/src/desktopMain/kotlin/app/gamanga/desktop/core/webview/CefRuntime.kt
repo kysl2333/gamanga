@@ -34,8 +34,9 @@ object CefRuntime {
     private val started = AtomicBoolean(false)
     private var pump: Timer? = null
 
-    // CONSTRAINT: 必须拆分为 starting/started 两态并用可重置 readyLatch 同步；
-    // 若仅用一次性 latch，首次启动失败后下次重试会被已归零的 latch 立刻放行导致并发假失败。
+    // CONSTRAINT: 必须拆分为 starting/started 两态并用受锁保护的可重置 readyLatch 同步；
+    // 若仅用一次性 latch 或无锁替换，首次启动失败后下次重试会被已归零的旧 latch 立刻放行导致并发假失败。
+    private val startLock = Any()
     private val starting = AtomicBoolean(false)
     @Volatile
     private var readyLatch = java.util.concurrent.CountDownLatch(1)
@@ -56,13 +57,25 @@ object CefRuntime {
         if (migrationStarted.get()) {
             runCatching { migrationDone.await(60, java.util.concurrent.TimeUnit.SECONDS) }
         }
-        if (!starting.compareAndSet(false, true)) {
-            readyLatch.await(180, java.util.concurrent.TimeUnit.SECONDS)
+        val waitLatch: java.util.concurrent.CountDownLatch?
+        val attemptLatch: java.util.concurrent.CountDownLatch?
+        synchronized(startLock) {
+            if (started.get()) return
+            if (starting.compareAndSet(false, true)) {
+                attemptLatch = java.util.concurrent.CountDownLatch(1)
+                readyLatch = attemptLatch
+                waitLatch = null
+            } else {
+                attemptLatch = null
+                waitLatch = readyLatch
+            }
+        }
+        if (waitLatch != null) {
+            waitLatch.await(180, java.util.concurrent.TimeUnit.SECONDS)
             if (!started.get()) error("浏览器引擎启动失败：$startupStage")
             return
         }
-        val attemptLatch = java.util.concurrent.CountDownLatch(1)
-        readyLatch = attemptLatch
+        checkNotNull(attemptLatch)
         try {
             startupStage = "启动中"
             val builder = CefAppBuilder()

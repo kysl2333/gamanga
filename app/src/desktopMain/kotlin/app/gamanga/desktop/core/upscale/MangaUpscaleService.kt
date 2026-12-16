@@ -174,6 +174,13 @@ object MangaUpscaleService {
 
     internal fun statusKey(url: String, model: UpscaleModelId): String = "$url|m=${model.id}"
 
+    private fun clearProcessingStatus(url: String, model: UpscaleModelId) {
+        val k = statusKey(url, model)
+        _pageStatus.update { cur ->
+            if (cur[k] == UpscalePageStatus.Processing) cur - k else cur
+        }
+    }
+
     private fun updateStatus(url: String, model: UpscaleModelId, status: UpscalePageStatus) {
         val k = statusKey(url, model)
         _pageStatus.update { cur ->
@@ -596,6 +603,7 @@ object MangaUpscaleService {
             )
             decoded
         } catch (e: CancellationException) {
+            clearProcessingStatus(url, model)
             throw e
         } catch (t: Throwable) {
             AppLog.w("Upscale", "超分处理异常 model=${model.id}: ${t.message}")
@@ -701,6 +709,7 @@ object MangaUpscaleService {
             )
             decoded
         } catch (e: CancellationException) {
+            clearProcessingStatus(url, model)
             throw e
         } catch (t: Throwable) {
             AppLog.w("Upscale", "超分处理异常 model=${model.id}: ${t.message}")

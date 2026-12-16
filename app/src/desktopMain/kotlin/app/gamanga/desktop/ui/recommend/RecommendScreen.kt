@@ -41,7 +41,7 @@ import app.gamanga.desktop.ui.theme.LocalGamangaColors
 import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
-import app.gamanga.desktop.ui.search.CopyTitleIconButton
+import app.gamanga.desktop.ui.common.CopyTitleIconButton
 import app.gamanga.desktop.ui.search.SearchBarTopInset
 import app.gamanga.desktop.ui.search.SearchTopBar
 import app.gamanga.desktop.ui.search.SuccessCheckBadge
@@ -133,10 +133,16 @@ fun RecommendScreen(state: RecommendState, onPick: (String) -> Unit, onPreviewIm
     var previewImage by remember { mutableStateOf<Pair<String, String>?>(null) }
     LaunchedEffect(state.stack.size) { if (state.stack.isEmpty()) previewImage = null }
     LaunchedEffect(Unit) { state.initialize() }
-    val visible = when(state.tab) {
-        "我的漫画" -> state.accountItems.values.filter { state.collectionType == 0 || state.records[it.id]?.type == state.collectionType }.filter { state.keyword.isBlank() || it.title.contains(state.keyword, true) || it.original.contains(state.keyword, true) }
-        "最近浏览" -> state.history.mapNotNull { state.known[it] }
-        else -> state.items
+    val visible by remember(state) {
+        derivedStateOf {
+            when (state.tab) {
+                "我的漫画" -> state.accountItems.values
+                    .filter { state.collectionType == 0 || state.records[it.id]?.type == state.collectionType }
+                    .filter { state.keyword.isBlank() || it.title.contains(state.keyword, true) || it.original.contains(state.keyword, true) }
+                "最近浏览" -> state.history.mapNotNull { state.known[it] }
+                else -> state.items
+            }
+        }
     }
     val grid = state.grid
     LaunchedEffect(grid, state.tab) {
@@ -208,13 +214,14 @@ fun RecommendScreen(state: RecommendState, onPick: (String) -> Unit, onPreviewIm
                          if (state.tab == "发现" && state.randomBrowse) item(key = "random-next", span = { GridItemSpan(maxLineSpan) }) {
                              RandomBatchAction(state.loading, state::nextRandomBatch)
                          }
-                        if (state.loading) item(span = { GridItemSpan(maxLineSpan) }) { Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator(Modifier.size(20.dp), color = RecommendTokens.Pink, strokeWidth = 2.dp) } }
+                        if (state.loading) item(key = "loading-more", span = { GridItemSpan(maxLineSpan) }) { Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator(Modifier.size(20.dp), color = RecommendTokens.Pink, strokeWidth = 2.dp) } }
                     }
                 }
                 val detail = state.stack.lastOrNull()
                 if (detail != null) Box(Modifier.fillMaxSize().primaryPress { state.clearDetails() })
                 AnimatedVisibility(detail != null, enter = if (reduced) EnterTransition.None else slideInVertically(tween(DetailEnterMs, easing = DetailEasing)) { it } + fadeIn(tween(DetailFadeInMs, delayMillis = DetailFadeInDelayMs)), exit = if (reduced) ExitTransition.None else slideOutVertically(tween(DetailExitMs, easing = DetailEasing)) { it } + fadeOut(tween(DetailFadeOutMs)), modifier = Modifier.align(Alignment.BottomCenter)) {
-                    var retained by remember { mutableStateOf(detail) }; if (detail != null) retained = detail
+                    var retained by remember { mutableStateOf(detail) }
+                    SideEffect { if (detail != null) retained = detail }
                     retained?.let {
                         DetailPanel(
                             state,
@@ -272,14 +279,12 @@ internal fun RandomBatchAction(loading: Boolean, onClick: () -> Unit) {
 }
 @Composable
 internal fun NavigationLabel(text: String, selected: Boolean, onClick: () -> Unit) {
-    val interaction = remember { MutableInteractionSource() }
-    val hovered by interaction.collectIsHoveredAsState()
     val reduced = LocalReduceMotion.current
     val scale by animateFloatAsState(if (selected) 1.15f else 1f, Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced))
     val ink by animateColorAsState(if (selected) RecommendTokens.Ink else RecommendTokens.Muted, Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced))
     // 固定占位并禁止折行，选择动画只改绘制尺寸，不挤动相邻标签与内容。
     Box(Modifier.width(RecommendTokens.NavWidth).height(RecommendTokens.NavHeight)
-        .clip(RecommendTokens.NavShape).hoverable(interaction).primaryPress(onClick)
+        .clip(RecommendTokens.NavShape).primaryPress(onClick)
         .semantics(mergeDescendants = true) { this.selected = selected }, contentAlignment = Alignment.Center) {
         Text(
             text,

@@ -65,6 +65,15 @@ data class BackupBookmarkRecord(
     val createdAt: Long,
 )
 
+data class BackupMangaMetaOverrideRecord(
+    val mangaId: String,
+    val customTitle: String?,
+    val customAuthor: String?,
+    val customDescription: String?,
+    val customYear: Int?,
+    val updatedAt: Long,
+)
+
 data class BackupSnapshot(
     val format: String = BackupManager.FORMAT_NAME,
     val version: Long = BackupManager.FORMAT_VERSION,
@@ -76,6 +85,7 @@ data class BackupSnapshot(
     val categories: List<BackupCategoryRecord> = emptyList(),
     val mangaCategories: List<BackupMangaCategoryRecord> = emptyList(),
     val bookmarks: List<BackupBookmarkRecord> = emptyList(),
+    val metaOverrides: List<BackupMangaMetaOverrideRecord> = emptyList(),
     val minCompatibleVersion: Long = BackupCompatibility.MIN_COMPATIBLE_FORMAT_VERSION,
     val compatBaseline: String? = BackupCompatibility.COMPAT_BASELINE,
     val sourceAppVersion: String? = AppVersion.VERSION,
@@ -404,6 +414,39 @@ internal fun mergeBackupSnapshots(
     }
     val mergedBookmarks = bookmarkMap.values.sortedByDescending { it.createdAt }
 
+    // 5.5 用户自定义元数据覆写按 updatedAt 较新者胜
+    val localOverrideMap = local.metaOverrides.associateBy { it.mangaId }
+    val remoteOverrideMap = remote.metaOverrides.associateBy { it.mangaId }
+    val allOverrideIds = (localOverrideMap.keys + remoteOverrideMap.keys)
+    val mergedOverrides = ArrayList<BackupMangaMetaOverrideRecord>(allOverrideIds.size)
+    var updatedLocalOverrides = 0
+    var updatedRemoteOverrides = 0
+    for (mid in allOverrideIds) {
+        val l = localOverrideMap[mid]
+        val r = remoteOverrideMap[mid]
+        when {
+            l != null && r == null -> {
+                mergedOverrides += l
+                updatedRemoteOverrides++
+            }
+            l == null && r != null -> {
+                mergedOverrides += r
+                updatedLocalOverrides++
+            }
+            l != null && r != null -> {
+                if (r.updatedAt > l.updatedAt) {
+                    mergedOverrides += r
+                    updatedLocalOverrides++
+                } else {
+                    mergedOverrides += l
+                    if (l.updatedAt > r.updatedAt) {
+                        updatedRemoteOverrides++
+                    }
+                }
+            }
+        }
+    }
+
     // 6. 跨设备安全偏好合并（本地已有优先于空白，云端补充本地缺失的安全项）
     val mergedPrefs = linkedMapOf<String, String>()
     remote.prefs.forEach { (k, v) ->
@@ -420,6 +463,7 @@ internal fun mergeBackupSnapshots(
         addedLocalCategories > 0 ||
         (remoteCatLinks - localCatLinks).isNotEmpty() ||
         addedLocalBookmarks > 0 ||
+        updatedLocalOverrides > 0 ||
         remote.prefs.any { (k, v) -> !isSensitiveOrDeviceLocalPref(k, v) && !local.prefs.containsKey(k) }
 
     val needsRemotePush = addedRemoteManga > 0 ||
@@ -429,6 +473,7 @@ internal fun mergeBackupSnapshots(
         addedRemoteCategories > 0 ||
         (localCatLinks - remoteCatLinks).isNotEmpty() ||
         addedRemoteBookmarks > 0 ||
+        updatedRemoteOverrides > 0 ||
         local.prefs.any { (k, v) -> !isSensitiveOrDeviceLocalPref(k, v) && remote.prefs[k] != v }
 
     val mergedVersion = maxOf(local.version, remote.version)
@@ -458,6 +503,7 @@ internal fun mergeBackupSnapshots(
             categories = mergedCategoryList,
             mangaCategories = mergedCatLinks,
             bookmarks = mergedBookmarks,
+            metaOverrides = mergedOverrides,
             minCompatibleVersion = mergedMinCompat,
             compatBaseline = mergedCompatBaseline,
             sourceAppVersion = mergedSourceAppVersion,
@@ -494,6 +540,7 @@ private val RESERVED_SNAPSHOT_KEYS = setOf(
     "categories",
     "mangaCategories",
     "bookmarks",
+    "metaOverrides",
 )
 
 private val KNOWN_SECTION_KEYS = setOf(
@@ -504,6 +551,7 @@ private val KNOWN_SECTION_KEYS = setOf(
     "categories",
     "mangaCategories",
     "bookmarks",
+    "metaOverrides",
 )
 
 internal fun encodeBackupSnapshotJson(snapshot: BackupSnapshot): ByteArray {
@@ -585,6 +633,18 @@ internal fun encodeBackupSnapshotJson(snapshot: BackupSnapshot): ByteArray {
                     put("page", bm.page)
                     put("note", bm.note)
                     put("createdAt", bm.createdAt)
+                })
+            }
+        }
+        if (snapshot.metaOverrides.isNotEmpty()) {
+            putJsonArray("metaOverrides") {
+                for (ov in snapshot.metaOverrides) add(buildJsonObject {
+                    put("mangaId", ov.mangaId)
+                    ov.customTitle?.let { put("customTitle", it) }
+                    ov.customAuthor?.let { put("customAuthor", it) }
+                    ov.customDescription?.let { put("customDescription", it) }
+                    ov.customYear?.let { put("customYear", it) }
+                    put("updatedAt", ov.updatedAt)
                 })
             }
         }
@@ -709,6 +769,18 @@ internal fun parseBackupSnapshotJson(jsonText: String): BackupSnapshot {
             createdAt = o.long("createdAt") ?: 0L,
         )
     }
+    val metaOverrides = root.arr("metaOverrides").mapNotNull { el ->
+        val o = el as? JsonObject ?: return@mapNotNull null
+        val mangaId = o.str("mangaId") ?: return@mapNotNull null
+        BackupMangaMetaOverrideRecord(
+            mangaId = mangaId,
+            customTitle = o.str("customTitle"),
+            customAuthor = o.str("customAuthor"),
+            customDescription = o.str("customDescription"),
+            customYear = o.long("customYear")?.toInt(),
+            updatedAt = o.long("updatedAt") ?: 0L,
+        )
+    }
     return BackupSnapshot(
         format = BackupManager.FORMAT_NAME,
         version = version,
@@ -720,6 +792,7 @@ internal fun parseBackupSnapshotJson(jsonText: String): BackupSnapshot {
         categories = categories,
         mangaCategories = mangaCategories,
         bookmarks = bookmarks,
+        metaOverrides = metaOverrides,
         minCompatibleVersion = minCompatibleVersion,
         compatBaseline = compatBaseline,
         sourceAppVersion = sourceAppVersion,

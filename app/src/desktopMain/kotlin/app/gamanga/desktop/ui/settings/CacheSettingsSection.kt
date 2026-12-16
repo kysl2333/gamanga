@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -31,6 +32,8 @@ import app.gamanga.desktop.data.CustomCoverStore
 import app.gamanga.desktop.data.DownloadManager
 import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.data.LocalLibraryTransfer
+import app.gamanga.desktop.data.LocalLibraryWatcher
+import app.gamanga.desktop.data.LocalWatcherState
 import app.gamanga.desktop.data.PageDiskCache
 import app.gamanga.desktop.ui.common.AppFileDialogMode
 import app.gamanga.desktop.ui.common.AppFileDialogRequest
@@ -145,6 +148,10 @@ internal fun CacheSettingsSection(
     var localRootText by remember(repository) {
         mutableStateOf(LocalLibraryTransfer.localLibraryRoot(repository).toString())
     }
+    var watchLocalEnabled by remember(repository) {
+        mutableStateOf(LocalLibraryWatcher.isEnabled(repository))
+    }
+    val watcherStatus by LocalLibraryWatcher.status.collectAsState()
     var ignoredCount by remember(repository) {
         mutableStateOf(repository.ignoredLocalPaths().size)
     }
@@ -240,6 +247,7 @@ internal fun CacheSettingsSection(
                     autoCleanEnabled = false
                     autoCleanDays = AutoCleanReadDownloads.DEFAULT_DAYS
                     autoCleanIncludeBookmarked = false
+                    watchLocalEnabled = true
                     say("已恢复「书库与存储」缓存与并发默认设置", false)
                 },
             ) {
@@ -320,6 +328,32 @@ internal fun CacheSettingsSection(
                     },
                 ) { MixText(if (relocatingLocal) "迁移中…" else "更改位置…", fontSize = 12.5.sp) }
             }
+        }
+
+        SettingsDivider()
+        val watchDesc = when (watcherStatus.state) {
+            LocalWatcherState.RUNNING -> "运行中：仅监听本机托管目录，自动增量收录新漫画与新章节"
+            LocalWatcherState.SKIPPED_NETWORK -> "网络路径（UNC/SMB）已跳过实时监听，打开书库浏览器时自动探测"
+            LocalWatcherState.ERROR -> "监听异常（${watcherStatus.message ?: "不可用"}），已回退为打开时扫描"
+            LocalWatcherState.STOPPED -> if (watchLocalEnabled) "未启动（目录尚不存在或已暂停）" else "已关闭，需打开书库浏览器或手动刷新才会扫描"
+        }
+        SettingsRow(
+            title = "实时监听本地书库目录",
+            desc = watchDesc,
+            help = "默认开启。使用单根子树监听（不锁定子文件夹句柄，支持自由重命名与删除），新增或修改归档时自动防抖增量入库；遵守扫描忽略规则且自动跳过 SMB 网络共享。",
+        ) {
+            SettingsSwitch(
+                checked = watchLocalEnabled,
+                onCheckedChange = { checked ->
+                    watchLocalEnabled = checked
+                    LocalLibraryWatcher.setEnabled(repository, checked)
+                    say(
+                        if (checked) "已开启本机书库目录实时监听"
+                        else "已关闭本机书库目录实时监听",
+                        false,
+                    )
+                },
+            )
         }
 
         if (ignoredCount > 0) {

@@ -1,6 +1,7 @@
 package app.gamanga.desktop.core.webview
 
 import app.gamanga.desktop.core.AppLog
+import kotlinx.coroutines.flow.update
 import org.cef.CefApp
 import org.cef.CefClient
 import org.cef.browser.CefBrowser
@@ -141,9 +142,9 @@ class JcefWebViewHost(
             override fun onLoadingStateChange(
                 b: CefBrowser?, isLoading: Boolean, canGoBack: Boolean, canGoForward: Boolean
             ) {
-                _uiState.value = _uiState.value.copy(
-                    isLoading = isLoading, canGoBack = canGoBack, canGoForward = canGoForward
-                )
+                _uiState.update {
+                    it.copy(isLoading = isLoading, canGoBack = canGoBack, canGoForward = canGoForward)
+                }
                 // 主框架「加载完」是注入的最佳时机之一——**不能只等 onLoadEnd**：
                 // MangaBZ 详情页有长期未完成的统计/广告请求，onLoadEnd 迟迟不触发，
                 // 于是 target=_blank 的改写没执行、按钮点不动（实测                // 「各话按钮还是点不动，进度条一直在跑」）。
@@ -178,11 +179,11 @@ class JcefWebViewHost(
         })
         client.addDisplayHandler(object : CefDisplayHandlerAdapter() {
             override fun onAddressChange(b: CefBrowser?, frame: org.cef.browser.CefFrame?, url: String?) {
-                _uiState.value = _uiState.value.copy(url = url ?: "")
+                _uiState.update { it.copy(url = url ?: "") }
             }
 
             override fun onTitleChange(b: CefBrowser?, title: String?) {
-                _uiState.value = _uiState.value.copy(title = title ?: "")
+                _uiState.update { it.copy(title = title ?: "") }
             }
         })
         // 页面（自动聚焦的输入框等）请求焦点时回灌 setFocus。
@@ -366,7 +367,6 @@ class JcefWebViewHost(
      * 在抢，抢输的帧被 `CefBrowserOsr.onPaint` 静默丢弃（详见 [GlCanvasHost] 注释）。
      */
     private var framePump: java.util.concurrent.ScheduledExecutorService? = null
-    private var invalidateMethod: java.lang.reflect.Method? = null
 
     /**
      * 每 33ms 逼一帧。`invalidate()` 会让 CEF 重新合成 → 帧定时器被重新唤醒 →
@@ -406,11 +406,7 @@ class JcefWebViewHost(
      * 30 次/秒的反射查找纯属浪费（每秒几十微秒 × 常驻 host）。
      */
     private fun forceRepaint() {
-        val m = invalidateMethod ?: browser.javaClass.getDeclaredMethod("invalidate").also {
-            it.isAccessible = true
-            invalidateMethod = it
-        }
-        m.invoke(browser)
+        OsrInputBridge.invalidate(browser)
     }
 
     fun resize(width: Int, height: Int) {

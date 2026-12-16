@@ -138,7 +138,7 @@ fun BrowseScreen(
     val searchHistory by searchHistoryStore.items.collectAsState()
     val shelfHits = remember(shelfItems, keyword) {
         if (keyword.isBlank()) emptyList()
-        else shelfItems.filter { ZhSearch.matches(it.entry.title, keyword) }
+        else shelfItems.filter { ZhSearch.matches(it.entry.title, it.entry.author, keyword) }
     }
     /** 各源搜索状态（key 缺省 = 还没搜）。 */
     val sourceStates = BrowseSearchSession.sourceStates

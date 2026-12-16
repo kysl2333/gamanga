@@ -232,7 +232,7 @@ mod dxgi_vram {
 
 #[cfg(not(all(target_os = "windows", target_pointer_width = "64")))]
 mod dxgi_vram {
-    pub(crate) fn query_available_vram_bytes() -> Option<u64> {
+    pub(crate) fn query_available_vram_info() -> Option<(u64, usize)> {
         None
     }
 }
@@ -363,7 +363,7 @@ impl UpscalePipeline {
         let pad = tile_pad.clamp(4, 32);
         let dynamic_tile = !self.session_has_fixed_hw();
 
-        let out = match self.run_tiled(img, range_255, tile, pad) {
+        let mut out = match self.run_tiled(img, range_255, tile, pad) {
             Ok((out, thrashed)) => {
                 if thrashed && self.active_ep.is_gpu() {
                     self.session = None;
@@ -449,7 +449,11 @@ impl UpscalePipeline {
             }
             Err(TiledError::VramThrashing(e)) | Err(TiledError::Retryable(e)) => return Err(e),
         };
-        let lut = compute_tonal_lut(img, &out);
+        let grayscale = is_grayscale_manga(img);
+        if grayscale {
+            neutralize_grayscale_chroma(&mut out);
+        }
+        let lut = compute_tonal_lut(img, &out, grayscale);
         Ok((out, lut))
     }
 
@@ -611,7 +615,11 @@ impl UpscalePipeline {
                     }
                 }
                 tile_idx += 1;
-                let (shape, out_slice) = outputs[0]
+                let first_output = outputs
+                    .values()
+                    .next()
+                    .ok_or_else(|| TiledError::Fatal(anyhow!("Upscale model produced no outputs")))?;
+                let (shape, out_slice) = first_output
                     .try_extract_tensor::<f32>()
                     .map_err(|e| TiledError::Retryable(e.into()))?;
                 if shape.len() != 4 || shape[1] < 3 {
@@ -683,13 +691,21 @@ impl UpscalePipeline {
                     let oy = crop_y0 + cy;
                     let dy = dst_y0 + cy;
                     let src_start = oy * out_w + crop_x0;
+                    let src_end = src_start + copy_w;
                     let dst_start = dy * dst_stride + dst_x0 * 3;
                     let (dst_px, _) = dst_raw[dst_start..dst_start + copy_w * 3].as_chunks_mut::<3>();
-                    for (cx, d) in dst_px.iter_mut().enumerate() {
-                        let i = src_start + cx;
-                        d[0] = (out_r[i] * denorm).round().clamp(0.0, 255.0) as u8;
-                        d[1] = (out_g[i] * denorm).round().clamp(0.0, 255.0) as u8;
-                        d[2] = (out_b[i] * denorm).round().clamp(0.0, 255.0) as u8;
+                    let row_r = &out_r[src_start..src_end];
+                    let row_g = &out_g[src_start..src_end];
+                    let row_b = &out_b[src_start..src_end];
+                    for (((d, &r), &g), &b) in dst_px
+                        .iter_mut()
+                        .zip(row_r.iter())
+                        .zip(row_g.iter())
+                        .zip(row_b.iter())
+                    {
+                        d[0] = denorm_to_u8(r, denorm);
+                        d[1] = denorm_to_u8(g, denorm);
+                        d[2] = denorm_to_u8(b, denorm);
                     }
                 }
 
@@ -810,7 +826,11 @@ pub fn compute_downscale_target(
 
 /// Compute an optional 256-entry tonal-range LUT when an upscale model (such as LUDVAE-trained
 /// SPAN) lifts dark blacks or compresses paper whites, creating a washed-out haze on manga pages.
-pub(crate) fn compute_tonal_lut(input: &RgbImage, output: &RgbImage) -> Option<[u8; 256]> {
+pub(crate) fn compute_tonal_lut(
+    input: &RgbImage,
+    output: &RgbImage,
+    output_is_grayscale: bool,
+) -> Option<[u8; 256]> {
     let (in_w, in_h) = input.dimensions();
     let (out_w, out_h) = output.dimensions();
     let in_total = (in_w as u64).saturating_mul(in_h as u64);
@@ -829,21 +849,44 @@ pub(crate) fn compute_tonal_lut(input: &RgbImage, output: &RgbImage) -> Option<[
     let out_total = if out_w == in_w.saturating_mul(2) && out_h == in_h.saturating_mul(2) {
         let raw = output.as_raw();
         let stride = (out_w as usize) * 3;
-        for y in 0..(in_h as usize) {
-            let row0 = (y * 2) * stride;
-            let row1 = row0 + stride;
-            for x in 0..(in_w as usize) {
-                let c0 = x * 6;
-                let c1 = c0 + 3;
-                let l00 = (77u32 * raw[row0 + c0] as u32 + 150u32 * raw[row0 + c0 + 1] as u32 + 29u32 * raw[row0 + c0 + 2] as u32) >> 8;
-                let l01 = (77u32 * raw[row0 + c1] as u32 + 150u32 * raw[row0 + c1 + 1] as u32 + 29u32 * raw[row0 + c1 + 2] as u32) >> 8;
-                let l10 = (77u32 * raw[row1 + c0] as u32 + 150u32 * raw[row1 + c0 + 1] as u32 + 29u32 * raw[row1 + c0 + 2] as u32) >> 8;
-                let l11 = (77u32 * raw[row1 + c1] as u32 + 150u32 * raw[row1 + c1 + 1] as u32 + 29u32 * raw[row1 + c1 + 2] as u32) >> 8;
-                let avg = ((l00 + l01 + l10 + l11 + 2) >> 2) as usize;
-                out_hist[avg.min(255)] += 1;
+        if output_is_grayscale {
+            for y in 0..(in_h as usize) {
+                let row0 = (y * 2) * stride;
+                let row1 = row0 + stride;
+                for x in 0..(in_w as usize) {
+                    let c0 = x * 6;
+                    let c1 = c0 + 3;
+                    let avg = ((raw[row0 + c0] as u32
+                        + raw[row0 + c1] as u32
+                        + raw[row1 + c0] as u32
+                        + raw[row1 + c1] as u32
+                        + 2)
+                        >> 2) as usize;
+                    out_hist[avg.min(255)] += 1;
+                }
+            }
+        } else {
+            for y in 0..(in_h as usize) {
+                let row0 = (y * 2) * stride;
+                let row1 = row0 + stride;
+                for x in 0..(in_w as usize) {
+                    let c0 = x * 6;
+                    let c1 = c0 + 3;
+                    let l00 = (77u32 * raw[row0 + c0] as u32 + 150u32 * raw[row0 + c0 + 1] as u32 + 29u32 * raw[row0 + c0 + 2] as u32) >> 8;
+                    let l01 = (77u32 * raw[row0 + c1] as u32 + 150u32 * raw[row0 + c1 + 1] as u32 + 29u32 * raw[row0 + c1 + 2] as u32) >> 8;
+                    let l10 = (77u32 * raw[row1 + c0] as u32 + 150u32 * raw[row1 + c0 + 1] as u32 + 29u32 * raw[row1 + c0 + 2] as u32) >> 8;
+                    let l11 = (77u32 * raw[row1 + c1] as u32 + 150u32 * raw[row1 + c1 + 1] as u32 + 29u32 * raw[row1 + c1 + 2] as u32) >> 8;
+                    let avg = ((l00 + l01 + l10 + l11 + 2) >> 2) as usize;
+                    out_hist[avg.min(255)] += 1;
+                }
             }
         }
         in_total
+    } else if output_is_grayscale {
+        for px in output.as_raw().as_chunks::<3>().0 {
+            out_hist[px[0] as usize] += 1;
+        }
+        (out_w as u64).saturating_mul(out_h as u64)
     } else {
         for px in output.as_raw().as_chunks::<3>().0 {
             let luma = ((77u32 * px[0] as u32 + 150u32 * px[1] as u32 + 29u32 * px[2] as u32) >> 8) as usize;
@@ -899,9 +942,63 @@ pub(crate) fn compute_tonal_lut(input: &RgbImage, output: &RgbImage) -> Option<[
     Some(lut)
 }
 
+/// 检测输入漫画页是否为黑白/灰度图（二维均匀网格采样，防宽度整除步长导致的列对齐混叠）。
+pub(crate) fn is_grayscale_manga(img: &RgbImage) -> bool {
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return false;
+    }
+    let raw = img.as_raw();
+    let w_usize = w as usize;
+    let h_usize = h as usize;
+    let cols = w_usize.min(64);
+    let rows = h_usize.min(64);
+    let mut sampled = 0usize;
+    let mut chroma_outliers = 0usize;
+    let mut chroma_sum = 0u64;
+    for r in 0..rows {
+        let y = ((r * 2 + 1) * h_usize) / (2 * rows);
+        let row_off = y * w_usize * 3;
+        for c in 0..cols {
+            let x = ((c * 2 + 1) * w_usize) / (2 * cols);
+            let off = row_off + x * 3;
+            let rv = raw[off] as i32;
+            let gv = raw[off + 1] as i32;
+            let bv = raw[off + 2] as i32;
+            let max_c = rv.max(gv).max(bv);
+            let min_c = rv.min(gv).min(bv);
+            let diff = (max_c - min_c) as u32;
+            if diff > 24 {
+                return false;
+            }
+            if diff > 10 {
+                chroma_outliers += 1;
+            }
+            chroma_sum += diff as u64;
+            sampled += 1;
+        }
+    }
+    if sampled == 0 {
+        return false;
+    }
+    let avg_diff = chroma_sum as f64 / sampled as f64;
+    chroma_outliers * 200 <= sampled && avg_diff <= 3.0
+}
+
+/// 消除 AI 超分在黑白高频网点上产生的伪彩色（发绿/发黄/发紫），保留 BT.601 亮度细节。
+pub(crate) fn neutralize_grayscale_chroma(img: &mut RgbImage) {
+    let (px_slice, _) = img.as_mut().as_chunks_mut::<3>();
+    for px in px_slice.iter_mut() {
+        let y = ((77u32 * (px[0] as u32) + 150u32 * (px[1] as u32) + 29u32 * (px[2] as u32) + 128) >> 8) as u8;
+        px[0] = y;
+        px[1] = y;
+        px[2] = y;
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn restore_tonal_range(input: &RgbImage, output: &mut RgbImage) {
-    if let Some(lut) = compute_tonal_lut(input, output) {
+    if let Some(lut) = compute_tonal_lut(input, output, false) {
         for byte in output.as_mut().iter_mut() {
             *byte = lut[*byte as usize];
         }
@@ -914,6 +1011,16 @@ pub fn resize_rgb_simd(img: &RgbImage, target_w: u32, target_h: u32) -> Result<R
 
 pub(crate) fn resize_rgb_bilinear(img: &RgbImage, target_w: u32, target_h: u32) -> Result<RgbImage> {
     resize_rgb_simd_filter(img, target_w, target_h, FirFilterType::Bilinear)
+}
+
+#[inline(always)]
+fn denorm_to_u8(v: f32, denorm: f32) -> u8 {
+    // CONSTRAINT: Avoid libm roundf calls on baseline SSE2 x86_64-msvc so LLVM auto-vectorizes tile stitching.
+    ((v * denorm).clamp(0.0, 255.0) + 0.5) as u8
+}
+
+thread_local! {
+    static THREAD_RESIZER: std::cell::RefCell<Resizer> = std::cell::RefCell::new(Resizer::new());
 }
 
 fn resize_rgb_simd_filter(
@@ -929,12 +1036,13 @@ fn resize_rgb_simd_filter(
     let src_image = fast_image_resize::images::ImageRef::new(src_w, src_h, img.as_raw(), PixelType::U8x3)
         .map_err(|e| anyhow!("Failed to create source SIMD image: {}", e))?;
     let mut dst_image = FirImage::new(target_w, target_h, PixelType::U8x3);
-    let mut resizer = Resizer::new();
     let options = ResizeOptions::new()
         .resize_alg(ResizeAlg::Convolution(filter));
-    resizer
-        .resize(&src_image, &mut dst_image, Some(&options))
-        .map_err(|e| anyhow!("SIMD resize failed: {}", e))?;
+    THREAD_RESIZER.with(|cell| {
+        cell.borrow_mut()
+            .resize(&src_image, &mut dst_image, Some(&options))
+    })
+    .map_err(|e| anyhow!("SIMD resize failed: {}", e))?;
     RgbImage::from_raw(target_w, target_h, dst_image.into_vec())
         .ok_or_else(|| anyhow!("Invalid resized RGB buffer length"))
 }
@@ -947,7 +1055,7 @@ pub fn pack_rgb_to_rgba(img: &RgbImage) -> Vec<u8> {
 pub fn pack_rgb_to_rgba_with_lut(img: &RgbImage, lut: Option<&[u8; 256]>) -> Vec<u8> {
     let (w, h) = img.dimensions();
     let pixel_count = (w as usize).saturating_mul(h as usize);
-    let mut rgba = vec![255u8; pixel_count.saturating_mul(4)];
+    let mut rgba = vec![0u8; pixel_count.saturating_mul(4)];
     let (src_px, _) = img.as_raw().as_chunks::<3>();
     let (dst_px, _) = rgba.as_chunks_mut::<4>();
     if let Some(table) = lut {
@@ -955,12 +1063,14 @@ pub fn pack_rgb_to_rgba_with_lut(img: &RgbImage, lut: Option<&[u8; 256]>) -> Vec
             dst[0] = table[src[0] as usize];
             dst[1] = table[src[1] as usize];
             dst[2] = table[src[2] as usize];
+            dst[3] = 255;
         }
     } else {
         for (src, dst) in src_px.iter().zip(dst_px.iter_mut()) {
             dst[0] = src[0];
             dst[1] = src[1];
             dst[2] = src[2];
+            dst[3] = 255;
         }
     }
     rgba
@@ -1176,6 +1286,58 @@ mod tests {
         if let Some((avail, dedicated)) = dxgi_vram::query_available_vram_info() {
             assert!(avail <= 256 * 1024 * 1024 * 1024);
             assert!(dedicated <= 256 * 1024 * 1024 * 1024);
+        }
+    }
+
+    #[test]
+    fn denorm_to_u8_matches_round_clamp_and_handles_non_finite() {
+        for &denorm in &[1.0f32, 255.0f32] {
+            for step in -20..=300 {
+                let v = if denorm > 1.0 {
+                    step as f32 / 255.0
+                } else {
+                    step as f32
+                };
+                let expected = (v * denorm).round().clamp(0.0, 255.0) as u8;
+                assert_eq!(denorm_to_u8(v, denorm), expected, "v={v} denorm={denorm}");
+            }
+            assert_eq!(denorm_to_u8(f32::NAN, denorm), 0);
+            assert_eq!(denorm_to_u8(f32::NEG_INFINITY, denorm), 0);
+            assert_eq!(denorm_to_u8(f32::INFINITY, denorm), 255);
+        }
+        let img = RgbImage::from_pixel(2, 2, Rgb([10, 20, 30]));
+        let rgba = pack_rgb_to_rgba_with_lut(&img, None);
+        assert_eq!(rgba, vec![10, 20, 30, 255, 10, 20, 30, 255, 10, 20, 30, 255, 10, 20, 30, 255]);
+    }
+
+    #[test]
+    fn grayscale_manga_detection_and_chroma_neutralization() {
+        let bw = RgbImage::from_pixel(16, 16, Rgb([120, 120, 120]));
+        assert!(is_grayscale_manga(&bw));
+
+        let mut slight_jpeg_noise = RgbImage::from_pixel(16, 16, Rgb([120, 121, 119]));
+        slight_jpeg_noise.put_pixel(0, 0, Rgb([125, 120, 121]));
+        assert!(is_grayscale_manga(&slight_jpeg_noise));
+
+        let mut color_page = RgbImage::from_pixel(16, 16, Rgb([120, 120, 120]));
+        color_page.put_pixel(4, 4, Rgb([210, 80, 70]));
+        assert!(!is_grayscale_manga(&color_page));
+
+        // 宽度整除旧一维步长时（如带白边的彩页）不得误判为黑白页
+        let mut bordered_color = RgbImage::from_pixel(256, 256, Rgb([40, 140, 220]));
+        for y in 0..256 {
+            for x in 0..8 {
+                bordered_color.put_pixel(x, y, Rgb([255, 255, 255]));
+            }
+        }
+        assert!(!is_grayscale_manga(&bordered_color));
+
+        let mut drifted = RgbImage::from_pixel(2, 2, Rgb([110, 145, 95]));
+        neutralize_grayscale_chroma(&mut drifted);
+        for px in drifted.pixels() {
+            assert_eq!(px[0], px[1]);
+            assert_eq!(px[1], px[2]);
+            assert!(px[0] > 120 && px[0] < 140);
         }
     }
 }

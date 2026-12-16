@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -56,8 +57,6 @@ import app.gamanga.desktop.ui.RemoteImage
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-private const val PAGE_SEAM_DP = 1f
-private val PAGE_SEAM_COLOR = Color(0x45D8DCE2)
 private const val SWIPE_TURN_PX = 48f
 
 /**
@@ -77,6 +76,7 @@ internal fun PageSpread(
     onTapPrev: () -> Unit,
     onTapCenter: () -> Unit,
     loadDelayMillis: Long = 0,
+    doublePageGapDp: Int = 1,
     knownRatios: Map<Int, Float> = emptyMap(),
     onPageRatioKnown: (pageIndex: Int, ratio: Float) -> Unit = { _, _ -> },
     colorFilter: androidx.compose.ui.graphics.ColorFilter? = null,
@@ -90,6 +90,7 @@ internal fun PageSpread(
     showTranslationOverlay: Boolean = false,
     translateTextDirection: TranslateTextDirection = TranslateTextDirection.AUTO,
     translateTargetLang: TranslateTargetLang = TranslateTargetLang.ZH_CN,
+    antiMoire: Boolean = false,
 ) {
     val indices = (0 until count).mapNotNull { offset ->
         val idx = startIndex + offset
@@ -150,7 +151,8 @@ internal fun PageSpread(
         if (quarterTurn) (1f / cropped).coerceIn(0.15f, 4.0f) else cropped
     }
     val totalRatio = ratios.sum()
-    val gapTotal = if (ordered.size > 1) PAGE_SEAM_DP * (ordered.size - 1) else 0f
+    val seamDp = doublePageGapDp.coerceAtLeast(0).toFloat()
+    val gapTotal = if (ordered.size > 1) seamDp * (ordered.size - 1) else 0f
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val baseCellHeight = if (totalRatio > 0f) {
@@ -169,10 +171,6 @@ internal fun PageSpread(
         val viewportHpx = with(density) { maxHeight.toPx() }
         val limitX = panLimit(1f, contentWpx, viewportWpx)
         val limitY = panLimit(1f, contentHpx, viewportHpx)
-        val clampedPan = Offset(
-            pan.x.coerceIn(-limitX, limitX),
-            pan.y.coerceIn(-limitY, limitY),
-        )
 
         val limitXState by rememberUpdatedState(limitX)
         val limitYState by rememberUpdatedState(limitY)
@@ -245,20 +243,20 @@ internal fun PageSpread(
             Row(
                 Modifier
                     .align(Alignment.Center)
-                    .offset { IntOffset(clampedPan.x.roundToInt(), clampedPan.y.roundToInt()) }
+                    .offset {
+                        IntOffset(
+                            pan.x.coerceIn(-limitXState, limitXState).roundToInt(),
+                            pan.y.coerceIn(-limitYState, limitYState).roundToInt(),
+                        )
+                    }
                     // CONSTRAINT: 必须用 requiredSize 忽略父约束，否则放大内容会被父容器压回视口尺寸。
                     .requiredSize(width = contentWidth.dp, height = contentHeight.dp),
                 horizontalArrangement = Arrangement.Center,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 orderedIndices.forEachIndexed { i, actualIdx ->
-                    if (i > 0) {
-                        Box(
-                            Modifier
-                                .width(PAGE_SEAM_DP.dp)
-                                .fillMaxHeight()
-                                .background(PAGE_SEAM_COLOR)
-                        )
+                    if (i > 0 && seamDp > 0f) {
+                        Spacer(Modifier.width(seamDp.dp))
                     }
                     val page = pages[actualIdx]
                     Box(
@@ -290,6 +288,7 @@ internal fun PageSpread(
                             upscaleModel = upscaleModel,
                             upscaleGpu = upscaleGpu,
                             upscaleRevision = upscaleRevision,
+                            antiMoire = antiMoire,
                             onRatioKnown = { r -> onPageRatioKnown(actualIdx, r) },
                         )
                         val overlayItems = pageTranslations[actualIdx]

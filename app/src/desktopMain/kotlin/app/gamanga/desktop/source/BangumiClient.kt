@@ -51,43 +51,43 @@ object BangumiClient {
         val lifetime = if (path.matches(Regex("/v0/subjects/\\d+"))) 86_400_000 else 600_000
         if (cacheable && !forceRefresh) cache[cacheKey]?.takeIf { System.currentTimeMillis() - it.first < lifetime }?.let { return@withContext it.second }
         gate.withLock {
-            // 250ms 礼貌间隔（比原 1000ms 快 4 倍），同时跟随全局代理并在偶发 502/503/504 时轻量退避重试一次
+            // 250ms 礼貌间隔（比原 1000ms 快 4 倍），释放锁后再发起网络请求避免单次慢请求阻塞全部并发请求
             delay((250 - (System.nanoTime() - lastRequest) / 1_000_000).coerceAtLeast(0))
             lastRequest = System.nanoTime()
-            val builder = HttpRequest.newBuilder(URI.create(base + path)).timeout(Duration.ofSeconds(20))
-                .header("User-Agent", "${AppVersion.UA_PRODUCT} (personal desktop comic reader)")
-                .header("Accept", "application/json")
-            if (token.isNotBlank()) builder.header("Authorization", "Bearer $token")
-            if (body != null) builder.header("Content-Type", "application/json")
-            builder.method(method, if (body == null) HttpRequest.BodyPublishers.noBody() else HttpRequest.BodyPublishers.ofString(body))
-            val req = builder.build()
-            val http = Http.resolveClient(null)
-            var lastErr: Throwable? = null
-            for (attempt in 0..1) {
-                if (attempt > 0) delay(700)
-                val response = try {
-                    http.send(req, HttpResponse.BodyHandlers.ofString())
-                } catch (e: java.io.IOException) {
-                    lastErr = e
-                    continue
-                }
-                val code = response.statusCode()
-                if (code in 200..299) {
-                    return@withLock response.body().also {
-                        if (cacheable) {
-                            if (cache.size >= 128) cache.clear()
-                            cache[cacheKey] = System.currentTimeMillis() to it
-                        }
+        }
+        val builder = HttpRequest.newBuilder(URI.create(base + path)).timeout(Duration.ofSeconds(20))
+            .header("User-Agent", "${AppVersion.UA_PRODUCT} (personal desktop comic reader)")
+            .header("Accept", "application/json")
+        if (token.isNotBlank()) builder.header("Authorization", "Bearer $token")
+        if (body != null) builder.header("Content-Type", "application/json")
+        builder.method(method, if (body == null) HttpRequest.BodyPublishers.noBody() else HttpRequest.BodyPublishers.ofString(body))
+        val req = builder.build()
+        val http = Http.resolveClient(null)
+        var lastErr: Throwable? = null
+        for (attempt in 0..1) {
+            if (attempt > 0) delay(700)
+            val response = try {
+                http.send(req, HttpResponse.BodyHandlers.ofString())
+            } catch (e: java.io.IOException) {
+                lastErr = e
+                continue
+            }
+            val code = response.statusCode()
+            if (code in 200..299) {
+                return@withContext response.body().also {
+                    if (cacheable) {
+                        if (cache.size >= 128) cache.clear()
+                        cache[cacheKey] = System.currentTimeMillis() to it
                     }
                 }
-                if (code in setOf(502, 503, 504) && attempt == 0) {
-                    lastErr = IllegalStateException("Bangumi HTTP $code")
-                    continue
-                }
-                error("Bangumi HTTP $code")
             }
-            throw (lastErr ?: IllegalStateException("Bangumi request failed"))
+            if (code in setOf(502, 503, 504) && attempt == 0) {
+                lastErr = IllegalStateException("Bangumi HTTP $code")
+                continue
+            }
+            error("Bangumi HTTP $code")
         }
+        throw (lastErr ?: IllegalStateException("Bangumi request failed"))
     }
     suspend fun search(keyword: String = "", category: String = "全部", sort: String = "rank", offset: Int = 0, forceRefresh: Boolean = false): Page {
         val body = buildJsonObject {
@@ -100,8 +100,9 @@ object BangumiClient {
         }
         return parsePage(request("/v0/search/subjects?limit=30&offset=$offset", body.toString(), forceRefresh = forceRefresh))
     }
-    suspend fun ranking(limit: Int = 24) = search().items.take(limit)
-    suspend fun detail(id: Int) = parseItem(json.parseToJsonElement(request("/v0/subjects/$id")).jsonObject)!!
+    suspend fun detail(id: Int): Item =
+        parseItem(json.parseToJsonElement(request("/v0/subjects/$id")).jsonObject)
+            ?: error("Bangumi subject #$id missing required fields")
     suspend fun related(id: Int): List<Item> = json.parseToJsonElement(request("/v0/subjects/$id/subjects")).jsonArray.mapNotNull { parseItem(it.jsonObject) }
     suspend fun people(id: Int, characters: Boolean): List<Person> = json.parseToJsonElement(request("/v0/subjects/$id/${if (characters) "characters" else "persons"}")).jsonArray.mapNotNull {
         val o = it.jsonObject
@@ -113,7 +114,6 @@ object BangumiClient {
         val o = json.parseToJsonElement(request("/v0/me", token = token)).jsonObject
         return Account(o.text("username"), (o["avatar"] as? JsonObject)?.text("medium")?.ifBlank { null })
     }
-    suspend fun me(token: String): String = account(token).username
     suspend fun saveStatus(id: Int, type: Int, rate: Int, token: String) {
         val body = buildJsonObject { put("type", type); put("rate", rate) }
         request("/v0/users/-/collections/$id", body.toString(), token, "POST")

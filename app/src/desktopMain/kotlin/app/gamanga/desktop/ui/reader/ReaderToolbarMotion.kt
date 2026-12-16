@@ -24,6 +24,7 @@ internal fun ReaderViewportMotion(
 ) {
     val fraction = animateFloatAsState(if (visible) 1f else 0f,
         tween(if (reducedMotion) 0 else Tokens.Motion.PageSwitchMs), label = "readerViewport")
+    val showHeader by remember { derivedStateOf { fraction.value > 0f } }
     Layout(content = {
         Box { toolbar() }
         Box { progress() }
@@ -46,7 +47,7 @@ internal fun ReaderViewportMotion(
                 transformOrigin = TransformOrigin(.5f, 0f)
             }
             line.placeWithLayer(0, targetTop) { translationY = header.height * fraction.value - targetTop }
-            if (fraction.value > 0f) header.placeWithLayer(0, 0) {
+            if (showHeader) header.placeWithLayer(0, 0) {
                 translationY = -header.height * (1f - fraction.value)
                 alpha = fraction.value
             }

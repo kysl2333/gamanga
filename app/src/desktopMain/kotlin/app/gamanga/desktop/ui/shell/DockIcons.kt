@@ -348,20 +348,6 @@ internal object DockIcons {
         "M14.3 17h4.4",
     )
 
-    /** 顺时针旋转。 */
-    val RotateCw: ImageVector = strokeIcon(
-        "RotateCw",
-        "M20 12a8 8 0 1 1-2.3-5.6",
-        "M20 4v5h-5",
-    )
-
-    /** 逆时针旋转。 */
-    val RotateCcw: ImageVector = strokeIcon(
-        "RotateCcw",
-        "M4 12a8 8 0 1 0 2.3-5.6",
-        "M4 4v5h5",
-    )
-
     val Bangumi: ImageVector = strokeIcon(
         "Bangumi",
         "M8 2.8L10.8 5.6",

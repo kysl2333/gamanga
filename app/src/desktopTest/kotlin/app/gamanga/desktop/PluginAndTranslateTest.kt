@@ -783,4 +783,57 @@ class PluginAndTranslateTest {
             replenishBatch = freeSinglePrefetchOff.replenishBatch,
         ))
     }
+
+    @Test
+    fun parseTranslationItemsFallsBackToCropRectWhenRegionBoxMissing() {
+        val crop = CropRect(left = 0.20f, top = 0.30f, right = 0.50f, bottom = 0.60f)
+        val raw = """{"items":[{"index":1,"kind":"dialogue","original":"テスト","translated":"测试对白"}]}"""
+        val parsed = AiTranslateClient.parseTranslationItems(raw, cropRect = crop)
+        assertEquals(1, parsed.size)
+        val box = assertNotNull(parsed.first().box)
+        assertTrue(box.left >= crop.left && box.right <= crop.right)
+        assertTrue(box.top >= crop.top && box.bottom <= crop.bottom)
+    }
+
+    @Test
+    fun refineItemsMultiBubbleCropDoesNotExplodeHorizontally() {
+        val skia = Bitmap()
+        skia.allocPixels(ImageInfo.makeN32Premul(300, 200))
+        Canvas(skia).apply {
+            clear(Color.WHITE)
+            val ink = Paint().apply { color = Color.BLACK }
+            // 模拟多气泡区域内左右分散的细碎墨迹（无封闭白泡外框）
+            for (x in 20..270 step 14) {
+                drawRect(SkRect.makeXYWH(x.toFloat(), 40f, 6f, 20f), ink)
+                drawRect(SkRect.makeXYWH(x.toFloat(), 120f, 6f, 20f), ink)
+            }
+        }
+        val composeBmp = skia.asComposeImageBitmap()
+        val items = listOf(
+            AiTranslateItem(
+                index = 1,
+                kind = "dialogue",
+                original = "A",
+                translated = "气泡一",
+                box = TextBoxRect(left = 0.10f, top = 0.15f, right = 0.30f, bottom = 0.35f),
+            ),
+            AiTranslateItem(
+                index = 2,
+                kind = "dialogue",
+                original = "B",
+                translated = "气泡二",
+                box = TextBoxRect(left = 0.65f, top = 0.55f, right = 0.85f, bottom = 0.75f),
+            ),
+        )
+        val refined = AiTranslateClient.refineItemsWithBitmap(
+            items = items,
+            bitmap = composeBmp,
+            cropBounds = CropRect(left = 0.02f, top = 0.02f, right = 0.98f, bottom = 0.98f),
+        )
+        assertEquals(2, refined.size)
+        val b1 = assertNotNull(refined[0].box)
+        val b2 = assertNotNull(refined[1].box)
+        assertTrue(b1.width <= 0.32f, "多气泡不应水平炸成横条，实际 width=${b1.width}")
+        assertTrue(b2.width <= 0.32f, "多气泡不应水平炸成横条，实际 width=${b2.width}")
+    }
 }

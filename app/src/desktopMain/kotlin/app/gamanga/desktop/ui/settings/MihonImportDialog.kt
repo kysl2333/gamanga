@@ -663,13 +663,19 @@ private fun ImportProgressRow(p: MihonImportProgress) {
 /** 12dp 细圈加载指示器（与章节刷新按钮同一套「细弧线转圈」，不用 Material 的粗圆环）。 */
 @Composable
 private fun InlineSpinner(size: Dp = 12.dp) {
-    val transition = rememberInfiniteTransition(label = "searchSpin")
-    val angle by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(tween(800, easing = LinearEasing)),
-        label = "searchAngle",
-    )
+    val reduced = app.gamanga.desktop.ui.theme.LocalReduceMotion.current
+    val angle = if (reduced) {
+        0f
+    } else {
+        val transition = rememberInfiniteTransition(label = "searchSpin")
+        val animated by transition.animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(tween(800, easing = LinearEasing)),
+            label = "searchAngle",
+        )
+        animated
+    }
     val spinnerColor = Tokens.Color.Indicator
     Canvas(Modifier.size(size).graphicsLayer { rotationZ = angle }) {
         drawArc(

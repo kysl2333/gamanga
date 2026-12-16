@@ -6,6 +6,7 @@ import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -26,10 +27,14 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -44,6 +49,7 @@ import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.isSecondaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
@@ -53,24 +59,32 @@ import app.gamanga.desktop.data.DownloadTask
 import app.gamanga.desktop.source.SourceChapter
 import app.gamanga.desktop.ui.shell.DockIcons
 import app.gamanga.desktop.ui.shell.TextAction
+import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
+import app.gamanga.desktop.ui.theme.pressScale
 import kotlin.math.roundToInt
 
 private val ChapterCellHeight = 58.dp
 
 @Composable
 internal fun ChapterSkeleton() {
-    val transition = rememberInfiniteTransition(label = "chapterSkeleton")
-    val alpha by transition.animateFloat(
-        initialValue = 0.45f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(Tokens.Motion.SkeletonMs),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "chapterSkeletonAlpha",
-    )
+    val reduced = LocalReduceMotion.current
+    val alpha = if (reduced) {
+        0.72f
+    } else {
+        val transition = rememberInfiniteTransition(label = "chapterSkeleton")
+        val animated by transition.animateFloat(
+            initialValue = 0.45f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(Tokens.Motion.SkeletonMs),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "chapterSkeletonAlpha",
+        )
+        animated
+    }
     Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.Sm)) {
         repeat(3) {
             Row(
@@ -382,6 +396,138 @@ private fun SelectRing(checked: Boolean) {
                 modifier = Modifier.size(10.dp),
             )
         }
+    }
+}
+
+@Composable
+internal fun ChapterSegmentBar(
+    segments: List<ChapterSegment>,
+    selectedIndex: Int,
+    savedSegmentIndex: Int,
+    unitLabel: String,
+    onSelect: (Int) -> Unit,
+    onLocateCurrent: () -> Unit,
+) {
+    val reduced = LocalReduceMotion.current
+    val rowState = rememberLazyListState()
+    val scrollStepPx = with(LocalDensity.current) { 64.dp.toPx() }
+    LaunchedEffect(selectedIndex, segments.size) {
+        if (selectedIndex in segments.indices) {
+            if (reduced) rowState.scrollToItem(selectedIndex)
+            else rowState.animateScrollToItem(selectedIndex)
+        }
+    }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(top = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        LazyRow(
+            state = rowState,
+            modifier = Modifier
+                .weight(1f)
+                .pointerInput(rowState, scrollStepPx) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            if (event.type != PointerEventType.Scroll) continue
+                            if (event.changes.any { it.isConsumed }) continue
+                            if (!rowState.canScrollBackward && !rowState.canScrollForward) continue
+                            val delta = event.changes.firstOrNull()?.scrollDelta ?: continue
+                            // CONSTRAINT: 仅在纵向滚轮且无横向分量时映射为横向滚动，避免与 LazyRow 原生横滑/Shift+滚轮双倍叠加。
+                            if (delta.x != 0f || delta.y == 0f) continue
+                            event.changes.forEach { it.consume() }
+                            rowState.dispatchRawDelta(delta.y * scrollStepPx)
+                        }
+                    }
+                },
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            items(segments, key = { it.index }) { segment ->
+                ChapterSegmentPill(
+                    label = segment.label,
+                    selected = segment.index == selectedIndex,
+                    hasProgress = segment.index == savedSegmentIndex,
+                    reduced = reduced,
+                    onClick = { onSelect(segment.index) },
+                )
+            }
+        }
+        if (savedSegmentIndex >= 0) {
+            Spacer(Modifier.width(8.dp))
+            TextAction(
+                text = "定位到当前$unitLabel",
+                onClick = onLocateCurrent,
+                idleColor = Tokens.Color.AccentText,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ChapterSegmentPill(
+    label: String,
+    selected: Boolean,
+    hasProgress: Boolean,
+    reduced: Boolean,
+    onClick: () -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val spec = if (reduced) snap<Color>() else tween(Tokens.Motion.HoverMs)
+    val bg by animateColorAsState(
+        targetValue = when {
+            selected -> Tokens.Color.Accent
+            hovered -> Tokens.Color.HoverNeutral
+            else -> Tokens.Color.BgSunken
+        },
+        animationSpec = spec,
+        label = "chapterSegmentBg",
+    )
+    val fg by animateColorAsState(
+        targetValue = when {
+            selected -> Tokens.Color.OnAccent
+            hovered -> Tokens.Color.TextPrimary
+            else -> Tokens.Color.TextSecondary
+        },
+        animationSpec = spec,
+        label = "chapterSegmentFg",
+    )
+    val shape = RoundedCornerShape(percent = 50)
+    Row(
+        modifier = Modifier
+            .pressScale(interaction, reduced = reduced)
+            .clip(shape)
+            .background(bg)
+            .then(
+                if (selected) Modifier
+                else Modifier.border(1.dp, Tokens.Color.BorderHairline, shape),
+            )
+            .hoverable(interaction)
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        if (hasProgress) {
+            Box(
+                Modifier
+                    .size(5.dp)
+                    .clip(CircleShape)
+                    .background(if (selected) Tokens.Color.OnAccent else Tokens.Color.Indicator),
+            )
+        }
+        MixText(
+            text = label,
+            style = Tokens.Type.Caption.toTextStyle().copy(
+                fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+                fontFeatureSettings = "tnum",
+            ),
+            color = fg,
+            maxLines = 1,
+        )
     }
 }
 

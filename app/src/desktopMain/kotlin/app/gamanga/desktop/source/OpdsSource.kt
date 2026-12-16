@@ -1,5 +1,6 @@
 package app.gamanga.desktop.source
 
+import app.gamanga.desktop.data.ZhSearch
 import app.gamanga.desktop.model.SourceType
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -66,7 +67,7 @@ class OpdsSource(
         val filtered = if (kw.isEmpty() || !parsedRoot.searchTemplate.isNullOrBlank()) {
             feed.entries
         } else {
-            feed.entries.filter { it.title.contains(kw, ignoreCase = true) }
+            feed.entries.filter { ZhSearch.matches(it.title, it.author, kw) }
         }
         val safePage = page.coerceAtLeast(0)
         val safeSize = pageSize.coerceAtLeast(1)
@@ -111,18 +112,49 @@ class OpdsSource(
         val body = fetcher(feedUrl, headers())
         val feed = parseOpdsFeed(body, feedUrl)
         val chapters = mutableListOf<SourceChapter>()
-        feed.entries.forEachIndexed { idx, entry ->
-            val ref = entry.chapterRef ?: return@forEachIndexed
+        feed.entries.forEach { entry ->
+            val ref = entry.chapterRef ?: return@forEach
             val chId = entry.chapterId
             chapterRefs[chId] = ref
             chapters += SourceChapter(
                 id = chId,
                 name = entry.title,
-                index = idx,
+                index = chapters.size,
                 pageCount = ref.pageCount,
             )
         }
         return chapters
+    }
+
+    override suspend fun loadDetails(mangaId: String, forceRefresh: Boolean): SourceDetails {
+        val feedUrl = resolveOpdsUrl(cleanBase, mangaId)
+        val body = fetcher(feedUrl, headers())
+        val feed = parseOpdsFeed(body, feedUrl)
+        val first = feed.entries.firstOrNull()
+        val title = feed.title?.takeIf { it.isNotBlank() } ?: first?.title
+        val manga = title?.let {
+            SourceManga(
+                sourceId = mangaId,
+                title = it,
+                coverUrl = first?.coverUrl,
+                author = first?.author,
+                description = first?.summary,
+                tags = first?.tags.orEmpty(),
+            )
+        }
+        val chapters = mutableListOf<SourceChapter>()
+        feed.entries.forEach { entry ->
+            val ref = entry.chapterRef ?: return@forEach
+            val chId = entry.chapterId
+            chapterRefs[chId] = ref
+            chapters += SourceChapter(
+                id = chId,
+                name = entry.title,
+                index = chapters.size,
+                pageCount = ref.pageCount,
+            )
+        }
+        return SourceDetails(manga, chapters)
     }
 
     override suspend fun pages(chapterId: String): List<PageImage> {

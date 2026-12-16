@@ -17,6 +17,9 @@ import java.nio.ByteBuffer
  */
 object OsrFrameConverter {
 
+    private val scratchLock = Any()
+    private var scratchBuffer = ByteArray(0)
+
     fun convertToImageBitmap(buffer: ByteBuffer, width: Int, height: Int): ImageBitmap {
         require(width in 1..16384 && height in 1..16384) { "invalid frame size ${width}x$height" }
         val rowBytes = Math.multiplyExact(width, 4)
@@ -25,9 +28,14 @@ object OsrFrameConverter {
         require(expectedBytes <= Int.MAX_VALUE.toLong() && view.remaining() >= expectedBytes.toInt()) {
             "insufficient OSR frame buffer: remaining=${view.remaining()} expected=$expectedBytes"
         }
-        val bytes = ByteArray(expectedBytes.toInt())
-        view.get(bytes)
+        val needed = expectedBytes.toInt()
         val info = ImageInfo(width, height, ColorType.BGRA_8888, ColorAlphaType.OPAQUE)
-        return Image.makeRaster(info, bytes, rowBytes).use { it.toComposeImageBitmap() }
+        return synchronized(scratchLock) {
+            if (scratchBuffer.size < needed) {
+                scratchBuffer = ByteArray(needed)
+            }
+            view.get(scratchBuffer, 0, needed)
+            Image.makeRaster(info, scratchBuffer, rowBytes).use { it.toComposeImageBitmap() }
+        }
     }
 }

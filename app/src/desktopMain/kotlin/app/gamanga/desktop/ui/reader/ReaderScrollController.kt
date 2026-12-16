@@ -539,8 +539,8 @@ internal fun Modifier.readerWheelInput(
     val onZoomStepState by rememberUpdatedState(onZoomStep)
     val onPageWheelState by rememberUpdatedState(onPageWheel)
     // CONSTRAINT: 挂在 Initial pass 并消费事件，杜绝与 LazyColumn 原生滚轮双重滚动；
-    // key 带入 pagesCount 与现算边界形成双保险，避免闭包持有空章快照。
-    pointerInput(controller, currentMode, pagesCount) {
+    // 不将 pagesCount 纳入 key，避免条漫拼接/裁剪章节时重启滚轮协程并清零 pageWheelAccum。
+    pointerInput(controller, currentMode) {
         var pageWheelAccum = 0f
         awaitPointerEventScope {
             while (true) {
@@ -633,6 +633,13 @@ internal fun Modifier.readerVerticalDragAndTap(
                 val change = event.changes.firstOrNull { it.id == down.id } ?: continue
                 if (!change.pressed) {
                     upConsumed = change.isConsumed
+                    if (!dragged && !upConsumed) {
+                        val finalEvent = awaitPointerEvent(PointerEventPass.Final)
+                        val finalChange = finalEvent.changes.firstOrNull { it.id == down.id }
+                        if (finalChange?.isConsumed == true) {
+                            upConsumed = true
+                        }
+                    }
                     break
                 }
                 val delta = change.position - last

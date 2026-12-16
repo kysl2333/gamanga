@@ -162,6 +162,26 @@ class LocalLibraryRepositoryTest {
             assertFalse(repo.isLocalPathIgnored(ignoredPath))
             repo.localLibraryItems.first { it.size == 1 }
 
+            // 5b. 托管目录中已不存在的漫画清理记录：不应污染忽略名单，放回后可再次被扫描收录
+            val missingBookDir = root2.resolve("测试漫画三")
+            val missingCh1 = missingBookDir.resolve("第1话")
+            Files.createDirectories(missingCh1)
+            Files.write(missingCh1.resolve("001.png"), png)
+            val scan3 = LocalLibraryTransfer.scanRootIncrementally(repo, root2)
+            assertEquals(1, scan3.addedCount)
+            val id3 = repo.localLibraryItems.first { list -> list.any { it.shelfItem.entry.title == "测试漫画三" } }
+                .first { it.shelfItem.entry.title == "测试漫画三" }.shelfItem.entry.id
+
+            missingBookDir.toFile().deleteRecursively()
+            assertFalse(Files.exists(missingBookDir))
+            repo.removeLocalMangaData(listOf(id3), recordIgnored = true)
+            assertFalse(repo.isLocalPathIgnored(missingBookDir.toAbsolutePath().normalize()), "不存在的文件移除记录不应写入忽略名单")
+
+            Files.createDirectories(missingCh1)
+            Files.write(missingCh1.resolve("001.png"), png)
+            val scanReAdded = LocalLibraryTransfer.scanRootIncrementally(repo, root2)
+            assertEquals(1, scanReAdded.addedCount, "放回同名漫画后应能重新自动收录")
+
             // 6. 验证封面字节头真实扩展名嗅探（防止 .img 导致无法识别）
             assertEquals("png", LocalLibraryTransfer.detectImageExtension(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)))
             assertEquals("jpg", LocalLibraryTransfer.detectImageExtension(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte())))
@@ -170,6 +190,63 @@ class LocalLibraryRepositoryTest {
             root1.toFile().deleteRecursively()
             root2.toFile().deleteRecursively()
             externalDir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `saveMangaMetaOverride survives rescan and relocateLocalManga and clears on reset or remove`() = runTest {
+        val repo = LibraryRepository(db)
+        val dir1 = Files.createTempDirectory("gamanga-ov-1")
+        val dir2 = Files.createTempDirectory("gamanga-ov-2")
+        try {
+            val png = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 1, 2, 3)
+            val ch1 = dir1.resolve("第1话")
+            Files.createDirectories(ch1)
+            Files.write(ch1.resolve("001.png"), png)
+
+            val inspected1 = app.gamanga.desktop.source.LocalMangaSource.inspectPath(dir1)!!
+            val localId = repo.importToLocalLibrary(inspected1.first, inspected1.second, addToShelf = true)
+
+            repo.saveMangaMetaOverride(
+                mangaId = localId,
+                customTitle = "我的自定义标题",
+                customAuthor = "我的作者",
+                customDescription = "自定义简介",
+                customYear = 2024,
+            )
+
+            // 重扫不覆盖用户编辑
+            repo.importToLocalLibrary(
+                inspected1.first.copy(title = "扫描新标题", author = "扫描作者"),
+                inspected1.second,
+                addToShelf = true,
+            )
+            val afterRescan = repo.shelfItems.first { list ->
+                list.any { it.entry.id == localId && it.entry.title == "我的自定义标题" }
+            }
+            assertEquals("我的作者", afterRescan.first { it.entry.id == localId }.entry.author)
+
+            // 重定位无损迁移元数据覆写
+            val ch2 = dir2.resolve("第1话")
+            Files.createDirectories(ch2)
+            Files.write(ch2.resolve("001.png"), png)
+            val newId = repo.relocateLocalManga(localId, dir2).getOrThrow()
+            assertEquals("我的自定义标题", repo.entryById(newId)?.title)
+            assertEquals(2024, repo.metaOverrideOf(newId)?.customYear)
+
+            // 恢复默认后回退为扫描元数据
+            repo.clearMangaMetaOverride(newId)
+            val reverted = repo.entryById(newId)
+            assertNotNull(reverted)
+            assertFalse(reverted.title == "我的自定义标题")
+
+            // 重新设置后移出本地记录，覆写表同步清理
+            repo.saveMangaMetaOverride(newId, customTitle = "待清理标题", customAuthor = null, customDescription = null, customYear = null)
+            repo.removeLocalMangaData(listOf(newId), recordIgnored = false)
+            assertEquals(null, repo.metaOverrideOf(newId))
+        } finally {
+            dir1.toFile().deleteRecursively()
+            dir2.toFile().deleteRecursively()
         }
     }
 }

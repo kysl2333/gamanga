@@ -27,10 +27,6 @@ object SearchStatus {
         return tok
     }
 
-    fun searching() {
-        beginSearch()
-    }
-
     fun done(token: Long? = null) {
         if (token == null || token == generation.get()) {
             _phase.value = Phase.Done

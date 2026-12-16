@@ -1,5 +1,7 @@
 package app.gamanga.desktop.ui.library
 
+import app.gamanga.desktop.ui.theme.LocalReduceMotion
+
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
@@ -161,6 +163,8 @@ fun BookshelfScreen(
     /** 外部托管的更新流开关（正常模式下由顶栏右上角图标按钮触发）。 */
     showUpdateFeed: Boolean? = null,
     onShowUpdateFeedChange: ((Boolean) -> Unit)? = null,
+    /** 当前页是否处于前台显示态（常驻挂载切离时禁用全局文件拖拽监听）。 */
+    active: Boolean = true,
 ) {
     val rawAll by repository.shelfItems.collectAsState()
     val all = remember(rawAll, pureLocalMode) {
@@ -322,8 +326,10 @@ fun BookshelfScreen(
             coverError = "封面设置失败：这个文件不是可用的图片"
             return
         }
-        coverPickerFor = null
-        coverError = null
+        if (coverPickerFor == id) {
+            coverPickerFor = null
+            coverError = null
+        }
         undo.show(
             UndoRequest("已设置自定义封面") {
                 // 之前没有自定义封面 → 撤回到「用源站封面」；有 → 指回原来那张图
@@ -403,7 +409,7 @@ fun BookshelfScreen(
 
     var draggingFiles by remember { mutableStateOf(false) }
     RegisterFileDropTarget(
-        enabled = coverPickerFor == null && detail.selected == null,
+        enabled = active && coverPickerFor == null && detail.selected == null,
         onDragStateChange = { draggingFiles = it },
         onFilesDropped = ::importDroppedToLocalLibrary,
     )
@@ -414,16 +420,16 @@ fun BookshelfScreen(
     val searchBounds = rememberSearchBarBounds()
     val density = LocalDensity.current
     val topBarHidePx = remember(density) { with(density) { (SearchBarTopInset + 68.dp).toPx() } }
-    var topBarOffsetPx by remember { mutableStateOf(0f) }
+    val topBarOffsetPx = remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
     LaunchedEffect(effectiveShowUpdateFeed, all.isEmpty(), filtered.isEmpty()) {
-        if (effectiveShowUpdateFeed || all.isEmpty() || filtered.isEmpty()) topBarOffsetPx = 0f
+        if (effectiveShowUpdateFeed || all.isEmpty() || filtered.isEmpty()) topBarOffsetPx.floatValue = 0f
     }
     val topBarNestedScroll = remember(topBarHidePx) {
         object : NestedScrollConnection {
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
                 val dy = available.y
                 if (dy != 0f) {
-                    topBarOffsetPx = (topBarOffsetPx + dy).coerceIn(-topBarHidePx, 0f)
+                    topBarOffsetPx.floatValue = (topBarOffsetPx.floatValue + dy).coerceIn(-topBarHidePx, 0f)
                 }
                 return Offset.Zero
             }
@@ -435,7 +441,6 @@ fun BookshelfScreen(
             ctx = null
         }
     }
-    val topBarAlpha = if (topBarHidePx > 0f) (1f + topBarOffsetPx / topBarHidePx).coerceIn(0f, 1f) else 1f
     Box(Modifier.fillMaxSize().dismissSearchFocusOnOutsidePress(searchBounds)) {
         // ---- 沉浸式布局----
         // 「菜单按钮是悬浮在主菜单的，现在漫画封面无法穿过底部和顶部；
@@ -620,8 +625,9 @@ fun BookshelfScreen(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .graphicsLayer {
-                    translationY = topBarOffsetPx
-                    alpha = topBarAlpha
+                    val offset = topBarOffsetPx.floatValue
+                    translationY = offset
+                    alpha = if (topBarHidePx > 0f) (1f + offset / topBarHidePx).coerceIn(0f, 1f) else 1f
                 },
         )
 
@@ -1149,13 +1155,18 @@ private fun SectionHeader(
 private fun ChapterRefreshButton(refreshing: Boolean, updates: Int, onClick: () -> Unit) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    val transition = rememberInfiniteTransition(label = "refreshSpin")
-    val angle by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(tween(900, easing = LinearEasing)),
-        label = "refreshAngle",
-    )
+    val reduced = LocalReduceMotion.current
+    val angle = if (refreshing && !reduced) {
+        val transition = rememberInfiniteTransition(label = "refreshSpin")
+        transition.animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(tween(900, easing = LinearEasing)),
+            label = "refreshAngle",
+        ).value
+    } else {
+        0f
+    }
     // （用户）：「刷新图标多了半点绿色的点」——绿点画在 24dp 方框的右上角，
     // 而那个方框自己 `clip(CircleShape)` → 角上的点被圆裁掉一半，看着像半个绿点。
     // 拆成两层：外层不裁（只做定位），内层才是圆形按钮本体，绿点挂在外层上。

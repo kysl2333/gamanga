@@ -56,6 +56,8 @@ object BossKeyTray {
             setTrayEnabled(value)
         }
 
+    @Volatile
+    private var disposed: Boolean = false
     private var trayIcon: TrayIcon? = null
     private var trayPopupWindow: TrayPopupWindow? = null
     private var exitHandler: (() -> Unit)? = null
@@ -109,6 +111,8 @@ object BossKeyTray {
     }
 
     fun dispose(keepHidden: Boolean = false) {
+        disposed = true
+        trayEnabled = false
         if (!keepHidden) {
             hidden = false
         }
@@ -126,9 +130,9 @@ object BossKeyTray {
     }
 
     private fun ensureTrayIcon() {
-        if (runCatching { !SystemTray.isSupported() }.getOrDefault(true)) return
+        if (disposed || runCatching { !SystemTray.isSupported() }.getOrDefault(true)) return
         runOnEdt {
-            if (trayIcon != null || (!trayEnabled && !hidden)) return@runOnEdt
+            if (disposed || trayIcon != null || (!trayEnabled && !hidden)) return@runOnEdt
             runCatching {
                 val tray = SystemTray.getSystemTray()
                 val rawImg = loadTrayImage() ?: BufferedImage(16, 16, BufferedImage.TYPE_INT_ARGB)
@@ -187,11 +191,11 @@ object BossKeyTray {
     }
 
     private fun removeTrayIcon() {
-        val current = trayIcon
-        val popupWin = trayPopupWindow
-        trayIcon = null
-        trayPopupWindow = null
         runOnEdt {
+            val current = trayIcon
+            val popupWin = trayPopupWindow
+            trayIcon = null
+            trayPopupWindow = null
             runCatching { popupWin?.isVisible = false }
             runCatching { popupWin?.dispose() }
             if (current != null) {

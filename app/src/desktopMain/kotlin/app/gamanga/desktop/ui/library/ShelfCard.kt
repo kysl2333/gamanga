@@ -43,7 +43,6 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import app.gamanga.desktop.data.CoverCache
 import app.gamanga.desktop.data.CustomCoverStore
@@ -101,14 +100,15 @@ internal fun ShelfCard(
         label = "shelfElevation",
     )
 
-    var originInWindow by remember { mutableStateOf(IntOffset.Zero) }
+    val originInWindow = remember { IntArray(2) }
 
     Column(
         Modifier
             .onGloballyPositioned { coords ->
                 // 1.12 起没有 positionInWindow()，用 localToWindow(零点) 拿窗口坐标
                 val o = coords.localToWindow(Offset.Zero)
-                originInWindow = IntOffset(o.x.roundToInt(), o.y.roundToInt())
+                originInWindow[0] = o.x.roundToInt()
+                originInWindow[1] = o.y.roundToInt()
             }
             // 右键必须在点击之前截胡并 consume：长按/点击判定不区分左右键
             .onPointerEvent(PointerEventType.Press) { event ->
@@ -117,14 +117,14 @@ internal fun ShelfCard(
                     event.changes.forEach { it.consume() }
                     onContextMenu(
                         Offset(
-                            originInWindow.x + press.x,
-                            originInWindow.y + press.y,
+                            originInWindow[0] + press.x,
+                            originInWindow[1] + press.y,
                         )
                     )
                 }
             }
             .hoverable(interaction)
-            .shelfClickable(interaction) { onClick() }
+            .shelfClickable { onClick() }
     ) {
         Box(
             Modifier
@@ -156,7 +156,7 @@ internal fun ShelfCard(
             val customCover = remember(coverVersion, item.entry.id) {
                 CustomCoverStore.localUri(item.entry.id)
             }
-            var coverUri by remember(remoteCover) { mutableStateOf(CoverCache.localUri(remoteCover)) }
+            var coverUri by remember(remoteCover) { mutableStateOf(CoverCache.peekLocalUri(remoteCover)) }
             LaunchedEffect(remoteCover, item.entry.source) {
                 if (remoteCover != null) coverUri = CoverCache.resolve(remoteCover, item.entry.source)
             }
@@ -298,7 +298,6 @@ internal fun ShelfCard(
  */
 @OptIn(ExperimentalComposeUiApi::class)
 private fun Modifier.shelfClickable(
-    interaction: MutableInteractionSource,
     onClick: () -> Unit,
 ): Modifier = this.onPointerEvent(PointerEventType.Press) { event ->
     if (event.buttons.isPrimaryPressed) {

@@ -41,7 +41,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -305,20 +307,30 @@ private fun UndoAction(onUndo: () -> Unit) {
     }
 }
 
-/** 底部进度细线（宽度 100% → 0%）。 */
+/** 底部进度细线（宽度 100% → 0%，仅在 draw 阶段读取动画进度）。 */
 @Composable
 private fun UndoProgressLine(seq: Int, durationMs: Long) {
+    val reduced = LocalReduceMotion.current
     val progress = remember { Animatable(1f) }
-    LaunchedEffect(seq) {
+    val barColor = Tokens.Color.Indicator.copy(alpha = 0.55f)
+    LaunchedEffect(seq, reduced) {
         progress.snapTo(1f)
-        progress.animateTo(0f, tween(durationMs.toInt(), easing = LinearEasing))
+        if (!reduced) {
+            progress.animateTo(0f, tween(durationMs.toInt(), easing = LinearEasing))
+        }
     }
-    Box(Modifier.fillMaxWidth().height(2.dp)) {
-        Box(
-            Modifier
-                .fillMaxWidth(progress.value.coerceIn(0f, 1f))
-                .height(2.dp)
-                .background(Tokens.Color.Indicator.copy(alpha = 0.55f)),
-        )
-    }
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .height(2.dp)
+            .drawBehind {
+                val frac = progress.value.coerceIn(0f, 1f)
+                if (frac > 0f) {
+                    drawRect(
+                        color = barColor,
+                        size = Size(size.width * frac, size.height),
+                    )
+                }
+            },
+    )
 }

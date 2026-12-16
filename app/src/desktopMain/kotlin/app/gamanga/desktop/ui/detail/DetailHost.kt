@@ -116,6 +116,9 @@ class DetailHostState internal constructor(
     var selected by mutableStateOf<SourceManga?>(null)
         private set
 
+    /** 未叠加用户元数据覆写的原始快照（用于清空/恢复默认时无损回退）。 */
+    private var rawSelected: SourceManga? = null
+
     /** 当前目标所属源（与 [selected] 同时设置，不会出现「有书没源」的中间态）。 */
     var sourceType by mutableStateOf<SourceType?>(null)
         private set
@@ -196,17 +199,20 @@ class DetailHostState internal constructor(
         val dbCover = repository.libraryItems.value
             .firstOrNull { it.entry.id == id }?.entry?.coverUrl
         val merged = mergeCachedDetail(manga, cachedMeta)
-        val initialCover = merged.coverUrl ?: dbCover
+        val initialRaw = if (merged.coverUrl == null && dbCover != null) merged.copy(coverUrl = dbCover) else merged
+        val overridden = repository.applyMetaOverride(id, initialRaw)
+        val initialCover = overridden.coverUrl ?: dbCover
         coverReloadKey = 0
         if (type == SourceType.LOCAL) {
             ImageCache.clearFailedLocal()
         } else {
             ImageCache.clearFailedUrl(initialCover)
         }
-        selected = if (initialCover != null && initialCover != merged.coverUrl) {
-            merged.copy(coverUrl = initialCover)
+        rawSelected = initialRaw
+        selected = if (initialCover != null && initialCover != overridden.coverUrl) {
+            overridden.copy(coverUrl = initialCover)
         } else {
-            merged
+            overridden
         }
 
         // ---- ① 本地优先：同步读库，先让界面有东西 ----
@@ -272,16 +278,17 @@ class DetailHostState internal constructor(
                                 app.gamanga.desktop.source.LocalMangaSource.readFastRootComicInfo(manga.sourceId)
                             }
                             if (fastMeta != null && selected?.sourceId == manga.sourceId && sourceType == type) {
-                                val currentSelected = selected ?: merged
-                                val enriched = currentSelected.copy(
-                                    title = fastMeta.series ?: fastMeta.title ?: currentSelected.title,
-                                    author = fastMeta.writer ?: currentSelected.author,
-                                    year = fastMeta.year ?: currentSelected.year,
-                                    description = fastMeta.summary ?: currentSelected.description,
-                                    tags = fastMeta.tags.ifEmpty { currentSelected.tags },
+                                val baseRaw = rawSelected ?: merged
+                                val rawEnriched = baseRaw.copy(
+                                    title = fastMeta.series ?: fastMeta.title ?: baseRaw.title,
+                                    author = fastMeta.writer ?: baseRaw.author,
+                                    year = fastMeta.year ?: baseRaw.year,
+                                    description = fastMeta.summary ?: baseRaw.description,
+                                    tags = fastMeta.tags.ifEmpty { baseRaw.tags },
                                 )
-                                DetailMetaCache.put(id, enriched)
-                                selected = enriched
+                                DetailMetaCache.put(id, rawEnriched)
+                                rawSelected = rawEnriched
+                                selected = repository.applyMetaOverride(id, rawEnriched)
                             }
                         }
                         return@launch
@@ -357,6 +364,7 @@ class DetailHostState internal constructor(
     fun close() {
         openJob?.cancel()
         openJob = null
+        rawSelected = null
         selected = null
         sourceType = null
         loading = false
@@ -371,6 +379,17 @@ class DetailHostState internal constructor(
     /** 点 dock 上同一个一级菜单项时由页面转发进来（等价于「点一级菜单收回二级页」）。 */
     fun closeIfOpen() {
         if (isOpen) close()
+    }
+
+    /** 元数据覆写变更后同步刷新当前已打开的详情面板与缓存。 */
+    fun reapplyMetaOverride(mangaId: String) {
+        val base = rawSelected
+        if (localId != mangaId || base == null) {
+            DetailMetaCache.invalidate(mangaId)
+            return
+        }
+        DetailMetaCache.put(mangaId, base)
+        selected = repository.applyMetaOverride(mangaId, base)
     }
 
     // ---- 以下都是面板内部的局部操作，页面不再关心 ----
@@ -489,14 +508,19 @@ class DetailHostState internal constructor(
         val id = localId ?: return
         if (downloadSelected.isEmpty()) return
         val chosen = chapters.filter { it.id in downloadSelected }
-        var ok = 0
-        chosen.forEach { ch ->
-            if (repository.setChapterRead("$id#${ch.id}", read, ch.name, ch.index)) ok++
-        }
         downloadSelected = emptySet()
-        showHint(
-            if (read) "已标记已读：$ok 话" else "已标记未读：$ok 话"
-        )
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                var count = 0
+                chosen.forEach { ch ->
+                    if (repository.setChapterRead("$id#${ch.id}", read, ch.name, ch.index)) count++
+                }
+                count
+            }
+            showHint(
+                if (read) "已标记已读：$ok 话" else "已标记未读：$ok 话"
+            )
+        }
     }
 
     fun startDownload() = guardCopymangaDownload {
@@ -644,10 +668,11 @@ class DetailHostState internal constructor(
                     }
                 }
             }
-            val resolvedDetail = d.copy(coverUrl = chosen ?: manga.coverUrl ?: d.coverUrl)
-            DetailMetaCache.put(localId, resolvedDetail)
+            val rawDetail = d.copy(coverUrl = chosen ?: manga.coverUrl ?: d.coverUrl)
+            DetailMetaCache.put(localId, rawDetail)
             if (selected?.sourceId == manga.sourceId && sourceType == type) {
-                selected = resolvedDetail
+                rawSelected = rawDetail
+                selected = repository.applyMetaOverride(localId, rawDetail)
             }
             chosen?.let { c ->
                 withContext(Dispatchers.IO) { repository.backfillCover(type, manga.sourceId, c) }
@@ -735,6 +760,11 @@ internal object DetailMetaCache {
     @Synchronized
     fun put(localId: String, manga: SourceManga, now: Long = System.currentTimeMillis()) {
         entries[localId] = Entry(manga, now)
+    }
+
+    @Synchronized
+    fun invalidate(localId: String) {
+        entries.remove(localId)
     }
 
     @Synchronized

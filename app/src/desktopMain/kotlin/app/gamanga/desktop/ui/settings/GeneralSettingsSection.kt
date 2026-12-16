@@ -17,11 +17,16 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -32,6 +37,7 @@ import app.gamanga.desktop.core.AppModeStore
 import app.gamanga.desktop.core.AppMotionStore
 import app.gamanga.desktop.core.BossKeyTray
 import app.gamanga.desktop.core.MotionMode
+import app.gamanga.desktop.core.WindowsFileAssociation
 import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.data.backup.SettingsSectionDefaults
 import app.gamanga.desktop.ui.recommend.primaryPress
@@ -56,6 +62,13 @@ internal fun GeneralSettingsSection(
     val themeMode by AppThemeStore.mode.collectAsState()
     val accentPalette by AppThemeStore.palette.collectAsState()
     val themeColors by AppThemeStore.colors.collectAsState()
+    val fileAssocSupported = remember { WindowsFileAssociation.isSupported() }
+    var fileAssocRegistered by remember { mutableStateOf(false) }
+    var fileAssocBusy by remember { mutableStateOf(false) }
+    val settingsScope = rememberCoroutineScope()
+    LaunchedEffect(Unit) {
+        fileAssocRegistered = withContext(Dispatchers.IO) { WindowsFileAssociation.isRegistered() }
+    }
 
     SettingsPageHeader(
         title = "通用与界面",
@@ -238,6 +251,62 @@ internal fun GeneralSettingsSection(
                         },
                     )
                 }
+            }
+        }
+        SettingsDivider()
+        SettingsRow(
+            title = "漫画压缩包文件关联",
+            help = "将 Windows 资源管理器中的 .cbz / .cbr / .cb7 漫画包默认关联到 Gaaa漫画，双击即可直接打开临时快看窗口（绝不触碰或修改 .pdf 关联）。",
+        ) {
+            SettingsButton(
+                onClick = {
+                    if (fileAssocBusy) return@SettingsButton
+                    fileAssocBusy = true
+                    settingsScope.launch {
+                        try {
+                            val (res, registeredNow) = withContext(Dispatchers.IO) {
+                                val r = if (fileAssocRegistered) {
+                                    WindowsFileAssociation.unregister()
+                                } else {
+                                    WindowsFileAssociation.registerCurrentExecutable()
+                                }
+                                val now = if (r.isSuccess) {
+                                    WindowsFileAssociation.isRegistered()
+                                } else {
+                                    fileAssocRegistered
+                                }
+                                r to now
+                            }
+                            res.fold(
+                                onSuccess = {
+                                    fileAssocRegistered = registeredNow
+                                    say(
+                                        if (registeredNow) "已关联 .cbz / .cbr / .cb7 漫画文件（未改动 .pdf）"
+                                        else "已取消 .cbz / .cbr / .cb7 文件关联",
+                                        false,
+                                    )
+                                },
+                                onFailure = { err ->
+                                    say(err.message ?: "更新文件关联失败", true)
+                                },
+                            )
+                        } finally {
+                            fileAssocBusy = false
+                        }
+                    }
+                },
+                enabled = !fileAssocBusy && (fileAssocSupported || fileAssocRegistered),
+                primary = !fileAssocRegistered && fileAssocSupported,
+            ) {
+                MixText(
+                    text = when {
+                        fileAssocRegistered -> "取消关联 (.cbz/.cbr/.cb7)"
+                        fileAssocSupported -> "设为默认打开 (.cbz/.cbr/.cb7)"
+                        else -> "仅打包桌面版可用"
+                    },
+                    color = if (!fileAssocRegistered && fileAssocSupported) Tokens.Color.OnAccent else Tokens.Color.TextPrimary,
+                    fontSize = 12.sp,
+                )
             }
         }
     }

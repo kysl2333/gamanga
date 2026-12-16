@@ -37,19 +37,50 @@ internal class SingleInstanceGuard(
     @Volatile
     private var released = false
 
-    @Volatile
-    private var activateHandler: () -> Unit = {}
+    private val handlerLock = Any()
+    private var activateHandler: (() -> Unit)? = null
+    private var openFileHandler: ((String) -> Unit)? = null
+    private var pendingActivate = false
+    private val pendingOpenPaths = ArrayDeque<String>()
 
     fun setActivateHandler(handler: () -> Unit) {
-        activateHandler = handler
+        val shouldReplay: Boolean
+        synchronized(handlerLock) {
+            activateHandler = handler
+            shouldReplay = pendingActivate
+            pendingActivate = false
+        }
+        if (shouldReplay) {
+            runCatching { handler.invoke() }
+        }
+    }
+
+    fun setOpenFileHandler(handler: (String) -> Unit) {
+        val queued: List<String>
+        synchronized(handlerLock) {
+            openFileHandler = handler
+            queued = if (pendingOpenPaths.isEmpty()) emptyList() else pendingOpenPaths.toList().also { pendingOpenPaths.clear() }
+        }
+        for (path in queued) {
+            runCatching { handler.invoke(path) }
+        }
     }
 
     /**
      * 尝试抢占主实例锁。
-     * @return true = 当前进程为唯一主实例并已开启唤醒监听；false = 已有实例运行且已通知其置前激活。
+     * @return true = 当前进程为唯一主实例并已开启唤醒监听；false = 已有实例运行且已通知其置前激活（或转发打开路径）。
      */
-    fun tryAcquire(onActivate: () -> Unit = {}): Boolean {
-        activateHandler = onActivate
+    fun tryAcquire(
+        initialOpenPath: String? = null,
+        onOpenFile: ((String) -> Unit)? = null,
+        onActivate: (() -> Unit)? = null,
+    ): Boolean {
+        synchronized(handlerLock) {
+            activateHandler = onActivate
+            openFileHandler = onOpenFile
+            pendingActivate = false
+            pendingOpenPaths.clear()
+        }
         released = false
         runCatching { Files.createDirectories(lockDir) }
         val ch = runCatching {
@@ -71,7 +102,7 @@ internal class SingleInstanceGuard(
 
         if (lock == null) {
             runCatching { ch.close() }
-            notifyExistingInstance()
+            notifyExistingInstance(initialOpenPath)
             return false
         }
 
@@ -110,12 +141,41 @@ internal class SingleInstanceGuard(
             client.use { sock ->
                 sock.soTimeout = 1500
                 val reader = BufferedReader(InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8))
-                val line = reader.readLine()?.trim()
-                if (line == "ACTIVATE $expectedToken") {
-                    val writer = OutputStreamWriter(sock.getOutputStream(), StandardCharsets.UTF_8)
-                    writer.write("OK\n")
-                    writer.flush()
-                    runCatching { activateHandler.invoke() }
+                val line = reader.readLine()?.trim() ?: return@use
+                when {
+                    line == "ACTIVATE $expectedToken" -> {
+                        val writer = OutputStreamWriter(sock.getOutputStream(), StandardCharsets.UTF_8)
+                        writer.write("OK\n")
+                        writer.flush()
+                        val handler = synchronized(handlerLock) {
+                            activateHandler ?: run {
+                                pendingActivate = true
+                                null
+                            }
+                        }
+                        if (handler != null) {
+                            runCatching { handler.invoke() }
+                        }
+                    }
+                    line.startsWith("OPEN $expectedToken ") -> {
+                        val path = line.removePrefix("OPEN $expectedToken ").trim()
+                        val writer = OutputStreamWriter(sock.getOutputStream(), StandardCharsets.UTF_8)
+                        writer.write("OK\n")
+                        writer.flush()
+                        if (path.isNotEmpty()) {
+                            val handler = synchronized(handlerLock) {
+                                openFileHandler ?: run {
+                                    if (pendingOpenPaths.size < 32) {
+                                        pendingOpenPaths.addLast(path)
+                                    }
+                                    null
+                                }
+                            }
+                            if (handler != null) {
+                                runCatching { handler.invoke(path) }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -130,27 +190,36 @@ internal class SingleInstanceGuard(
         }
     }
 
-    private fun notifyExistingInstance(): Boolean {
+    private fun notifyExistingInstance(initialOpenPath: String?): Boolean {
         repeat(2) { attempt ->
-            val sent = trySendActivateOnce()
+            val sent = trySendCommandOnce(initialOpenPath)
             if (sent) return true
             if (attempt == 0) runCatching { Thread.sleep(150) }
         }
         return false
     }
 
-    private fun trySendActivateOnce(): Boolean = runCatching {
+    private fun trySendCommandOnce(initialOpenPath: String?): Boolean = runCatching {
         if (!Files.isRegularFile(ipcFile)) return false
         val raw = Files.readString(ipcFile, StandardCharsets.UTF_8).trim()
         val port = raw.substringBefore(':').toIntOrNull() ?: return false
         val token = raw.substringAfter(':', "")
         if (port !in 1..65535 || token.isBlank()) return false
 
+        val cleanOpenPath = initialOpenPath?.trim()?.takeIf {
+            it.isNotEmpty() && !it.contains('\n') && !it.contains('\r') && !it.contains('\u0000')
+        }
+        val payload = if (cleanOpenPath != null) {
+            "OPEN $token $cleanOpenPath\n"
+        } else {
+            "ACTIVATE $token\n"
+        }
+
         Socket().use { sock ->
             sock.connect(InetSocketAddress(InetAddress.getLoopbackAddress(), port), 1200)
             sock.soTimeout = 1200
             val writer = OutputStreamWriter(sock.getOutputStream(), StandardCharsets.UTF_8)
-            writer.write("ACTIVATE $token\n")
+            writer.write(payload)
             writer.flush()
             val reader = BufferedReader(InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8))
             reader.readLine()?.trim() == "OK"

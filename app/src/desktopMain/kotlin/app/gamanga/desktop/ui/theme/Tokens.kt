@@ -7,16 +7,25 @@ import androidx.compose.animation.core.Easing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.FiniteAnimationSpec
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.interaction.InteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.ReadOnlyComposable
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -60,6 +69,20 @@ object Tokens {
         val BgSunken: androidx.compose.ui.graphics.Color
             @Composable @ReadOnlyComposable
             get() = LocalGamangaColors.current.bgSunken
+
+        /** 浮层/弹窗/次级面板外层画布底（深于内嵌白卡/浅卡，统一外深内浅层级）。 */
+        val PanelCanvas: androidx.compose.ui.graphics.Color
+            @Composable @ReadOnlyComposable
+            get() = when {
+                IsDark -> BgElevatedSolid
+                BgBase == BgElevatedSolid -> BgSunken
+                else -> BgBase
+            }
+
+        /** 浮层/弹窗/次级面板内嵌区块卡底（亮色纯白、深色次阶深灰，无边框线条）。 */
+        val PanelCard: androidx.compose.ui.graphics.Color
+            @Composable @ReadOnlyComposable
+            get() = if (IsDark) BgSunken else BgElevatedSolid
 
         /** 统一标准中性悬停底色。
          * CONSTRAINT: 颜色动画从透明渐变到浅灰/浅红时，零透明端必须使用 `color.copy(alpha = 0f)`，
@@ -260,8 +283,17 @@ object Tokens {
             get() = LocalGamangaColors.current.coverFallbackTint
     }
 
-    /** 圆角令牌（卡片 16 / 抽屉 20 / 按钮·输入框·封面 10 / 胶囊 999）。 */
+    /** 圆角令牌（弹窗 24 / 面板区块 16 / 面板控件 14 / 卡片 16 / 抽屉 20 / 按钮·输入框·封面 10 / 胶囊 999）。 */
     object Radius {
+        /** 模态弹窗/独立面板外层。 */
+        val Dialog = 24.dp
+
+        /** 面板内嵌区块卡。 */
+        val PanelCard = 16.dp
+
+        /** 面板内输入框、分段条、小控件。 */
+        val PanelControl = 14.dp
+
         /** 卡片。 */
         val Card = 16.dp
 
@@ -313,9 +345,6 @@ object Tokens {
 
         /** 浮空菜单/抽屉。 */
         val Overlay = 12.dp
-
-        /** 阴影不透明度。 */
-        const val ShadowAlpha = 0.08f
     }
 
     /** 阅读器顶/底栏与悬浮抽屉尺寸、动效令牌。 */
@@ -347,6 +376,18 @@ object Tokens {
         /** 加载骨架呼吸周期。 */
         const val SkeletonMs = 1200
 
+        /** 浮层/右键菜单入场时长与减弱动效回退时长。 */
+        const val PopoverEnterMs = 150
+        const val PopoverEnterReducedMs = 70
+        const val PopoverInitialScale = 0.96f
+
+        /** 浮层/右键菜单退场时长。 */
+        const val PopoverExitMs = 100
+
+        /** 按压轻缩微反馈时长与比例。 */
+        const val PressMs = 100
+        const val PressScale = 0.97f
+
         /** 抽屉曲线 `cubic-bezier(.32,.72,0,1)`。 */
         val DrawerEasing: Easing = CubicBezierEasing(0.32f, 0.72f, 0f, 1f)
 
@@ -369,6 +410,20 @@ object Tokens {
         fun fadeOrShrinkExit(reduced: Boolean, durationMs: Int = 160): ExitTransition =
             if (reduced) fadeOut(tween(60))
             else shrinkVertically(tween(durationMs)) + fadeOut(tween((durationMs - 20).coerceAtLeast(60)))
+
+        fun popoverEnter(reduced: Boolean): EnterTransition =
+            if (reduced) fadeIn(tween(PopoverEnterReducedMs))
+            else fadeIn(tween(PopoverEnterMs)) + scaleIn(
+                initialScale = PopoverInitialScale,
+                animationSpec = tween(PopoverEnterMs, easing = FastOutSlowInEasing),
+            )
+
+        fun popoverExit(reduced: Boolean): ExitTransition =
+            if (reduced) fadeOut(tween(50))
+            else fadeOut(tween(PopoverExitMs)) + scaleOut(
+                targetScale = 0.97f,
+                animationSpec = tween(PopoverExitMs, easing = FastOutSlowInEasing),
+            )
     }
 
     /**
@@ -409,4 +464,28 @@ data class TypeRole(
         letterSpacing = tracking,
         fontFamily = family,
     )
+}
+
+/**
+ * 按钮/图标通用按压微缩反馈：仅在绘制阶段读取缩放值以零重组，开启减弱动效时直接跳过。
+ */
+fun Modifier.pressScale(
+    interactionSource: InteractionSource,
+    reduced: Boolean,
+    pressedScale: Float = Tokens.Motion.PressScale,
+): Modifier = if (reduced) {
+    this
+} else {
+    composed {
+        val pressed by interactionSource.collectIsPressedAsState()
+        val scale by animateFloatAsState(
+            targetValue = if (pressed) pressedScale else 1f,
+            animationSpec = tween(Tokens.Motion.PressMs, easing = FastOutSlowInEasing),
+            label = "pressScale",
+        )
+        graphicsLayer {
+            scaleX = scale
+            scaleY = scale
+        }
+    }
 }

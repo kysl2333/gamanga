@@ -39,6 +39,7 @@ import app.gamanga.desktop.data.PageDiskCache
 import app.gamanga.desktop.model.CropRect
 import app.gamanga.desktop.model.DECODE_MAX_PIXELS
 import app.gamanga.desktop.model.DECODE_MAX_SIDE
+import app.gamanga.desktop.model.READER_TILE_MAX_TOTAL_PIXELS
 import app.gamanga.desktop.model.READER_TILE_MAX_WIDTH
 import app.gamanga.desktop.model.ReaderCropSettings
 import app.gamanga.desktop.model.TILE_HEIGHT_PX
@@ -46,6 +47,7 @@ import app.gamanga.desktop.model.decodeTargetSize
 import app.gamanga.desktop.model.planVerticalTiles
 import app.gamanga.desktop.model.resolveEffectiveCrop
 import app.gamanga.desktop.model.shouldTileVertically
+import app.gamanga.desktop.model.verticalTileScale
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.roundToInt
@@ -125,7 +127,10 @@ fun RemoteImage(
     upscaleRevision: Int = 0,
     /** 图片在容器内的对齐方式（双页模式左页 CenterEnd / 右页 CenterStart 贴紧中缝，消除翻页瞬间的分离感）。 */
     alignment: Alignment = Alignment.Center,
+    /** 渲染期网点抗摩尔纹开关（仅在未启用超分且缩小倍率明显时生效）。 */
+    antiMoire: Boolean = false,
 ) {
+    val applyAntiMoire = antiMoire && upscaleModel == null
     // CONSTRAINT: state 必须按 (url, headers, maxDecodeSide, maxDecodePixels, allowVerticalTiling) 重建，避免换页或切档位复用上一张位图。
     val cached = remember(url, headers, maxDecodeSide, maxDecodePixels, allowVerticalTiling) {
         if (allowVerticalTiling) ImageCache.peekTiles(url, headers, maxDecodeSide, maxDecodePixels, allowVerticalTiling = true)
@@ -287,7 +292,7 @@ fun RemoteImage(
             .background(Tokens.Color.ImagePlaceholder)
     ) {
         when {
-            loaded != null && loaded.tiles.size == 1 && effectiveCrop == null && normalizedRotation == 0 -> Image(
+            loaded != null && loaded.tiles.size == 1 && !applyAntiMoire && effectiveCrop == null && normalizedRotation == 0 -> Image(
                 loaded.primary,
                 contentDescription,
                 Modifier.fillMaxSize(),
@@ -296,7 +301,7 @@ fun RemoteImage(
                 filterQuality = filterQuality,
                 colorFilter = colorFilter,
             )
-            loaded != null && loaded.tiles.size == 1 && (effectiveCrop != null || normalizedRotation != 0) -> CroppedImageCanvas(
+            loaded != null && loaded.tiles.size == 1 && (applyAntiMoire || effectiveCrop != null || normalizedRotation != 0) -> CroppedImageCanvas(
                 image = loaded.primary,
                 crop = effectiveCrop ?: CropRect.FULL,
                 contentScale = contentScale,
@@ -304,6 +309,7 @@ fun RemoteImage(
                 colorFilter = colorFilter,
                 rotationDegrees = normalizedRotation,
                 alignment = alignment,
+                antiMoire = applyAntiMoire,
                 modifier = Modifier.fillMaxSize(),
             )
             loaded != null && loaded.tiles.isNotEmpty() && effectiveCrop == null && quarterTurn -> Row(
@@ -318,6 +324,7 @@ fun RemoteImage(
                         filterQuality = filterQuality,
                         colorFilter = colorFilter,
                         rotationDegrees = normalizedRotation,
+                        antiMoire = applyAntiMoire,
                         modifier = Modifier
                             .fillMaxHeight()
                             .weight(tile.height.toFloat().coerceAtLeast(1f)),
@@ -328,14 +335,26 @@ fun RemoteImage(
                 Modifier.fillMaxSize().graphicsLayer { rotationZ = normalizedRotation.toFloat() },
             ) {
                 loaded.tiles.forEachIndexed { idx, tile ->
-                    Image(
-                        tile,
-                        if (idx == 0) contentDescription else null,
-                        Modifier.fillMaxWidth().weight(tile.height.toFloat().coerceAtLeast(1f)),
-                        contentScale = ContentScale.FillBounds,
-                        filterQuality = filterQuality,
-                        colorFilter = colorFilter,
-                    )
+                    if (!applyAntiMoire) {
+                        Image(
+                            tile,
+                            if (idx == 0) contentDescription else null,
+                            Modifier.fillMaxWidth().weight(tile.height.toFloat().coerceAtLeast(1f)),
+                            contentScale = ContentScale.FillBounds,
+                            filterQuality = filterQuality,
+                            colorFilter = colorFilter,
+                        )
+                    } else {
+                        CroppedImageCanvas(
+                            image = tile,
+                            crop = CropRect.FULL,
+                            contentScale = ContentScale.FillBounds,
+                            filterQuality = filterQuality,
+                            colorFilter = colorFilter,
+                            antiMoire = true,
+                            modifier = Modifier.fillMaxWidth().weight(tile.height.toFloat().coerceAtLeast(1f)),
+                        )
+                    }
                 }
             }
             loaded != null && loaded.tiles.isNotEmpty() && effectiveCrop != null -> {
@@ -373,6 +392,7 @@ fun RemoteImage(
                                 filterQuality = filterQuality,
                                 colorFilter = colorFilter,
                                 rotationDegrees = normalizedRotation,
+                                antiMoire = applyAntiMoire,
                                 modifier = Modifier
                                     .fillMaxHeight()
                                     .weight(weight),
@@ -390,6 +410,7 @@ fun RemoteImage(
                                 contentScale = ContentScale.FillBounds,
                                 filterQuality = filterQuality,
                                 colorFilter = colorFilter,
+                                antiMoire = applyAntiMoire,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .weight(weight),
@@ -423,8 +444,15 @@ private fun CroppedImageCanvas(
     colorFilter: androidx.compose.ui.graphics.ColorFilter?,
     rotationDegrees: Int = 0,
     alignment: Alignment = Alignment.Center,
+    antiMoire: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
+    val cachedAntiMoireTexture = remember(image, antiMoire) {
+        if (antiMoire) app.gamanga.desktop.ui.reader.AntiMoireTexture.create(image) else null
+    }
+    androidx.compose.runtime.DisposableEffect(cachedAntiMoireTexture) {
+        onDispose { cachedAntiMoireTexture?.close() }
+    }
     Canvas(modifier) {
         val cw = size.width
         val ch = size.height
@@ -465,15 +493,44 @@ private fun CroppedImageCanvas(
             if (shiftX != 0f) translate(left = shiftX)
             if (rot != 0) rotate(rot.toFloat(), pivot = Offset(cw / 2f, ch / 2f))
         }) {
-            drawImage(
+            val renderScale = minOf(dstW.toFloat() / sw.toFloat(), dstH.toFloat() / sh.toFloat())
+            val tapRadius = if (
+                app.gamanga.desktop.ui.reader.shouldApplyAntiMoire(
+                    enabled = antiMoire,
+                    upscaleActive = false,
+                    renderScale = renderScale,
+                )
+            ) {
+                app.gamanga.desktop.ui.reader.computeAntiMoireTapRadiusPx(renderScale)
+            } else {
+                0f
+            }
+            val drewShader = tapRadius > 0f && app.gamanga.desktop.ui.reader.AntiMoireShader.drawFiltered(
+                scope = this,
                 image = image,
-                srcOffset = IntOffset(sx, sy),
-                srcSize = IntSize(sw, sh),
-                dstOffset = IntOffset(dstX, dstY),
-                dstSize = IntSize(dstW, dstH),
-                filterQuality = filterQuality,
+                sx = sx,
+                sy = sy,
+                sw = sw,
+                sh = sh,
+                dstX = dstX,
+                dstY = dstY,
+                dstW = dstW,
+                dstH = dstH,
+                tapRadius = tapRadius,
                 colorFilter = colorFilter,
+                cachedTexture = cachedAntiMoireTexture,
             )
+            if (!drewShader) {
+                drawImage(
+                    image = image,
+                    srcOffset = IntOffset(sx, sy),
+                    srcSize = IntSize(sw, sh),
+                    dstOffset = IntOffset(dstX, dstY),
+                    dstSize = IntSize(dstW, dstH),
+                    filterQuality = filterQuality,
+                    colorFilter = colorFilter,
+                )
+            }
         }
     }
 }
@@ -578,7 +635,11 @@ object ImageCache {
     internal fun requestNativeReclaim() = maybeScheduleNativeReclaim()
 
     /** 请求由所有等待者共同持有：一个页面离开不影响其他页面，最后一个离开才取消。 */
-    private class Flight(val job: Deferred<PageBitmapPayload?>, var waiters: Int = 0)
+    private class Flight(
+        val job: Deferred<PageBitmapPayload?>,
+        val promoted: java.util.concurrent.atomic.AtomicBoolean = java.util.concurrent.atomic.AtomicBoolean(false),
+        var waiters: Int = 0,
+    )
     private val inFlight = HashMap<String, Flight>()
     private val failedAt = ConcurrentHashMap<String, Long>()
 
@@ -995,8 +1056,6 @@ object ImageCache {
 
     fun isForegroundBusy(): Boolean = foregroundLoads.get() > 0
 
-    internal fun foregroundLoadCount(): Int = foregroundLoads.get()
-
     internal fun canPrefetch(
         url: String,
         headers: Map<String, String>,
@@ -1047,13 +1106,6 @@ object ImageCache {
             img.toComposeImageBitmap()
         }
     }
-
-    internal fun decodePayloadForUpscale(
-        bytes: ByteArray,
-        maxSide: Int,
-        maxPixels: Long,
-        allowVerticalTiling: Boolean,
-    ): PageBitmapPayload = decodePayload(bytes, maxSide, maxPixels, allowVerticalTiling)
 
     /** 直接由内存中的连续 RGBA8888 字节构建 Skia 位图载荷（零磁盘读写、零 PNG 编解码）。 */
     internal fun decodePayloadFromRawRgba(
@@ -1239,7 +1291,7 @@ object ImageCache {
             // CONSTRAINT: 若已在条漫模式下检查过无需分片（高分但非超长图），标记 needsVerticalTileRecheck=false，
             // 否则后续 peekTiles/hasTiles 会因 cappedByBudget=true 产生 100% 缓存穿透。
             val needsRecheck = !allowVerticalTiling && !isCoverRequest(maxSide) &&
-                planVerticalTiles(img.width, img.height, TILE_HEIGHT_PX, DECODE_MAX_SIDE).isNotEmpty()
+                shouldTileVertically(img.width, img.height, DECODE_MAX_SIDE)
             return PageBitmapPayload(
                 tiles = listOf(decodeSkiaImageDownscaled(img, maxSide, maxPixels)),
                 cappedByBudget = capped,
@@ -1247,7 +1299,7 @@ object ImageCache {
             )
         }
         val tileMaxWidth = minOf(maxSide, READER_TILE_MAX_WIDTH)
-        val scale = if (img.width > tileMaxWidth) tileMaxWidth.toFloat() / img.width else 1f
+        val scale = verticalTileScale(img.width, img.height, tileMaxWidth, READER_TILE_MAX_TOTAL_PIXELS)
         val dstWidth = maxOf(1, (img.width * scale).toInt())
         val downscaleSampling = org.jetbrains.skia.FilterMipmap(
             org.jetbrains.skia.FilterMode.LINEAR,
@@ -1323,15 +1375,24 @@ object ImageCache {
             }
         }
         val flight = synchronized(inFlight) {
-            val active = inFlight[flightKey] ?: Flight(decodeScope.async(start = CoroutineStart.LAZY) {
-                peekTiles(url, headers, maxSide, maxPixels, allowVerticalTiling)
-                    ?: downloadAndDecode(url, headers, baseKey, maxSide, maxPixels, allowVerticalTiling, pool, foreground)
-            }).also { created ->
-                inFlight[flightKey] = created
-                created.job.invokeOnCompletion {
-                    synchronized(inFlight) { if (inFlight[flightKey] === created) inFlight.remove(flightKey) }
+            val active = inFlight[flightKey] ?: run {
+                val promoted = java.util.concurrent.atomic.AtomicBoolean(foreground)
+                Flight(
+                    job = decodeScope.async(start = CoroutineStart.LAZY) {
+                        peekTiles(url, headers, maxSide, maxPixels, allowVerticalTiling)
+                            ?: downloadAndDecode(url, headers, baseKey, maxSide, maxPixels, allowVerticalTiling, pool) {
+                                promoted.get()
+                            }
+                    },
+                    promoted = promoted,
+                ).also { created ->
+                    inFlight[flightKey] = created
+                    created.job.invokeOnCompletion {
+                        synchronized(inFlight) { if (inFlight[flightKey] === created) inFlight.remove(flightKey) }
+                    }
                 }
             }
+            if (foreground) active.promoted.set(true)
             active.waiters++
             active
         }
@@ -1364,7 +1425,7 @@ object ImageCache {
         maxPixels: Long,
         allowVerticalTiling: Boolean,
         pool: Pool,
-        foreground: Boolean = false,
+        isForeground: () -> Boolean = { false },
     ): PageBitmapPayload? {
         return try {
             val payload = withContext(Dispatchers.IO) {
@@ -1373,14 +1434,14 @@ object ImageCache {
                 val useDiskCache = !isCoverRequest(maxSide) && !isFileUri && !isLocalZip
                 if (isFileUri) {
                     val bytes = java.nio.file.Files.readAllBytes(java.nio.file.Paths.get(java.net.URI(url)))
-                    decodeGuarded(bytes, maxSide, maxPixels, allowVerticalTiling, pool, foreground)
+                    decodeGuarded(bytes, maxSide, maxPixels, allowVerticalTiling, pool, isForeground)
                 } else if (isLocalZip) {
                     val bytes = app.gamanga.desktop.source.LocalArchiveImageReader.readBytes(url)
-                    decodeGuarded(bytes, maxSide, maxPixels, allowVerticalTiling, pool, foreground)
+                    decodeGuarded(bytes, maxSide, maxPixels, allowVerticalTiling, pool, isForeground)
                 } else if (useDiskCache) {
                     val bytes = fetchImageBytesShared(url, headers, isCover = false, useDiskCache = true)
                     val decoded = runCatching {
-                        decodeGuarded(bytes, maxSide, maxPixels, allowVerticalTiling, pool, foreground)
+                        decodeGuarded(bytes, maxSide, maxPixels, allowVerticalTiling, pool, isForeground)
                     }
                     if (decoded.isSuccess) {
                         decoded.getOrThrow()
@@ -1393,14 +1454,14 @@ object ImageCache {
                         PageDiskCache.remove(url)
                         val netBytes = fetchImageBytes(url, headers, isCover = false)
                         putRecentRaw(rawKeyOf(url, headers), netBytes)
-                        decodeGuarded(netBytes, maxSide, maxPixels, allowVerticalTiling, pool, foreground).also {
+                        decodeGuarded(netBytes, maxSide, maxPixels, allowVerticalTiling, pool, isForeground).also {
                             decodeScope.launch { runCatching { PageDiskCache.put(url, netBytes) } }
                         }
                     }
                 } else {
                     val primaryResult = runCatching {
                         val bytes = fetchImageBytes(url, headers, isCover = isCoverRequest(maxSide))
-                        decodeGuarded(bytes, maxSide, maxPixels, allowVerticalTiling, pool, foreground)
+                        decodeGuarded(bytes, maxSide, maxPixels, allowVerticalTiling, pool, isForeground)
                     }
                     if (primaryResult.isSuccess) {
                         primaryResult.getOrThrow()
@@ -1413,7 +1474,7 @@ object ImageCache {
                             null
                         }
                         if (fallbackBytes != null) {
-                            decodeGuarded(fallbackBytes, maxSide, maxPixels, allowVerticalTiling, pool, foreground)
+                            decodeGuarded(fallbackBytes, maxSide, maxPixels, allowVerticalTiling, pool, isForeground)
                         } else {
                             throw err
                         }
@@ -1464,11 +1525,11 @@ object ImageCache {
         maxPixels: Long,
         allowVerticalTiling: Boolean,
         pool: Pool,
-        foreground: Boolean = false,
+        isForeground: () -> Boolean = { false },
     ): PageBitmapPayload {
         val permits = when {
             isCoverRequest(maxSide) -> coverDecodePermits
-            foreground -> foregroundDecodePermits
+            isForeground() -> foregroundDecodePermits
             else -> prefetchDecodePermits
         }
         return try {

@@ -49,4 +49,21 @@ class ReaderSettingsTest {
         val z = 1.3f
         assertEquals(z, z.toString().toFloatOrNull())
     }
+
+    @Test
+    fun `doublePageGapDp clamps to 0 to 50 range`() {
+        assertEquals(0, ReaderSettings().doublePageGapDp)
+        assertEquals(0, ReaderSettings.normalizeDoublePageGap(-5))
+        assertEquals(0, ReaderSettings.normalizeDoublePageGap(0))
+        assertEquals(12, ReaderSettings.normalizeDoublePageGap(12))
+        assertEquals(50, ReaderSettings.normalizeDoublePageGap(50))
+        assertEquals(50, ReaderSettings.normalizeDoublePageGap(99))
+    }
+
+    @Test
+    fun `antiMoire defaults to enabled`() {
+        assertEquals(true, ReaderSettings().antiMoire)
+        assertEquals("reader.antiMoire", ReaderSettings.KEY_ANTI_MOIRE)
+        assertEquals("reader.mangaAntiMoire.", ReaderSettings.KEY_MANGA_ANTI_MOIRE_PREFIX)
+    }
 }

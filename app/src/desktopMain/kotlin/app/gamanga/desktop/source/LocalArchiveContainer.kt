@@ -278,8 +278,14 @@ internal object LocalArchiveContainer {
     internal fun readBoundedBytes(
         stream: java.io.InputStream,
         maxBytes: Int = MAX_ARCHIVE_ENTRY_BYTES,
+        sizeHint: Long = -1L,
     ): ByteArray {
-        val out = java.io.ByteArrayOutputStream()
+        val initialCap = if (sizeHint > 0L) {
+            sizeHint.coerceIn(16L * 1024L, minOf(maxBytes.toLong(), 16L * 1024L * 1024L)).toInt()
+        } else {
+            16 * 1024
+        }
+        val out = java.io.ByteArrayOutputStream(initialCap)
         val buf = ByteArray(16 * 1024)
         var total = 0L
         while (true) {
@@ -311,10 +317,10 @@ internal object LocalArchiveContainer {
                     val entry = cached.entriesByName[entryName]
                         ?: cached.zip.getEntry(entryName)
                         ?: error("压缩包内缺少图片：$entryName")
-                    cached.zip.getInputStream(entry).use { readBoundedBytes(it) }
+                    cached.zip.getInputStream(entry).use { readBoundedBytes(it, sizeHint = entry.size) }
                 }
             } catch (e: IllegalStateException) {
-                if (attempt == 1) throw e
+                if (attempt == 1 || e.message != "zip handle closed") throw e
             }
         }
         error("压缩包读取失败：$entryName")
@@ -348,27 +354,55 @@ internal object LocalArchiveContainer {
 
     internal fun clearSolidCacheForPath(path: Path) {
         val norm = path.toAbsolutePath().normalize().toString()
-        archiveGates[norm]?.generation?.incrementAndGet()
+        val ignoreCase = java.io.File.separatorChar == '\\'
+        evictNormalizedPaths { it.equals(norm, ignoreCase = ignoreCase) }
+    }
+
+    internal fun clearSolidCacheUnderDir(dir: Path) {
+        val prefix = dir.toAbsolutePath().normalize().toString().trimEnd('\\', '/')
+        val ignoreCase = java.io.File.separatorChar == '\\'
+        evictNormalizedPaths { cand ->
+            cand.equals(prefix, ignoreCase = ignoreCase) ||
+                cand.startsWith("$prefix\\", ignoreCase = ignoreCase) ||
+                cand.startsWith("$prefix/", ignoreCase = ignoreCase)
+        }
+    }
+
+    private fun evictNormalizedPaths(predicate: (String) -> Boolean) {
+        val matchedKeys = archiveGates.keys.filter(predicate)
+        matchedKeys.forEach { key ->
+            archiveGates[key]?.generation?.incrementAndGet()
+        }
         synchronized(solidCacheLock) {
             val it = solidCache.entries.iterator()
             while (it.hasNext()) {
                 val e = it.next()
-                if (e.key.path == norm) {
+                if (predicate(e.key.path)) {
                     solidCacheBytes -= e.value.size
                     it.remove()
                 }
             }
         }
+        val evictedArchives = mutableSetOf<String>()
         synchronized(inspectionCacheLock) {
-            inspectionCache.keys.removeIf { it.path == norm }
+            val it = inspectionCache.keys.iterator()
+            while (it.hasNext()) {
+                val key = it.next()
+                if (predicate(key.path)) {
+                    evictedArchives += key.path
+                    it.remove()
+                }
+            }
         }
-        NativeArchiveBridge.evictArchive(path)
+        evictedArchives.forEach { raw ->
+            runCatching { NativeArchiveBridge.evictArchive(Path.of(raw)) }
+        }
         val toClosePdf = synchronized(pdfCacheLock) {
             val removed = mutableListOf<CachedPdfDoc>()
             val it = pdfDocCache.entries.iterator()
             while (it.hasNext()) {
                 val e = it.next()
-                if (e.key.path == norm) {
+                if (predicate(e.key.path)) {
                     removed += e.value
                     it.remove()
                 }
@@ -381,7 +415,7 @@ internal object LocalArchiveContainer {
             val it = zipDocCache.entries.iterator()
             while (it.hasNext()) {
                 val e = it.next()
-                if (e.key.path == norm) {
+                if (predicate(e.key.path)) {
                     removed += e.value
                     it.remove()
                 }
@@ -558,16 +592,6 @@ internal object LocalArchiveContainer {
 
     fun listImageEntries(path: Path): List<String> =
         inspect(path)?.orderedImageEntries.orEmpty()
-
-    fun readOptionalEntry(path: Path, exactOrSuffix: String): ByteArray? {
-        return when (containerFormatOf(path)) {
-            LocalContainerFormat.ZIP, LocalContainerFormat.EPUB ->
-                LocalArchiveImageReader.readOptionalZipEntry(path, exactOrSuffix)
-            LocalContainerFormat.RAR -> readOptionalRarEntry(path, exactOrSuffix)
-            LocalContainerFormat.SEVEN_Z -> readOptionalSevenZEntry(path, exactOrSuffix)
-            LocalContainerFormat.PDF, null -> null
-        }
-    }
 
     fun readEntryBytes(path: Path, entryName: String): ByteArray {
         val format = containerFormatOf(path) ?: error("不支持的本地容器格式：${path.fileName}")
@@ -814,7 +838,7 @@ internal object LocalArchiveContainer {
             )
         }
         return runCatching {
-            Loader.loadPDF(RandomAccessReadBufferedFile(path.toFile())).use { doc ->
+            Loader.loadPDF(path.toFile()).use { doc ->
                 val count = doc.numberOfPages
                 if (count <= 0) return@runCatching null
                 val entries = (0 until count).map { idx -> "$PDF_ENTRY_PREFIX$idx" }
@@ -841,7 +865,7 @@ internal object LocalArchiveContainer {
         synchronized(pdfCacheLock) {
             pdfDocCache[key]?.takeIf { !it.closed }?.let { return it }
         }
-        val openedDoc = Loader.loadPDF(RandomAccessReadBufferedFile(path.toFile()))
+        val openedDoc = Loader.loadPDF(path.toFile())
         val created = CachedPdfDoc(openedDoc, PDFRenderer(openedDoc))
         val evicted = mutableListOf<CachedPdfDoc>()
         val winner = synchronized(pdfCacheLock) {
@@ -977,8 +1001,11 @@ internal object LocalArchiveContainer {
             }
         }
 
-        val fallbackImages = allEntries.filter(::isSupportedImageName).sortedWith(::naturalCompare)
-        val ordered = if (spineImages.isNotEmpty()) spineImages.toList() else fallbackImages
+        val ordered = if (spineImages.isNotEmpty()) {
+            spineImages.toList()
+        } else {
+            allEntries.filter(::isSupportedImageName).sortedWith(::naturalCompare)
+        }
         if (ordered.isEmpty()) return@runCatching null
 
         LocalContainerInspection(

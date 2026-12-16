@@ -75,8 +75,10 @@ import app.gamanga.desktop.ui.shell.DockIcons
 import app.gamanga.desktop.ui.shell.MenuItemRow
 import app.gamanga.desktop.ui.shell.TextAction
 import app.gamanga.desktop.ui.shell.WindowMenu
+import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
+import app.gamanga.desktop.ui.theme.pressScale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
@@ -130,6 +132,13 @@ internal class CoverFloatDriver {
         wakeup.trySend(Unit)
     }
 
+    fun snapReset() {
+        targetX = 0f
+        targetY = 0f
+        x = 0f
+        y = 0f
+    }
+
     internal fun step(dtSeconds: Float): Boolean {
         val dt = dtSeconds.coerceIn(0.001f, 0.064f)
         val alpha = 1f - exp(-dt / FLOAT_TAU_SECONDS)
@@ -166,11 +175,18 @@ internal class CoverFloatDriver {
 internal fun DetailBackButton(onClick: () -> Unit) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
+    val reduced = LocalReduceMotion.current
+    val bg by animateColorAsState(
+        targetValue = if (hovered) Tokens.Color.HoverNeutral else Tokens.Color.HoverNeutral.copy(alpha = 0f),
+        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
+        label = "detailBackBg",
+    )
     Box(
         Modifier
             .size(36.dp)
+            .pressScale(interaction, reduced)
             .clip(CircleShape)
-            .background(if (hovered) Tokens.Color.HoverNeutral else Color.Transparent)
+            .background(bg)
             .hoverable(interaction)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick),
         contentAlignment = Alignment.Center,
@@ -368,16 +384,17 @@ internal fun DetailHeaderIconButton(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
+    val reduced = LocalReduceMotion.current
     // CONSTRAINT: 零透明端必须使用 HoverNeutral.copy(alpha = 0f)，禁止 Color.Transparent，
     // 否则透明黑到浅灰的插值中途会闪现深灰。
     val bg by animateColorAsState(
         targetValue = if (hovered) Tokens.Color.HoverNeutral else Tokens.Color.HoverNeutral.copy(alpha = 0f),
-        animationSpec = tween(Tokens.Motion.HoverMs),
+        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
         label = "detailHeaderIconBg",
     )
     val tint by animateColorAsState(
         targetValue = if (hovered) hoverTint else Tokens.Color.TextSecondary,
-        animationSpec = tween(Tokens.Motion.HoverMs),
+        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
         label = "detailHeaderIconTint",
     )
     TooltipArea(
@@ -405,6 +422,7 @@ internal fun DetailHeaderIconButton(
         Box(
             Modifier
                 .size(32.dp)
+                .pressScale(interaction, reduced)
                 .clip(RoundedCornerShape(Tokens.Radius.Control))
                 .background(bg)
                 .hoverable(interaction)
@@ -491,6 +509,7 @@ private fun DetailButton(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
+    val reduced = LocalReduceMotion.current
     val shape = RoundedCornerShape(Tokens.Radius.Control)
     val container by animateColorAsState(
         targetValue = when {
@@ -498,18 +517,19 @@ private fun DetailButton(
             hovered -> Tokens.Color.HoverNeutral
             else -> Tokens.Color.BgElevatedSolid
         },
-        animationSpec = tween(Tokens.Motion.HoverMs),
+        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
         label = "detailButtonBg",
     )
     val outline by animateColorAsState(
-        targetValue = if (primary) Color.Transparent else Tokens.Color.BorderHairline,
-        animationSpec = tween(Tokens.Motion.HoverMs),
+        targetValue = if (primary) Tokens.Color.BorderHairline.copy(alpha = 0f) else Tokens.Color.BorderHairline,
+        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
         label = "detailButtonOutline",
     )
     val content = if (primary) Tokens.Color.OnAccent else Tokens.Color.TextPrimary
     Row(
         modifier
             .height(DetailButtonHeight)
+            .pressScale(interaction, reduced)
             .clip(shape)
             .background(container)
             .border(1.dp, outline, shape)

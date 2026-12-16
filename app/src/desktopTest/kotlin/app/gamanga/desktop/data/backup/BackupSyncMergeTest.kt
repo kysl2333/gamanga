@@ -183,4 +183,34 @@ class BackupSyncMergeTest {
         assertEquals(prevUploads, fakeCloud.uploadCount)
         assertTrue(syncA2.totalMangaCount == 2)
     }
+
+    @Test
+    fun `mergeBackupSnapshots merges mangaMetaOverrides by latest updatedAt and round-trips json`() {
+        val local = BackupSnapshot(
+            manga = listOf(BackupMangaRecord("k:1", "书1", "KOMIIC", "1", null, null, null, 100L)),
+            metaOverrides = listOf(
+                BackupMangaMetaOverrideRecord("k:1", "旧标题", "旧作者", null, 2020, updatedAt = 1_000L),
+                BackupMangaMetaOverrideRecord("k:2", "本机标题", null, "本机简介", null, updatedAt = 2_000L),
+            ),
+        )
+        val remote = BackupSnapshot(
+            manga = listOf(BackupMangaRecord("k:1", "书1", "KOMIIC", "1", null, null, null, 100L)),
+            metaOverrides = listOf(
+                BackupMangaMetaOverrideRecord("k:1", "新标题", "新作者", "新简介", 2025, updatedAt = 3_000L),
+                BackupMangaMetaOverrideRecord("k:3", null, "远端作者", null, null, updatedAt = 1_500L),
+            ),
+        )
+        val res = mergeBackupSnapshots(local, remote, nowMs = 5_000L)
+        assertTrue(res.needsLocalApply)
+        assertTrue(res.needsRemotePush)
+        assertEquals(3, res.merged.metaOverrides.size)
+        val k1 = res.merged.metaOverrides.first { it.mangaId == "k:1" }
+        assertEquals("新标题", k1.customTitle)
+        assertEquals(2025, k1.customYear)
+
+        val encoded = encodeBackupSnapshotJson(res.merged).toString(Charsets.UTF_8)
+        val decoded = parseBackupSnapshotJson(encoded)
+        assertEquals(3, decoded.metaOverrides.size)
+        assertEquals("新标题", decoded.metaOverrides.first { it.mangaId == "k:1" }.customTitle)
+    }
 }

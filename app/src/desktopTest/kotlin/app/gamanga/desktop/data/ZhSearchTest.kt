@@ -1,5 +1,12 @@
 package app.gamanga.desktop.data
 
+import app.gamanga.desktop.model.SourceType
+import app.gamanga.desktop.source.PageImage
+import app.gamanga.desktop.source.RemoteBrowsePage
+import app.gamanga.desktop.source.SourceAdapter
+import app.gamanga.desktop.source.SourceChapter
+import app.gamanga.desktop.source.SourceManga
+import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -64,5 +71,68 @@ class ZhSearchTest {
     fun `首字母串生成`() {
         // 数字保留、标点跳过
         assertTrue(ZhSearch.initialsOf("鬼灭之刃 第1卷").startsWith("gmzr"))
+    }
+
+    @Test
+    fun `多音字首字母与中英数字混排匹配`() {
+        assertTrue(ZhSearch.matches("银行", "yh"))
+        assertTrue(ZhSearch.matches("银行", "yx"))
+        assertTrue(ZhSearch.matches("重生之都市修仙", "cszdsxx"))
+        assertTrue(ZhSearch.matches("重生之都市修仙", "zszdsxx"))
+        assertTrue(ZhSearch.matches("第1话", "d1h"))
+        assertTrue(ZhSearch.matches("Re:从零开始的异世界生活", "reclk"))
+        assertTrue(ZhSearch.matches("Fate/Zero", "fz"))
+    }
+
+    @Test
+    fun `标题与作者联合多词AND匹配`() {
+        assertTrue(ZhSearch.matches("鬼灭之刃", "吾峠呼世晴", "gmzr wqh"))
+        assertTrue(ZhSearch.matches("鬼灭之刃", "吾峠呼世晴", "鬼灭 吾峠"))
+        assertFalse(ZhSearch.matches("鬼灭之刃", "吾峠呼世晴", "鬼灭 尾田"))
+        assertTrue(ZhSearch.matches("鬼灭之刃", null, "gmz"))
+        assertTrue(ZhSearch.matches("迷宫饭", "mgf"))
+    }
+
+    @Test
+    fun `局域网书库服务端无拼音命中时自动回退拼音首字母检索`() = runBlocking {
+        val fakeKomga = object : SourceAdapter {
+            override val type = SourceType.KOMGA
+            override val displayName = "Komga"
+            override suspend fun search(keyword: String, page: Int, pageSize: Int) = emptyList<SourceManga>()
+            override suspend fun browseLibrary(
+                libraryId: String?,
+                keyword: String,
+                page: Int,
+                pageSize: Int,
+            ): RemoteBrowsePage {
+                val all = listOf(
+                    SourceManga("s1", "迷宫饭", null, author = "九井谅子"),
+                    SourceManga("s2", "葬送的芙莉莲", null, author = "山田钟人"),
+                )
+                return if (keyword.isBlank()) {
+                    RemoteBrowsePage(items = all, hasMore = false, totalCount = all.size)
+                } else {
+                    RemoteBrowsePage(
+                        items = all.filter { it.title.contains(keyword, ignoreCase = true) },
+                        hasMore = false,
+                        totalCount = 0,
+                    )
+                }
+            }
+            override suspend fun detail(mangaId: String): SourceManga? = null
+            override suspend fun chapters(mangaId: String): List<SourceChapter> = emptyList()
+            override suspend fun pages(chapterId: String): List<PageImage> = emptyList()
+        }
+
+        val cache = RemoteZhCatalogCache()
+        val page = cache.browseWithZhFallback(
+            source = SourceType.KOMGA,
+            adapter = fakeKomga,
+            libraryId = null,
+            keyword = "mgf",
+            page = 0,
+            pageSize = 36,
+        )
+        assertEquals(listOf("迷宫饭"), page.items.map { it.title })
     }
 }

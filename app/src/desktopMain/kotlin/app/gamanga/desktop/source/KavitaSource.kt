@@ -2,15 +2,20 @@ package app.gamanga.desktop.source
 
 import app.gamanga.desktop.core.suspendRunCatching
 import app.gamanga.desktop.model.SourceType
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import java.net.URLEncoder
 
 /**
@@ -40,6 +45,7 @@ class KavitaSource(
 
     @Volatile
     private var cachedJwt: String? = null
+    private val jwtMutex = Mutex()
 
     private fun currentHeaders(): Map<String, String> = buildMap {
         put("Accept", "application/json")
@@ -48,20 +54,28 @@ class KavitaSource(
     }
 
     private suspend fun getWithAuth(url: String): String {
+        val usedJwt = cachedJwt
         return try {
             fetcher(url, currentHeaders())
         } catch (e: HttpException) {
             if (e.status == 401 && cleanKey.isNotEmpty()) {
-                // CONSTRAINT: 短期 JWT 过期返回 401 时必须清空旧缓存并重新换取一次令牌，避免 cachedJwt != null 导致永久 401 死锁。
-                cachedJwt = null
-                val token = exchangeJwt()
+                val token = refreshJwtIfNeeded(usedJwt)
                 if (!token.isNullOrBlank()) {
-                    cachedJwt = token
                     return fetcher(url, currentHeaders())
                 }
             }
             throw e
         }
+    }
+
+    private suspend fun refreshJwtIfNeeded(failedJwt: String?): String? = jwtMutex.withLock {
+        val current = cachedJwt
+        if (!current.isNullOrBlank() && current != failedJwt) return current
+        // CONSTRAINT: 短期 JWT 过期返回 401 时必须清空旧缓存并重新换取一次令牌，避免 cachedJwt != null 导致永久 401 死锁。
+        cachedJwt = null
+        val fresh = exchangeJwt()?.takeIf { it.isNotBlank() }
+        if (fresh != null) cachedJwt = fresh
+        fresh
     }
 
     private suspend fun exchangeJwt(): String? {
@@ -75,14 +89,13 @@ class KavitaSource(
     }
 
     private suspend fun postWithAuth(url: String, body: String): String {
+        val usedJwt = cachedJwt
         return try {
             postFetcher(url, body, currentHeaders())
         } catch (e: HttpException) {
             if (e.status == 401 && cleanKey.isNotEmpty()) {
-                cachedJwt = null
-                val token = exchangeJwt()
+                val token = refreshJwtIfNeeded(usedJwt)
                 if (!token.isNullOrBlank()) {
-                    cachedJwt = token
                     return postFetcher(url, body, currentHeaders())
                 }
             }
@@ -119,7 +132,21 @@ class KavitaSource(
         }
         val lib = libraryId?.trim().orEmpty()
         val filterBody = if (lib.isNotEmpty()) {
-            """{"combination":0,"statements":[{"comparison":0,"field":19,"value":"$lib"}]}"""
+            buildJsonObject {
+                put("combination", 0)
+                put(
+                    "statements",
+                    buildJsonArray {
+                        add(
+                            buildJsonObject {
+                                put("comparison", 0)
+                                put("field", 19)
+                                put("value", lib)
+                            }
+                        )
+                    }
+                )
+            }.toString()
         } else {
             """{"statements":[]}"""
         }
@@ -162,7 +189,7 @@ class KavitaSource(
         val body = getWithAuth("$cleanBase/api/Reader/chapter-info?chapterId=$id")
         val count = parseKavitaPageCount(body)
         if (count <= 0) return emptyList()
-        val h = currentHeaders()
+        val h = currentHeaders() - "Accept"
         val keySuffix = if (cleanKey.isNotEmpty()) "&apiKey=${URLEncoder.encode(cleanKey, Charsets.UTF_8)}" else ""
         return (0 until count).map { pageIndex ->
             PageImage(

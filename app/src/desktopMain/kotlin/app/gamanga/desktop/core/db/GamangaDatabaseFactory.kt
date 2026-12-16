@@ -278,6 +278,37 @@ object GamangaDatabaseFactory {
         },
         Step(12) { driver ->
             addColumnIfMissing(driver, "chapter", "readAt INTEGER NOT NULL DEFAULT 0")
+        },
+        Step(13) { driver ->
+            driver.execute(
+                null,
+                "CREATE INDEX IF NOT EXISTS chapter_mangaId_isRead ON chapter(mangaId, isRead)",
+                0
+            )
+            driver.execute(
+                null,
+                "CREATE INDEX IF NOT EXISTS manga_inLibrary_addedAt ON manga(inLibrary, addedAt DESC)",
+                0
+            )
+            driver.execute(
+                null,
+                "CREATE INDEX IF NOT EXISTS manga_source_addedAt ON manga(source, addedAt DESC)",
+                0
+            )
+        },
+        Step(14) { driver ->
+            driver.execute(
+                null,
+                "CREATE TABLE IF NOT EXISTS mangaMetaOverride (" +
+                    "mangaId TEXT NOT NULL PRIMARY KEY, " +
+                    "customTitle TEXT, " +
+                    "customAuthor TEXT, " +
+                    "customDescription TEXT, " +
+                    "customYear INTEGER, " +
+                    "updatedAt INTEGER NOT NULL DEFAULT 0, " +
+                    "FOREIGN KEY (mangaId) REFERENCES manga(id) ON DELETE CASCADE)",
+                0
+            )
         }
     )
 

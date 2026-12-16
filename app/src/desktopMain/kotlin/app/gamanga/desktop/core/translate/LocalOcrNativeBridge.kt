@@ -254,26 +254,11 @@ object LocalOcrNativeBridge {
     fun coreLibraryFile(binDir: File = File(LocalOcrPluginManager.translateDir(), "bin")): File =
         File(binDir, "gamanga_ai_core.dll")
 
-    fun isLibraryAvailable(binDir: File = File(LocalOcrPluginManager.translateDir(), "bin")): Boolean =
-        coreLibraryFile(binDir).isFile && File(binDir, "onnxruntime.dll").isFile
-
     fun isLoaded(): Boolean = loadedState != null
 
     fun supportsMemoryApi(): Boolean = (loadedState?.abiVersion ?: 0) >= 2
 
-    fun loadedAbiVersion(): Int = loadedState?.abiVersion ?: 0
-
     fun lastLoadFailure(): String? = loadFailureReason
-
-    /** 允许在用户手动补齐/更新 DLL 后重新尝试加载进程内引擎。 */
-    fun resetLoadFailure() {
-        synchronized(loadLock) {
-            if (loadedState == null) {
-                loadAttempted = false
-                loadFailureReason = null
-            }
-        }
-    }
 
     fun ensureLoaded(binDir: File = File(LocalOcrPluginManager.translateDir(), "bin")): GamangaAiCoreFfm? {
         loadedState?.let { return it.lib }

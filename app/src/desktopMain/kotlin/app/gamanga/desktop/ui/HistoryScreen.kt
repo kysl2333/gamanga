@@ -152,6 +152,8 @@ fun HistoryScreen(
     var error by remember { mutableStateOf<String?>(null) }
     /** 右键菜单的目标（条目 + 按下点的窗口坐标；null = 关）。 */
     var ctx by remember { mutableStateOf<HistoryCtx?>(null) }
+    /** 清空全部历史二次确认弹窗开关。 */
+    var showClearAllConfirm by remember { mutableStateOf(false) }
 
     /** 详情二级页宿主，与书架/浏览页共享统一状态机与交互。 */
     val detail = rememberDetailHostState(repository, downloadManager)
@@ -264,6 +266,21 @@ fun HistoryScreen(
                 }
                 Spacer(Modifier.weight(1f))
                 MixText("${visibleEntries.size} 部漫画", color = Tokens.Color.TextTertiary, fontSize = Tokens.Type.Caption.size, style = Tokens.Type.Caption.toTextStyle())
+                if (entries.isNotEmpty()) {
+                    Box(
+                        Modifier
+                            .clip(RoundedCornerShape(Tokens.Radius.Control))
+                            .primaryPress(enabled = resuming == null) { showClearAllConfirm = true }
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                    ) {
+                        MixText(
+                            text = "清空全部",
+                            color = Tokens.Color.Danger,
+                            fontSize = Tokens.Type.Caption.size,
+                            style = Tokens.Type.Caption.toTextStyle().copy(fontWeight = FontWeight.Medium),
+                        )
+                    }
+                }
             }
 
             error?.let { msg ->
@@ -338,6 +355,70 @@ fun HistoryScreen(
                 onDelete = {
                     ctx = null
                     deleteEntry(target.entry)
+                },
+            )
+        }
+
+        if (showClearAllConfirm) {
+            androidx.compose.material3.AlertDialog(
+                onDismissRequest = { showClearAllConfirm = false },
+                shape = RoundedCornerShape(Tokens.Radius.Dialog),
+                containerColor = Tokens.Color.PanelCanvas,
+                titleContentColor = Tokens.Color.TextPrimary,
+                textContentColor = Tokens.Color.TextSecondary,
+                title = {
+                    MixText(
+                        "清空全部阅读历史？",
+                        style = Tokens.Type.Subtitle.toTextStyle().copy(fontWeight = FontWeight.SemiBold),
+                        color = Tokens.Color.TextPrimary,
+                    )
+                },
+                text = {
+                    MixText(
+                        "将移除全部 ${entries.size} 条阅读历史记录，书架收藏与已下载章节不受影响，且无法撤销。",
+                        style = Tokens.Type.Body.toTextStyle(),
+                        color = Tokens.Color.TextSecondary,
+                    )
+                },
+                confirmButton = {
+                    Box(
+                        Modifier
+                            .clip(RoundedCornerShape(Tokens.Radius.Control))
+                            .primaryPress {
+                                showClearAllConfirm = false
+                                val coverUrls = entries.mapNotNull { it.coverUrl }.filter { it.isNotBlank() }
+                                repository.clearAllProgress()
+                                if (coverUrls.isNotEmpty()) {
+                                    scope.launch {
+                                        withContext(Dispatchers.IO) {
+                                            val active = CoverCache.collectActiveCoverUrls(repository)
+                                            CoverCache.evictIfUnreferenced(coverUrls, active)
+                                        }
+                                    }
+                                }
+                            }
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                    ) {
+                        MixText(
+                            "确认清空",
+                            style = Tokens.Type.Caption.toTextStyle().copy(fontWeight = FontWeight.SemiBold),
+                            color = Tokens.Color.Danger,
+                        )
+                    }
+                },
+                dismissButton = {
+                    Box(
+                        Modifier
+                            .clip(RoundedCornerShape(Tokens.Radius.Control))
+                            .primaryPress { showClearAllConfirm = false }
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                    ) {
+                        MixText(
+                            "取消",
+                            style = Tokens.Type.Caption.toTextStyle(),
+                            color = Tokens.Color.TextSecondary,
+                        )
+                    }
                 },
             )
         }

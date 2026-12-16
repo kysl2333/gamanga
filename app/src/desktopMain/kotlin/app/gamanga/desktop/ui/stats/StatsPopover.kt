@@ -59,6 +59,8 @@ import androidx.compose.ui.window.PopupProperties
 import app.gamanga.desktop.data.ReadingStats
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 /**
@@ -87,9 +89,11 @@ fun StatsButton(
     modifier: Modifier = Modifier,
 ) {
     var expanded by remember { mutableStateOf(false) }
-    var stats by remember { mutableStateOf(statsProvider()) }
+    var stats by remember { mutableStateOf<ReadingStats?>(null) }
     LaunchedEffect(expanded) {
-        if (expanded) stats = statsProvider()
+        if (expanded) {
+            stats = withContext(Dispatchers.IO) { statsProvider() }
+        }
     }
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
@@ -147,7 +151,9 @@ fun StatsButton(
             )
         }
         if (expanded) {
-            StatsPopover(stats = stats, onDismiss = { expanded = false })
+            stats?.let { loaded ->
+                StatsPopover(stats = loaded, onDismiss = { expanded = false })
+            }
         }
     }
 }

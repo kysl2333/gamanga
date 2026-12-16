@@ -16,7 +16,9 @@ import app.gamanga.desktop.core.upscale.MangaUpscaleStore
 import app.gamanga.desktop.data.AutoCleanReadDownloads
 import app.gamanga.desktop.data.ChapterRefresh
 import app.gamanga.desktop.data.LibraryRepository
+import app.gamanga.desktop.data.LocalLibraryWatcher
 import app.gamanga.desktop.data.PageDiskCache
+import app.gamanga.desktop.data.ScanIgnoreRules
 import app.gamanga.desktop.data.backup.BackupManager
 import app.gamanga.desktop.model.ReaderCropSettings
 import app.gamanga.desktop.model.ReaderHudSettings
@@ -70,6 +72,9 @@ object SettingsSectionDefaults {
         AutoCleanReadDownloads.PREF_ENABLED to "0",
         AutoCleanReadDownloads.PREF_DAYS to AutoCleanReadDownloads.DEFAULT_DAYS.toString(),
         AutoCleanReadDownloads.PREF_INCLUDE_BOOKMARKED to "0",
+        ScanIgnoreRules.PREF_SCAN_IGNORE_RULES to "",
+        ScanIgnoreRules.PREF_SCAN_IGNORE_DEFAULT_ENABLED to "1",
+        LocalLibraryWatcher.PREF_ENABLED to "1",
     )
 
     val sourceNetworkDefaults: Map<String, String> = linkedMapOf(
@@ -89,6 +94,7 @@ object SettingsSectionDefaults {
     fun resetStorage(repository: LibraryRepository) {
         storageDefaults.forEach { (k, v) -> repository.setPref(k, v) }
         PageDiskCache.setMaxMb(PageDiskCache.DEFAULT_MAX_MB)
+        LocalLibraryWatcher.setEnabled(repository, true)
     }
 
     fun resetSourceNetwork(repository: LibraryRepository) {
@@ -134,6 +140,9 @@ object SettingsConfigCodec {
         add(AutoCleanReadDownloads.PREF_ENABLED)
         add(AutoCleanReadDownloads.PREF_DAYS)
         add(AutoCleanReadDownloads.PREF_INCLUDE_BOOKMARKED)
+        add(ScanIgnoreRules.PREF_SCAN_IGNORE_RULES)
+        add(ScanIgnoreRules.PREF_SCAN_IGNORE_DEFAULT_ENABLED)
+        add(LocalLibraryWatcher.PREF_ENABLED)
         // 源站刷新与安全限速（不含代理与 Cookie）
         add(ChapterRefresh.PREF_MODE)
         add(LibraryRepository.PREF_RATE_LIMIT_ENABLED)
@@ -143,6 +152,8 @@ object SettingsConfigCodec {
         add(ReaderSettings.KEY_ZOOM)
         add(ReaderSettings.KEY_DIRECTION)
         add(ReaderSettings.KEY_COVER_OFFSET)
+        add(ReaderSettings.KEY_DOUBLE_PAGE_GAP)
+        add(ReaderSettings.KEY_ANTI_MOIRE)
         add(ReaderCropSettings.KEY_CROP_MODE)
         add(ReaderCropSettings.KEY_CROP_MANUAL_H)
         add(ReaderCropSettings.KEY_CROP_MANUAL_V)

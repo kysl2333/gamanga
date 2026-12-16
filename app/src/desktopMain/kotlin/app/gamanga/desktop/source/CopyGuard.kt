@@ -34,6 +34,7 @@ class CopyGuard(
 ) {
 
     private val lock = Any()
+    private val persistLock = Any()
     private val _state = MutableStateFlow<CopyRestriction?>(null)
     val state: StateFlow<CopyRestriction?> = _state.asStateFlow()
     private var persistSave: ((String?) -> Unit)? = null
@@ -61,7 +62,7 @@ class CopyGuard(
                 clearStale = true
             }
         }
-        if (clearStale) runCatching { save(null) }
+        if (clearStale) persistLatestState()
     }
 
     /** 返回尚未过期的限制；已过期时自动清空。 */
@@ -77,7 +78,7 @@ class CopyGuard(
                 cur
             }
         }
-        if (expired) persistState(null)
+        if (expired) persistLatestState()
         return active
     }
 
@@ -89,7 +90,7 @@ class CopyGuard(
             else -> SHORT_DEFAULT_MS
         }
         var shouldLog = false
-        var updated: CopyRestriction? = null
+        var updated = false
         synchronized(lock) {
             val now = clock()
             val cur = _state.value?.takeIf { now < it.until }
@@ -99,12 +100,12 @@ class CopyGuard(
             if (cur == null || nextUntil > cur.until || nextKind != cur.kind) {
                 val next = CopyRestriction(nextKind, nextUntil)
                 _state.value = next
-                updated = next
+                updated = true
                 shouldLog = true
             }
         }
-        if (updated != null) {
-            persistState(updated)
+        if (updated) {
+            persistLatestState()
         }
         if (shouldLog) {
             AppLog.w("Copy", "restriction kind=${kind.name} pauseSec=${durationMs / 1000L}")
@@ -121,13 +122,16 @@ class CopyGuard(
         synchronized(lock) {
             _state.value = null
         }
-        persistState(null)
+        persistLatestState()
     }
 
-    private fun persistState(restriction: CopyRestriction?) {
-        val save = synchronized(lock) { persistSave } ?: return
-        val encoded = restriction?.let { "${it.kind.name}|${it.until}" }
-        runCatching { save(encoded) }
+    private fun persistLatestState() {
+        synchronized(persistLock) {
+            val (save, latest) = synchronized(lock) { persistSave to _state.value }
+            if (save == null) return
+            val encoded = latest?.let { "${it.kind.name}|${it.until}" }
+            runCatching { save(encoded) }
+        }
     }
 
     private fun parsePersisted(raw: String?): CopyRestriction? {

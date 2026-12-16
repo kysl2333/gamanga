@@ -1,10 +1,9 @@
 package app.gamanga.desktop.ui.reader
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
@@ -21,8 +20,8 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.drag
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -51,6 +50,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -76,9 +76,14 @@ import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toComposeImageBitmap
 import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.input.pointer.isPrimaryPressed
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
@@ -91,6 +96,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -110,8 +116,10 @@ import app.gamanga.desktop.model.ReaderMode
 import app.gamanga.desktop.ui.recommend.primaryPress
 import app.gamanga.desktop.ui.shell.DockIcons
 import app.gamanga.desktop.ui.theme.AppFont
+import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.Tokens
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.awt.Cursor
 import java.awt.Toolkit
@@ -153,8 +161,28 @@ private fun apiModelDisplayLabel(settings: AiTranslateSettings): String =
         .ifBlank { settings.savedApiProvider.defaultModel }
         .ifBlank { "AI API 接口" }
 
+/** 灵动条按需弹出的子卡类型（互斥展开）。 */
+internal enum class AiIslandPopover {
+    UPSCALE,
+    PARAMS,
+    ITEMS,
+}
+
+@Composable
+@ReadOnlyComposable
+internal fun aiPopoverSurfaceColor(): Color = when {
+    Tokens.Color.IsDark -> Tokens.Color.BgElevatedSolid
+    Tokens.Color.BgBase == Tokens.Color.BgElevatedSolid -> Tokens.Color.BgSunken
+    else -> Tokens.Color.BgBase
+}
+
+@Composable
+@ReadOnlyComposable
+internal fun aiOptionBoxColor(): Color =
+    if (Tokens.Color.IsDark) Tokens.Color.BgSunken else Tokens.Color.BgElevatedSolid
+
 /**
- * 阅读器 AI 工具宿主：聚合「超分辨率」与「AI 漫画翻译」，支持「完整面板 ↔ 迷你可拖动悬浮球」平滑缩放动效。
+ * 阅读器 AI 工具宿主：顶部可拖拽灵动胶囊条 + 按需弹出子卡，支持与迷你悬浮球平滑切换。
  */
 @Composable
 internal fun ReaderTranslateHost(
@@ -189,104 +217,216 @@ internal fun ReaderTranslateHost(
     onCancel: () -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
+    initialTopPadding: Dp = 58.dp,
+    dragOffset: Offset? = null,
+    onDragOffsetChange: ((Offset) -> Unit)? = null,
+    activePopover: AiIslandPopover? = null,
+    onActivePopoverChange: ((AiIslandPopover?) -> Unit)? = null,
 ) {
-    var dragOffset by remember { mutableStateOf(Offset.Zero) }
-    val density = LocalDensity.current
-    val anyLoading = pageSlots.any { it.loading } || backgroundTranslating
+    var internalDragOffset by remember { mutableStateOf(Offset.Zero) }
+    var internalPopover by remember { mutableStateOf<AiIslandPopover?>(null) }
+    val currentDragOffset = dragOffset ?: internalDragOffset
+    val currentPopover = if (onActivePopoverChange != null) activePopover else internalPopover
+    fun updateDragOffset(next: Offset) {
+        if (onDragOffsetChange != null) onDragOffsetChange(next) else internalDragOffset = next
+    }
+    fun updatePopover(next: AiIslandPopover?) {
+        if (onActivePopoverChange != null) onActivePopoverChange(next) else internalPopover = next
+    }
 
-    Box(
-        modifier = modifier.offset { IntOffset(dragOffset.x.roundToInt(), dragOffset.y.roundToInt()) },
-        contentAlignment = Alignment.TopEnd,
-    ) {
-        AnimatedContent(
-            targetState = minimized,
-            transitionSpec = {
-                if (!targetState) {
-                    (fadeIn(tween(180)) + scaleIn(
-                        initialScale = 0.72f,
-                        transformOrigin = TransformOrigin(1f, 0f),
-                        animationSpec = spring(dampingRatio = 0.80f, stiffness = 460f),
-                    )) togetherWith (fadeOut(tween(110)) + scaleOut(
-                        targetScale = 0.72f,
-                        transformOrigin = TransformOrigin(1f, 0f),
-                        animationSpec = tween(110),
-                    ))
-                } else {
-                    (fadeIn(tween(150)) + scaleIn(
-                        initialScale = 0.78f,
-                        transformOrigin = TransformOrigin(1f, 0f),
-                        animationSpec = spring(dampingRatio = 0.84f, stiffness = 500f),
-                    )) togetherWith (fadeOut(tween(120)) + scaleOut(
-                        targetScale = 0.72f,
-                        transformOrigin = TransformOrigin(1f, 0f),
-                        animationSpec = tween(120),
-                    ))
+    var hostSize by remember { mutableStateOf(IntSize.Zero) }
+    var popoverHeightPx by remember { mutableIntStateOf(0) }
+    val density = LocalDensity.current
+    val reduceMotion = LocalReduceMotion.current
+    val anyLoading = pageSlots.any { it.loading } || backgroundTranslating
+    val initialTopPx = with(density) { initialTopPadding.toPx() }
+    val marginPx = with(density) { 12.dp.toPx() }
+    val bottomGuardPx = with(density) { 84.dp.toPx() }
+    val capsuleHeightPx = with(density) { 44.dp.toPx() }
+    val popoverGapPx = with(density) { 8.dp.toPx() }
+
+    LaunchedEffect(minimized) {
+        if (minimized) {
+            updatePopover(null)
+            popoverHeightPx = 0
+        }
+    }
+    LaunchedEffect(currentPopover) {
+        if (currentPopover == null) popoverHeightPx = 0
+    }
+
+    fun clampDragOffset(candidate: Offset, contentWidthPx: Float, contentHeightPx: Float): Offset {
+        if (viewportSize.width <= 0 || viewportSize.height <= 0) return candidate
+        val effectiveW = contentWidthPx.coerceAtLeast(with(density) { 48.dp.toPx() })
+        val effectiveH = contentHeightPx.coerceAtLeast(capsuleHeightPx)
+        val maxHorizontal = ((viewportSize.width - effectiveW) / 2f - marginPx).coerceAtLeast(0f)
+        val minY = marginPx - initialTopPx
+        val maxDown = (viewportSize.height - initialTopPx - effectiveH - bottomGuardPx).coerceAtLeast(minY)
+        return Offset(
+            x = candidate.x.coerceIn(-maxHorizontal, maxHorizontal),
+            y = candidate.y.coerceIn(minY, maxDown),
+        )
+    }
+
+    LaunchedEffect(minimized, viewportSize, hostSize, currentPopover) {
+        if (hostSize.width > 0 && hostSize.height > 0) {
+            val ballPx = with(density) { 48.dp.toPx() }
+            val clampH = if (minimized) ballPx else capsuleHeightPx
+            val clamped = clampDragOffset(currentDragOffset, hostSize.width.toFloat(), clampH)
+            if (clamped != currentDragOffset) updateDragOffset(clamped)
+        }
+    }
+
+    val capsuleTopY = initialTopPx + currentDragOffset.y
+    val capsuleBottomY = capsuleTopY + capsuleHeightPx
+    val spaceAbovePx = (capsuleTopY - marginPx).coerceAtLeast(0f)
+    val spaceBelowPx = if (viewportSize.height > 0) {
+        (viewportSize.height - capsuleBottomY - bottomGuardPx).coerceAtLeast(0f)
+    } else {
+        Float.MAX_VALUE
+    }
+    val estimatedPopoverPx = when (currentPopover) {
+        AiIslandPopover.UPSCALE -> with(density) { 124.dp.toPx() }
+        AiIslandPopover.PARAMS -> with(density) { 196.dp.toPx() }
+        AiIslandPopover.ITEMS -> with(density) { 320.dp.toPx() }
+        null -> 0f
+    }
+    val neededPopoverPx = if (popoverHeightPx > 0) popoverHeightPx.toFloat() else estimatedPopoverPx
+    val openPopoverAbove = !minimized &&
+        viewportSize.height > 0 &&
+        currentPopover != null &&
+        (spaceBelowPx - popoverGapPx) < neededPopoverPx &&
+        spaceAbovePx > spaceBelowPx
+    val popoverMaxHeight = if (viewportSize.height > 0) {
+        val availPx = (if (openPopoverAbove) spaceAbovePx else spaceBelowPx) - popoverGapPx
+        with(density) { availPx.coerceAtLeast(120.dp.toPx()).toDp() }.coerceAtMost(520.dp)
+    } else {
+        520.dp
+    }
+    val viewportWidthDp = if (viewportSize.width > 0) with(density) { viewportSize.width.toDp() } else 0.dp
+    // CONSTRAINT: 向上翻转子卡时将容器整体上移子卡高度与间距，使胶囊屏幕位置保持静止且子卡完全落在父节点命中边界内。
+    val upwardShiftPx = if (openPopoverAbove && popoverHeightPx > 0) popoverHeightPx + popoverGapPx else 0f
+    val visualOffsetY = (currentDragOffset.y - upwardShiftPx).coerceAtLeast(marginPx - initialTopPx)
+
+    Box(modifier = modifier) {
+        if (!minimized && currentPopover != null) {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .pointerInput(Unit) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            if (!currentEvent.buttons.isPrimaryPressed) return@awaitEachGesture
+                            down.consume()
+                            val up = waitForUpOrCancellation()
+                            if (up != null) {
+                                up.consume()
+                                updatePopover(null)
+                            }
+                        }
+                    }
+                    .testTag("reader-translate-popover-scrim"),
+            )
+        }
+
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = initialTopPadding)
+                .offset { IntOffset(currentDragOffset.x.roundToInt(), visualOffsetY.roundToInt()) }
+                .onSizeChanged { hostSize = it },
+            contentAlignment = Alignment.TopCenter,
+        ) {
+            val dragHolder = remember {
+                object {
+                    var value: Offset = Offset.Zero
                 }
-            },
-            label = "readerTranslateMorph",
-        ) { isBall ->
-            if (isBall) {
-                ReaderTranslateBall(
-                    loading = anyLoading,
-                    onDrag = { delta ->
-                        if (viewportSize.width > 0 && viewportSize.height > 0) {
+            }
+            dragHolder.value = currentDragOffset
+            AnimatedContent(
+                targetState = minimized,
+                transitionSpec = {
+                    if (reduceMotion) {
+                        fadeIn(Tokens.Motion.tweenOrSnap(80, true)) togetherWith
+                            fadeOut(Tokens.Motion.tweenOrSnap(60, true))
+                    } else if (!targetState) {
+                        (fadeIn(Tokens.Motion.tweenOrSnap(170, false)) + scaleIn(
+                            initialScale = 0.82f,
+                            transformOrigin = TransformOrigin(0.5f, 0f),
+                            animationSpec = Tokens.Motion.springOrSnap(false, dampingRatio = 0.82f, stiffness = 460f),
+                        )) togetherWith (fadeOut(Tokens.Motion.tweenOrSnap(110, false)) + scaleOut(
+                            targetScale = 0.82f,
+                            transformOrigin = TransformOrigin(0.5f, 0f),
+                            animationSpec = Tokens.Motion.tweenOrSnap(110, false),
+                        ))
+                    } else {
+                        (fadeIn(Tokens.Motion.tweenOrSnap(150, false)) + scaleIn(
+                            initialScale = 0.80f,
+                            transformOrigin = TransformOrigin(0.5f, 0f),
+                            animationSpec = Tokens.Motion.springOrSnap(false, dampingRatio = 0.84f, stiffness = 500f),
+                        )) togetherWith (fadeOut(Tokens.Motion.tweenOrSnap(110, false)) + scaleOut(
+                            targetScale = 0.80f,
+                            transformOrigin = TransformOrigin(0.5f, 0f),
+                            animationSpec = Tokens.Motion.tweenOrSnap(110, false),
+                        ))
+                    }
+                },
+                label = "readerTranslateMorph",
+            ) { isBall ->
+                if (isBall) {
+                    ReaderTranslateBall(
+                        loading = anyLoading,
+                        onDrag = { delta ->
                             val ballPx = with(density) { 48.dp.toPx() }
-                            val maxLeft = (viewportSize.width - ballPx - 24f).coerceAtLeast(0f)
-                            val maxDown = (viewportSize.height - ballPx - 96f).coerceAtLeast(0f)
-                            dragOffset = Offset(
-                                x = (dragOffset.x + delta.x).coerceIn(-maxLeft, 12f),
-                                y = (dragOffset.y + delta.y).coerceIn(-48f, maxDown),
-                            )
-                        } else {
-                            dragOffset += delta
-                        }
-                    },
-                    onExpand = onToggleMinimized,
-                )
-            } else {
-                val targetWidthDp = if (shouldShowMultiSlotTabs(pageSlots)) 440.dp else 388.dp
-                val panelWidthPx = with(density) { targetWidthDp.toPx() }
-                ReaderTranslatePanel(
-                    settings = settings,
-                    pageSlots = pageSlots,
-                    pageCount = pageCount,
-                    readerMode = readerMode,
-                    isDoublePage = isDoublePage,
-                    readingOrderRtl = readingOrderRtl,
-                    continuousActive = continuousActive,
-                    regionSelecting = regionSelecting,
-                    overlayOnPage = overlayOnPage,
-                    upscaleEnabled = upscaleEnabled,
-                    upscaleModel = upscaleModel,
-                    onSelectUpscale = onSelectUpscale,
-                    onMinimize = onToggleMinimized,
-                    onToggleOverlayOnPage = onToggleOverlayOnPage,
-                    onSwitchTranslateMode = onSwitchTranslateMode,
-                    onChangeReasoningEffort = onChangeReasoningEffort,
-                    onChangeTargetLang = onChangeTargetLang,
-                    onChangeTextDirection = onChangeTextDirection,
-                    onToggleContinuous = onToggleContinuous,
-                    onTogglePrefetchNext = onTogglePrefetchNext,
-                    onDrag = { delta ->
-                        if (viewportSize.width > 0 && viewportSize.height > 0) {
-                            val maxLeft = (viewportSize.width - panelWidthPx - 24f).coerceAtLeast(0f)
-                            val maxDown = (viewportSize.height - 220f).coerceAtLeast(0f)
-                            dragOffset = Offset(
-                                x = (dragOffset.x + delta.x).coerceIn(-maxLeft, 24f),
-                                y = (dragOffset.y + delta.y).coerceIn(-48f, maxDown),
-                            )
-                        } else {
-                            dragOffset += delta
-                        }
-                    },
-                    onTranslateFullPage = onTranslateFullPage,
-                    onPauseContinuous = onPauseContinuous,
-                    onTranslateSingleSlot = onTranslateSingleSlot,
-                    onCancelSingleSlot = onCancelSingleSlot,
-                    onStartRegionSelect = onStartRegionSelect,
-                    onCancel = onCancel,
-                    onClose = onClose,
-                )
+                            val next = clampDragOffset(dragHolder.value + delta, ballPx, ballPx)
+                            dragHolder.value = next
+                            updateDragOffset(next)
+                        },
+                        onExpand = onToggleMinimized,
+                    )
+                } else {
+                    ReaderTranslatePanel(
+                        settings = settings,
+                        pageSlots = pageSlots,
+                        pageCount = pageCount,
+                        readerMode = readerMode,
+                        isDoublePage = isDoublePage,
+                        readingOrderRtl = readingOrderRtl,
+                        continuousActive = continuousActive,
+                        regionSelecting = regionSelecting,
+                        overlayOnPage = overlayOnPage,
+                        upscaleEnabled = upscaleEnabled,
+                        upscaleModel = upscaleModel,
+                        onSelectUpscale = onSelectUpscale,
+                        onMinimize = onToggleMinimized,
+                        onToggleOverlayOnPage = onToggleOverlayOnPage,
+                        onSwitchTranslateMode = onSwitchTranslateMode,
+                        onChangeReasoningEffort = onChangeReasoningEffort,
+                        onChangeTargetLang = onChangeTargetLang,
+                        onChangeTextDirection = onChangeTextDirection,
+                        onToggleContinuous = onToggleContinuous,
+                        onTogglePrefetchNext = onTogglePrefetchNext,
+                        onDrag = { delta ->
+                            val w = if (hostSize.width > 0) hostSize.width.toFloat() else with(density) { 540.dp.toPx() }
+                            val next = clampDragOffset(dragHolder.value + delta, w, capsuleHeightPx)
+                            dragHolder.value = next
+                            updateDragOffset(next)
+                        },
+                        onTranslateFullPage = onTranslateFullPage,
+                        onPauseContinuous = onPauseContinuous,
+                        onTranslateSingleSlot = onTranslateSingleSlot,
+                        onCancelSingleSlot = onCancelSingleSlot,
+                        onStartRegionSelect = onStartRegionSelect,
+                        onCancel = onCancel,
+                        onClose = onClose,
+                        activePopover = currentPopover,
+                        onActivePopoverChange = ::updatePopover,
+                        openPopoverAbove = openPopoverAbove,
+                        popoverMaxHeight = popoverMaxHeight,
+                        onPopoverHeightChanged = { popoverHeightPx = it },
+                        viewportWidthDp = viewportWidthDp,
+                    )
+                }
             }
         }
     }
@@ -304,9 +444,11 @@ private fun ReaderTranslateBall(
     val latestOnDrag by rememberUpdatedState(onDrag)
     val latestOnExpand by rememberUpdatedState(onExpand)
     val dragThresholdPx = with(LocalDensity.current) { 3.dp.toPx() }
+    var ballCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
     Box(
         Modifier
             .size(48.dp)
+            .onGloballyPositioned { ballCoords = it }
             .shadow(
                 elevation = 14.dp,
                 shape = CircleShape,
@@ -321,13 +463,18 @@ private fun ReaderTranslateBall(
             .pointerInput(dragThresholdPx) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
+                    if (!currentEvent.buttons.isPrimaryPressed) return@awaitEachGesture
                     down.consume()
+                    val startRoot = ballCoords?.localToRoot(down.position) ?: down.position
+                    var lastRoot = startRoot
                     var moved = false
                     var totalDx = 0f
                     var totalDy = 0f
-                    // CONSTRAINT: 宿主通过 .offset 移动自身时必须使用 positionChange()，且桌面端须用 3dp 极小拖动阈值并在首帧补齐累计位移，避免迟滞与抖动。
+                    // CONSTRAINT: 使用 root 坐标差分计算位移，避免 .offset 移动自身后产生局部坐标系反馈漂移。
                     drag(down.id) { change ->
-                        val delta = change.positionChange()
+                        val curRoot = ballCoords?.localToRoot(change.position) ?: change.position
+                        val delta = curRoot - lastRoot
+                        lastRoot = curRoot
                         change.consume()
                         if (!moved) {
                             totalDx += delta.x
@@ -367,10 +514,7 @@ private fun ReaderTranslateBall(
 }
 
 /**
- * 阅读器可自由拖动的 AI 翻译浮层面板：
- * - 自动识别单页与双页模式，双页时分别展示两页的思考过程与译文；
- * - 内置「持续翻译」与「提前预译」（仅持续翻译开启时可用）；
- * - 顶栏支持收起为翻译球与关闭。
+ * 阅读器可自由拖动的 AI 工具灵动悬浮条。
  */
 @Composable
 internal fun ReaderTranslatePanel(
@@ -403,21 +547,41 @@ internal fun ReaderTranslatePanel(
     onCancel: () -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
+    activePopover: AiIslandPopover? = null,
+    onActivePopoverChange: ((AiIslandPopover?) -> Unit)? = null,
+    openPopoverAbove: Boolean = false,
+    popoverMaxHeight: Dp = 520.dp,
+    onPopoverHeightChanged: (Int) -> Unit = {},
+    viewportWidthDp: Dp = 0.dp,
 ) {
     val latestOnDrag by rememberUpdatedState(onDrag)
+    val dragThresholdPx = with(LocalDensity.current) { 3.dp.toPx() }
+    val reduceMotion = LocalReduceMotion.current
+
+    var internalPopover by remember { mutableStateOf<AiIslandPopover?>(null) }
+    val currentPopover = if (onActivePopoverChange != null) activePopover else internalPopover
+    fun setPopover(next: AiIslandPopover?) {
+        if (onActivePopoverChange != null) onActivePopoverChange(next) else internalPopover = next
+    }
     var showThinkingBox by remember { mutableStateOf(false) }
-    var showItemsList by remember { mutableStateOf(false) }
     var copiedNotice by remember { mutableStateOf<String?>(null) }
-    // 多页视图筛选（双页模式 / 条漫同屏多页）：-1 表示同屏全部，否则为对应 pageIndex
     var focusedPageIndex by remember { mutableIntStateOf(-1) }
+
+    LaunchedEffect(copiedNotice) {
+        if (copiedNotice != null) {
+            delay(1800)
+            copiedNotice = null
+        }
+    }
 
     val hasTwoSlots = isDoublePage && pageSlots.size >= 2
     val hasMultiSlots = pageSlots.size >= 2
     val anyLoading = pageSlots.any { it.loading }
+    val anyError = pageSlots.any { it.error != null }
+    val anyTimeout = pageSlots.any { it.timedOutPrompt }
     val totalItemsCount = pageSlots.sumOf { it.result?.items?.size ?: 0 }
     val anyItems = totalItemsCount > 0
     val anyResult = pageSlots.any { it.result != null }
-    val anyError = pageSlots.any { it.error != null }
     val anyThinkingOrRaw = pageSlots.any { slot ->
         slot.streamingThinking.isNotBlank() ||
             slot.streamingRaw.isNotBlank() ||
@@ -447,6 +611,13 @@ internal fun ReaderTranslatePanel(
         }
         if (emptyWithOutput) {
             showThinkingBox = true
+            setPopover(AiIslandPopover.ITEMS)
+        }
+    }
+
+    LaunchedEffect(anyTimeout) {
+        if (anyTimeout) {
+            setPopover(AiIslandPopover.ITEMS)
         }
     }
 
@@ -456,12 +627,10 @@ internal fun ReaderTranslatePanel(
         }
     }
 
-    val panelWidth by animateDpAsState(
-        targetValue = if (showMultiSlotTabs) 440.dp else 388.dp,
-        animationSpec = spring(dampingRatio = 0.86f, stiffness = 420f),
-        label = "translatePanelWidth",
-    )
-    val shape = RoundedCornerShape(Tokens.Radius.Drawer)
+    fun togglePopover(target: AiIslandPopover) {
+        setPopover(if (currentPopover == target) null else target)
+    }
+
     val displaySlots = remember(pageSlots, focusedPageIndex, showMultiSlotTabs) {
         if (!showMultiSlotTabs || focusedPageIndex == -1) pageSlots
         else pageSlots.filter { it.pageIndex == focusedPageIndex }.ifEmpty { pageSlots }
@@ -495,51 +664,111 @@ internal fun ReaderTranslatePanel(
         }
     }
 
-    Column(
-        modifier
-            .width(panelWidth)
-            .heightIn(min = 180.dp, max = 660.dp)
-            .shadow(
-                elevation = 20.dp,
-                shape = shape,
-                clip = false,
-                ambientColor = Color(0x1F000000),
-                spotColor = Color(0x33000000),
-            )
-            .clip(shape)
-            .background(Tokens.Color.ReaderSurface)
-            .border(1.dp, Tokens.Color.ReaderSurfaceBorder, shape)
-            // 吞掉面板空白区域的点击，避免穿透至底层漫画翻页或显隐菜单
-            .pointerInput(Unit) {
-                awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false)
-                    down.consume()
-                }
-            }
-            .padding(14.dp)
-            .testTag("reader-translate-panel"),
-        verticalArrangement = Arrangement.spacedBy(9.dp),
-    ) {
-        // 顶栏（按住整条标题栏可任意拖动）
+    val apiModelLabel = apiModelDisplayLabel(settings)
+    val compactBar = viewportWidthDp > 0.dp && viewportWidthDp < 620.dp
+    val capsuleShape = RoundedCornerShape(999.dp)
+    val popoverShape = RoundedCornerShape(14.dp)
+    val popoverBg = aiPopoverSurfaceColor()
+    val optionBoxBg = aiOptionBoxColor()
+
+    val renderCapsule: @Composable () -> Unit = {
+        var capsuleCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
         Row(
             Modifier
-                .fillMaxWidth()
-                .pointerHoverIcon(PointerIcon(Cursor.getPredefinedCursor(Cursor.MOVE_CURSOR)))
-                .pointerInput(Unit) {
-                    detectDragGestures { change, dragAmount ->
-                        change.consume()
-                        latestOnDrag(dragAmount)
+                .onGloballyPositioned { capsuleCoords = it }
+                .height(44.dp)
+                .shadow(
+                    elevation = 18.dp,
+                    shape = capsuleShape,
+                    clip = false,
+                    ambientColor = Color(0x22000000),
+                    spotColor = Color(0x36000000),
+                )
+                .clip(capsuleShape)
+                .background(Tokens.Color.ReaderSurface)
+                .border(1.dp, Tokens.Color.ReaderSurfaceBorder, capsuleShape)
+                // CONSTRAINT: 宿主通过 .offset 移动自身时必须用 localToRoot 计算屏幕根坐标增量，避免位置反馈导致游标漂移；桌面端须用 3dp 极小拖动阈值并在首帧补齐累计位移。
+                .pointerInput(dragThresholdPx) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = true)
+                        if (!currentEvent.buttons.isPrimaryPressed) return@awaitEachGesture
+                        down.consume()
+                        var lastRoot = capsuleCoords?.localToRoot(down.position) ?: down.position
+                        var moved = false
+                        var totalDx = 0f
+                        var totalDy = 0f
+                        drag(down.id) { change ->
+                            val curRoot = capsuleCoords?.localToRoot(change.position) ?: change.position
+                            val delta = curRoot - lastRoot
+                            lastRoot = curRoot
+                            change.consume()
+                            if (!moved) {
+                                totalDx += delta.x
+                                totalDy += delta.y
+                                if (abs(totalDx) >= dragThresholdPx || abs(totalDy) >= dragThresholdPx) {
+                                    moved = true
+                                    latestOnDrag(Offset(totalDx, totalDy))
+                                }
+                            } else if (delta != Offset.Zero) {
+                                latestOnDrag(delta)
+                            }
+                        }
                     }
-                },
+                }
+                .padding(start = 10.dp, end = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
-            Box(
+            var handleCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+            Row(
                 Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(Tokens.Color.AccentSoft)
-                    .padding(horizontal = 6.dp, vertical = 2.dp),
-                contentAlignment = Alignment.Center,
+                    .onGloballyPositioned { handleCoords = it }
+                    .clip(RoundedCornerShape(999.dp))
+                    .pointerHoverIcon(PointerIcon(Cursor.getPredefinedCursor(Cursor.MOVE_CURSOR)))
+                    .pointerInput(dragThresholdPx) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            if (!currentEvent.buttons.isPrimaryPressed) return@awaitEachGesture
+                            down.consume()
+                            val startRoot = handleCoords?.localToRoot(down.position) ?: down.position
+                            var lastRoot = startRoot
+                            var moved = false
+                            var totalDx = 0f
+                            var totalDy = 0f
+                            drag(down.id) { change ->
+                                val curRoot = handleCoords?.localToRoot(change.position) ?: change.position
+                                val delta = curRoot - lastRoot
+                                lastRoot = curRoot
+                                change.consume()
+                                if (!moved) {
+                                    totalDx += delta.x
+                                    totalDy += delta.y
+                                    if (abs(totalDx) >= dragThresholdPx || abs(totalDy) >= dragThresholdPx) {
+                                        moved = true
+                                        latestOnDrag(Offset(totalDx, totalDy))
+                                    }
+                                } else if (delta != Offset.Zero) {
+                                    latestOnDrag(delta)
+                                }
+                            }
+                        }
+                    }
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                    .testTag("reader-translate-drag-handle"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
+                val gripColor = Tokens.Color.ReaderInkAccent.copy(alpha = 0.65f)
+                Canvas(Modifier.size(width = 6.dp, height = 10.dp)) {
+                    val r = 0.9.dp.toPx()
+                    val xs = listOf(size.width * 0.25f, size.width * 0.75f)
+                    val ys = listOf(size.height * 0.18f, size.height * 0.5f, size.height * 0.82f)
+                    xs.forEach { cx ->
+                        ys.forEach { cy ->
+                            drawCircle(color = gripColor, radius = r, center = Offset(cx, cy))
+                        }
+                    }
+                }
                 Text(
                     "AI",
                     color = Tokens.Color.ReaderInkAccent,
@@ -548,29 +777,126 @@ internal fun ReaderTranslatePanel(
                     letterSpacing = 0.4.sp,
                 )
             }
-            Spacer(Modifier.width(7.dp))
-            Text(
-                "AI 工具",
-                color = Tokens.Color.ReaderInk,
-                fontSize = 13.5.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                modifier = Modifier.weight(1f),
-            )
-            if (headerPageText.isNotEmpty()) {
-                Text(
-                    headerPageText,
-                    color = Tokens.Color.ReaderInkSecondary,
-                    fontSize = 11.sp,
-                    maxLines = 1,
-                )
-                Spacer(Modifier.width(6.dp))
+
+            when {
+                !settings.enabled -> {
+                    IslandCapsulePill(
+                        label = "未启用 ▾",
+                        active = currentPopover == AiIslandPopover.PARAMS,
+                        onClick = { togglePopover(AiIslandPopover.PARAMS) },
+                    )
+                }
+                !settings.isReady -> {
+                    IslandCapsulePill(
+                        label = "配置翻译 ▾",
+                        primary = true,
+                        onClick = { togglePopover(AiIslandPopover.PARAMS) },
+                    )
+                }
+                else -> {
+                    if (settings.continuousTranslate && continuousActive) {
+                        IslandCapsulePill(
+                            label = if (compactBar) "暂停" else "暂停持续翻译",
+                            active = true,
+                            loading = anyLoading,
+                            onClick = onPauseContinuous,
+                        )
+                    } else {
+                        IslandCapsulePill(
+                            label = when {
+                                compactBar -> if (hasTwoSlots) "双页" else "整页"
+                                hasTwoSlots -> "翻译双页"
+                                else -> AiTranslateMode.FULL_PAGE.label
+                            },
+                            primary = true,
+                            enabled = !anyLoading,
+                            loading = anyLoading,
+                            onClick = { onTranslateFullPage(anyResult) },
+                        )
+                    }
+                    if (anyLoading && !(settings.continuousTranslate && continuousActive)) {
+                        IslandCapsulePill(
+                            label = "取消",
+                            onClick = onCancel,
+                        )
+                    }
+                    IslandCapsulePill(
+                        label = if (regionSelecting) "框选中…" else "框选",
+                        active = regionSelecting,
+                        enabled = !anyLoading,
+                        onClick = onStartRegionSelect,
+                    )
+                    if (anyItems) {
+                        IslandCapsulePill(
+                            label = if (overlayOnPage) "看原文" else "看译文",
+                            active = !overlayOnPage,
+                            onClick = onToggleOverlayOnPage,
+                        )
+                    }
+                }
             }
-            // 收起为 AI 悬浮球按钮
+
             Box(
                 Modifier
-                    .size(24.dp)
-                    .clip(RoundedCornerShape(6.dp))
+                    .padding(horizontal = 2.dp)
+                    .width(1.dp)
+                    .height(18.dp)
+                    .background(Tokens.Color.BorderHairline),
+            )
+
+            IslandCapsulePill(
+                label = "参数 ▾",
+                active = currentPopover == AiIslandPopover.PARAMS,
+                modifier = Modifier.testTag("reader-translate-popover-params"),
+                onClick = { togglePopover(AiIslandPopover.PARAMS) },
+            )
+            val itemsPillLabel = when {
+                anyTimeout -> "译文 ! ▾"
+                anyError -> "译文 ! ▾"
+                anyLoading -> "译文中… ▾"
+                anyItems -> "译文 ($totalItemsCount) ▾"
+                else -> "译文 ▾"
+            }
+            IslandCapsulePill(
+                label = itemsPillLabel,
+                active = currentPopover == AiIslandPopover.ITEMS,
+                danger = anyError || anyTimeout,
+                modifier = Modifier.testTag("reader-translate-popover-items"),
+                onClick = { togglePopover(AiIslandPopover.ITEMS) },
+            )
+
+            Box(
+                Modifier
+                    .padding(horizontal = 2.dp)
+                    .width(1.dp)
+                    .height(18.dp)
+                    .background(Tokens.Color.BorderHairline),
+            )
+
+            IslandCapsulePill(
+                label = if (compactBar) {
+                    "${if (upscaleEnabled) upscaleModel.shortLabel else "超分"} ▾"
+                } else {
+                    "超分: ${if (upscaleEnabled) upscaleModel.shortLabel else "关闭"} ▾"
+                },
+                active = currentPopover == AiIslandPopover.UPSCALE,
+                accentIndicator = upscaleEnabled,
+                modifier = Modifier.testTag("reader-translate-popover-upscale"),
+                onClick = { togglePopover(AiIslandPopover.UPSCALE) },
+            )
+
+            Box(
+                Modifier
+                    .padding(horizontal = 2.dp)
+                    .width(1.dp)
+                    .height(18.dp)
+                    .background(Tokens.Color.BorderHairline),
+            )
+
+            Box(
+                Modifier
+                    .size(26.dp)
+                    .clip(CircleShape)
                     .primaryPress(onMinimize)
                     .testTag("reader-translate-minimize-btn"),
                 contentAlignment = Alignment.Center,
@@ -585,11 +911,10 @@ internal fun ReaderTranslatePanel(
                     )
                 }
             }
-            Spacer(Modifier.width(2.dp))
             Box(
                 Modifier
-                    .size(24.dp)
-                    .clip(RoundedCornerShape(6.dp))
+                    .size(26.dp)
+                    .clip(CircleShape)
                     .primaryPress(onClose),
                 contentAlignment = Alignment.Center,
             ) {
@@ -601,549 +926,721 @@ internal fun ReaderTranslatePanel(
                 )
             }
         }
+    }
 
-        // 分段 1：AI 漫画翻译（置顶；占剩余弹性高度并自带滚轮滚动条，确保底部超分卡永远不被遮挡）
-        val bodyScroll = rememberScrollState()
-        val apiModelLabel = apiModelDisplayLabel(settings)
-        Box(
-            Modifier
-                .fillMaxWidth()
-                .weight(1f, fill = false),
+    var renderedPopover by remember { mutableStateOf<AiIslandPopover?>(null) }
+    if (currentPopover != null) {
+        renderedPopover = currentPopover
+    }
+
+    val renderPopover: @Composable () -> Unit = {
+        AnimatedVisibility(
+            visible = currentPopover != null,
+            enter = if (openPopoverAbove) {
+                fadeIn(Tokens.Motion.tweenOrSnap(150, reduceMotion))
+            } else {
+                Tokens.Motion.fadeOrExpandEnter(reduceMotion, durationMs = 170)
+            },
+            exit = if (openPopoverAbove) {
+                fadeOut(Tokens.Motion.tweenOrSnap(120, reduceMotion))
+            } else {
+                Tokens.Motion.fadeOrShrinkExit(reduceMotion, durationMs = 140)
+            },
         ) {
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .verticalScroll(bodyScroll)
-                .padding(end = if (bodyScroll.maxValue > 0) 8.dp else 0.dp),
-            verticalArrangement = Arrangement.spacedBy(9.dp),
-        ) {
-        Row(
-            Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Icon(
-                    DockIcons.Translate,
-                    contentDescription = null,
-                    tint = Tokens.Color.ReaderInkAccent,
-                    modifier = Modifier.size(14.dp),
-                )
-                Text(
-                    "AI 漫画翻译",
-                    color = Tokens.Color.ReaderInk,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
-            Text(
-                when {
-                    !settings.enabled -> "未启用"
-                    settings.isFreeMode -> "免费翻译（B站）"
-                    else -> apiModelLabel
+            val currentPop = currentPopover ?: renderedPopover ?: return@AnimatedVisibility
+            val targetWidth by animateDpAsState(
+                targetValue = when (currentPop) {
+                    AiIslandPopover.UPSCALE -> 320.dp
+                    AiIslandPopover.PARAMS -> 436.dp
+                    AiIslandPopover.ITEMS -> if (showMultiSlotTabs) 464.dp else 420.dp
                 },
-                color = Tokens.Color.ReaderInkSecondary,
-                fontSize = 11.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.widthIn(max = 170.dp),
+                animationSpec = Tokens.Motion.springOrSnap(reduceMotion, dampingRatio = 0.86f, stiffness = 440f),
+                label = "aiPopoverWidth",
             )
-        }
-
-        when {
-            !settings.enabled -> {
-                Column(
-                    Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(Tokens.Color.BgSunken)
-                        .padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Text(
-                        "AI 漫画翻译尚未开启",
-                        color = Tokens.Color.ReaderInk,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                    )
-                    Text(
-                        "可前往主界面「设置 → AI 与插件 → AI 漫画翻译」启用后使用。",
-                        color = Tokens.Color.ReaderInkSecondary,
-                        fontSize = 11.5.sp,
-                        lineHeight = 16.sp,
-                    )
-                }
-            }
-
-            !settings.isReady -> {
-                Column(
-                    Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(Tokens.Color.BgSunken)
-                        .padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        "尚未配置 AI API 翻译接口",
-                        color = Tokens.Color.ReaderInk,
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.Medium,
-                    )
-                    Text(
-                        "可前往主界面「设置 → AI 与插件 → AI 漫画翻译」填写 API Key，或直接切换为免 Key 的免费翻译（B站）。",
-                        color = Tokens.Color.ReaderInkSecondary,
-                        fontSize = 11.5.sp,
-                        lineHeight = 16.sp,
-                    )
-                    TranslateActionChip(
-                        text = "切换为免费翻译（B站）",
-                        primary = true,
-                        enabled = true,
-                        modifier = Modifier.fillMaxWidth(),
-                        onClick = { onSwitchTranslateMode(true) },
-                    )
-                }
-            }
-
-            else -> {
-                // 操作按钮行：持续翻译运行中切换为「暂停持续翻译」，否则为整页/双页翻译
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    if (settings.continuousTranslate && continuousActive) {
-                        TranslateActionChip(
-                            text = "暂停持续翻译",
-                            primary = false,
-                            active = true,
-                            enabled = true,
-                            modifier = Modifier.weight(1f),
-                            onClick = onPauseContinuous,
-                        )
-                    } else {
-                        TranslateActionChip(
-                            text = if (hasTwoSlots) "翻译双页" else AiTranslateMode.FULL_PAGE.label,
-                            primary = true,
-                            enabled = !anyLoading,
-                            modifier = Modifier.weight(1f),
-                            onClick = { onTranslateFullPage(anyResult) },
-                        )
-                    }
-                    TranslateActionChip(
-                        text = if (regionSelecting) "框选中…" else AiTranslateMode.REGION.label,
-                        primary = false,
-                        active = regionSelecting,
-                        enabled = !anyLoading,
-                        modifier = Modifier.weight(1f),
-                        onClick = onStartRegionSelect,
-                    )
-                    if (anyLoading && !(settings.continuousTranslate && continuousActive)) {
-                        TranslateActionChip(
-                            text = "取消",
-                            primary = false,
-                            enabled = true,
-                            onClick = onCancel,
-                        )
-                    }
-                }
-
-                // 分组设置卡：上行「译为 + 翻译引擎」，下行「思考强度 + 持续翻译 + 提前预译 + 原文切换」
-                Column(
-                    Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(Tokens.Color.BgSunken)
-                        .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(10.dp))
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(7.dp),
-                ) {
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Text(
-                            "译为",
-                            color = Tokens.Color.ReaderInkSecondary,
-                            fontSize = 11.sp,
-                        )
-                        AppCompactDropdown(
-                            selectedLabel = settings.targetLang.label,
-                            enabled = !anyLoading,
-                            maxTriggerWidth = 78.dp,
-                            triggerFontSize = 11.sp,
-                            triggerHorizontalPadding = 7.dp,
-                            triggerVerticalPadding = 4.dp,
-                            options = TranslateTargetLang.entries.map { lang ->
-                                val selected = lang == settings.targetLang
-                                AppDropdownOption(
-                                    label = lang.label,
-                                    selected = selected,
-                                    onSelect = { if (!selected) onChangeTargetLang(lang) },
-                                )
-                            },
-                        )
-                        Text(
-                            "排版",
-                            color = Tokens.Color.ReaderInkSecondary,
-                            fontSize = 11.sp,
-                        )
-                        AppCompactDropdown(
-                            selectedLabel = settings.textDirection.label,
-                            enabled = true,
-                            maxTriggerWidth = 54.dp,
-                            triggerFontSize = 11.sp,
-                            triggerHorizontalPadding = 7.dp,
-                            triggerVerticalPadding = 4.dp,
-                            options = TranslateTextDirection.entries.map { dir ->
-                                val selected = dir == settings.textDirection
-                                AppDropdownOption(
-                                    label = when (dir) {
-                                        TranslateTextDirection.AUTO -> "自动（推荐）"
-                                        TranslateTextDirection.VERTICAL -> "竖排（右→左）"
-                                        TranslateTextDirection.HORIZONTAL -> "横排"
-                                    },
-                                    selected = selected,
-                                    onSelect = { if (!selected) onChangeTextDirection(dir) },
-                                )
-                            },
-                        )
-                        Text(
-                            "引擎",
-                            color = Tokens.Color.ReaderInkSecondary,
-                            fontSize = 11.sp,
-                        )
-                        AppCompactDropdown(
-                            selectedLabel = if (settings.isFreeMode) "免费翻译(B站)" else apiModelLabel,
-                            enabled = !anyLoading,
-                            maxTriggerWidth = if (hasMultiSlots) 170.dp else 130.dp,
-                            triggerFontSize = 11.sp,
-                            triggerHorizontalPadding = 8.dp,
-                            triggerVerticalPadding = 4.dp,
-                            options = listOf(
-                                AppDropdownOption(
-                                    label = "免费翻译（B站）",
-                                    selected = settings.isFreeMode,
-                                    onSelect = { if (!settings.isFreeMode) onSwitchTranslateMode(true) },
-                                ),
-                                AppDropdownOption(
-                                    label = apiModelLabel,
-                                    selected = !settings.isFreeMode,
-                                    onSelect = { if (settings.isFreeMode) onSwitchTranslateMode(false) },
-                                ),
-                            ),
-                        )
-                    }
-
-                    HorizontalDivider(thickness = 0.5.dp, color = Tokens.Color.BorderHairline)
-
-                    val currentEffort = settings.effectiveReasoningEffort
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Text(
-                            "思考",
-                            color = Tokens.Color.ReaderInkSecondary,
-                            fontSize = 11.sp,
-                        )
-                        AppCompactDropdown(
-                            selectedLabel = if (settings.isFreeMode) "关" else currentEffort.label,
-                            enabled = !anyLoading && !settings.isFreeMode,
-                            maxTriggerWidth = 56.dp,
-                            triggerFontSize = 11.sp,
-                            triggerHorizontalPadding = 8.dp,
-                            triggerVerticalPadding = 4.dp,
-                            options = AiReasoningEffort.entries.map { effort ->
-                                val selected = effort == currentEffort
-                                AppDropdownOption(
-                                    label = when (effort) {
-                                        AiReasoningEffort.OFF -> "关（最快）"
-                                        AiReasoningEffort.LOW -> "低"
-                                        AiReasoningEffort.MEDIUM -> "中"
-                                        AiReasoningEffort.HIGH -> "高"
-                                    },
-                                    selected = selected,
-                                    onSelect = { if (!selected) onChangeReasoningEffort(effort) },
-                                )
-                            },
-                        )
-                        MiniTogglePill(
-                            label = "持续翻译",
-                            active = settings.continuousTranslate,
-                            onClick = onToggleContinuous,
-                        )
-                        MiniTogglePill(
-                            label = "提前预译",
-                            active = settings.effectivePrefetchNext,
-                            enabled = settings.continuousTranslate,
-                            onClick = onTogglePrefetchNext,
-                        )
-                        Spacer(Modifier.weight(1f))
-                        if (anyItems) {
-                            MiniTogglePill(
-                                label = if (overlayOnPage) "看原文" else "看译文",
-                                active = !overlayOnPage,
-                                onClick = onToggleOverlayOnPage,
-                            )
-                        }
-                    }
-                }
-
-        // 多页模式识别（双页模式 / 条漫同屏多页）：仅在翻译中或存在翻译缓存/报错时显示分段筛选条，空闲滑页隐藏
-        if (showMultiSlotTabs) {
-            val scrollableTabs = pageSlots.size >= 3
-            val tabRowModifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(10.dp))
-                .background(Tokens.Color.BgSunken)
-                .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(10.dp))
-                .padding(3.dp)
-                .let { if (scrollableTabs) it.horizontalScroll(rememberScrollState()) else it }
-            Row(
-                tabRowModifier,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                DualViewTab(
-                    label = if (hasTwoSlots) "双页同览" else "同屏全部",
-                    selected = focusedPageIndex == -1,
-                    modifier = if (scrollableTabs) Modifier else Modifier.weight(1f),
-                    onClick = { focusedPageIndex = -1 },
-                )
-                pageSlots.forEach { slot ->
-                    val statusMark = when {
-                        slot.loading -> "…"
-                        slot.error != null -> "!"
-                        slot.result != null -> " (${slot.result.items.size})"
-                        else -> ""
-                    }
-                    DualViewTab(
-                        label = "${slot.displayTitle}$statusMark",
-                        selected = focusedPageIndex == slot.pageIndex,
-                        modifier = if (scrollableTabs) Modifier else Modifier.weight(1f),
-                        onClick = { focusedPageIndex = slot.pageIndex },
-                    )
-                }
-            }
-        }
-
-        // 独立「思考过程与输出」折叠框：原始输出与思考直接收纳于此，并明确标注每页页码与当前模式（单页/双页/条漫）
-        val thinkingSlots = remember(displaySlots) {
-            displaySlots.filter { slot ->
-                slot.loading ||
-                    slot.streamingThinking.isNotBlank() ||
-                    slot.streamingRaw.isNotBlank() ||
-                    slot.result?.thinking?.isNotBlank() == true ||
-                    slot.result?.rawText?.isNotBlank() == true
-            }
-        }
-        if (anyThinkingOrRaw || anyLoading) {
-            val slotsLoading = thinkingSlots.any { it.loading }
-            val thinkingPageSummary = remember(thinkingSlots, displaySlots, modeTagLabel, showThinkingBox, slotsLoading) {
-                val src = thinkingSlots.ifEmpty { displaySlots }
-                val pageSpan = when {
-                    src.isEmpty() -> ""
-                    src.size == 1 -> src.first().displayTitle
-                    else -> "第 ${src.first().pageNumber}-${src.last().pageNumber} 页"
-                }
-                val stateLabel = when {
-                    slotsLoading -> "生成中…"
-                    showThinkingBox -> "收起"
-                    else -> "展开"
-                }
-                if (pageSpan.isNotEmpty()) "$pageSpan · $modeTagLabel · $stateLabel" else stateLabel
-            }
             Column(
                 Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(Tokens.Color.BgSunken)
-                    .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(10.dp)),
+                    .width(targetWidth)
+                    .heightIn(max = popoverMaxHeight)
+                    .shadow(
+                        elevation = 18.dp,
+                        shape = popoverShape,
+                        clip = false,
+                        ambientColor = Color(0x1E000000),
+                        spotColor = Color(0x30000000),
+                    )
+                    .clip(popoverShape)
+                    .background(popoverBg)
+                    .border(1.dp, Tokens.Color.ReaderSurfaceBorder, popoverShape)
+                    .pointerInput(Unit) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            down.consume()
+                        }
+                    }
+                    .padding(14.dp)
+                    .testTag(
+                        when (currentPop) {
+                            AiIslandPopover.UPSCALE -> "reader-translate-popover-upscale-card"
+                            AiIslandPopover.PARAMS -> "reader-translate-popover-params-card"
+                            AiIslandPopover.ITEMS -> "reader-translate-popover-items-card"
+                        },
+                    ),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                CollapsiblePanelBar(
-                    title = "思考过程与输出",
-                    badge = thinkingPageSummary,
-                    expanded = showThinkingBox,
-                    embeddedInCard = true,
-                    onClick = { showThinkingBox = !showThinkingBox },
-                )
-                if (showThinkingBox) {
-                    HorizontalDivider(thickness = 0.5.dp, color = Tokens.Color.BorderHairline)
-                    if (thinkingSlots.isEmpty()) {
-                        Text(
-                            "当前页暂无思考或原始输出",
-                            color = Tokens.Color.ReaderInkSecondary,
-                            fontSize = 11.5.sp,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
-                        )
-                    } else {
-                        Column(
+                when (currentPop) {
+                    AiIslandPopover.UPSCALE -> {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                "AI 超分辨率（2×）",
+                                color = Tokens.Color.ReaderInk,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                if (upscaleEnabled) "已开启 · ${upscaleModel.shortLabel}" else "已关闭",
+                                color = if (upscaleEnabled) Tokens.Color.ReaderInkAccent else Tokens.Color.ReaderInkSecondary,
+                                fontSize = 11.5.sp,
+                                fontWeight = if (upscaleEnabled) FontWeight.Medium else FontWeight.Normal,
+                            )
+                        }
+                        Row(
                             Modifier
                                 .fillMaxWidth()
-                                .padding(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(optionBoxBg)
+                                .padding(4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            thinkingSlots.forEach { slot ->
-                                key(slot.pageIndex) {
-                                    val thinkingText = if (slot.loading) slot.streamingThinking else slot.result?.thinking.orEmpty()
-                                    val rawText = if (slot.loading) slot.streamingRaw else slot.result?.rawText.orEmpty()
-                                    val slotStatus = when {
-                                        slot.loading -> if (slot.streamingRaw.isNotBlank()) "生成译文中…" else if (slot.streamingThinking.isNotBlank()) "思考中…" else "等待响应…"
-                                        slot.result != null -> "${formatElapsedSeconds(slot.result.elapsedMs)} · ${slot.result.model}"
-                                        else -> ""
-                                    }
-                                    LiveThinkingAndRawBox(
-                                        pageLabel = "${slot.displayTitle} · $modeTagLabel",
-                                        statusText = slotStatus,
-                                        thinking = thinkingText,
-                                        rawAnswer = rawText,
-                                        streaming = slot.loading,
-                                        showThinkingSection = settings.effectiveReasoningEffort != AiReasoningEffort.OFF || thinkingText.isNotBlank(),
-                                        maxHeightDp = if (thinkingSlots.size >= 2) 140 else 190,
+                            AiSegmentOption(
+                                label = "关闭",
+                                selected = !upscaleEnabled,
+                                modifier = Modifier.weight(1f),
+                                onClick = { onSelectUpscale(null) },
+                            )
+                            UpscaleModelId.entries.forEach { model ->
+                                AiSegmentOption(
+                                    label = model.shortLabel,
+                                    selected = upscaleEnabled && upscaleModel == model,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = { onSelectUpscale(model) },
+                                )
+                            }
+                        }
+                        Text(
+                            "超分辨率独立运行，关闭 AI 翻译面板不会关闭超分。",
+                            color = Tokens.Color.ReaderInkSecondary,
+                            fontSize = 11.sp,
+                        )
+                    }
+
+                    AiIslandPopover.PARAMS -> {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Icon(
+                                    DockIcons.Translate,
+                                    contentDescription = null,
+                                    tint = Tokens.Color.ReaderInkAccent,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Text(
+                                    "翻译参数设置",
+                                    color = Tokens.Color.ReaderInk,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                            if (headerPageText.isNotEmpty()) {
+                                Text(
+                                    headerPageText,
+                                    color = Tokens.Color.ReaderInkSecondary,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+
+                        when {
+                            !settings.enabled -> {
+                                Column(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(optionBoxBg)
+                                        .padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Text(
+                                        "AI 漫画翻译尚未开启",
+                                        color = Tokens.Color.ReaderInk,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
                                     )
+                                    Text(
+                                        "可前往主界面「设置 → AI 与插件 → AI 漫画翻译」启用后使用。",
+                                        color = Tokens.Color.ReaderInkSecondary,
+                                        fontSize = 11.5.sp,
+                                        lineHeight = 16.sp,
+                                    )
+                                }
+                            }
+
+                            !settings.isReady -> {
+                                Column(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(optionBoxBg)
+                                        .padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(
+                                        "尚未配置 AI API 翻译接口",
+                                        color = Tokens.Color.ReaderInk,
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                    Text(
+                                        "可前往主界面「设置 → AI 与插件 → AI 漫画翻译」填写 API Key，或直接切换为免 Key 的免费翻译（B站）。",
+                                        color = Tokens.Color.ReaderInkSecondary,
+                                        fontSize = 11.5.sp,
+                                        lineHeight = 16.sp,
+                                    )
+                                    TranslateActionChip(
+                                        text = "切换为免费翻译（B站）",
+                                        primary = true,
+                                        enabled = true,
+                                        modifier = Modifier.fillMaxWidth(),
+                                        onClick = { onSwitchTranslateMode(true) },
+                                    )
+                                }
+                            }
+
+                            else -> {
+                                val currentEffort = settings.effectiveReasoningEffort
+                                Column(
+                                    Modifier.fillMaxWidth(),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Row(
+                                        Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Row(
+                                            Modifier
+                                                .weight(1f)
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(optionBoxBg)
+                                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                        ) {
+                                            Text("译为", color = Tokens.Color.ReaderInkSecondary, fontSize = 11.sp)
+                                            AppCompactDropdown(
+                                                selectedLabel = settings.targetLang.label,
+                                                enabled = !anyLoading,
+                                                maxTriggerWidth = 116.dp,
+                                                triggerFontSize = 11.sp,
+                                                triggerHorizontalPadding = 6.dp,
+                                                triggerVerticalPadding = 3.dp,
+                                                showBorder = false,
+                                                triggerBackgroundColor = optionBoxBg,
+                                                options = TranslateTargetLang.entries.map { lang ->
+                                                    val selected = lang == settings.targetLang
+                                                    AppDropdownOption(
+                                                        label = lang.label,
+                                                        selected = selected,
+                                                        onSelect = { if (!selected) onChangeTargetLang(lang) },
+                                                    )
+                                                },
+                                            )
+                                        }
+                                        Row(
+                                            Modifier
+                                                .weight(1f)
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(optionBoxBg)
+                                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                        ) {
+                                            Text("排版", color = Tokens.Color.ReaderInkSecondary, fontSize = 11.sp)
+                                            AppCompactDropdown(
+                                                selectedLabel = settings.textDirection.label,
+                                                enabled = true,
+                                                maxTriggerWidth = 116.dp,
+                                                triggerFontSize = 11.sp,
+                                                triggerHorizontalPadding = 6.dp,
+                                                triggerVerticalPadding = 3.dp,
+                                                showBorder = false,
+                                                triggerBackgroundColor = optionBoxBg,
+                                                options = TranslateTextDirection.entries.map { dir ->
+                                                    val selected = dir == settings.textDirection
+                                                    AppDropdownOption(
+                                                        label = when (dir) {
+                                                            TranslateTextDirection.AUTO -> "自动（推荐）"
+                                                            TranslateTextDirection.VERTICAL -> "竖排（右→左）"
+                                                            TranslateTextDirection.HORIZONTAL -> "横排"
+                                                        },
+                                                        selected = selected,
+                                                        onSelect = { if (!selected) onChangeTextDirection(dir) },
+                                                    )
+                                                },
+                                            )
+                                        }
+                                    }
+
+                                    Row(
+                                        Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Row(
+                                            Modifier
+                                                .weight(1.35f)
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(optionBoxBg)
+                                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                        ) {
+                                            Text("引擎", color = Tokens.Color.ReaderInkSecondary, fontSize = 11.sp)
+                                            AppCompactDropdown(
+                                                selectedLabel = if (settings.isFreeMode) "免费翻译(B站)" else apiModelLabel,
+                                                enabled = !anyLoading,
+                                                maxTriggerWidth = 152.dp,
+                                                triggerFontSize = 11.sp,
+                                                triggerHorizontalPadding = 6.dp,
+                                                triggerVerticalPadding = 3.dp,
+                                                showBorder = false,
+                                                triggerBackgroundColor = optionBoxBg,
+                                                options = listOf(
+                                                    AppDropdownOption(
+                                                        label = "免费翻译（B站）",
+                                                        selected = settings.isFreeMode,
+                                                        onSelect = { if (!settings.isFreeMode) onSwitchTranslateMode(true) },
+                                                    ),
+                                                    AppDropdownOption(
+                                                        label = apiModelLabel,
+                                                        selected = !settings.isFreeMode,
+                                                        onSelect = { if (settings.isFreeMode) onSwitchTranslateMode(false) },
+                                                    ),
+                                                ),
+                                            )
+                                        }
+                                        Row(
+                                            Modifier
+                                                .weight(0.85f)
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(optionBoxBg)
+                                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                        ) {
+                                            Text("思考", color = Tokens.Color.ReaderInkSecondary, fontSize = 11.sp)
+                                            AppCompactDropdown(
+                                                selectedLabel = if (settings.isFreeMode) "关" else currentEffort.label,
+                                                enabled = !anyLoading && !settings.isFreeMode,
+                                                maxTriggerWidth = 76.dp,
+                                                triggerFontSize = 11.sp,
+                                                triggerHorizontalPadding = 6.dp,
+                                                triggerVerticalPadding = 3.dp,
+                                                showBorder = false,
+                                                triggerBackgroundColor = optionBoxBg,
+                                                options = AiReasoningEffort.entries.map { effort ->
+                                                    val selected = effort == currentEffort
+                                                    AppDropdownOption(
+                                                        label = when (effort) {
+                                                            AiReasoningEffort.OFF -> "关（最快）"
+                                                            AiReasoningEffort.LOW -> "低"
+                                                            AiReasoningEffort.MEDIUM -> "中"
+                                                            AiReasoningEffort.HIGH -> "高"
+                                                        },
+                                                        selected = selected,
+                                                        onSelect = { if (!selected) onChangeReasoningEffort(effort) },
+                                                    )
+                                                },
+                                            )
+                                        }
+                                    }
+
+                                    Row(
+                                        Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        MiniTogglePill(
+                                            label = "持续翻译",
+                                            active = settings.continuousTranslate,
+                                            inactiveBg = optionBoxBg,
+                                            onClick = onToggleContinuous,
+                                        )
+                                        MiniTogglePill(
+                                            label = "提前预译",
+                                            active = settings.effectivePrefetchNext,
+                                            enabled = settings.continuousTranslate,
+                                            inactiveBg = optionBoxBg,
+                                            onClick = onTogglePrefetchNext,
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
-                }
-            }
-        }
 
-        if (anyItems) {
-            CollapsiblePanelBar(
-                title = "译文列表",
-                badge = "$totalItemsCount 条",
-                expanded = showItemsList,
-                actionLabel = copiedNotice ?: "复制",
-                onActionClick = {
-                    val text = displaySlots.mapNotNull { slot ->
-                        val items = slot.result?.items.orEmpty()
-                        if (items.isEmpty()) null
-                        else if (displaySlots.size >= 2) {
-                            "[${slot.displayTitle}]\n" + items.joinToString("\n") { it.translated }
-                        } else {
-                            items.joinToString("\n") { it.translated }
-                        }
-                    }.joinToString("\n\n")
-                    if (text.isNotBlank()) {
-                        copyToClipboard(text)
-                        copiedNotice = "已复制"
-                    }
-                },
-                onClick = { showItemsList = !showItemsList },
-            )
-        }
-
-        // 内容区：仅展示翻译状态、超时提示、错误及（展开后的）译文条目；思考与原始输出已独立收纳在上方折叠框
-        val hasAnyContent = displaySlots.any { it.loading || it.error != null || it.result != null }
-        if (!hasAnyContent) {
-            Text(
-                if (hasTwoSlots) "点击「翻译双页」同时翻译当前两页，或点击「框选区域」局部翻译。"
-                else "点击「整页翻译」或「框选区域」开始翻译。",
-                color = Tokens.Color.ReaderInkSecondary,
-                fontSize = 11.5.sp,
-            )
-        } else {
-            Column(
-                Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                displaySlots.forEach { slot ->
-                    PageSlotContentSection(
-                        slot = slot,
-                        showSlotHeader = hasMultiSlots,
-                        showItemsList = showItemsList,
-                        onCopyItem = { idx, text ->
-                            copyToClipboard(text)
-                            copiedNotice = if (hasMultiSlots) "已复制 P${slot.pageNumber} #$idx" else "已复制 #$idx"
-                        },
-                        onCopyPage = {
-                            val txt = slot.result?.items.orEmpty().joinToString("\n") { it.translated }
-                            if (txt.isNotBlank()) {
-                                copyToClipboard(txt)
-                                copiedNotice = "已复制第 ${slot.pageNumber} 页"
+                    AiIslandPopover.ITEMS -> {
+                        val bodyScroll = rememberScrollState()
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                "译文与思考",
+                                color = Tokens.Color.ReaderInk,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            if (headerPageText.isNotEmpty()) {
+                                Text(
+                                    headerPageText,
+                                    color = Tokens.Color.ReaderInkSecondary,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            } else {
+                                Spacer(Modifier.weight(1f))
                             }
-                        },
-                        onRetranslatePage = {
-                            onTranslateSingleSlot(slot.pageIndex, slot.result != null)
-                        },
-                        onCancelSingleSlot = {
-                            onCancelSingleSlot(slot.pageIndex)
-                        },
-                    )
+                            if (anyItems) {
+                                Text(
+                                    text = copiedNotice ?: "复制全部",
+                                    color = Tokens.Color.ReaderInkAccent,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .clickable {
+                                            val text = displaySlots.mapNotNull { slot ->
+                                                val items = slot.result?.items.orEmpty()
+                                                if (items.isEmpty()) null
+                                                else if (displaySlots.size >= 2) {
+                                                    "[${slot.displayTitle}]\n" + items.joinToString("\n") { it.translated }
+                                                } else {
+                                                    items.joinToString("\n") { it.translated }
+                                                }
+                                            }.joinToString("\n\n")
+                                            if (text.isNotBlank()) {
+                                                copyToClipboard(text)
+                                                copiedNotice = "已复制"
+                                            }
+                                        }
+                                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
+
+                        if (showMultiSlotTabs) {
+                            val scrollableTabs = pageSlots.size >= 3
+                            val tabRowModifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(optionBoxBg)
+                                .padding(3.dp)
+                                .let { if (scrollableTabs) it.horizontalScroll(rememberScrollState()) else it }
+                            Row(
+                                tabRowModifier,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                DualViewTab(
+                                    label = if (hasTwoSlots) "双页同览" else "同屏全部",
+                                    selected = focusedPageIndex == -1,
+                                    modifier = if (scrollableTabs) Modifier else Modifier.weight(1f),
+                                    onClick = { focusedPageIndex = -1 },
+                                )
+                                pageSlots.forEach { slot ->
+                                    val statusMark = when {
+                                        slot.loading -> "…"
+                                        slot.error != null -> "!"
+                                        slot.result != null -> " (${slot.result.items.size})"
+                                        else -> ""
+                                    }
+                                    DualViewTab(
+                                        label = "${slot.displayTitle}$statusMark",
+                                        selected = focusedPageIndex == slot.pageIndex,
+                                        modifier = if (scrollableTabs) Modifier else Modifier.weight(1f),
+                                        onClick = { focusedPageIndex = slot.pageIndex },
+                                    )
+                                }
+                            }
+                        }
+
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .weight(1f, fill = false),
+                        ) {
+                            Column(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .verticalScroll(bodyScroll)
+                                    .padding(end = if (bodyScroll.maxValue > 0) 8.dp else 0.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                val thinkingSlots = remember(displaySlots) {
+                                    displaySlots.filter { slot ->
+                                        slot.loading ||
+                                            slot.streamingThinking.isNotBlank() ||
+                                            slot.streamingRaw.isNotBlank() ||
+                                            slot.result?.thinking?.isNotBlank() == true ||
+                                            slot.result?.rawText?.isNotBlank() == true
+                                    }
+                                }
+                                if (anyThinkingOrRaw || anyLoading) {
+                                    val slotsLoading = thinkingSlots.any { it.loading }
+                                    val thinkingPageSummary = remember(thinkingSlots, displaySlots, modeTagLabel, showThinkingBox, slotsLoading) {
+                                        val src = thinkingSlots.ifEmpty { displaySlots }
+                                        val pageSpan = when {
+                                            src.isEmpty() -> ""
+                                            src.size == 1 -> src.first().displayTitle
+                                            else -> "第 ${src.first().pageNumber}-${src.last().pageNumber} 页"
+                                        }
+                                        val stateLabel = when {
+                                            slotsLoading -> "生成中…"
+                                            showThinkingBox -> "收起"
+                                            else -> "展开"
+                                        }
+                                        if (pageSpan.isNotEmpty()) "$pageSpan · $modeTagLabel · $stateLabel" else stateLabel
+                                    }
+                                    Column(
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(optionBoxBg),
+                                    ) {
+                                        CollapsiblePanelBar(
+                                            title = "思考过程与输出",
+                                            badge = thinkingPageSummary,
+                                            expanded = showThinkingBox,
+                                            embeddedInCard = true,
+                                            onClick = { showThinkingBox = !showThinkingBox },
+                                        )
+                                        if (showThinkingBox) {
+                                            HorizontalDivider(thickness = 0.5.dp, color = Tokens.Color.BorderHairline)
+                                            if (thinkingSlots.isEmpty()) {
+                                                Text(
+                                                    "当前页暂无思考或原始输出",
+                                                    color = Tokens.Color.ReaderInkSecondary,
+                                                    fontSize = 11.5.sp,
+                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                                                )
+                                            } else {
+                                                Column(
+                                                    Modifier
+                                                        .fillMaxWidth()
+                                                        .padding(8.dp),
+                                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                                ) {
+                                                    thinkingSlots.forEach { slot ->
+                                                        key(slot.pageIndex) {
+                                                            val thinkingText = if (slot.loading) slot.streamingThinking else slot.result?.thinking.orEmpty()
+                                                            val rawText = if (slot.loading) slot.streamingRaw else slot.result?.rawText.orEmpty()
+                                                            val slotStatus = when {
+                                                                slot.loading -> if (slot.streamingRaw.isNotBlank()) "生成译文中…" else if (slot.streamingThinking.isNotBlank()) "思考中…" else "等待响应…"
+                                                                slot.result != null -> "${formatElapsedSeconds(slot.result.elapsedMs)} · ${slot.result.model}"
+                                                                else -> ""
+                                                            }
+                                                            LiveThinkingAndRawBox(
+                                                                pageLabel = "${slot.displayTitle} · $modeTagLabel",
+                                                                statusText = slotStatus,
+                                                                thinking = thinkingText,
+                                                                rawAnswer = rawText,
+                                                                streaming = slot.loading,
+                                                                surfaceBg = popoverBg,
+                                                                showThinkingSection = settings.effectiveReasoningEffort != AiReasoningEffort.OFF || thinkingText.isNotBlank(),
+                                                                maxHeightDp = if (thinkingSlots.size >= 2) 130 else 180,
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                val hasAnyContent = displaySlots.any { it.loading || it.error != null || it.result != null }
+                                if (!hasAnyContent) {
+                                    Text(
+                                        if (hasTwoSlots) "点击上方「翻译双页」同时翻译当前两页，或点击「框选」局部翻译。"
+                                        else "点击上方「整页翻译」或「框选」开始翻译。",
+                                        color = Tokens.Color.ReaderInkSecondary,
+                                        fontSize = 11.5.sp,
+                                        modifier = Modifier.padding(vertical = 4.dp),
+                                    )
+                                } else {
+                                    Column(
+                                        Modifier.fillMaxWidth(),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        displaySlots.forEach { slot ->
+                                            key(slot.pageIndex) {
+                                                PageSlotContentSection(
+                                                    slot = slot,
+                                                    showSlotHeader = hasMultiSlots,
+                                                    showItemsList = true,
+                                                    itemBoxBg = optionBoxBg,
+                                                    onCopyItem = { idx, text ->
+                                                        copyToClipboard(text)
+                                                        copiedNotice = if (hasMultiSlots) "已复制 P${slot.pageNumber} #$idx" else "已复制 #$idx"
+                                                    },
+                                                    onCopyPage = {
+                                                        val txt = slot.result?.items.orEmpty().joinToString("\n") { it.translated }
+                                                        if (txt.isNotBlank()) {
+                                                            copyToClipboard(txt)
+                                                            copiedNotice = "已复制第 ${slot.pageNumber} 页"
+                                                        }
+                                                    },
+                                                    onRetranslatePage = {
+                                                        onTranslateSingleSlot(slot.pageIndex, slot.result != null)
+                                                    },
+                                                    onCancelSingleSlot = {
+                                                        onCancelSingleSlot(slot.pageIndex)
+                                                    },
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if (bodyScroll.maxValue > 0) {
+                                VerticalScrollbar(
+                                    adapter = rememberScrollbarAdapter(bodyScroll),
+                                    modifier = Modifier
+                                        .align(Alignment.CenterEnd)
+                                        .fillMaxHeight(),
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
+    }
+
+    // CONSTRAINT: 固定子槽顺序并用 Layout 交换 placeRelative 纵坐标，避免跨翻转阈值拖拽时重建子树导致手势中断或滚动状态丢失。
+    Layout(
+        content = {
+            Box { renderCapsule() }
+            Box(Modifier.onSizeChanged { onPopoverHeightChanged(it.height) }) { renderPopover() }
+        },
+        modifier = modifier.testTag("reader-translate-panel"),
+    ) { measurables, constraints ->
+        val loose = constraints.copy(minWidth = 0, minHeight = 0)
+        val capsulePlaceable = measurables[0].measure(loose)
+        val popoverPlaceable = measurables[1].measure(loose)
+        val gapPx = if (popoverPlaceable.height > 0) 8.dp.roundToPx() else 0
+        val width = maxOf(capsulePlaceable.width, popoverPlaceable.width)
+        val height = capsulePlaceable.height + gapPx + popoverPlaceable.height
+        layout(width, height) {
+            val capsuleX = (width - capsulePlaceable.width) / 2
+            val popoverX = (width - popoverPlaceable.width) / 2
+            if (openPopoverAbove && popoverPlaceable.height > 0) {
+                popoverPlaceable.placeRelative(popoverX, 0)
+                capsulePlaceable.placeRelative(capsuleX, popoverPlaceable.height + gapPx)
+            } else {
+                capsulePlaceable.placeRelative(capsuleX, 0)
+                if (popoverPlaceable.height > 0) {
+                    popoverPlaceable.placeRelative(popoverX, capsulePlaceable.height + gapPx)
+                }
             }
         }
-        }
-        if (bodyScroll.maxValue > 0) {
-            VerticalScrollbar(
-                adapter = rememberScrollbarAdapter(bodyScroll),
-                modifier = Modifier
-                    .align(Alignment.CenterEnd)
-                    .fillMaxHeight(),
+    }
+}
+
+@Composable
+private fun IslandCapsulePill(
+    label: String,
+    primary: Boolean = false,
+    active: Boolean = false,
+    enabled: Boolean = true,
+    loading: Boolean = false,
+    danger: Boolean = false,
+    accentIndicator: Boolean = false,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val reduceMotion = LocalReduceMotion.current
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val shape = RoundedCornerShape(999.dp)
+    val bg by animateColorAsState(
+        targetValue = when {
+            !enabled && primary -> Tokens.Color.Accent.copy(alpha = 0.55f)
+            !enabled -> Tokens.Color.ReaderSurfaceHover.copy(alpha = 0f)
+            primary -> if (hovered) Tokens.Color.AccentHover else Tokens.Color.Accent
+            active -> Tokens.Color.ReaderSurfaceHover
+            hovered -> Tokens.Color.ReaderSurfaceHover
+            else -> Tokens.Color.ReaderSurfaceHover.copy(alpha = 0f)
+        },
+        animationSpec = Tokens.Motion.tweenOrSnap(120, reduceMotion),
+        label = "islandPillBg",
+    )
+    val fg by animateColorAsState(
+        targetValue = when {
+            primary -> Tokens.Color.OnAccent
+            !enabled -> Tokens.Color.ReaderInkTertiary
+            danger -> Tokens.Color.Danger
+            active -> Tokens.Color.ReaderInk
+            else -> Tokens.Color.ReaderInk
+        },
+        animationSpec = Tokens.Motion.tweenOrSnap(120, reduceMotion),
+        label = "islandPillFg",
+    )
+    Row(
+        modifier
+            .height(30.dp)
+            .clip(shape)
+            .background(bg)
+            .hoverable(interaction, enabled = enabled)
+            .then(if (enabled) Modifier.primaryPress(onClick) else Modifier)
+            .padding(horizontal = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        if (loading) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(11.dp),
+                strokeWidth = 1.8.dp,
+                color = fg,
+            )
+        } else if (accentIndicator && !primary) {
+            Box(
+                Modifier
+                    .size(6.dp)
+                    .clip(CircleShape)
+                    .background(Tokens.Color.Indicator),
             )
         }
-        }
-
-        HorizontalDivider(thickness = 0.5.dp, color = Tokens.Color.BorderHairline)
-
-        // 分段 2：AI 工具（超分辨率，常驻底部，关闭 AI 面板或翻译未开启时依然独立保留）
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(10.dp))
-                .background(Tokens.Color.BgSunken)
-                .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(10.dp))
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(7.dp),
-        ) {
-            Row(
-                Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    "AI 工具 · 超分辨率",
-                    color = Tokens.Color.ReaderInk,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Text(
-                    if (upscaleEnabled) "已开启 · ${upscaleModel.shortLabel}" else "已关闭",
-                    color = if (upscaleEnabled) Tokens.Color.ReaderInkAccent else Tokens.Color.ReaderInkSecondary,
-                    fontSize = 11.sp,
-                    fontWeight = if (upscaleEnabled) FontWeight.Medium else FontWeight.Normal,
-                )
-            }
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                AiSegmentOption(
-                    label = "关闭",
-                    selected = !upscaleEnabled,
-                    modifier = Modifier.weight(1f),
-                    onClick = { onSelectUpscale(null) },
-                )
-                UpscaleModelId.entries.forEach { model ->
-                    AiSegmentOption(
-                        label = model.shortLabel,
-                        selected = upscaleEnabled && upscaleModel == model,
-                        modifier = Modifier.weight(1f),
-                        onClick = { onSelectUpscale(model) },
-                    )
-                }
-            }
-        }
+        Text(
+            text = label,
+            color = fg,
+            fontSize = 11.5.sp,
+            fontWeight = if (primary) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1,
+            softWrap = false,
+        )
     }
 }
 
@@ -1154,6 +1651,7 @@ private fun DualViewTab(
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
+    val reduceMotion = LocalReduceMotion.current
     val shape = RoundedCornerShape(8.dp)
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
@@ -1163,7 +1661,7 @@ private fun DualViewTab(
             hovered -> Tokens.Color.HoverNeutral
             else -> Tokens.Color.HoverNeutral.copy(alpha = 0f)
         },
-        animationSpec = tween(120),
+        animationSpec = Tokens.Motion.tweenOrSnap(120, reduceMotion),
         label = "dualViewTabBg",
     )
     Box(
@@ -1192,6 +1690,7 @@ private fun PageSlotContentSection(
     slot: PageTranslateSlot,
     showSlotHeader: Boolean,
     showItemsList: Boolean,
+    itemBoxBg: Color = aiOptionBoxColor(),
     onCopyItem: (index: Int, translated: String) -> Unit,
     onCopyPage: () -> Unit,
     onRetranslatePage: () -> Unit,
@@ -1206,8 +1705,7 @@ private fun PageSlotContentSection(
                 Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(8.dp))
-                    .background(Tokens.Color.BgSunken)
-                    .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(8.dp))
+                    .background(itemBoxBg)
                     .padding(horizontal = 9.dp, vertical = 5.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1260,7 +1758,7 @@ private fun PageSlotContentSection(
                     Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(8.dp))
-                        .background(Tokens.Color.BgSunken)
+                        .background(itemBoxBg)
                         .padding(horizontal = 10.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1283,8 +1781,7 @@ private fun PageSlotContentSection(
                         Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(8.dp))
-                            .background(Color(0x1AF59E0B))
-                            .border(1.dp, Color(0x55F59E0B), RoundedCornerShape(8.dp))
+                            .background(Tokens.Color.Warning.copy(alpha = 0.12f))
                             .padding(horizontal = 10.dp, vertical = 8.dp),
                         verticalArrangement = Arrangement.spacedBy(7.dp),
                     ) {
@@ -1321,7 +1818,7 @@ private fun PageSlotContentSection(
                 Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(8.dp))
-                    .background(Color(0x14E53935))
+                    .background(Tokens.Color.DangerSoft)
                     .padding(10.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
@@ -1365,8 +1862,7 @@ private fun PageSlotContentSection(
                             Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(8.dp))
-                                .background(Tokens.Color.BgSunken)
-                                .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(8.dp))
+                                .background(itemBoxBg)
                                 .clickable { onCopyItem(item.index, item.translated) }
                                 .padding(horizontal = 10.dp, vertical = 7.dp),
                             verticalArrangement = Arrangement.spacedBy(3.dp),
@@ -1418,6 +1914,7 @@ private fun LiveThinkingAndRawBox(
     thinking: String,
     rawAnswer: String,
     streaming: Boolean,
+    surfaceBg: Color = aiPopoverSurfaceColor(),
     showThinkingSection: Boolean = true,
     maxHeightDp: Int = 185,
 ) {
@@ -1431,8 +1928,7 @@ private fun LiveThinkingAndRawBox(
         Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(8.dp))
-            .background(Tokens.Color.BgElevatedSolid)
-            .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(8.dp))
+            .background(surfaceBg)
             .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
@@ -1444,14 +1940,14 @@ private fun LiveThinkingAndRawBox(
             Box(
                 Modifier
                     .clip(RoundedCornerShape(6.dp))
-                    .background(Tokens.Color.AccentSoft)
+                    .background(Tokens.Color.ReaderSurfaceHover)
                     .padding(horizontal = 6.dp, vertical = 2.dp),
             ) {
                 Text(
                     pageLabel,
-                    color = Tokens.Color.ReaderInkAccent,
+                    color = Tokens.Color.ReaderInkSecondary,
                     fontSize = 10.5.sp,
-                    fontWeight = FontWeight.SemiBold,
+                    fontWeight = FontWeight.Medium,
                     maxLines = 1,
                 )
             }
@@ -1523,6 +2019,7 @@ private fun CollapsiblePanelBar(
     onActionClick: (() -> Unit)? = null,
     onClick: () -> Unit,
 ) {
+    val reduceMotion = LocalReduceMotion.current
     val shape = RoundedCornerShape(8.dp)
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
@@ -1532,9 +2029,9 @@ private fun CollapsiblePanelBar(
         } else if (embeddedInCard) {
             Tokens.Color.HoverCollapsible.copy(alpha = 0f)
         } else {
-            Tokens.Color.BgSunken
+            aiOptionBoxColor()
         },
-        animationSpec = tween(120),
+        animationSpec = Tokens.Motion.tweenOrSnap(120, reduceMotion),
         label = "collapsiblePanelBarBg",
     )
     Row(
@@ -1542,7 +2039,6 @@ private fun CollapsiblePanelBar(
             .fillMaxWidth()
             .then(if (embeddedInCard) Modifier.clip(RoundedCornerShape(topStart = 10.dp, topEnd = 10.dp, bottomStart = if (expanded) 0.dp else 10.dp, bottomEnd = if (expanded) 0.dp else 10.dp)) else Modifier.clip(shape))
             .background(bg)
-            .then(if (embeddedInCard) Modifier else Modifier.border(1.dp, Tokens.Color.BorderHairline, shape))
             .hoverable(interaction)
             .clickable(onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 7.dp),
@@ -1589,8 +2085,10 @@ private fun MiniTogglePill(
     label: String,
     active: Boolean,
     enabled: Boolean = true,
+    inactiveBg: Color = Tokens.Color.BgElevatedSolid,
     onClick: () -> Unit,
 ) {
+    val reduceMotion = LocalReduceMotion.current
     val shape = RoundedCornerShape(8.dp)
     val isActive = active && enabled
     val interaction = remember { MutableInteractionSource() }
@@ -1599,9 +2097,9 @@ private fun MiniTogglePill(
         targetValue = when {
             isActive -> Tokens.Color.Accent
             hovered && enabled -> Tokens.Color.HoverNeutral
-            else -> Tokens.Color.BgElevatedSolid
+            else -> inactiveBg
         },
-        animationSpec = tween(120),
+        animationSpec = Tokens.Motion.tweenOrSnap(120, reduceMotion),
         label = "miniTogglePillBg",
     )
     Box(
@@ -1609,9 +2107,6 @@ private fun MiniTogglePill(
             .alpha(if (enabled) 1f else 0.48f)
             .clip(shape)
             .background(bg)
-            .then(
-                if (isActive) Modifier else Modifier.border(1.dp, Tokens.Color.BorderHairline, shape),
-            )
             .hoverable(interaction, enabled = enabled)
             .then(if (enabled) Modifier.clickable(onClick = onClick) else Modifier)
             .padding(horizontal = 8.dp, vertical = 4.dp),
@@ -1686,7 +2181,7 @@ internal fun PageBubbleOverlay(
 
     BoxWithConstraints(modifier) {
         val density = LocalDensity.current
-        val pageTextMeasurer = rememberTextMeasurer(cacheSize = 128)
+        val pageTextMeasurer = rememberTextMeasurer(cacheSize = 512)
         val pageW = with(density) { maxWidth.toPx() }
         val pageH = with(density) { maxHeight.toPx() }
         if (pageW < 16f || pageH < 16f) return@BoxWithConstraints
@@ -1779,7 +2274,9 @@ internal fun PageBubbleOverlay(
                     null
                 }
                 val fittedSp = verticalLayout?.fontSizeSp
-                    ?: fitHorizontalBubbleFontSp(item.translated, usableW, usableH)
+                    ?: remember(item.translated, usableW, usableH) {
+                        fitHorizontalBubbleFontSp(item.translated, usableW, usableH)
+                    }
 
                 Box(
                     Modifier
@@ -1887,15 +2384,23 @@ private fun VerticalBubbleText(
     fontWeight: FontWeight,
     modifier: Modifier = Modifier,
 ) {
-    val baseStyle = TextStyle(
-        color = inkColor,
-        fontSize = layout.fontSizeSp.sp,
-        fontFamily = fontFamily,
-        fontWeight = fontWeight,
-    )
-    val tcyStyle = baseStyle.copy(fontSize = (layout.fontSizeSp * 0.80f).sp)
-    val rotStyle = baseStyle.copy(fontSize = (layout.fontSizeSp * 0.86f).sp)
-    val haloStroke = haloColor?.let { Stroke(width = haloStrokePx, join = StrokeJoin.Round) }
+    val baseStyle = remember(inkColor, layout.fontSizeSp, fontFamily, fontWeight) {
+        TextStyle(
+            color = inkColor,
+            fontSize = layout.fontSizeSp.sp,
+            fontFamily = fontFamily,
+            fontWeight = fontWeight,
+        )
+    }
+    val tcyStyle = remember(baseStyle, layout.fontSizeSp) {
+        baseStyle.copy(fontSize = (layout.fontSizeSp * 0.80f).sp)
+    }
+    val rotStyle = remember(baseStyle, layout.fontSizeSp) {
+        baseStyle.copy(fontSize = (layout.fontSizeSp * 0.86f).sp)
+    }
+    val haloStroke = remember(haloColor, haloStrokePx) {
+        haloColor?.let { Stroke(width = haloStrokePx, join = StrokeJoin.Round) }
+    }
 
     Canvas(modifier) {
         val cols = layout.columns
@@ -2148,6 +2653,7 @@ private fun AiSegmentOption(
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
+    val reduceMotion = LocalReduceMotion.current
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val shape = RoundedCornerShape(8.dp)
@@ -2157,7 +2663,7 @@ private fun AiSegmentOption(
             hovered -> Tokens.Color.HoverNeutral
             else -> Tokens.Color.HoverNeutral.copy(alpha = 0f)
         },
-        animationSpec = tween(140),
+        animationSpec = Tokens.Motion.tweenOrSnap(140, reduceMotion),
         label = "aiSegBg",
     )
     val ink by animateColorAsState(
@@ -2166,7 +2672,7 @@ private fun AiSegmentOption(
             hovered -> Tokens.Color.ReaderInk
             else -> Tokens.Color.ReaderInkSecondary
         },
-        animationSpec = tween(140),
+        animationSpec = Tokens.Motion.tweenOrSnap(140, reduceMotion),
         label = "aiSegInk",
     )
     Box(

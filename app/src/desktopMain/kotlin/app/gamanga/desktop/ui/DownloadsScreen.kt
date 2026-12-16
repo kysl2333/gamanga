@@ -3,6 +3,7 @@ package app.gamanga.desktop.ui
 import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.Tokens
 import app.gamanga.desktop.ui.theme.MixText
+import app.gamanga.desktop.ui.theme.pressScale
 import app.gamanga.desktop.ui.shell.DockIcons
 import app.gamanga.desktop.ui.shell.TextAction
 import app.gamanga.desktop.ui.shell.DockReservedHeight
@@ -14,7 +15,10 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.composed
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -198,25 +202,37 @@ private fun DownloadsContent(
                 }.thenBy { (mangaId, _) -> mangaId }
             )
     }
-    val totalBytes = tasks.values.sumOf { it.totalBytes }
-    val completedCount = tasks.values.count { it.status == DownloadStatus.COMPLETED }
-    val activeTasks = tasks.values.filter {
-        it.status == DownloadStatus.QUEUED || it.status == DownloadStatus.DOWNLOADING
+    val (totalBytes, completedCount, activeTasks) = remember(tasks) {
+        var bytes = 0L
+        var done = 0
+        val active = ArrayList<DownloadTask>()
+        tasks.values.forEach { task ->
+            bytes += task.totalBytes
+            if (task.status == DownloadStatus.COMPLETED) done++
+            else if (task.status == DownloadStatus.QUEUED || task.status == DownloadStatus.DOWNLOADING) active += task
+        }
+        Triple(bytes, done, active)
     }
     val activeCount = activeTasks.size
-    // 实时下载速度：每 500ms 采样一次 DownloadManager 的速率窗。
-    // produceState 的 while(true) 在页面离开时自动取消。
-    val speedBps by produceState(0L) {
+    // 响应式订阅全局暂停状态，与菜单栏下载键即时同步
+    val paused by downloadManager.pausedState.collectAsState()
+    val pausedActiveCount = remember(activeTasks, paused, pausedTasks) {
+        activeTasks.count { paused || it.id in pausedTasks }
+    }
+    val runningOrQueuedCount = activeCount - pausedActiveCount
+    val allActivePaused = activeCount > 0 && runningOrQueuedCount == 0
+    val hasRunningDownloads = runningOrQueuedCount > 0
+    // 实时下载速度：仅在存在活跃未暂停下载时按 500ms 采样速率窗，空闲态零轮询开销。
+    val speedBps by produceState(0L, hasRunningDownloads) {
+        if (!hasRunningDownloads) {
+            value = 0L
+            return@produceState
+        }
         while (true) {
             value = downloadManager.speedBps()
             delay(500)
         }
     }
-    // 响应式订阅全局暂停状态，与菜单栏下载键即时同步
-    val paused by downloadManager.pausedState.collectAsState()
-    val pausedActiveCount = activeTasks.count { paused || it.id in pausedTasks }
-    val runningOrQueuedCount = activeCount - pausedActiveCount
-    val allActivePaused = activeCount > 0 && runningOrQueuedCount == 0
 
     val reduced = LocalReduceMotion.current
     val collapsed = remember { androidx.compose.runtime.mutableStateMapOf<String, Boolean>() }
@@ -400,12 +416,18 @@ private fun DownloadsContent(
             )
         }
     }
-    val shown = groups.map { (id, list) -> id to list.filter { task -> when (filter) {
-        "进行中" -> task.status == DownloadStatus.DOWNLOADING || task.status == DownloadStatus.QUEUED
-        "已完成" -> task.status == DownloadStatus.COMPLETED
-        "失败" -> task.status == DownloadStatus.FAILED
-        else -> true
-    } } }.filter { it.second.isNotEmpty() }
+    val shown = remember(groups, filter) {
+        groups.map { (id, list) ->
+            id to list.filter { task ->
+                when (filter) {
+                    "进行中" -> task.status == DownloadStatus.DOWNLOADING || task.status == DownloadStatus.QUEUED
+                    "已完成" -> task.status == DownloadStatus.COMPLETED
+                    "失败" -> task.status == DownloadStatus.FAILED
+                    else -> true
+                }
+            }
+        }.filter { it.second.isNotEmpty() }
+    }
     Column(Modifier.fillMaxSize().background(Tokens.Color.BgBase).padding(horizontal = 40.dp).padding(top = DragStripHeight + Tokens.Space.Lg)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             MixText("下载", color = Tokens.Color.TextPrimary, fontSize = Tokens.Type.Title.size, style = Tokens.Type.Title.toTextStyle())
@@ -531,7 +553,7 @@ private fun DownloadsContent(
                         }
                     }
                 }
-                if (shown.isEmpty()) item { Text("这个分类下暂无任务", Modifier.padding(Tokens.Space.Lg), color = Tokens.Color.TextSecondary) }
+                if (shown.isEmpty()) item(key = "empty") { Text("这个分类下暂无任务", Modifier.padding(Tokens.Space.Lg), color = Tokens.Color.TextSecondary) }
             }
             VerticalScrollbar(
                 adapter = rememberScrollbarAdapter(listState),
@@ -775,11 +797,12 @@ private fun DownloadIconAction(
         Box(
             Modifier
                 .size(32.dp)
+                .pressScale(interaction, reduced)
                 .clip(RoundedCornerShape(Tokens.Radius.Control))
                 .background(bg)
                 .hoverable(interaction)
                 .semantics { contentDescription = semanticLabel; onClick { onClick(); true } }
-                .primaryClick(onClick = onClick),
+                .primaryClick(interactionSource = interaction, onClick = onClick),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
@@ -847,11 +870,12 @@ private fun DownloadQueueControlButton(
         Row(
             Modifier
                 .height(30.dp)
+                .then(if (enabled) Modifier.pressScale(interaction, reduced) else Modifier)
                 .clip(RoundedCornerShape(Tokens.Radius.Control))
                 .background(bg)
                 .border(1.dp, borderColor, RoundedCornerShape(Tokens.Radius.Control))
                 .hoverable(interaction, enabled = enabled)
-                .then(if (enabled) Modifier.primaryClick(onClick = onClick) else Modifier)
+                .then(if (enabled) Modifier.primaryClick(interactionSource = interaction, onClick = onClick) else Modifier)
                 .padding(horizontal = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -1257,7 +1281,8 @@ internal fun DownloadTaskCard(
                         icon = DockIcons.Pause,
                         tooltip = "暂停下载",
                         onClick = onPause,
-                        hoverTint = Tokens.Color.AccentText,
+                        idleTint = Tokens.Color.TextSecondary,
+                        hoverTint = Tokens.Color.TextPrimary,
                     )
                 }
             }
@@ -1347,7 +1372,11 @@ internal fun resolveDownloadGroupTitle(
  * 并且**只在事件还没被更深的子件消费时**才触发。
  */
 @OptIn(ExperimentalComposeUiApi::class)
-private fun Modifier.primaryClick(enabled: Boolean = true, onClick: () -> Unit): Modifier =
+private fun Modifier.primaryClick(
+    interactionSource: MutableInteractionSource? = null,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+): Modifier = if (interactionSource == null) {
     this.onPointerEvent(PointerEventType.Press) { event ->
         if (!enabled) return@onPointerEvent
         if (event.buttons.isPrimaryPressed && event.changes.none { it.isConsumed }) {
@@ -1355,3 +1384,41 @@ private fun Modifier.primaryClick(enabled: Boolean = true, onClick: () -> Unit):
             onClick()
         }
     }
+} else {
+    composed {
+        var activePress by remember { mutableStateOf<PressInteraction.Press?>(null) }
+        DisposableEffect(interactionSource) {
+            onDispose {
+                activePress?.let {
+                    interactionSource.tryEmit(PressInteraction.Cancel(it))
+                    activePress = null
+                }
+            }
+        }
+        this
+            .onPointerEvent(PointerEventType.Press) { event ->
+                if (!enabled) return@onPointerEvent
+                if (event.buttons.isPrimaryPressed && event.changes.none { it.isConsumed }) {
+                    val pos = event.changes.firstOrNull()?.position ?: androidx.compose.ui.geometry.Offset.Zero
+                    activePress?.let { interactionSource.tryEmit(PressInteraction.Cancel(it)) }
+                    val press = PressInteraction.Press(pos)
+                    activePress = press
+                    interactionSource.tryEmit(press)
+                    event.changes.forEach { it.consume() }
+                    onClick()
+                }
+            }
+            .onPointerEvent(PointerEventType.Release) {
+                activePress?.let {
+                    interactionSource.tryEmit(PressInteraction.Release(it))
+                    activePress = null
+                }
+            }
+            .onPointerEvent(PointerEventType.Exit) {
+                activePress?.let {
+                    interactionSource.tryEmit(PressInteraction.Cancel(it))
+                    activePress = null
+                }
+            }
+    }
+}

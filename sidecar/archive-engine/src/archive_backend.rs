@@ -1025,6 +1025,7 @@ pub fn sevenz_read_optional_entry(
     }
     let (mtime_ms, file_len) = file_stamp(path);
     let slot = acquire_sevenz_slot(archive_path, mtime_ms, file_len);
+    let mut cached_match: Option<String> = None;
     {
         let mut guard = slot
             .state
@@ -1041,6 +1042,22 @@ pub fn sevenz_read_optional_entry(
             if let Some(bytes) = guard.get_cached(&matched_key) {
                 return (ArchiveReadResponse::ok_found(bytes.len()), Some(bytes));
             }
+            cached_match = Some(matched_key);
+        }
+    }
+    // CONSTRAINT: Serialize optional-entry extraction against solid page reads on the same archive
+    // so metadata reads (e.g. ComicInfo.xml) never double-decompress the solid LZMA2 stream.
+    let _extract_guard = slot
+        .extract_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(ref matched_key) = cached_match {
+        let mut guard = slot
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(bytes) = guard.get_cached(matched_key) {
+            return (ArchiveReadResponse::ok_found(bytes.len()), Some(bytes));
         }
     }
     let mut reader = match ArchiveReader::open(path, Password::empty()) {
@@ -1065,30 +1082,34 @@ pub fn sevenz_read_optional_entry(
 
     // CONSTRAINT: Pre-check central directory with 3-tier precedence so absent metadata
     // (e.g. ComicInfo.xml) never triggers a full-archive solid LZMA2 decompression.
-    let candidate_names: Vec<String> = reader
-        .archive()
-        .files
-        .iter()
-        .filter(|f| !f.is_directory() && !f.is_anti_item)
-        .map(|f| normalize_entry_path(f.name()))
-        .filter(|name| !name.is_empty())
-        .collect();
-    {
-        let mut guard = slot
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard.ordered_entries.is_none() {
-            guard.ordered_entries = Some(candidate_names.clone());
+    let matched_target = if let Some(key) = cached_match {
+        key
+    } else {
+        let candidate_names: Vec<String> = reader
+            .archive()
+            .files
+            .iter()
+            .filter(|f| !f.is_directory() && !f.is_anti_item)
+            .map(|f| normalize_entry_path(f.name()))
+            .filter(|name| !name.is_empty())
+            .collect();
+        {
+            let mut guard = slot
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.ordered_entries.is_none() {
+                guard.ordered_entries = Some(candidate_names.clone());
+            }
         }
-    }
-    let Some(matched_pos) = select_optional_entry_pos(
-        candidate_names.iter().map(|s| s.as_str()),
-        exact_or_suffix,
-    ) else {
-        return (ArchiveReadResponse::ok_not_found(), None);
+        let Some(matched_pos) = select_optional_entry_pos(
+            candidate_names.iter().map(|s| s.as_str()),
+            exact_or_suffix,
+        ) else {
+            return (ArchiveReadResponse::ok_not_found(), None);
+        };
+        candidate_names[matched_pos].clone()
     };
-    let matched_target = candidate_names[matched_pos].clone();
 
     let mut extracted: Option<Vec<u8>> = None;
     let mut read_err: Option<BoundedReadError> = None;
@@ -1439,6 +1460,48 @@ mod tests {
 
         let (rm, bm) = sevenz_read_entry(&path_str, "999.jpg");
         assert!(rm.ok && !rm.found && bm.is_none());
+
+        evict_archive(&path_str);
+        std::fs::remove_file(&archive_path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sevenz_concurrent_page_and_optional_metadata_read_roundtrip() {
+        let dir = make_temp_dir("sevenz-concurrent-opt");
+        let src_dir = dir.join("pages");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(src_dir.join("ComicInfo.xml"), b"<ComicInfo><Title>Test</Title></ComicInfo>").unwrap();
+        for i in 1..=12 {
+            std::fs::write(
+                src_dir.join(format!("{:03}.jpg", i)),
+                format!("SOLID_PAGE_{:03}", i).as_bytes(),
+            )
+            .unwrap();
+        }
+        let archive_path = dir.join("solid_meta.cb7");
+        sevenz_rust2::compress_to_path(&src_dir, &archive_path).unwrap();
+        let path_str = archive_path.to_string_lossy().to_string();
+
+        let p1 = path_str.clone();
+        let p2 = path_str.clone();
+        let h1 = std::thread::spawn(move || {
+            for i in 1..=12 {
+                let name = format!("{:03}.jpg", i);
+                let (r, b) = sevenz_read_entry(&p1, &name);
+                assert!(r.ok && r.found, "missing {}", name);
+                assert_eq!(b.unwrap(), format!("SOLID_PAGE_{:03}", i).as_bytes());
+            }
+        });
+        let h2 = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let (r, b) = sevenz_read_optional_entry(&p2, "ComicInfo.xml");
+                assert!(r.ok && r.found);
+                assert_eq!(b.unwrap(), b"<ComicInfo><Title>Test</Title></ComicInfo>");
+            }
+        });
+        h1.join().unwrap();
+        h2.join().unwrap();
 
         evict_archive(&path_str);
         std::fs::remove_file(&archive_path).unwrap();

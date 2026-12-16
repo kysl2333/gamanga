@@ -46,43 +46,37 @@ internal fun sanitizeText(
             out = out.replace(variant, "%USERPROFILE%", ignoreCase = true)
         }
     }
-    out = out.replace(Regex("""([A-Za-z]:)?[\\/]{1,2}Users[\\/]{1,2}[^\\/\s"']+""", RegexOption.IGNORE_CASE)) {
-        "%USERPROFILE%"
-    }
-    out = out.replace(Regex("""/home/[^/\s"']+""")) { "%USERPROFILE%" }
+    out = out.replace(SANITIZE_WIN_USERS_REGEX) { "%USERPROFILE%" }
+    out = out.replace(SANITIZE_HOME_REGEX) { "%USERPROFILE%" }
     if (!userName.isNullOrBlank() && userName.length >= 3) {
         out = out.replace(Regex("""\b${Regex.escape(userName)}\b""", RegexOption.IGNORE_CASE), "<user>")
     }
-    out = out.replace(
-        Regex("""(?im)("(?:cookie|set-cookie|authorization|token|password|passwd|secret|api_key|apiKey)"\s*:\s*")([^"]*)(")"""),
-        "$1***$3",
-    )
-    out = out.replace(
-        Regex("""(?im)\b(Cookie|Set-Cookie|Authorization|X-Image-Ticket)\b(\s*[:=]\s*)([^\r\n"']+)"""),
-        "$1$2***",
-    )
-    out = out.replace(
-        Regex("""(?i)\b(token|password|passwd|secret|api_key)=([^&\s"']+)"""),
-        "$1=***",
-    )
-    out = out.replace(
-        Regex("""([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]+:[^/\s@]+@)"""),
-        "$1***@",
-    )
-    out = out.replace(
-        Regex("""(?i)\b(Bearer)\s+[A-Za-z0-9._~+/=-]{8,}"""),
-        "$1 ***",
-    )
-    out = out.replace(
-        Regex("""\b(?:sk-[A-Za-z0-9_-]{12,}|ttp-[A-Za-z0-9_-]{12,}|tp-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,})\b"""),
-        "***",
-    )
-    out = out.replace(
-        Regex("""dpapi:v1:[A-Za-z0-9+/=]+"""),
-        "dpapi:v1:***",
-    )
+    out = out.replace(SANITIZE_JSON_SECRET_REGEX, "$1***$3")
+    out = out.replace(SANITIZE_HEADER_SECRET_REGEX, "$1$2***")
+    out = out.replace(SANITIZE_QUERY_SECRET_REGEX, "$1=***")
+    out = out.replace(SANITIZE_URL_AUTH_REGEX, "$1***@")
+    out = out.replace(SANITIZE_BEARER_REGEX, "$1 ***")
+    out = out.replace(SANITIZE_TOKEN_PREFIX_REGEX, "***")
+    out = out.replace(SANITIZE_DPAPI_REGEX, "dpapi:v1:***")
     return out
 }
+
+private val SANITIZE_WIN_USERS_REGEX =
+    Regex("""([A-Za-z]:)?[\\/]{1,2}Users[\\/]{1,2}[^\\/\s"']+""", RegexOption.IGNORE_CASE)
+private val SANITIZE_HOME_REGEX = Regex("""/home/[^/\s"']+""")
+private val SANITIZE_JSON_SECRET_REGEX =
+    Regex("""(?im)("(?:cookie|set-cookie|authorization|token|password|passwd|secret|api_key|apiKey)"\s*:\s*")([^"]*)(")""")
+private val SANITIZE_HEADER_SECRET_REGEX =
+    Regex("""(?im)\b(Cookie|Set-Cookie|Authorization|X-Image-Ticket)\b(\s*[:=]\s*)([^\r\n"']+)""")
+private val SANITIZE_QUERY_SECRET_REGEX =
+    Regex("""(?i)\b(token|password|passwd|secret|api_key)=([^&\s"']+)""")
+private val SANITIZE_URL_AUTH_REGEX =
+    Regex("""([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]+:[^/\s@]+@)""")
+private val SANITIZE_BEARER_REGEX =
+    Regex("""(?i)\b(Bearer)\s+[A-Za-z0-9._~+/=-]{8,}""")
+private val SANITIZE_TOKEN_PREFIX_REGEX =
+    Regex("""\b(?:sk-[A-Za-z0-9_-]{12,}|ttp-[A-Za-z0-9_-]{12,}|tp-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,})\b""")
+private val SANITIZE_DPAPI_REGEX = Regex("""dpapi:v1:[A-Za-z0-9+/=]+""")
 
 /**
  * 读取文本文件尾部最多 [maxBytes] 字节；超限时截断并丢弃不完整首行。

@@ -581,16 +581,22 @@ private fun metaLine(candidate: MigrateCandidate): String {
 
 @Composable
 private fun SkeletonRow() {
-    val transition = rememberInfiniteTransition(label = "migrateSkeleton")
-    val breathe by transition.animateFloat(
-        initialValue = 0.45f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(Tokens.Motion.SkeletonMs / 2, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "migrateSkeletonAlpha",
-    )
+    val reduced = app.gamanga.desktop.ui.theme.LocalReduceMotion.current
+    val breathe = if (reduced) {
+        0.72f
+    } else {
+        val transition = rememberInfiniteTransition(label = "migrateSkeleton")
+        val animated by transition.animateFloat(
+            initialValue = 0.45f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(Tokens.Motion.SkeletonMs / 2, easing = LinearEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "migrateSkeletonAlpha",
+        )
+        animated
+    }
     Row(
         Modifier
             .fillMaxWidth()

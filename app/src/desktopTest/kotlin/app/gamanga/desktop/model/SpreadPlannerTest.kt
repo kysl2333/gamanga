@@ -25,12 +25,43 @@ class SpreadPlannerTest {
     }
 
     @Test
+    fun `double mode shiftOdd toggles pairing parity without mutating coverOffset`() {
+        val ratios = listOf(0.7f, 0.7f, 0.7f, 0.7f, 0.7f)
+        assertEquals(
+            listOf(0..0, 1..2, 3..4),
+            planSpreads(ratios, ReaderMode.DOUBLE, coverOffset = false, shiftOdd = true),
+        )
+        assertEquals(
+            listOf(0..1, 2..3, 4..4),
+            planSpreads(ratios, ReaderMode.DOUBLE, coverOffset = true, shiftOdd = true),
+        )
+        assertEquals(3, spreadShiftPage(currentPage = 2, pageCount = 5, delta = +1))
+        assertEquals(1, spreadShiftPage(currentPage = 2, pageCount = 5, delta = -1))
+        assertEquals(0, spreadShiftPage(currentPage = 0, pageCount = 5, delta = -1))
+        assertEquals(4, spreadShiftPage(currentPage = 4, pageCount = 5, delta = +1))
+    }
+
+    @Test
     fun `double mode isolates wide spread pages without splitting`() {
         // p0 normal, p1 wide, p2 normal, p3 normal, p4 wide
         val ratios = listOf(0.7f, 1.45f, 0.7f, 0.7f, 1.3f)
         assertEquals(
             listOf(0..0, 1..1, 2..3, 4..4),
             planSpreads(ratios, ReaderMode.DOUBLE, coverOffset = false),
+        )
+    }
+
+    @Test
+    fun `double mode shiftOdd also shifts pairing after wide spread pages`() {
+        // p0..p1 normal, p2 wide, p3..p6 normal
+        val ratios = listOf(0.7f, 0.7f, 1.5f, 0.7f, 0.7f, 0.7f, 0.7f)
+        assertEquals(
+            listOf(0..1, 2..2, 3..4, 5..6),
+            planSpreads(ratios, ReaderMode.DOUBLE, coverOffset = false, shiftOdd = false),
+        )
+        assertEquals(
+            listOf(0..0, 1..1, 2..2, 3..3, 4..5, 6..6),
+            planSpreads(ratios, ReaderMode.DOUBLE, coverOffset = false, shiftOdd = true),
         )
     }
 

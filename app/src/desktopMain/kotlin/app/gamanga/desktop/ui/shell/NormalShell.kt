@@ -202,23 +202,10 @@ internal object DockMetrics {
     }
 }
 
-/**
- * dock 的**视觉中心**相对窗口中心的横向偏移。
- *
- * 底部那排是 `Row { 推荐按钮(52) · 间距(12) · dock(260) }`，整排居中的结果就是
- * **dock 本身右移了 (52+12)/2 = 32dp**。推荐按钮在 dock 框外左侧，用户眼里「菜单栏」是那个
- * 白色胶囊，所以任何「和菜单栏对齐」的浮层都得跟着右移 32dp。
- *
- * ⚠️ **起浮层不要再用这个常量**改用 [DockMetrics.centerOffsetX]（实测值）。
- * 这个常量只留给「dock 还没测量出来」的第一帧兜底。
- */
-internal val DockCenterOffsetX = 32.dp
-
 // ---- dock 尺寸常量（气泡定位要靠它们算，改一处要一起改）----
 private val DockButtonSize = 44.dp
 private val DockGap = 6.dp
 private val DockPadding = 8.dp
-private val DockWidth = DockPadding * 2 + DockButtonSize * 5 + DockGap * 4 // = 260dp
 private val DockStep = DockButtonSize + DockGap                             // = 50dp
 
 /** 窗口关闭键：无底圆圈，触碰时旋转一整圈，移开反向转回，按下微缩；二级页返回主页模式显示中性主色并标注「返回主页」。 */

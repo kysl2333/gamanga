@@ -1160,4 +1160,48 @@ class DownloadManagerTest {
         // 100 (已有 p0) + 10 (p1) + 10 (p2) = 120，不能丢失 p0，也不得计入越界 0009.jpg
         assertEquals(120L, task.totalBytes)
     }
+
+    @Test
+    fun `failed chapter download preserves already downloaded pages and bytes in snapshot`() = runBlocking {
+        importManga()
+        val fetched = AtomicInteger(0)
+        val m = DownloadManager(
+            db = db,
+            rootDir = rootDir,
+            libraryRepository = null,
+            maxParallelChapters = 1,
+            maxParallelPages = 1,
+            pagesOf = ::pagesOf,
+            fetchPage = { _, _ ->
+                if (fetched.getAndIncrement() >= 2) {
+                    throw IllegalStateException("HTTP 429 quota exceeded")
+                }
+                ByteArray(10)
+            },
+        )
+        m.enqueue("komiic:228", listOf(SourceChapter(id = "286", name = "286 失败保留进度", index = 0)))
+        awaitIdle(m)
+
+        val task = m.tasks.value["komiic:228#286"]
+        assertNotNull(task)
+        assertEquals(DownloadStatus.FAILED, task.status)
+        assertEquals(2, task.downloadedPages)
+        assertEquals(20L, task.totalBytes)
+    }
+
+    @Test
+    fun `clearAllCache atomically clears database rows and local files`() = runBlocking {
+        importManga()
+        val m = manager()
+        m.enqueue("komiic:228", listOf(SourceChapter(id = "286", name = "286 清缓存", index = 0)))
+        awaitIdle(m)
+        assertEquals(DownloadStatus.COMPLETED, m.tasks.value["komiic:228#286"]?.status)
+        assertNotNull(db.downloadQueries.selectDownloadById("komiic:228#286").executeAsOneOrNull())
+
+        m.clearAllCache()
+
+        assertTrue(m.tasks.value.isEmpty())
+        assertNull(db.downloadQueries.selectDownloadById("komiic:228#286").executeAsOneOrNull())
+        assertFalse(Files.exists(chapterDirOf("komiic:228", "286")))
+    }
 }

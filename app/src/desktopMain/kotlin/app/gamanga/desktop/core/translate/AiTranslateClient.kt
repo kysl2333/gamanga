@@ -700,19 +700,44 @@ object AiTranslateClient {
         }
     }
 
-    /** 将已解码的漫画页编码为内存 PNG 字节，供零磁盘本地 OCR 通道直接传递。 */
-    fun encodeBitmapToPngBytes(bitmap: ImageBitmap): ByteArray {
+    /** 将已解码的漫画页（或局部框选区域）编码为内存 PNG 字节，供零磁盘本地 OCR 通道直接传递。 */
+    fun encodeBitmapToPngBytes(bitmap: ImageBitmap, cropNormalized: CropRect? = null): ByteArray {
         val skia = bitmap.asSkiaBitmap()
-        return org.jetbrains.skia.Image.makeFromBitmap(skia).use { img ->
-            val encoded = img.encodeToData(org.jetbrains.skia.EncodedImageFormat.PNG)
-                ?: throw IllegalStateException("PNG 编码失败")
-            encoded.use { it.bytes }
+        if (cropNormalized == null) {
+            return org.jetbrains.skia.Image.makeFromBitmap(skia).use { img ->
+                val encoded = img.encodeToData(org.jetbrains.skia.EncodedImageFormat.PNG)
+                    ?: throw IllegalStateException("PNG 编码失败")
+                encoded.use { it.bytes }
+            }
+        }
+        val srcW = bitmap.width.coerceAtLeast(1)
+        val srcH = bitmap.height.coerceAtLeast(1)
+        val sx = floor(cropNormalized.left * srcW).toInt().coerceIn(0, srcW - 1)
+        val sy = floor(cropNormalized.top * srcH).toInt().coerceIn(0, srcH - 1)
+        val ex = ceil(cropNormalized.right * srcW).toInt().coerceIn(sx + 1, srcW)
+        val ey = ceil(cropNormalized.bottom * srcH).toInt().coerceIn(sy + 1, srcH)
+        val cropW = (ex - sx).coerceAtLeast(1)
+        val cropH = (ey - sy).coerceAtLeast(1)
+        return org.jetbrains.skia.Surface.makeRasterN32Premul(cropW, cropH).use { surface ->
+            val canvas = surface.canvas
+            canvas.clear(0xFFFFFFFF.toInt())
+            org.jetbrains.skia.Image.makeFromBitmap(skia).use { img ->
+                canvas.drawImageRect(
+                    image = img,
+                    src = org.jetbrains.skia.Rect.makeXYWH(sx.toFloat(), sy.toFloat(), cropW.toFloat(), cropH.toFloat()),
+                    dst = org.jetbrains.skia.Rect.makeXYWH(0f, 0f, cropW.toFloat(), cropH.toFloat()),
+                )
+            }
+            surface.makeImageSnapshot().use { snap ->
+                snap.encodeToData(org.jetbrains.skia.EncodedImageFormat.PNG)?.use { it.bytes }
+                    ?: throw IllegalStateException("PNG 编码失败")
+            }
         }
     }
 
-    /** 将已解码的漫画页写出为临时 PNG，供传统文件接口 OCR Sidecar 读取。 */
-    fun writeBitmapToTempPng(bitmap: ImageBitmap): File {
-        val bytes = encodeBitmapToPngBytes(bitmap)
+    /** 将已解码的漫画页（或局部框选区域）写出为临时 PNG，供传统文件接口 OCR Sidecar 读取。 */
+    fun writeBitmapToTempPng(bitmap: ImageBitmap, cropNormalized: CropRect? = null): File {
+        val bytes = encodeBitmapToPngBytes(bitmap, cropNormalized = cropNormalized)
         val tmp = File.createTempFile("gamanga-ocr-page-", ".png")
         tmp.writeBytes(bytes)
         return tmp
@@ -1128,13 +1153,14 @@ object AiTranslateClient {
     internal fun extractAssistantContent(responseBody: String): String? =
         extractAssistantResponse(responseBody).content.takeIf { it.isNotEmpty() }
 
+    private val THINK_TAG_REGEX = Regex("(?is)<think>(.*?)</think>")
+
     /** 拆分模型内联 `<think>...</think>` 思考块，避免思考内容干扰 JSON 解析。 */
     internal fun splitThinkTags(raw: String): Pair<String, String> {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return "" to ""
-        val thinkRegex = Regex("(?is)<think>(.*?)</think>")
         val thinks = mutableListOf<String>()
-        var remainder = thinkRegex.replace(trimmed) { m ->
+        var remainder = THINK_TAG_REGEX.replace(trimmed) { m ->
             val t = m.groupValues[1].trim()
             if (t.isNotEmpty()) thinks += t
             ""
@@ -1179,10 +1205,10 @@ object AiTranslateClient {
 
         val jsonCandidate = stripCodeFence(trimmed)
         val parsed = parseJsonItemsArray(jsonCandidate, cropRect, preserveExplicitIndex)
-        if (parsed != null) return parsed
+        if (parsed != null) return ensureRegionFallbackBoxes(parsed, cropRect)
 
         // 兜底：模型返回纯文本行时按非空行拆成可读译文条
-        return trimmed.lines()
+        val fallbackLines = trimmed.lines()
             .map { it.trim() }
             .filter { it.isNotEmpty() && !it.startsWith("```") }
             .mapIndexed { idx, line ->
@@ -1194,6 +1220,44 @@ object AiTranslateClient {
                     box = null,
                 )
             }
+        return ensureRegionFallbackBoxes(fallbackLines, cropRect)
+    }
+
+    /**
+     * 局部框选兜底：当模型未返回有效坐标导致译文无法贴回原图时，按选区范围补齐可视化定位框。
+     * - 单条译文直接回落至用户框选矩形；
+     * - 多条全部缺坐标时按选区宽高比等分排布，避免译文在画面上完全消失。
+     */
+    private fun ensureRegionFallbackBoxes(
+        items: List<AiTranslateItem>,
+        cropRect: CropRect?,
+    ): List<AiTranslateItem> {
+        if (cropRect == null || items.isEmpty()) return items
+        if (items.size == 1 && items[0].box == null) {
+            val fallback = TextBoxRect(cropRect.left, cropRect.top, cropRect.right, cropRect.bottom)
+            return listOf(items[0].copy(box = fallback))
+        }
+        val missingCount = items.count { it.box == null }
+        if (missingCount > 0) {
+            val n = items.size
+            val horizontalSplit = cropRect.width >= cropRect.height * 1.15f
+            return items.mapIndexed { idx, item ->
+                if (item.box != null) return@mapIndexed item
+                val box = if (horizontalSplit) {
+                    val colW = cropRect.width / n
+                    val right = (cropRect.right - idx * colW).coerceIn(cropRect.left, cropRect.right)
+                    val left = (right - colW).coerceIn(cropRect.left, right)
+                    TextBoxRect(left = left, top = cropRect.top, right = right, bottom = cropRect.bottom)
+                } else {
+                    val rowH = cropRect.height / n
+                    val top = (cropRect.top + idx * rowH).coerceIn(cropRect.top, cropRect.bottom)
+                    val bottom = (top + rowH).coerceIn(top, cropRect.bottom)
+                    TextBoxRect(left = cropRect.left, top = top, right = cropRect.right, bottom = bottom)
+                }
+                item.copy(box = box)
+            }
+        }
+        return items
     }
 
     private fun parseJsonItemsArray(
@@ -1355,14 +1419,23 @@ object AiTranslateClient {
          * 受限气泡内白底连通域泛洪（步长 2~3px）：
          * 仅在封闭黑框气泡内部生效；若泛洪大规模触碰外扩限制边界（说明无封闭框），则返回 null 走保守路径。
          */
+        val isMultiBubbleCrop = cropBounds != null && items.size > 1
         fun detectClosedWhiteBubbleInterior(lx: Int, ty: Int, rx: Int, by: Int): IntArray? {
             val bw = (rx - lx).coerceAtLeast(1)
             val bh = (by - ty).coerceAtLeast(1)
             val step = (maxOf(w, h) / 420).coerceIn(2, 4)
-            val padLimX = maxOf((bw * 0.55f).roundToInt(), (w * 0.08f).roundToInt())
-                .coerceIn(step * 4, (w * 0.14f).roundToInt().coerceAtLeast(step * 6))
-            val padLimY = maxOf((bh * 0.55f).roundToInt(), (h * 0.08f).roundToInt())
-                .coerceIn(step * 4, (h * 0.14f).roundToInt().coerceAtLeast(step * 6))
+            val padLimX = if (isMultiBubbleCrop) {
+                (bw * 0.35f).roundToInt().coerceIn(step * 3, (w * 0.05f).roundToInt().coerceAtLeast(step * 4))
+            } else {
+                maxOf((bw * 0.55f).roundToInt(), (w * 0.08f).roundToInt())
+                    .coerceIn(step * 4, (w * 0.14f).roundToInt().coerceAtLeast(step * 6))
+            }
+            val padLimY = if (isMultiBubbleCrop) {
+                (bh * 0.35f).roundToInt().coerceIn(step * 3, (h * 0.05f).roundToInt().coerceAtLeast(step * 4))
+            } else {
+                maxOf((bh * 0.55f).roundToInt(), (h * 0.08f).roundToInt())
+                    .coerceIn(step * 4, (h * 0.14f).roundToInt().coerceAtLeast(step * 6))
+            }
             val limL = (lx - padLimX).coerceAtLeast(boundMinX)
             val limT = (ty - padLimY).coerceAtLeast(boundMinY)
             val limR = (rx + padLimX).coerceAtMost(boundMaxX)
@@ -1478,8 +1551,8 @@ object AiTranslateClient {
                 while (x0 - origX0 < maxTrimX && x1 - x0 > 18 && isNonBubbleDarkBand(scanColStats(x0, y0, y1))) x0 += trimStepX
                 while (origX1 - x1 < maxTrimX && x1 - x0 > 18 && isNonBubbleDarkBand(scanColStats(x1 - 1, y0, y1))) x1 -= trimStepX
 
-                // 2) 优先用封闭气泡连通域精确贴合气泡内壁（绝不越过气泡黑框污染人物/线稿）
-                val interior = if (cropBounds == null && item.kind.lowercase() != "sfx") {
+                // 2) 优先用封闭气泡连通域精确贴合气泡内壁（全页与局部框选均启用，泛洪已严格限制在 boundMinX..boundMaxX / boundMinY..boundMaxY 内）
+                val interior = if (item.kind.lowercase() != "sfx") {
                     detectClosedWhiteBubbleInterior(x0, y0, x1, y1)
                 } else {
                     null
@@ -1491,25 +1564,84 @@ object AiTranslateClient {
                     x1 = interior[2]
                     y1 = interior[3]
                     closedBubbleMatched = true
-                } else if (cropBounds != null) {
-                    // 局部框选模式下：仅在用户亲手框选的 cropBounds 内向下吸附被截断的竖排文字
+                } else if (cropBounds != null && items.size == 1) {
+                    // CONSTRAINT: 仅单气泡局部框选启用受限墨迹补齐，严禁在多气泡框选时跨气泡/跨分镜水平外扩导致横向长条重叠。
                     val scanStep = (minOf(w, h) / 400).coerceIn(1, 3)
-                    var lastInkY = y1
+                    val origW = (x1 - x0).coerceAtLeast(1)
+                    val capMinX = (x0 - (origW * 0.30f).roundToInt()).coerceAtLeast(boundMinX)
+                    val capMaxX = (x1 + (origW * 0.30f).roundToInt()).coerceAtMost(boundMaxX)
+                    val capMinY = boundMinY
+                    val capMaxY = boundMaxY
+                    fun expandVerticalBounds() {
+                        var lastInkY1 = y1
+                        var whiteRun = 0
+                        var py = y1
+                        while (py < capMaxY) {
+                            val st = scanRowStats(py, x0, x1)
+                            if (isNonBubbleDarkBand(st)) break
+                            if (isBubbleTextInkBand(st)) {
+                                lastInkY1 = py + scanStep
+                                whiteRun = 0
+                            } else {
+                                whiteRun += scanStep
+                                if (whiteRun >= 16) break
+                            }
+                            py += scanStep
+                        }
+                        y1 = lastInkY1.coerceAtMost(capMaxY)
+
+                        var firstInkY0 = y0
+                        whiteRun = 0
+                        py = y0 - scanStep
+                        while (py >= capMinY) {
+                            val st = scanRowStats(py, x0, x1)
+                            if (isNonBubbleDarkBand(st)) break
+                            if (isBubbleTextInkBand(st)) {
+                                firstInkY0 = py
+                                whiteRun = 0
+                            } else {
+                                whiteRun += scanStep
+                                if (whiteRun >= 16) break
+                            }
+                            py -= scanStep
+                        }
+                        y0 = firstInkY0.coerceAtLeast(capMinY)
+                    }
+                    expandVerticalBounds()
+
+                    var firstInkX0 = x0
                     var whiteRun = 0
-                    var py = y1
-                    while (py < boundMaxY) {
-                        val st = scanRowStats(py, x0, x1)
+                    var px = x0 - scanStep
+                    while (px >= capMinX) {
+                        val st = scanColStats(px, y0, y1)
                         if (isNonBubbleDarkBand(st)) break
                         if (isBubbleTextInkBand(st)) {
-                            lastInkY = py + scanStep
+                            firstInkX0 = px
                             whiteRun = 0
                         } else {
                             whiteRun += scanStep
-                            if (whiteRun >= 24) break
+                            if (whiteRun >= 16) break
                         }
-                        py += scanStep
+                        px -= scanStep
                     }
-                    y1 = lastInkY.coerceAtMost(boundMaxY)
+                    x0 = firstInkX0.coerceAtLeast(capMinX)
+
+                    var lastInkX1 = x1
+                    whiteRun = 0
+                    px = x1
+                    while (px < capMaxX) {
+                        val st = scanColStats(px, y0, y1)
+                        if (isNonBubbleDarkBand(st)) break
+                        if (isBubbleTextInkBand(st)) {
+                            lastInkX1 = px + scanStep
+                            whiteRun = 0
+                        } else {
+                            whiteRun += scanStep
+                            if (whiteRun >= 16) break
+                        }
+                        px += scanStep
+                    }
+                    x1 = lastInkX1.coerceAtMost(capMaxX)
                 }
             }
 

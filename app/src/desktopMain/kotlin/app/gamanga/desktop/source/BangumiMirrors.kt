@@ -108,16 +108,7 @@ object BangumiMirrors {
     var current: BangumiMirror = Official
         private set
 
-    /**
-     * 已知的图片域名。图片路由本身**不靠白名单**（按 `/pic/cover/…` 路径判定，见
-     * `RecommendImageRouting`），这里只用于展示与排查。
-     */
-    val knownImageHosts: Set<String>
-        get() = buildSet {
-            addAll(catalog.mapNotNull { hostOf(it.image) })
-            add("lain.bangumi.tv")
-            add("lain.bgm.tv")
-        }
+    private val MARKDOWN_LINK_RX = Regex("""\[([^\]]+)]\([^)]+\)""")
 
     fun hostOf(url: String): String? = runCatching { URI(url).host }.getOrNull()?.lowercase()?.ifBlank { null }
 
@@ -250,7 +241,7 @@ object BangumiMirrors {
 
     /** 剥离目录接口备注里的 Markdown 链接语法（如 `[作者](https://...)` -> `作者`），避免界面露出原始括号。 */
     internal fun sanitizeMirrorNote(note: String): String =
-        note.replace(Regex("\\[([^\\]]+)]\\([^)]+\\)"), "$1").trim()
+        note.replace(MARKDOWN_LINK_RX, "$1").trim()
 
     /** 上次拉到的清单落盘，目录站暂时打不开时换源窗口仍然有内容。 */
     fun saveCatalog(prefs: Preferences?, list: List<BangumiMirror>) {

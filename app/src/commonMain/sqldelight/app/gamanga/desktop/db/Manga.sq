@@ -30,6 +30,9 @@ CREATE TABLE chapter (
 );
 CREATE INDEX chapter_mangaId ON chapter(mangaId);
 CREATE INDEX chapter_mangaId_chapterIndex ON chapter(mangaId, chapterIndex);
+CREATE INDEX chapter_mangaId_isRead ON chapter(mangaId, isRead);
+CREATE INDEX manga_inLibrary_addedAt ON manga(inLibrary, addedAt DESC);
+CREATE INDEX manga_source_addedAt ON manga(source, addedAt DESC);
 
 CREATE TABLE readingProgress (
   mangaId TEXT NOT NULL PRIMARY KEY,
@@ -110,13 +113,28 @@ DELETE FROM bookmark;
 
 -- 书架条目（含未读章节数）。**必须过滤 inLibrary**：R-123 之后书架上不再是「manga 表的全部」。
 selectMangaMetadata:
-SELECT id, title, source, sourceMangaId, coverUrl, author FROM manga;
+SELECT m.id,
+       COALESCE(NULLIF(o.customTitle, ''), m.title) AS title,
+       m.source,
+       m.sourceMangaId,
+       m.coverUrl,
+       COALESCE(NULLIF(o.customAuthor, ''), m.author) AS author
+FROM manga m
+LEFT JOIN mangaMetaOverride o ON o.mangaId = m.id;
 
 selectLibraryWithUnread:
-SELECT m.*, (
-  SELECT COUNT(*) FROM chapter c WHERE c.mangaId = m.id AND c.isRead = 0
-) AS unreadCount
+SELECT m.id,
+       COALESCE(NULLIF(o.customTitle, ''), m.title) AS title,
+       m.source,
+       m.sourceMangaId,
+       m.coverUrl,
+       m.coverColorHex,
+       COALESCE(NULLIF(o.customAuthor, ''), m.author) AS author,
+       m.addedAt,
+       m.inLibrary,
+       (SELECT COUNT(*) FROM chapter c WHERE c.mangaId = m.id AND c.isRead = 0) AS unreadCount
 FROM manga m
+LEFT JOIN mangaMetaOverride o ON o.mangaId = m.id
 WHERE m.inLibrary = 1
 ORDER BY m.addedAt DESC;
 
@@ -125,8 +143,11 @@ ORDER BY m.addedAt DESC;
 -- 让 UI 逐本再查一次进度会变成 N+1 次查询，一屏十几本时明显卡顿。
 -- LEFT JOIN：没读过的书没有 readingProgress 行，仍然要出现在书架上。
 selectShelfWithProgress:
-SELECT m.id AS id, m.title AS title, m.source AS source, m.sourceMangaId AS sourceMangaId,
-       m.coverUrl AS coverUrl, m.coverColorHex AS coverColorHex, m.author AS author,
+SELECT m.id AS id,
+       COALESCE(NULLIF(o.customTitle, ''), m.title) AS title,
+       m.source AS source, m.sourceMangaId AS sourceMangaId,
+       m.coverUrl AS coverUrl, m.coverColorHex AS coverColorHex,
+       COALESCE(NULLIF(o.customAuthor, ''), m.author) AS author,
        m.addedAt AS addedAt,
        (SELECT COUNT(*) FROM chapter c WHERE c.mangaId = m.id AND c.isRead = 0) AS unreadCount,
        p.page AS progressPage,
@@ -135,14 +156,18 @@ SELECT m.id AS id, m.title AS title, m.source AS source, m.sourceMangaId AS sour
        pc.name AS progressChapterName,
        pc.chapterIndex AS progressChapterIndex
 FROM manga m
+LEFT JOIN mangaMetaOverride o ON o.mangaId = m.id
 LEFT JOIN readingProgress p ON p.mangaId = m.id
 LEFT JOIN chapter pc ON pc.id = p.chapterId
 WHERE m.inLibrary = 1
 ORDER BY m.addedAt DESC;
 
 selectLocalLibraryWithProgress:
-SELECT m.id AS id, m.title AS title, m.source AS source, m.sourceMangaId AS sourceMangaId,
-       m.coverUrl AS coverUrl, m.coverColorHex AS coverColorHex, m.author AS author,
+SELECT m.id AS id,
+       COALESCE(NULLIF(o.customTitle, ''), m.title) AS title,
+       m.source AS source, m.sourceMangaId AS sourceMangaId,
+       m.coverUrl AS coverUrl, m.coverColorHex AS coverColorHex,
+       COALESCE(NULLIF(o.customAuthor, ''), m.author) AS author,
        m.addedAt AS addedAt, m.inLibrary AS inLibrary,
        (SELECT COUNT(*) FROM chapter c WHERE c.mangaId = m.id) AS chapterCount,
        (SELECT COUNT(*) FROM chapter c WHERE c.mangaId = m.id AND c.isRead = 0) AS unreadCount,
@@ -152,6 +177,7 @@ SELECT m.id AS id, m.title AS title, m.source AS source, m.sourceMangaId AS sour
        pc.name AS progressChapterName,
        pc.chapterIndex AS progressChapterIndex
 FROM manga m
+LEFT JOIN mangaMetaOverride o ON o.mangaId = m.id
 LEFT JOIN readingProgress p ON p.mangaId = m.id
 LEFT JOIN chapter pc ON pc.id = p.chapterId
 WHERE m.source = 'LOCAL'
@@ -250,6 +276,9 @@ DELETE FROM chapter WHERE mangaId = ?;
 deleteProgressByManga:
 DELETE FROM readingProgress WHERE mangaId = ?;
 
+deleteAllProgress:
+DELETE FROM readingProgress;
+
 -- 只补空封面，不覆盖已有值（详情页每次打开都会走到这里）
 backfillCover:
 UPDATE manga SET coverUrl = ? WHERE id = ? AND (coverUrl IS NULL OR coverUrl = '');
@@ -315,9 +344,10 @@ UPDATE chapter SET isRead = 1, readAt = ? WHERE id = ?;
 
 selectRecentProgress:
 SELECT p.mangaId AS mangaId, p.chapterId AS chapterId, p.page AS page, p.totalPages AS totalPages,
-       p.updatedAt AS updatedAt, m.title AS mangaTitle, c.name AS chapterName
+       p.updatedAt AS updatedAt, COALESCE(NULLIF(o.customTitle, ''), m.title) AS mangaTitle, c.name AS chapterName
 FROM readingProgress p
 JOIN manga m ON m.id = p.mangaId
+LEFT JOIN mangaMetaOverride o ON o.mangaId = m.id
 JOIN chapter c ON c.id = p.chapterId
 WHERE m.inLibrary = 1
 ORDER BY p.updatedAt DESC
@@ -328,10 +358,11 @@ LIMIT 1;
 -- R-123 起书架外的书也有 manga 行（inLibrary = 0），所以 INNER JOIN 不再丢记录。
 selectHistory:
 SELECT p.mangaId AS mangaId, p.chapterId AS chapterId, p.page AS page, p.totalPages AS totalPages,
-       p.updatedAt AS updatedAt, m.title AS mangaTitle, m.coverUrl AS coverUrl,
+       p.updatedAt AS updatedAt, COALESCE(NULLIF(o.customTitle, ''), m.title) AS mangaTitle, m.coverUrl AS coverUrl,
        m.source AS source, m.sourceMangaId AS sourceMangaId, c.name AS chapterName
 FROM readingProgress p
 JOIN manga m ON m.id = p.mangaId
+LEFT JOIN mangaMetaOverride o ON o.mangaId = m.id
 LEFT JOIN chapter c ON c.id = p.chapterId
 ORDER BY p.updatedAt DESC
 LIMIT 200;
@@ -528,3 +559,31 @@ FROM downloadChapter d
 JOIN manga m ON m.id = d.mangaId
 LEFT JOIN chapter c ON c.id = d.id
 WHERE d.status = 'COMPLETED';
+
+-- ---- 用户自定义元数据覆写（v14）----
+
+CREATE TABLE mangaMetaOverride (
+  mangaId TEXT NOT NULL PRIMARY KEY,
+  customTitle TEXT,
+  customAuthor TEXT,
+  customDescription TEXT,
+  customYear INTEGER,
+  updatedAt INTEGER NOT NULL DEFAULT 0,
+  FOREIGN KEY (mangaId) REFERENCES manga(id) ON DELETE CASCADE
+);
+
+selectAllMangaMetaOverrides:
+SELECT * FROM mangaMetaOverride;
+
+selectMangaMetaOverrideByManga:
+SELECT * FROM mangaMetaOverride WHERE mangaId = ?;
+
+upsertMangaMetaOverride:
+INSERT OR REPLACE INTO mangaMetaOverride (mangaId, customTitle, customAuthor, customDescription, customYear, updatedAt)
+VALUES (?, ?, ?, ?, ?, ?);
+
+deleteMangaMetaOverride:
+DELETE FROM mangaMetaOverride WHERE mangaId = ?;
+
+clearAllMangaMetaOverrides:
+DELETE FROM mangaMetaOverride;

@@ -55,8 +55,10 @@ object CoverCache {
         ).apply { mkdirs() }
     }
 
-    private fun activeDir(): File =
-        (overrideDirForTest ?: defaultDir).apply { mkdirs() }
+    private val hexFormat = java.util.HexFormat.of()
+
+    private fun activeDir(createIfMissing: Boolean = false): File =
+        (overrideDirForTest ?: defaultDir).also { if (createIfMissing) it.mkdirs() }
 
     private fun isInsideCacheDir(url: String): Boolean {
         if (!url.startsWith("file:", ignoreCase = true)) return false
@@ -73,11 +75,11 @@ object CoverCache {
 
     private fun memoryKey(url: String): String = "${activeDir().absolutePath}|$url"
 
-    private fun fileFor(url: String): File {
-        val sha1 = MessageDigest.getInstance("SHA-1")
-            .digest(url.toByteArray(Charsets.UTF_8))
-            .joinToString("") { "%02x".format(it) }
-        return File(activeDir(), "$sha1.img")
+    private fun fileFor(url: String, createDir: Boolean = false): File {
+        val sha1 = hexFormat.formatHex(
+            MessageDigest.getInstance("SHA-1").digest(url.toByteArray(Charsets.UTF_8))
+        )
+        return File(activeDir(createIfMissing = createDir), "$sha1.img")
     }
 
     /**
@@ -117,7 +119,7 @@ object CoverCache {
     suspend fun resolve(url: String?, sourceType: SourceType? = null): String? = withContext(Dispatchers.IO) {
         if (url.isNullOrBlank()) return@withContext url
         if (isInsideCacheDir(url)) return@withContext url
-        val existing = fileFor(url)
+        val existing = fileFor(url, createDir = true)
         if (existing.isFile && existing.length() > 0) {
             if (hasValidImageHeader(existing)) {
                 val uri = existing.toPath().toUri().toString()

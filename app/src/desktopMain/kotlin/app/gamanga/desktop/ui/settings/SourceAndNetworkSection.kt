@@ -434,8 +434,8 @@ private fun SourceEndpointsCard(onNotice: (String, Boolean) -> Unit) {
                     val normalized = withContext(Dispatchers.IO) { SourceConfig.save(editing) }
                     saved = normalized
                     editing = normalized
-                    SourceHealth.checkAllInBackground()
-                    "已保存并生效 · 正在重新自检" to false
+                    SourceHealth.clear()
+                    "已保存并生效（可点击「健康自检」测试连通性）" to false
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {

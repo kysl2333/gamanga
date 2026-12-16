@@ -142,7 +142,6 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
             }
             if (!everEnteredNormalMode) {
                 everEnteredNormalMode = true
-                app.gamanga.desktop.data.SourceHealth.checkAllInBackground()
                 kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                     runCatching { app.gamanga.desktop.core.webview.CefRuntime.migrateBundledRuntimeOnStartup() }
                     runCatching { app.gamanga.desktop.core.webview.CefRuntime.warmUpIfDownloaded() }
@@ -215,14 +214,7 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
         }
     }
 
-    // **启动静默自检**：后台并发探一次各源，红灯写日志、设置页亮灯。
-    // 放在 IO 上跑，绝不阻塞首屏；失败了也无所谓（自检本身不该影响使用）。
-    LaunchedEffect(Unit) {
-        if (shouldRunOnlineBackgroundTasks(AppModeStore.current())) {
-            // 用**应用级作用域**跑：composition 被取消也不能掐断自检（否则会误报红灯）
-            app.gamanga.desktop.data.SourceHealth.checkAllInBackground()
-        }
-    }
+    // 启动时保持静默，不主动探测线上源，仅在用户手动点击「健康自检」或单源「测试」时发起检测。
 
     /**
      * 书架章节刷新。
@@ -237,7 +229,9 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
         if (shouldRunOnlineBackgroundTasks(AppModeStore.current()) &&
             app.gamanga.desktop.data.ChapterRefresh.dueOnLaunch(repository)
         ) {
-            runCatching { app.gamanga.desktop.data.ChapterRefresh.run(repository, "启动自动刷新") }
+            app.gamanga.desktop.core.suspendRunCatching {
+                app.gamanga.desktop.data.ChapterRefresh.run(repository, "启动自动刷新")
+            }
         }
     }
 
@@ -349,6 +343,7 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
                 ) {
                     BookshelfScreen(
                         repository = repository,
+                        active = selected == NavItem.LIBRARY,
                         onRead = openReader,
                         onOpenBrowser = { url, domain -> browserTarget = url to domain },
                         pendingOpenDetailId = pendingBookshelfDetailId,

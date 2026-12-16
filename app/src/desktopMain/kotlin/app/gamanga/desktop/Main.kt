@@ -103,12 +103,13 @@ private object Chrome {
     val MinSize = Dimension(900, 600)
 }
 
-fun main() {
+fun main(args: Array<String>) {
     installCrashLogging()
+    val initialOpenPath = app.gamanga.desktop.core.WindowsFileAssociation.extractCliOpenFilePath(args)
     val singleInstanceGuard = if (System.getProperty("gamanga.singleInstance") != "0") {
         SingleInstanceGuard().also { guard ->
-            if (!guard.tryAcquire()) {
-                AppLog.i("App", "已有运行中的实例，已发送前置激活信号并退出当前启动")
+            if (!guard.tryAcquire(initialOpenPath = initialOpenPath)) {
+                AppLog.i("App", "已有运行中的实例，已发送前置激活或直开文件信号并退出当前启动")
                 exitProcess(0)
             }
             Runtime.getRuntime().addShutdownHook(thread(start = false) { guard.release() })
@@ -134,6 +135,7 @@ fun main() {
         app.gamanga.desktop.core.translate.LocalOcrStore.loadFrom(repository)
         app.gamanga.desktop.core.upscale.MangaUpscaleStore.loadFrom(repository)
         Runtime.getRuntime().addShutdownHook(thread(start = false) {
+            app.gamanga.desktop.data.LocalLibraryWatcher.stop()
             app.gamanga.desktop.core.translate.LocalOcrClient.shutdown()
         })
         ShortcutStore.loadFrom(repository)
@@ -142,6 +144,11 @@ fun main() {
         app.gamanga.desktop.core.AppMotionStore.loadFrom(repository)
         app.gamanga.desktop.ui.theme.AppThemeStore.loadFrom(repository)
         app.gamanga.desktop.ui.theme.AppThemeStore.startSystemWatcher()
+        runCatching {
+            app.gamanga.desktop.data.LocalLibraryWatcher.start(repository)
+        }.onFailure { err ->
+            app.gamanga.desktop.core.AppLog.w("LocalWatcher", "启动实时监听失败：${err.message}")
+        }
         Sources.installCookieProvider { domain ->
             repository.getPref(LibraryRepository.cookiePrefKey(domain))
         }
@@ -174,6 +181,67 @@ fun main() {
 
     fun activateMainWindow() {
         app.gamanga.desktop.ui.reader.ReaderWindows.activateWindow(mainWindowRef)
+    }
+
+    val appIoScope = rememberCoroutineScope()
+
+    fun openArchiveQuickView(rawPath: String) {
+        val candidate = rawPath.trim().trim('"')
+        if (candidate.isEmpty()) return
+        appIoScope.launch(Dispatchers.IO) {
+            val resolved = runCatching {
+                java.nio.file.Path.of(candidate).toAbsolutePath().normalize()
+            }.getOrNull() ?: run {
+                app.gamanga.desktop.core.AppLog.w("QuickView", "忽略无效直开路径: $candidate")
+                return@launch
+            }
+            if (!java.nio.file.Files.isRegularFile(resolved)) {
+                app.gamanga.desktop.core.AppLog.w("QuickView", "直开文件不存在或不是常规文件: $resolved")
+                return@launch
+            }
+            val ext = "." + resolved.fileName.toString().substringAfterLast('.', "").lowercase()
+            if (!app.gamanga.desktop.core.WindowsFileAssociation.isAllowedExtension(ext)) {
+                app.gamanga.desktop.core.AppLog.w("QuickView", "直开文件扩展名不受支持: $ext")
+                return@launch
+            }
+            val source = app.gamanga.desktop.source.LocalMangaSource
+            val mangaId = source.encodePathId(resolved)
+            val details = runCatching { source.loadDetails(mangaId, forceRefresh = false) }
+                .onFailure { app.gamanga.desktop.core.AppLog.w("QuickView", "加载直开漫画详情失败: $resolved", it) }
+                .getOrNull() ?: return@launch
+            val manga = details.manga ?: run {
+                app.gamanga.desktop.core.AppLog.w("QuickView", "直开归档未返回作品元数据: $resolved")
+                return@launch
+            }
+            if (details.chapters.isEmpty()) {
+                app.gamanga.desktop.core.AppLog.w("QuickView", "直开归档内无可读章节: $resolved")
+                return@launch
+            }
+            withContext(Dispatchers.Main) {
+                if (BossKeyTray.hidden) {
+                    BossKeyTray.restore()
+                }
+                app.gamanga.desktop.ui.reader.ReaderWindows.launch(
+                    target = app.gamanga.desktop.ui.ReaderTarget(
+                        type = app.gamanga.desktop.model.SourceType.LOCAL,
+                        sourceMangaId = manga.sourceId,
+                        title = manga.title,
+                        chapters = details.chapters,
+                        startIndex = 0,
+                        localMangaId = null,
+                        coverUrl = manga.coverUrl,
+                    ),
+                    onReturnToShelf = ::activateMainWindow,
+                    onOpenBrowser = { _, _ -> },
+                )
+            }
+        }
+    }
+
+    LaunchedEffect(initialOpenPath) {
+        if (!initialOpenPath.isNullOrBlank()) {
+            openArchiveQuickView(initialOpenPath)
+        }
     }
 
     remember {
@@ -221,6 +289,7 @@ fun main() {
     /** 真正退出应用（卸载全局键监听、清托盘、存窗口尺寸并收起全部子窗口）。 */
     fun finishExit() {
         if (!exited.compareAndSet(false, true)) return
+        app.gamanga.desktop.data.LocalLibraryWatcher.stop()
         AppKeyDispatcher.uninstall()
         BossKeyTray.dispose(keepHidden = true)
         runCatching {
@@ -233,6 +302,9 @@ fun main() {
         // 否则 AWT 会留下几个孤儿窗口，进程也不一定退得掉。
         app.gamanga.desktop.ui.reader.ReaderWindows.closeAll()
         app.gamanga.desktop.ui.local.LocalLibraryWindows.close()
+        if (app.gamanga.desktop.core.webview.CefRuntime.isStarted) {
+            runCatching { app.gamanga.desktop.core.webview.CefRuntime.dispose() }
+        }
         singleInstanceGuard?.release()
         exitApplication()
     }
@@ -269,7 +341,7 @@ fun main() {
                     }
                     val synced = withTimeoutOrNull(5_000L) {
                         withContext(Dispatchers.IO) {
-                            runCatching {
+                            app.gamanga.desktop.core.suspendRunCatching {
                                 backupManager.syncWithWebDav(client)
                                 true
                             }.onFailure { err ->
@@ -304,6 +376,9 @@ fun main() {
                     }
                 }
             }
+        }
+        singleInstanceGuard?.setOpenFileHandler { path ->
+            openArchiveQuickView(path)
         }
         onDispose { }
     }

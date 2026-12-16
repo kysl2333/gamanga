@@ -16,8 +16,26 @@ internal const val DECODE_MAX_PIXELS = 24_000_000L
 internal const val READER_DISPLAY_MAX_SIDE = 2560
 internal const val READER_DISPLAY_MAX_PIXELS = 6_400_000L
 internal const val READER_TILE_MAX_WIDTH = 2048
+/** 超长条漫分片后的单页总像素上限（2400 万 ≈ 96MB ARGB），防止单页撑爆 120MB pagePool 引发全池雪崩。 */
+internal const val READER_TILE_MAX_TOTAL_PIXELS = DECODE_MAX_PIXELS
 
 internal const val TILE_HEIGHT_PX = 2048
+
+/** 计算超长条漫分片路径的统一等比缩放因子（同时受最大宽与单页总像素预算约束）。 */
+internal fun verticalTileScale(
+    width: Int,
+    height: Int,
+    maxWidth: Int = READER_TILE_MAX_WIDTH,
+    maxTotalPixels: Long = READER_TILE_MAX_TOTAL_PIXELS,
+): Float {
+    if (width <= 0 || height <= 0) return 1f
+    val widthScale = if (width > maxWidth) maxWidth.toFloat() / width else 1f
+    val rawPixels = width.toLong() * height.toLong()
+    val pixelScale = if (rawPixels > maxTotalPixels) {
+        sqrt(maxTotalPixels.toDouble() / rawPixels.toDouble()).toFloat()
+    } else 1f
+    return minOf(widthScale, pixelScale).coerceAtMost(1f)
+}
 
 /** 解码目标尺寸。 */
 internal data class DecodeSize(val width: Int, val height: Int) {

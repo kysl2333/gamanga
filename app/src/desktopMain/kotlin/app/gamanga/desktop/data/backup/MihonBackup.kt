@@ -233,16 +233,15 @@ fun normalizeChapterName(raw: String): String {
     }
     var s = half.lowercase()
     // 圆括号 / 方括号里的补充说明（已转半角）：作者碎碎念、页数、"完"这类注释 —— 连内容一起去掉。
-    s = s.replace(Regex("""\([^)]*\)|\[[^]]*]"""), " ")
+    s = s.replace(MIHON_PAREN_NOTE_REGEX, " ")
     // 中文装饰括号**只去括号本身、保留里面的字**：`【序章】` → `序章`、`『无限扭蛋』` → `无限扭蛋`
-    // （上一版连内容一起去掉，结果 `【序章】` 变成空串，章节名直接对不上）
-    s = s.replace(Regex("""[【】『』《》「」〔〕〈〉]"""), "")
+    s = s.replace(MIHON_CN_BRACKETS_REGEX, "")
     // 序号外壳：「第 N 话」的「第」、英文的 chapter/ch/ep
-    s = s.replace(Regex("""第"""), " ")
-    s = s.replace(Regex("""(chapter|chap|ch|episode|ep)\.?\s*"""), " ")
+    s = s.replace("第", " ")
+    s = s.replace(MIHON_CH_PREFIX_REGEX, " ")
     // 量词只剥「紧跟数字」的那一个：`52话` → `52`，但 `序章` / `番外` 原样保留
-    s = s.replace(Regex("""(?<=\d)\s*[话話章集回卷]"""), "")
-    return s.replace(Regex("""\s+"""), "")
+    s = s.replace(MIHON_UNIT_AFTER_NUM_REGEX, "")
+    return s.replace(MIHON_WHITESPACE_REGEX, "")
 }
 
 /**
@@ -252,13 +251,20 @@ fun normalizeChapterName(raw: String): String {
  */
 fun chapterKey(raw: String): String {
     val s = normalizeChapterName(raw)
-    val num = Regex("""\d+(?:\.\d+)?""").find(s)?.value
+    val num = MIHON_CHAPTER_NUM_REGEX.find(s)?.value
     if (num != null) {
         val trimmed = num.trimEnd('0').trimEnd('.')
         return "n:" + trimmed.ifEmpty { "0" }
     }
     return if (s.isBlank()) "" else "s:$s"
 }
+
+private val MIHON_PAREN_NOTE_REGEX = Regex("""\([^)]*\)|\[[^]]*]""")
+private val MIHON_CN_BRACKETS_REGEX = Regex("""[【】『』《》「」〔〕〈〉]""")
+private val MIHON_CH_PREFIX_REGEX = Regex("""(chapter|chap|ch|episode|ep)\.?\s*""")
+private val MIHON_UNIT_AFTER_NUM_REGEX = Regex("""(?<=\d)\s*[话話章集回卷]""")
+private val MIHON_WHITESPACE_REGEX = Regex("""\s+""")
+private val MIHON_CHAPTER_NUM_REGEX = Regex("""\d+(?:\.\d+)?""")
 
 /**
  * 默认「别称」：拿标题去掉装饰符后的样子当搜索词（用户可在导入向导里改）。

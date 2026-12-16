@@ -396,6 +396,6 @@ object KomiicQuotaTracker {
     }
 
     private fun persistLocked(snapshot: KomiicQuotaSnapshot) {
-        saveHandler?.invoke(serializeKomiicQuotaState(snapshot))
+        runCatching { saveHandler?.invoke(serializeKomiicQuotaState(snapshot)) }
     }
 }

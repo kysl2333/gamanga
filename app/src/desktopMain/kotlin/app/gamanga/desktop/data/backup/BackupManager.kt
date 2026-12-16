@@ -97,6 +97,7 @@ class BackupManager(
         val categoryRows = queries.selectAllCategories().executeAsList()
         val mangaCategoryRows = queries.selectAllMangaCategories().executeAsList().filter { it.mangaId in libraryIds }
         val bookmarkRows = queries.selectAllBookmarks().executeAsList().filter { it.mangaId in libraryIds }
+        val metaOverrideRows = queries.selectAllMangaMetaOverrides().executeAsList().filter { it.mangaId in libraryIds }
 
         return BackupSnapshot(
             format = FORMAT_NAME,
@@ -143,6 +144,16 @@ class BackupManager(
             },
             bookmarks = bookmarkRows.map { bm ->
                 BackupBookmarkRecord(bm.id, bm.mangaId, bm.chapterId, bm.chapterName, bm.page, bm.note, bm.createdAt)
+            },
+            metaOverrides = metaOverrideRows.map { ov ->
+                BackupMangaMetaOverrideRecord(
+                    mangaId = ov.mangaId,
+                    customTitle = ov.customTitle,
+                    customAuthor = ov.customAuthor,
+                    customDescription = ov.customDescription,
+                    customYear = ov.customYear?.toInt(),
+                    updatedAt = ov.updatedAt,
+                )
             },
         )
     }
@@ -283,6 +294,19 @@ class BackupManager(
                     createdAt = bm.createdAt,
                 )
             }
+            for (ov in snapshot.metaOverrides) {
+                if (ov.mangaId !in knownMangaIds) continue
+                val existing = queries.selectMangaMetaOverrideByManga(ov.mangaId).executeAsOneOrNull()
+                if (existing != null && existing.updatedAt >= ov.updatedAt) continue
+                queries.upsertMangaMetaOverride(
+                    mangaId = ov.mangaId,
+                    customTitle = ov.customTitle,
+                    customAuthor = ov.customAuthor,
+                    customDescription = ov.customDescription,
+                    customYear = ov.customYear?.toLong(),
+                    updatedAt = ov.updatedAt,
+                )
+            }
             for ((key, value) in snapshot.prefs) {
                 if (skipDeviceLocalPrefs && isSensitiveOrDeviceLocalPref(key, value)) continue
                 queries.upsertPref(key, value)
@@ -318,7 +342,8 @@ class BackupManager(
             .maxOfOrNull { it.lastOpenedAt } ?: 0L
         val maxMangaAdded = queries.selectAllManga().executeAsList().maxOfOrNull { it.addedAt } ?: 0L
         val maxBookmarkCreated = queries.selectAllBookmarks().executeAsList().maxOfOrNull { it.createdAt } ?: 0L
-        val dbLatest = maxOf(maxProgress, maxChapterOpened, maxMangaAdded, maxBookmarkCreated)
+        val maxOverrideUpdated = queries.selectAllMangaMetaOverrides().executeAsList().maxOfOrNull { it.updatedAt } ?: 0L
+        val dbLatest = maxOf(maxProgress, maxChapterOpened, maxMangaAdded, maxBookmarkCreated, maxOverrideUpdated)
         return maxOf(fileModifiedAt, dbLatest)
     }
 
@@ -341,18 +366,41 @@ class BackupManager(
         }
 
         // 覆盖前把上一版留成 prev：MOVE 不支持就跳过（宁可少一份历史，也别让备份失败）
+        var movedToPrev = false
         if (remoteLatest != null) {
-            val moved = suspendRunCatching {
+            movedToPrev = suspendRunCatching {
                 client.move(
                     joinRelativePath(client.dir, LATEST_BACKUP_NAME),
                     joinRelativePath(client.dir, PREV_BACKUP_NAME),
                 )
             }.getOrDefault(false)
-            if (!moved) AppLog.w("WebDav", "服务器不支持 MOVE，本次不保留 prev 版本")
+            if (!movedToPrev) AppLog.w("WebDav", "服务器不支持 MOVE，本次不保留 prev 版本")
         }
 
-        val ok = client.upload(joinRelativePath(client.dir, LATEST_BACKUP_NAME), bytes)
-        if (!ok) throw BackupUploadException("上传被服务器拒绝（HTTP 非 2xx）")
+        val ok = try {
+            client.upload(joinRelativePath(client.dir, LATEST_BACKUP_NAME), bytes)
+        } catch (t: Throwable) {
+            if (movedToPrev) {
+                suspendRunCatching {
+                    client.move(
+                        joinRelativePath(client.dir, PREV_BACKUP_NAME),
+                        joinRelativePath(client.dir, LATEST_BACKUP_NAME),
+                    )
+                }
+            }
+            throw t
+        }
+        if (!ok) {
+            if (movedToPrev) {
+                suspendRunCatching {
+                    client.move(
+                        joinRelativePath(client.dir, PREV_BACKUP_NAME),
+                        joinRelativePath(client.dir, LATEST_BACKUP_NAME),
+                    )
+                }
+            }
+            throw BackupUploadException("上传被服务器拒绝（HTTP 非 2xx）")
+        }
 
         // 老版本的时间戳文件：仍按 keep 份保留，其余删掉（不碰 latest/prev）
         val legacy = entries.map { it.name }
@@ -394,6 +442,9 @@ class BackupManager(
         val localSnapshot = captureLocalSnapshot()
 
         if (remoteEntry == null) {
+            if (entries.any { it.name == PREV_BACKUP_NAME }) {
+                throw BackupFormatException("云端主备份缺失但存在上一版备份，已中止同步以防覆盖云端数据")
+            }
             val zip = zipSingleEntry(ENTRY_NAME, encodeBackupSnapshotJson(localSnapshot))
             val ok = transport.uploadBackup(LATEST_BACKUP_NAME, zip)
             if (!ok) throw BackupUploadException("首次同步上传被服务器拒绝（HTTP 非 2xx）")
@@ -748,13 +799,15 @@ class BackupManager(
             var bestLastPageRead = 0L
             var bestIsUnread = false
             var bestAlreadyCounted = false
+            val now = System.currentTimeMillis()
+            val chaptersToMarkRead = ArrayList<String>()
             for (mc in m.chapters) {
                 val idx = matchMihonChapterIndex(mc.chapterNumber, mc.name, names)
                 if (idx < 0) continue
                 val ch = chapters[idx]
                 var markedReadNow = false
                 if (mc.read && !ch.read) {
-                    queries.markChapterReadAt(System.currentTimeMillis(), ch.id)
+                    chaptersToMarkRead += ch.id
                     history++
                     markedReadNow = true
                 }
@@ -772,10 +825,17 @@ class BackupManager(
                     }
                 }
             }
-            if (bestChapterId != null) {
-                // CONSTRAINT: readingProgress 按 mangaId 单行存储，必须在遍历完成后统一写入最优候选，避免倒序章节覆盖最新进度。
-                queries.upsertProgress(mangaId, bestChapterId, bestLastPageRead, 0L, System.currentTimeMillis())
-                if (!bestAlreadyCounted) history++
+            if (chaptersToMarkRead.isNotEmpty() || bestChapterId != null) {
+                db.transaction {
+                    chaptersToMarkRead.forEach { chId ->
+                        queries.markChapterReadAt(now, chId)
+                    }
+                    if (bestChapterId != null) {
+                        // CONSTRAINT: readingProgress 按 mangaId 单行存储，必须在遍历完成后统一写入最优候选，避免倒序章节覆盖最新进度。
+                        queries.upsertProgress(mangaId, bestChapterId, bestLastPageRead, 0L, now)
+                    }
+                }
+                if (bestChapterId != null && !bestAlreadyCounted) history++
             }
             OneResult.Ok(newManga, newChapters, history, coverRestored)
         } catch (e: kotlinx.coroutines.CancellationException) {
@@ -824,18 +884,6 @@ class BackupManager(
         }
         return null
     }
-
-    private fun JsonObject.str(key: String): String? =
-        this[key]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
-
-    private fun JsonObject.long(key: String): Long? =
-        this[key]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
-
-    private fun JsonObject.bool(key: String): Boolean? =
-        this[key]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull()
-
-    private fun JsonObject.arr(key: String): List<JsonElement> =
-        this[key]?.jsonArray ?: emptyList()
 
     companion object {
         const val FORMAT_NAME = "gamanga-backup"

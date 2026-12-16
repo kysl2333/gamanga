@@ -196,7 +196,8 @@ class RecommendState(
             try {
                 val value = withContext(Dispatchers.IO) { credentialGate.withLock { BangumiCredential.read(prefs) } }
                 if (generation == accountGeneration.get() && !value.isNullOrBlank()) connect(value, persistCredential = false, silent = true)
-            } catch (_: Exception) {
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) {
                 if (generation == accountGeneration.get()) message = "已保存的账号无法解锁，请重新连接"
             }
         }
@@ -218,7 +219,8 @@ class RecommendState(
                     chunks.forEachIndexed { i, s -> prefs.put("snapshot.$i", s) }
                     for (i in chunks.size until old) prefs.remove("snapshot.$i")
                     prefs.putInt("snapshot.count", chunks.size); prefs.remove("local"); prefs.flush()
-                } catch (_: Exception) { withContext(Dispatchers.Main) { message = "最近浏览保存失败" } }
+                } catch (e: CancellationException) { throw e }
+                catch (_: Exception) { withContext(Dispatchers.Main) { message = "最近浏览保存失败" } }
             }
         }
     }
@@ -270,7 +272,8 @@ class RecommendState(
                 chunks.forEachIndexed { i, chunk -> prefs.put("account.$i", chunk) }
                 for (i in chunks.size until old) prefs.remove("account.$i")
                 prefs.putInt("account.count", chunks.size); prefs.flush()
-            } catch (_: Exception) { withContext(Dispatchers.Main) { message = "账号缓存保存失败" } }
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { withContext(Dispatchers.Main) { message = "账号缓存保存失败" } }
         } }
     }
     fun removeHistory(id: Int) { history.remove(id); known.remove(id); persist() }
@@ -405,6 +408,7 @@ class RecommendState(
         const val RANDOM_MAX_POOL_PAGES = 40
         const val RANDOM_RECENT_LIMIT = 300
         const val MAX_DISCOVERY_ITEMS = 600
+        val YEAR_TAG_RX = Regex("""\d{4}(年)?""")
     }
 
     /**
@@ -433,7 +437,7 @@ class RecommendState(
     }
     internal fun similarTag(tags: List<String>): String? = tags.firstOrNull {
         val tag = it.trim()
-        tag.isNotBlank() && tag !in setOf("漫画", "漫畫", "漫画系列", "漫畫系列", "日本", "中国", "欧美", "书籍", "書籍", "单行本", "コミック", "コミックス", "连载", "连载中", "已完结", "全部", "小说改", "轻小说", "日本漫画") && !tag.matches(Regex("\\d{4}(年)?"))
+        tag.isNotBlank() && tag !in setOf("漫画", "漫畫", "漫画系列", "漫畫系列", "日本", "中国", "欧美", "书籍", "書籍", "单行本", "コミック", "コミックス", "连载", "连载中", "已完结", "全部", "小说改", "轻小说", "日本漫画") && !tag.matches(YEAR_TAG_RX)
     }
     fun retry() { error = null; if (randomBrowse) search(forceRefresh = true, newRandomBatch = retryRandomBatch) else search(items.isNotEmpty()) }
     fun closeDetail() { stack.removeLastOrNull()?.job?.cancel() }
@@ -479,11 +483,13 @@ class RecommendState(
     }
     fun disconnect() {
         accountGeneration.incrementAndGet()
-        accountJob?.cancel(); token = ""; username = ""; avatar = null; records.clear(); accountItems.clear(); syncing = false
+        accountJob?.cancel(); token = ""; username = ""; avatar = null; records.clear(); accountItems.clear()
+        syncing = false; silentSync = false; syncProgress = 0
         excludedSubjects.clear(); persistAccountSnapshot()
         scope.launch(Dispatchers.IO) {
             credentialGate.withLock {
                 try { BangumiCredential.clear(prefs) }
+                catch (e: CancellationException) { throw e }
                 catch (_: Exception) { withContext(Dispatchers.Main) { message = "凭据清除失败，请重试断开连接" } }
             }
         }

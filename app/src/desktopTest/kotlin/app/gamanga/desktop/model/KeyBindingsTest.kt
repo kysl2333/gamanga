@@ -105,6 +105,8 @@ class KeyBindingsTest {
                 ),
             )
             assertEquals(ShortcutAction.PREV_CHAPTER, ShortcutStore.matchAwt(awtPress(AwtKeyEvent.VK_OPEN_BRACKET)))
+            assertEquals(ShortcutAction.SPREAD_SHIFT_PREV, ShortcutStore.matchAwt(awtPress(AwtKeyEvent.VK_COMMA)))
+            assertEquals(ShortcutAction.SPREAD_SHIFT_NEXT, ShortcutStore.matchAwt(awtPress(AwtKeyEvent.VK_PERIOD)))
             assertEquals(ShortcutAction.TOGGLE_AUTO_SCROLL, ShortcutStore.matchAwt(awtPress(AwtKeyEvent.VK_SPACE)))
             assertEquals(ShortcutAction.TOGGLE_FULLSCREEN, ShortcutStore.matchAwt(awtPress(AwtKeyEvent.VK_F11)))
             assertNull(keyStrokeFromAwtEvent(awtPress(AwtKeyEvent.VK_ESCAPE)))

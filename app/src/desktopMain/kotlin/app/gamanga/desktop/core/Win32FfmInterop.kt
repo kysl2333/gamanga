@@ -81,6 +81,10 @@ internal object Win32FfmInterop {
         runCatching { loadSystem32Library("advapi32.dll") }.getOrNull()
     }
 
+    private val shell32Lookup: SymbolLookup? by lazy {
+        runCatching { loadSystem32Library("shell32.dll") }.getOrNull()
+    }
+
     private val dwmapiLookup: SymbolLookup? by lazy {
         runCatching { loadSystem32Library("dwmapi.dll") }.getOrNull()
     }
@@ -126,7 +130,13 @@ internal object Win32FfmInterop {
     private const val DXGI_QUERY_VIDEO_MEMORY_INFO_SIZE = 32L
 
     private const val SPI_GETCLIENTAREAANIMATION = 0x1042
+    private const val RRF_RT_REG_SZ = 0x00000002
     private const val RRF_RT_REG_DWORD = 0x00000010
+    private const val KEY_WRITE = 0x20006
+    private const val REG_OPTION_NON_VOLATILE = 0
+    private const val REG_SZ = 1
+    private const val SHCNE_ASSOCCHANGED = 0x08000000
+    private const val SHCNF_IDLIST = 0x0000
     private const val KEY_NOTIFY = 0x0010
     private const val REG_NOTIFY_CHANGE_LAST_SET = 0x00000001
     private const val DWMWA_USE_IMMERSIVE_DARK_MODE = 20
@@ -195,6 +205,75 @@ internal object Win32FfmInterop {
         )
     }
 
+    private val regCreateKeyExWHandle: MethodHandle? by lazy {
+        val lookup = advapi32Lookup ?: return@lazy null
+        bindOptional(
+            lookup,
+            "RegCreateKeyExW",
+            FunctionDescriptor.of(
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+                ValueLayout.JAVA_INT,
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+            ),
+        )
+    }
+
+    private val regSetValueExWHandle: MethodHandle? by lazy {
+        val lookup = advapi32Lookup ?: return@lazy null
+        bindOptional(
+            lookup,
+            "RegSetValueExW",
+            FunctionDescriptor.of(
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                ValueLayout.JAVA_INT,
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+                ValueLayout.JAVA_INT,
+            ),
+        )
+    }
+
+    private val regDeleteValueWHandle: MethodHandle? by lazy {
+        val lookup = advapi32Lookup ?: return@lazy null
+        bindOptional(
+            lookup,
+            "RegDeleteValueW",
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS),
+        )
+    }
+
+    private val regDeleteTreeWHandle: MethodHandle? by lazy {
+        val lookup = advapi32Lookup ?: return@lazy null
+        bindOptional(
+            lookup,
+            "RegDeleteTreeW",
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS),
+        )
+    }
+
+    private val shChangeNotifyHandle: MethodHandle? by lazy {
+        val lookup = shell32Lookup ?: return@lazy null
+        bindOptional(
+            lookup,
+            "SHChangeNotify",
+            FunctionDescriptor.ofVoid(
+                ValueLayout.JAVA_INT,
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+            ),
+        )
+    }
+
     private val findWindowExWHandle: MethodHandle? by lazy {
         bindOptional(
             user32Lookup,
@@ -256,7 +335,8 @@ internal object Win32FfmInterop {
         ValueLayout.ADDRESS.withName("lpComment"),
         ValueLayout.ADDRESS.withName("lpProvider"),
     )
-    private const val RESOURCETYPE_DISK = 1
+    // CONSTRAINT: Use RESOURCETYPE_ANY (0) so IPC$ sessions do not fail with ERROR_BAD_DEV_TYPE (66).
+    private const val RESOURCETYPE_ANY = 0
 
     private val wnetAddConnection2WHandle: MethodHandle by lazy {
         val sym = mprLookup.find("WNetAddConnection2W")
@@ -379,16 +459,7 @@ internal object Win32FfmInterop {
                 val factory = factoryOut.get(ValueLayout.ADDRESS, 0L)
                 if (factory == MemorySegment.NULL) return@use null
                 try {
-                    val enumAdapters1 = comVtableHandle(
-                        factory,
-                        12,
-                        FunctionDescriptor.of(
-                            ValueLayout.JAVA_INT,
-                            ValueLayout.ADDRESS,
-                            ValueLayout.JAVA_INT,
-                            ValueLayout.ADDRESS,
-                        ),
-                    )
+                    val enumAdapters1Fn = comVtableFnPtr(factory, 12)
                     val adapterOut = arena.allocate(ValueLayout.ADDRESS)
                     val adapter3Out = arena.allocate(ValueLayout.ADDRESS)
                     val desc1 = arena.allocate(DXGI_ADAPTER_DESC1_SIZE, 8L)
@@ -397,18 +468,14 @@ internal object Win32FfmInterop {
                     var bestInfo: GpuVramInfo? = null
                     for (idx in 0 until 16) {
                         adapterOut.set(ValueLayout.ADDRESS, 0L, MemorySegment.NULL)
-                        val hrEnum = enumAdapters1.invokeExact(factory, idx, adapterOut) as Int
+                        val hrEnum = comEnumAdapters1Handle.invokeExact(enumAdapters1Fn, factory, idx, adapterOut) as Int
                         if (hrEnum < 0) break
                         val adapter1 = adapterOut.get(ValueLayout.ADDRESS, 0L)
                         if (adapter1 == MemorySegment.NULL) break
                         try {
                             desc1.fill(0)
-                            val getDesc1 = comVtableHandle(
-                                adapter1,
-                                10,
-                                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS),
-                            )
-                            val hrDesc = getDesc1.invokeExact(adapter1, desc1) as Int
+                            val getDesc1Fn = comVtableFnPtr(adapter1, 10)
+                            val hrDesc = comGetDesc1Handle.invokeExact(getDesc1Fn, adapter1, desc1) as Int
                             if (hrDesc < 0) continue
                             val flags = desc1.get(ValueLayout.JAVA_INT, DXGI_ADAPTER_DESC1_FLAGS_OFFSET)
                             if ((flags and DXGI_ADAPTER_FLAG_SOFTWARE) != 0) continue
@@ -417,34 +484,16 @@ internal object Win32FfmInterop {
                             if (idx > 0 && dedicated <= bestDedicated) continue
 
                             adapter3Out.set(ValueLayout.ADDRESS, 0L, MemorySegment.NULL)
-                            val qi = comVtableHandle(
-                                adapter1,
-                                0,
-                                FunctionDescriptor.of(
-                                    ValueLayout.JAVA_INT,
-                                    ValueLayout.ADDRESS,
-                                    ValueLayout.ADDRESS,
-                                    ValueLayout.ADDRESS,
-                                ),
-                            )
-                            val hrQi = qi.invokeExact(adapter1, iidAdapter3, adapter3Out) as Int
+                            val qiFn = comVtableFnPtr(adapter1, 0)
+                            val hrQi = comQueryInterfaceHandle.invokeExact(qiFn, adapter1, iidAdapter3, adapter3Out) as Int
                             if (hrQi < 0) continue
                             val adapter3 = adapter3Out.get(ValueLayout.ADDRESS, 0L)
                             if (adapter3 == MemorySegment.NULL) continue
                             try {
                                 memInfo.fill(0)
-                                val queryMem = comVtableHandle(
-                                    adapter3,
-                                    14,
-                                    FunctionDescriptor.of(
-                                        ValueLayout.JAVA_INT,
-                                        ValueLayout.ADDRESS,
-                                        ValueLayout.JAVA_INT,
-                                        ValueLayout.JAVA_INT,
-                                        ValueLayout.ADDRESS,
-                                    ),
-                                )
-                                val hrMem = queryMem.invokeExact(
+                                val queryMemFn = comVtableFnPtr(adapter3, 14)
+                                val hrMem = comQueryVideoMemoryInfoHandle.invokeExact(
+                                    queryMemFn,
                                     adapter3,
                                     0,
                                     DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
@@ -479,26 +528,63 @@ internal object Win32FfmInterop {
         return queried
     }
 
-    private fun comVtableHandle(
-        comPtr: MemorySegment,
-        slotIndex: Int,
-        desc: FunctionDescriptor,
-    ): MethodHandle {
+    private val comEnumAdapters1Handle: MethodHandle by lazy {
+        linker.downcallHandle(
+            FunctionDescriptor.of(
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+            ),
+        )
+    }
+
+    private val comGetDesc1Handle: MethodHandle by lazy {
+        linker.downcallHandle(
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS),
+        )
+    }
+
+    private val comQueryInterfaceHandle: MethodHandle by lazy {
+        linker.downcallHandle(
+            FunctionDescriptor.of(
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+            ),
+        )
+    }
+
+    private val comQueryVideoMemoryInfoHandle: MethodHandle by lazy {
+        linker.downcallHandle(
+            FunctionDescriptor.of(
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+                ValueLayout.JAVA_INT,
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+            ),
+        )
+    }
+
+    private val comReleaseHandle: MethodHandle by lazy {
+        linker.downcallHandle(
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS),
+        )
+    }
+
+    private fun comVtableFnPtr(comPtr: MemorySegment, slotIndex: Int): MemorySegment {
         val vtable = comPtr.reinterpret(8L).get(ValueLayout.ADDRESS, 0L)
-        val fnPtr = vtable.reinterpret((slotIndex + 1).toLong() * 8L)
+        return vtable.reinterpret((slotIndex + 1).toLong() * 8L)
             .get(ValueLayout.ADDRESS, slotIndex.toLong() * 8L)
-        return linker.downcallHandle(fnPtr, desc)
     }
 
     private fun comRelease(comPtr: MemorySegment) {
         if (comPtr == MemorySegment.NULL) return
         runCatching {
-            val release = comVtableHandle(
-                comPtr,
-                2,
-                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS),
-            )
-            release.invokeExact(comPtr) as Int
+            val releaseFn = comVtableFnPtr(comPtr, 2)
+            comReleaseHandle.invokeExact(releaseFn, comPtr) as Int
         }
     }
 
@@ -834,7 +920,7 @@ internal object Win32FfmInterop {
             try {
                 val res = arena.allocate(NETRESOURCEW_LAYOUT)
                 res.fill(0)
-                res.set(ValueLayout.JAVA_INT, 4L, RESOURCETYPE_DISK)
+                res.set(ValueLayout.JAVA_INT, 4L, RESOURCETYPE_ANY)
                 res.set(ValueLayout.ADDRESS, 16L, MemorySegment.NULL)
                 res.set(ValueLayout.ADDRESS, 24L, remoteSeg)
                 res.set(ValueLayout.ADDRESS, 32L, MemorySegment.NULL)
@@ -844,6 +930,124 @@ internal object Win32FfmInterop {
                 if (passSeg != MemorySegment.NULL) passSeg.fill(0)
                 if (userSeg != MemorySegment.NULL) userSeg.fill(0)
             }
+        }
+    }
+
+    fun readHkcuString(subKey: String, valueName: String? = null): String? {
+        if (!isWindows()) return null
+        val handle = regGetValueWHandle ?: return null
+        return runCatching {
+            Arena.ofConfined().use { arena ->
+                val subKeySeg = allocUtf16CString(arena, subKey)
+                val valueSeg = valueName?.let { allocUtf16CString(arena, it) } ?: MemorySegment.NULL
+                val cbData = arena.allocate(ValueLayout.JAVA_INT)
+                cbData.set(ValueLayout.JAVA_INT, 0L, 0)
+                val sizeRc = handle.invokeExact(
+                    HKEY_CURRENT_USER,
+                    subKeySeg,
+                    valueSeg,
+                    RRF_RT_REG_SZ,
+                    MemorySegment.NULL,
+                    MemorySegment.NULL,
+                    cbData,
+                ) as Int
+                if (sizeRc != 0) return@use null
+                val bytesNeeded = cbData.get(ValueLayout.JAVA_INT, 0L)
+                if (bytesNeeded <= 2) return@use ""
+                if (bytesNeeded > 64 * 1024) return@use null
+                val buf = arena.allocate(bytesNeeded.toLong(), 2L)
+                val rc = handle.invokeExact(
+                    HKEY_CURRENT_USER,
+                    subKeySeg,
+                    valueSeg,
+                    RRF_RT_REG_SZ,
+                    MemorySegment.NULL,
+                    buf,
+                    cbData,
+                ) as Int
+                if (rc != 0) return@use null
+                val actualBytes = cbData.get(ValueLayout.JAVA_INT, 0L).coerceAtMost(bytesNeeded)
+                val raw = readNativeBytes(buf, actualBytes.toLong())
+                val decoded = String(raw, StandardCharsets.UTF_16LE)
+                decoded.trimEnd('\u0000')
+            }
+        }.getOrNull()
+    }
+
+    fun writeHkcuString(subKey: String, valueName: String?, value: String): Int {
+        if (!isWindows()) return -1
+        val createHandle = regCreateKeyExWHandle ?: return -1
+        val setHandle = regSetValueExWHandle ?: return -1
+        val closeHandle = regCloseKeyHandle ?: return -1
+        return Arena.ofConfined().use { arena ->
+            val subKeySeg = allocUtf16CString(arena, subKey)
+            val phKey = arena.allocate(ValueLayout.ADDRESS)
+            val createRc = createHandle.invokeExact(
+                HKEY_CURRENT_USER,
+                subKeySeg,
+                0,
+                MemorySegment.NULL,
+                REG_OPTION_NON_VOLATILE,
+                KEY_WRITE,
+                MemorySegment.NULL,
+                phKey,
+                MemorySegment.NULL,
+            ) as Int
+            if (createRc != 0) return@use createRc
+            val keyHandle = phKey.get(ValueLayout.ADDRESS, 0L)
+            if (keyHandle == MemorySegment.NULL) return@use -1
+            try {
+                val valNameSeg = valueName?.let { allocUtf16CString(arena, it) } ?: MemorySegment.NULL
+                val dataSeg = allocUtf16CString(arena, value)
+                val cbData = dataSeg.byteSize().toInt()
+                setHandle.invokeExact(keyHandle, valNameSeg, 0, REG_SZ, dataSeg, cbData) as Int
+            } finally {
+                runCatching { closeHandle.invokeExact(keyHandle) as Int }
+            }
+        }
+    }
+
+    fun deleteHkcuValue(subKey: String, valueName: String? = null): Int {
+        if (!isWindows()) return -1
+        val openHandle = regOpenKeyExWHandle ?: return -1
+        val deleteValHandle = regDeleteValueWHandle ?: return -1
+        val closeHandle = regCloseKeyHandle ?: return -1
+        return Arena.ofConfined().use { arena ->
+            val subKeySeg = allocUtf16CString(arena, subKey)
+            val phKey = arena.allocate(ValueLayout.ADDRESS)
+            val openRc = openHandle.invokeExact(
+                HKEY_CURRENT_USER,
+                subKeySeg,
+                0,
+                KEY_WRITE,
+                phKey,
+            ) as Int
+            if (openRc != 0) return@use openRc
+            val keyHandle = phKey.get(ValueLayout.ADDRESS, 0L)
+            if (keyHandle == MemorySegment.NULL) return@use -1
+            try {
+                val valNameSeg = valueName?.let { allocUtf16CString(arena, it) } ?: MemorySegment.NULL
+                deleteValHandle.invokeExact(keyHandle, valNameSeg) as Int
+            } finally {
+                runCatching { closeHandle.invokeExact(keyHandle) as Int }
+            }
+        }
+    }
+
+    fun deleteHkcuTree(subKey: String): Int {
+        if (!isWindows()) return -1
+        val deleteHandle = regDeleteTreeWHandle ?: return -1
+        return Arena.ofConfined().use { arena ->
+            val subKeySeg = allocUtf16CString(arena, subKey)
+            deleteHandle.invokeExact(HKEY_CURRENT_USER, subKeySeg) as Int
+        }
+    }
+
+    fun notifyShellAssocChanged() {
+        if (!isWindows()) return
+        val handle = shChangeNotifyHandle ?: return
+        runCatching {
+            handle.invokeExact(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, MemorySegment.NULL, MemorySegment.NULL)
         }
     }
 

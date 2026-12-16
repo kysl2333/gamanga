@@ -3,10 +3,6 @@ package app.gamanga.desktop.ui.shell
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.height
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.mutableLongStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.pointerInput
@@ -52,7 +48,6 @@ fun WindowDragHandle(
     onDoubleClick: (() -> Unit)? = null,
 ) {
     val window = LocalComposeWindow.current ?: return
-    var lastClickAt by remember(window) { mutableLongStateOf(0L) }
     Box(
         // 宽度由调用方决定：壳层用 fillMaxWidth（整条顶带），
         // 阅读器用 weight(1f)（顶栏中间那段空白）

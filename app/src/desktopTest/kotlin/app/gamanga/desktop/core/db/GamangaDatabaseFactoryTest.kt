@@ -342,8 +342,8 @@ class GamangaDatabaseFactoryTest {
         d.close()
 
         val db = GamangaDatabaseFactory.create(f)
-        assertEquals(12L, GamangaDatabaseFactory.latestMigrationVersion())
-        assertEquals(12L, userVersionOf(f))
+        assertTrue(GamangaDatabaseFactory.latestMigrationVersion() >= 14L)
+        assertEquals(GamangaDatabaseFactory.latestMigrationVersion(), userVersionOf(f))
         assertEquals(1, db.mangaQueries.selectLibraryWithUnread().executeAsList().size)
         db.mangaQueries.insertCategory("cat-1", "热血", 0L, 100L)
         db.mangaQueries.insertMangaCategory("komiic:10", "cat-1")
@@ -355,6 +355,9 @@ class GamangaDatabaseFactoryTest {
     private fun assertIndexesPresent(f: Path) {
         val expected = setOf(
             "chapter_mangaId_chapterIndex",
+            "chapter_mangaId_isRead",
+            "manga_inLibrary_addedAt",
+            "manga_source_addedAt",
             "readingProgress_updatedAt",
             "downloadChapter_status_createdAt",
             "bookmark_mangaId_createdAt",
@@ -413,6 +416,31 @@ class GamangaDatabaseFactoryTest {
         // 重新打开同一文件：数据必须在
         val db2 = GamangaDatabaseFactory.create(dbFile())
         assertEquals(1, db2.mangaQueries.selectLibraryWithUnread().executeAsList().size)
+    }
+
+    @Test
+    fun `v14 adds mangaMetaOverride table and applies overrides in shelf queries`() {
+        val db = GamangaDatabaseFactory.create(dbFile())
+        assertTrue(GamangaDatabaseFactory.latestMigrationVersion() >= 14L)
+        assertEquals(GamangaDatabaseFactory.latestMigrationVersion(), userVersionOf(dbFile()))
+        val repo = app.gamanga.desktop.data.LibraryRepository(db)
+        db.mangaQueries.insertManga(
+            id = "ov-1", title = "原始标题", source = "KOMIIC", sourceMangaId = "1",
+            coverUrl = null, coverColorHex = "FFB5D4F4", author = "原始作者", addedAt = 1L
+        )
+        repo.saveMangaMetaOverride(
+            mangaId = "ov-1",
+            customTitle = "自定义标题",
+            customAuthor = "自定义作者",
+            customDescription = "自定义简介",
+            customYear = 2025,
+        )
+        val row = db.mangaQueries.selectShelfWithProgress().executeAsList().single()
+        assertEquals("自定义标题", row.title)
+        assertEquals("自定义作者", row.author)
+        val ov = repo.metaOverrideOf("ov-1")
+        assertEquals("自定义简介", ov?.customDescription)
+        assertEquals(2025, ov?.customYear)
     }
 
     /** 直接读库文件头的 user_version（与工厂内部同一来源）。 */

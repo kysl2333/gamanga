@@ -199,7 +199,7 @@ class GodaSource(
             })()
         """.trimIndent()
         val pageUrl = base + path("chapter", "manga" to mangaSlug, "chapter" to chapterSlug)
-        val json = BrowserProbe.evalJson(pageUrl, js, timeoutMs = 45_000)
+        val json = BrowserProbe.evalJson(pageUrl, js, timeoutMs = 45_000, lane = 1)
         return parsePaths(json).map { path ->
             // data-path 是 "/scomic/..." 这种相对路径；data-src 已是完整 URL
             PageImage(if (path.startsWith("http")) path else host + path)

@@ -182,13 +182,15 @@ class KomiicSource(
     )
 
     private companion object {
+        private val SERIAL_NUMBER_RX = Regex("""\d+(\.\d+)?""")
+
         /**
          * 章节排序键：取 serial 里的数字部分。
          * "000"→0、"012"→12、"2.2"→2.2；拿不到数字的排到最后（不丢章节）。
          */
         fun serialValue(serial: String): Double =
             serial.toDoubleOrNull()
-                ?: Regex("""\d+(\.\d+)?""").find(serial)?.value?.toDoubleOrNull()
+                ?: SERIAL_NUMBER_RX.find(serial)?.value?.toDoubleOrNull()
                 ?: Double.MAX_VALUE
 
         const val FIELDS = "id title status year imageUrl authors{name} categories{name} description"

@@ -35,6 +35,8 @@ sealed interface ChapterRow {
 
 /** 编号差判定阈值：差 >1 才算跳空（差 1 = 连续）。留 ε 防二进制小数误差。 */
 private const val GAP_EPS = 1e-9
+private val LEADING_NUMBER_REGEX = Regex("""^(\d+(?:\.\d+)?)""")
+private val PREFIXED_CHAPTER_REGEX = Regex("""^第\s*(\d+(?:\.\d+)?)\s*[话話]""")
 
 /**
  * 从章节名提取「话数」；取不到返回 null。
@@ -49,10 +51,10 @@ private const val GAP_EPS = 1e-9
  */
 internal fun chapterNumberOf(name: String): Double? {
     val s = name.trim()
-    Regex("""^(\d+(?:\.\d+)?)""").find(s)?.let { m ->
+    LEADING_NUMBER_REGEX.find(s)?.let { m ->
         m.groupValues[1].toDoubleOrNull()?.let { return it }
     }
-    return Regex("""^第\s*(\d+(?:\.\d+)?)\s*[话話]""").find(s)
+    return PREFIXED_CHAPTER_REGEX.find(s)
         ?.groupValues?.get(1)?.toDoubleOrNull()
 }
 

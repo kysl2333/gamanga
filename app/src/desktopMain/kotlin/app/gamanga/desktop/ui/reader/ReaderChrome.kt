@@ -27,6 +27,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -51,8 +52,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.Icon
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -60,9 +59,13 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
@@ -123,12 +126,10 @@ import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
-import androidx.compose.ui.unit.sp
 import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.source.PageImage
 import app.gamanga.desktop.source.requestHeaders
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.platform.testTag
@@ -176,6 +177,7 @@ internal fun ReaderBar(
     coverUrl: String? = null,
     onOpenDetail: () -> Unit = {},
     pageRangeLabel: String? = null,
+    chromeVisible: Boolean = true,
     onPageEditingChanged: (Boolean) -> Unit = {},
     showBrowser: Boolean = true,
     onOpenLocalFolder: (() -> Unit)? = null,
@@ -232,8 +234,15 @@ internal fun ReaderBar(
                 overflow = TextOverflow.Ellipsis,
             )
             var editing by remember { mutableStateOf(false) }
+            val pageInputFocus = remember { FocusRequester() }
+            LaunchedEffect(chromeVisible) {
+                if (!chromeVisible && editing) editing = false
+            }
             LaunchedEffect(editing) {
                 onPageEditingChanged(editing)
+                if (editing) {
+                    runCatching { pageInputFocus.requestFocus() }
+                }
             }
             var input by remember { mutableStateOf("") }
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -249,6 +258,7 @@ internal fun ReaderBar(
                 if (pageCount > 0) {
                     Text(" · ", color = Tokens.Color.ReaderInkTertiary, fontSize = 11.5.sp, maxLines = 1, softWrap = false)
                     if (editing) {
+                        var hadFocus by remember { mutableStateOf(false) }
                         // 点页码变输入框，回车跳转、Esc 取消
                         BasicTextField(
                             value = input,
@@ -260,6 +270,14 @@ internal fun ReaderBar(
                             ),
                             modifier = Modifier
                                 .width(46.dp)
+                                .focusRequester(pageInputFocus)
+                                .onFocusChanged { state ->
+                                    if (state.isFocused) {
+                                        hadFocus = true
+                                    } else if (hadFocus) {
+                                        editing = false
+                                    }
+                                }
                                 .background(Tokens.Color.BgSunken, RoundedCornerShape(6.dp))
                                 .padding(horizontal = 5.dp, vertical = 2.dp)
                                 .onPreviewKeyEvent { e ->
@@ -844,6 +862,7 @@ internal fun ReaderSeekBar(
     var dragging by remember(pages) { mutableStateOf(false) }
     var trackWidthPx by remember { mutableStateOf(1) }
     var asyncThumb by remember(pages) { mutableStateOf<Pair<String, ImageBitmap>?>(null) }
+    val latestOnSeekPage by rememberUpdatedState(onSeekPage)
     val density = LocalDensity.current
     val displayPage = hoverPage ?: safeCurrent
     val progress = displayPage.toFloat() / pages.lastIndex.coerceAtLeast(1)
@@ -985,7 +1004,7 @@ internal fun ReaderSeekBar(
                                     PointerEventType.Release -> if (dragging) {
                                         dragging = false
                                         val target = seekPageForFraction(frac, pages.size)
-                                        onSeekPage(target)
+                                        latestOnSeekPage(target)
                                         change.consume()
                                     }
                                     PointerEventType.Exit -> if (!dragging) {
@@ -1187,6 +1206,9 @@ internal fun ReaderSettingsPanel(
     modifier: Modifier = Modifier,
     perMangaEnabled: Boolean = false,
     onTogglePerManga: (Boolean) -> Unit = {},
+    spreadShiftOdd: Boolean = false,
+    onShiftSpread: (Int) -> Unit = {},
+    onResetSpreadShift: () -> Unit = {},
     visual: ReaderVisualSettings = ReaderVisualSettings(),
     onVisual: (ReaderVisualSettings) -> Unit = {},
     autoNextChapter: Boolean = true,
@@ -1203,18 +1225,19 @@ internal fun ReaderSettingsPanel(
     onHudSettings: (ReaderHudSettings) -> Unit = {},
     onResetHudToolbar: () -> Unit = {},
 ) {
-    val shape = RoundedCornerShape(Tokens.Radius.Drawer)
+    val shape = RoundedCornerShape(Tokens.Radius.Dialog)
     val panelScroll = rememberScrollState()
     var advancedExpanded by remember { mutableStateOf(false) }
     var toolbarExpanded by remember { mutableStateOf(false) }
     val normalizedHud = remember(hudSettings) { hudSettings.normalized() }
 
-    val advancedSummary = remember(rotation, crop, autoWebtoonEnabled, autoScrollEnabled, settings.mode) {
+    val advancedSummary = remember(rotation, crop, autoWebtoonEnabled, autoScrollEnabled, settings.mode, settings.antiMoire) {
         buildList {
             if (rotation != ReaderRotation.DEG_0) add(rotation.label)
             if (crop.mode != CropMode.OFF) add(crop.mode.label)
             if (autoWebtoonEnabled) add("条漫识别")
             if (settings.mode == ReaderMode.VERTICAL && autoScrollEnabled) add("自动滚动")
+            if (!settings.antiMoire) add("抗摩尔纹关")
         }.ifEmpty { listOf("默认") }.joinToString(" · ")
     }
     val toolbarSummary = remember(normalizedHud) {
@@ -1239,7 +1262,7 @@ internal fun ReaderSettingsPanel(
                 spotColor = Color(0x33000000),
             )
             .clip(shape)
-            .background(Tokens.Color.ReaderSurface)
+            .background(Tokens.Color.PanelCanvas)
             .testTag("reader-settings-panel"),
     ) {
         Column(
@@ -1323,52 +1346,61 @@ internal fun ReaderSettingsPanel(
                             modifier = Modifier.weight(1f),
                         ) { onSettings(settings.copy(coverOffset = true)) }
                     }
-                }
-                ReaderSettingRow(label = "缩放") {
-                    ReaderChoice(
-                        text = "−",
-                        selected = false,
-                        enabled = settings.zoom > ReaderSettings.ZOOM_MIN,
-                        modifier = Modifier.weight(1f),
-                    ) { onSettings(zoomBy(settings, -ReaderSettings.ZOOM_STEP)) }
-                    Box(
-                        Modifier
-                            .weight(1f)
-                            .height(ReaderChipHeight)
-                            .clip(RoundedCornerShape(Tokens.Radius.Control))
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                            ) { onSettings(settings.copy(zoom = 1.0f)) },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            "${(settings.zoom * 100).roundToInt()}%",
-                            color = Tokens.Color.ReaderInk,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Medium,
-                            textAlign = TextAlign.Center,
-                        )
+                    ReaderSettingRow(label = "单页偏移") {
+                        ReaderChoice(
+                            text = "-1 页",
+                            selected = false,
+                            modifier = Modifier.weight(1f),
+                        ) { onShiftSpread(-1) }
+                        ReaderChoice(
+                            text = "复位",
+                            selected = false,
+                            enabled = spreadShiftOdd,
+                            modifier = Modifier.weight(1f),
+                        ) { onResetSpreadShift() }
+                        ReaderChoice(
+                            text = "+1 页",
+                            selected = false,
+                            modifier = Modifier.weight(1f),
+                        ) { onShiftSpread(+1) }
                     }
-                    ReaderChoice(
-                        text = "+",
-                        selected = false,
-                        enabled = settings.zoom < ReaderSettings.ZOOM_MAX,
-                        modifier = Modifier.weight(1f),
-                    ) { onSettings(zoomBy(settings, +ReaderSettings.ZOOM_STEP)) }
+                    ReaderStyleDSlider(
+                        label = "中缝间距",
+                        valueText = "${settings.doublePageGapDp} dp",
+                        isDefaultValue = settings.doublePageGapDp == ReaderSettings.DEFAULT_DOUBLE_PAGE_GAP_DP,
+                        value = settings.doublePageGapDp.toFloat(),
+                        valueRange = ReaderSettings.DOUBLE_PAGE_GAP_MIN_DP.toFloat()..ReaderSettings.DOUBLE_PAGE_GAP_MAX_DP.toFloat(),
+                        leftTick = "0 dp（无缝贴合）",
+                        centerTick = "25 dp",
+                        rightTick = "50 dp",
+                        onReset = {
+                            onSettings(settings.copy(doublePageGapDp = ReaderSettings.DEFAULT_DOUBLE_PAGE_GAP_DP))
+                        },
+                        onValueChange = { v ->
+                            onSettings(
+                                settings.copy(
+                                    doublePageGapDp = ReaderSettings.normalizeDoublePageGap(v.roundToInt()),
+                                ),
+                            )
+                        },
+                    )
                 }
-                Slider(
+                ReaderStyleDSlider(
+                    label = "缩放",
+                    valueText = "${(settings.zoom * 100).roundToInt()}%",
+                    isDefaultValue = abs(settings.zoom - 1.0f) < 0.005f,
                     value = settings.zoom.coerceIn(ReaderSettings.ZOOM_MIN, ReaderSettings.ZOOM_MAX),
-                    onValueChange = { v ->
-                        onSettings(settings.copy(zoom = v.coerceIn(ReaderSettings.ZOOM_MIN, ReaderSettings.ZOOM_MAX)))
-                    },
                     valueRange = ReaderSettings.ZOOM_MIN..ReaderSettings.ZOOM_MAX,
-                    modifier = Modifier.fillMaxWidth().height(22.dp),
-                    colors = SliderDefaults.colors(
-                        thumbColor = Tokens.Color.Indicator,
-                        activeTrackColor = Tokens.Color.Indicator,
-                        inactiveTrackColor = Tokens.Color.ReaderSurfaceBorder,
-                    ),
+                    leftTick = "40%",
+                    centerTick = "220%",
+                    rightTick = "400%",
+                    onReset = {
+                        onSettings(settings.copy(zoom = 1.0f))
+                    },
+                    onValueChange = { v ->
+                        val snapped = (v * 100f).roundToInt() / 100f
+                        onSettings(settings.copy(zoom = snapped.coerceIn(ReaderSettings.ZOOM_MIN, ReaderSettings.ZOOM_MAX)))
+                    },
                 )
             }
 
@@ -1506,6 +1538,18 @@ internal fun ReaderSettingsPanel(
                             modifier = Modifier.weight(1f),
                         ) { onToggleAutoScroll(true) }
                     }
+                }
+                ReaderSettingRow(label = "网点抗摩尔纹") {
+                    ReaderChoice(
+                        text = "关闭",
+                        selected = !settings.antiMoire,
+                        modifier = Modifier.weight(1f),
+                    ) { onSettings(settings.copy(antiMoire = false)) }
+                    ReaderChoice(
+                        text = "开启",
+                        selected = settings.antiMoire,
+                        modifier = Modifier.weight(1f),
+                    ) { onSettings(settings.copy(antiMoire = true)) }
                 }
                 ReaderSettingRow(label = "条漫识别") {
                     ReaderChoice(
@@ -1678,15 +1722,27 @@ private fun ReaderSettingsSectionCard(
     title: String,
     content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit,
 ) {
-    val cardShape = RoundedCornerShape(12.dp)
+    val cardShape = RoundedCornerShape(Tokens.Radius.PanelCard)
     Column(
         Modifier
             .fillMaxWidth()
+            .then(
+                if (Tokens.Color.IsDark) {
+                    Modifier
+                } else {
+                    Modifier.shadow(
+                        elevation = 2.dp,
+                        shape = cardShape,
+                        clip = false,
+                        ambientColor = Color(0x0A000000),
+                        spotColor = Color(0x0E000000),
+                    )
+                },
+            )
             .clip(cardShape)
-            .background(Tokens.Color.BgSunken)
-            .border(1.dp, Tokens.Color.ReaderSurfaceBorder, cardShape)
-            .padding(horizontal = 12.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
+            .background(Tokens.Color.PanelCard)
+            .padding(horizontal = 13.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp),
     ) {
         Text(
             text = title,
@@ -1700,6 +1756,164 @@ private fun ReaderSettingsSectionCard(
 }
 
 @Composable
+private fun ReaderStyleDSlider(
+    label: String,
+    valueText: String,
+    isDefaultValue: Boolean,
+    value: Float,
+    valueRange: ClosedFloatingPointRange<Float>,
+    leftTick: String,
+    centerTick: String,
+    rightTick: String,
+    onReset: () -> Unit,
+    onValueChange: (Float) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val reduced = LocalReduceMotion.current
+    val valueInteraction = remember { MutableInteractionSource() }
+    val valueHovered by valueInteraction.collectIsHoveredAsState()
+    val valueBg by animateColorAsState(
+        targetValue = if (valueHovered) Tokens.Color.ReaderSurfaceHover else Tokens.Color.ReaderSurfaceHover.copy(alpha = 0f),
+        animationSpec = Tokens.Motion.tweenOrSnap(120, reduced),
+        label = "sliderValueBg",
+    )
+    val inactiveTrackColor = if (Tokens.Color.IsDark) Color(0x24FFFFFF) else Color(0x1A000000)
+    val span = (valueRange.endInclusive - valueRange.start).coerceAtLeast(0.0001f)
+    val fraction = ((value - valueRange.start) / span).coerceIn(0f, 1f)
+    val currentOnChange by rememberUpdatedState(onValueChange)
+    val currentRange by rememberUpdatedState(valueRange)
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = label,
+                color = Tokens.Color.ReaderInkSecondary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+            )
+            Spacer(Modifier.weight(1f))
+            Text(
+                text = valueText,
+                color = if (isDefaultValue) Tokens.Color.ReaderInkSecondary else Tokens.Color.ReaderInk,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(valueBg)
+                    .hoverable(valueInteraction)
+                    .clickable(
+                        interactionSource = valueInteraction,
+                        indication = null,
+                        onClick = onReset,
+                    )
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+            )
+        }
+        BoxWithConstraints(
+            Modifier
+                .fillMaxWidth()
+                .height(18.dp),
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            val thumbSize = 15.dp
+            val trackHeight = 5.dp
+            val density = LocalDensity.current
+            val totalWidthPx = with(density) { maxWidth.toPx() }
+            val thumbRadiusPx = with(density) { (thumbSize / 2).toPx() }
+            val usableDp = (maxWidth - thumbSize).coerceAtLeast(0.dp)
+            val thumbOffsetDp = usableDp * fraction
+
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .pointerInput(totalWidthPx, thumbRadiusPx) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            fun emitAt(x: Float) {
+                                val usable = (totalWidthPx - thumbRadiusPx * 2f).coerceAtLeast(1f)
+                                val f = ((x - thumbRadiusPx) / usable).coerceIn(0f, 1f)
+                                val r = currentRange
+                                currentOnChange(r.start + f * (r.endInclusive - r.start))
+                            }
+                            emitAt(down.position.x)
+                            down.consume()
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id }
+                                    ?: event.changes.firstOrNull()
+                                    ?: break
+                                if (!change.pressed) {
+                                    change.consume()
+                                    break
+                                }
+                                emitAt(change.position.x)
+                                change.consume()
+                            }
+                        }
+                    },
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(trackHeight)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(inactiveTrackColor),
+                ) {
+                    Box(
+                        Modifier
+                            .width(thumbOffsetDp + thumbSize / 2)
+                            .fillMaxHeight()
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(Tokens.Color.Indicator),
+                    )
+                }
+                Box(
+                    Modifier
+                        .offset(x = thumbOffsetDp)
+                        .size(thumbSize)
+                        .shadow(
+                            elevation = 3.dp,
+                            shape = CircleShape,
+                            clip = false,
+                            ambientColor = Color(0x28000000),
+                            spotColor = Color(0x38000000),
+                        )
+                        .clip(CircleShape)
+                        .background(Tokens.Color.Indicator),
+                )
+            }
+        }
+        Box(Modifier.fillMaxWidth()) {
+            Text(
+                text = leftTick,
+                color = Tokens.Color.ReaderInkTertiary,
+                fontSize = 10.5.sp,
+                modifier = Modifier.align(Alignment.CenterStart),
+            )
+            Text(
+                text = centerTick,
+                color = Tokens.Color.ReaderInkTertiary,
+                fontSize = 10.5.sp,
+                modifier = Modifier.align(Alignment.Center),
+            )
+            Text(
+                text = rightTick,
+                color = Tokens.Color.ReaderInkTertiary,
+                fontSize = 10.5.sp,
+                modifier = Modifier.align(Alignment.CenterEnd),
+            )
+        }
+    }
+}
+
+@Composable
 private fun ReaderCollapsibleSectionCard(
     title: String,
     summary: String,
@@ -1708,12 +1922,12 @@ private fun ReaderCollapsibleSectionCard(
     testTag: String,
     content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit,
 ) {
-    val cardShape = RoundedCornerShape(12.dp)
+    val cardShape = RoundedCornerShape(Tokens.Radius.PanelCard)
     val headerInteraction = remember { MutableInteractionSource() }
     val headerHovered by headerInteraction.collectIsHoveredAsState()
     val reduced = LocalReduceMotion.current
     val headerBg by animateColorAsState(
-        targetValue = if (headerHovered) Tokens.Color.ReaderSurface else Tokens.Color.BgSunken,
+        targetValue = if (headerHovered) Tokens.Color.HoverNeutral else Tokens.Color.PanelCard,
         animationSpec = Tokens.Motion.tweenOrSnap(140, reduced),
         label = "readerSectionHeaderBg",
     )
@@ -1725,9 +1939,21 @@ private fun ReaderCollapsibleSectionCard(
     Column(
         Modifier
             .fillMaxWidth()
+            .then(
+                if (Tokens.Color.IsDark) {
+                    Modifier
+                } else {
+                    Modifier.shadow(
+                        elevation = 2.dp,
+                        shape = cardShape,
+                        clip = false,
+                        ambientColor = Color(0x0A000000),
+                        spotColor = Color(0x0E000000),
+                    )
+                },
+            )
             .clip(cardShape)
-            .background(Tokens.Color.BgSunken)
-            .border(1.dp, Tokens.Color.ReaderSurfaceBorder, cardShape),
+            .background(Tokens.Color.PanelCard),
     ) {
         Row(
             Modifier
@@ -1736,7 +1962,7 @@ private fun ReaderCollapsibleSectionCard(
                 .hoverable(headerInteraction)
                 .primaryPress(onToggle)
                 .testTag(testTag)
-                .padding(horizontal = 12.dp, vertical = 8.dp),
+                .padding(horizontal = 14.dp, vertical = 9.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
@@ -1850,8 +2076,7 @@ internal fun ReaderToolbarCustomizer(
                     spotColor = Color(0x16000000),
                 )
                 .clip(trayShape)
-                .background(Tokens.Color.ReaderSurface)
-                .border(1.dp, Tokens.Color.ReaderSurfaceBorder, trayShape)
+                .background(Tokens.Color.PanelCanvas)
                 .padding(6.dp),
         ) {
             Row(
@@ -1990,7 +2215,7 @@ private fun ReaderToolbarPreviewTile(
     val bg by animateColorAsState(
         targetValue = when {
             dragging -> Tokens.Color.ReaderSurface
-            enabled -> Tokens.Color.AccentSoft
+            enabled -> Tokens.Color.PanelCard
             hovered -> Tokens.Color.HoverNeutral
             else -> Tokens.Color.BgSunken
         },
@@ -1999,11 +2224,11 @@ private fun ReaderToolbarPreviewTile(
     )
     val borderColor = when {
         dragging -> Tokens.Color.Indicator
-        enabled -> Tokens.Color.Indicator.copy(alpha = 0.55f)
-        else -> Tokens.Color.ReaderSurfaceBorder
+        enabled -> Tokens.Color.ReaderSurfaceBorder
+        else -> Tokens.Color.ReaderSurfaceBorder.copy(alpha = 0.6f)
     }
     val inkColor = when {
-        enabled -> Tokens.Color.AccentText
+        enabled -> Tokens.Color.ReaderInk
         else -> Tokens.Color.ReaderInkTertiary
     }
 
@@ -2177,6 +2402,7 @@ private fun ReaderCropPercentRow(
 
 @Composable
 private fun ReaderSettingRow(label: String, content: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit) {
+    val trackBg = if (Tokens.Color.IsDark) Color(0x14FFFFFF) else Color(0x0A000000)
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
@@ -2191,23 +2417,18 @@ private fun ReaderSettingRow(label: String, content: @Composable androidx.compos
             maxLines = 1,
         )
         Row(
-            modifier = Modifier.weight(1f),
+            modifier = Modifier
+                .weight(1f)
+                .clip(RoundedCornerShape(Tokens.Radius.Capsule))
+                .background(trackBg)
+                .padding(2.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
             content = content,
         )
     }
 }
 
-/**
- * 面板里的选项胶囊（重做）。
- *
- * - 选中：主色 12% 浅底 + 主色半粗字，一眼能看出当前值，又不会像实心按钮那样抢眼；
- * - 未选中：完全透明、无描边，hover 时才浮出一层 6% 黑；
- * - 禁用：只压暗字色，不额外加框。
- *
- * 宽度由调用方 `weight(1f)` 等分，文字水平居中。
- */
 @Composable
 private fun ReaderChoice(
     text: String,
@@ -2240,7 +2461,7 @@ private fun ReaderChoice(
     )
     Box(
         modifier
-            .height(ReaderChipHeight)
+            .height(26.dp)
             .clip(shape)
             .background(bg)
             .hoverable(interaction)

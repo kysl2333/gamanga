@@ -41,7 +41,9 @@ data class ReaderSettings(
     val mode: ReaderMode = ReaderMode.VERTICAL,
     val zoom: Float = 1.0f,
     val direction: ReaderDirection = ReaderDirection.LTR,
-    val coverOffset: Boolean = false
+    val coverOffset: Boolean = false,
+    val doublePageGapDp: Int = DEFAULT_DOUBLE_PAGE_GAP_DP,
+    val antiMoire: Boolean = true,
 ) {
     fun zoomIn() = copy(zoom = (zoom + ZOOM_STEP).coerceAtMost(ZOOM_MAX))
     fun zoomOut() = copy(zoom = (zoom - ZOOM_STEP).coerceAtLeast(ZOOM_MIN))
@@ -51,10 +53,21 @@ data class ReaderSettings(
         const val ZOOM_MAX = 4.0f
         const val ZOOM_STEP = 0.1f
 
+        const val DEFAULT_DOUBLE_PAGE_GAP_DP = 0
+        const val DOUBLE_PAGE_GAP_MIN_DP = 0
+        const val DOUBLE_PAGE_GAP_MAX_DP = 50
+
         // prefs 的 key 都带 reader. 前缀，避免和别的设置撞
         const val KEY_MODE = "reader.mode"
         const val KEY_ZOOM = "reader.zoom"
         const val KEY_DIRECTION = "reader.direction"
         const val KEY_COVER_OFFSET = "reader.coverOffset"
+        const val KEY_DOUBLE_PAGE_GAP = "reader.doublePageGap"
+        const val KEY_MANGA_DOUBLE_PAGE_GAP_PREFIX = "reader.mangaDoublePageGap."
+        const val KEY_ANTI_MOIRE = "reader.antiMoire"
+        const val KEY_MANGA_ANTI_MOIRE_PREFIX = "reader.mangaAntiMoire."
+
+        fun normalizeDoublePageGap(dp: Int): Int =
+            dp.coerceIn(DOUBLE_PAGE_GAP_MIN_DP, DOUBLE_PAGE_GAP_MAX_DP)
     }
 }

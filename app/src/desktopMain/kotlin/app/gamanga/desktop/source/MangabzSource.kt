@@ -81,7 +81,9 @@ class MangabzSource(
     override suspend fun search(keyword: String, page: Int, pageSize: Int): List<SourceManga> =
         logged("search '$keyword'") {
             val html = getText(pathOf("search", "kw" to pathEncode(keyword)))
-            parseMangabzSearch(html)
+            val safePage = page.coerceAtLeast(0)
+            val safeSize = pageSize.coerceAtLeast(1)
+            parseMangabzSearch(html).drop(safePage * safeSize).take(safeSize)
         }
 
     override suspend fun detail(mangaId: String): SourceManga? = detailWithChapters(mangaId)?.first
@@ -401,13 +403,31 @@ internal fun unpackJsPacker(src: String): String? {
     val m = PACKER.find(src) ?: return null
     val payload = m.groupValues[1]
     val radix = m.groupValues[2].toIntOrNull() ?: return null
-    if (radix < 2) return null
+    if (radix !in 2..62) return null
     val dict = m.groupValues[4].split('|')
     return WORD.replace(payload) { token ->
-        val idx = token.value.toIntOrNull(radix)
+        val idx = parsePackerIndex(token.value, radix)
         val rep = idx?.let { dict.getOrNull(it) }.orEmpty()
         if (rep.isEmpty()) token.value else rep
     }
+}
+
+private fun parsePackerIndex(token: String, radix: Int): Int? {
+    if (radix <= 36) return token.toIntOrNull(radix)
+    var acc = 0
+    for (ch in token) {
+        val digit = when (ch) {
+            in '0'..'9' -> ch - '0'
+            in 'a'..'z' -> 10 + (ch - 'a')
+            in 'A'..'Z' -> 36 + (ch - 'A')
+            else -> return null
+        }
+        if (digit >= radix) return null
+        val next = acc.toLong() * radix + digit
+        if (next > Int.MAX_VALUE) return null
+        acc = next.toInt()
+    }
+    return acc
 }
 
 private val PACKER = Regex(

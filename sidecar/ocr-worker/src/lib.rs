@@ -25,12 +25,13 @@ fn global_state() -> &'static Mutex<WorkerState> {
     IN_PROCESS_STATE.get_or_init(|| Mutex::new(WorkerState::default()))
 }
 
-fn to_c_string_ptr(s: &str) -> *mut c_char {
+fn to_c_string_ptr(s: impl Into<String>) -> *mut c_char {
     // CONSTRAINT: Strip any interior NUL bytes so CString::new never fails across FFI.
-    let sanitized = if s.as_bytes().contains(&0) {
-        s.replace('\0', "")
+    let owned = s.into();
+    let sanitized = if owned.as_bytes().contains(&0) {
+        owned.replace('\0', "")
     } else {
-        s.to_string()
+        owned
     };
     CString::new(sanitized)
         .unwrap_or_else(|_| CString::new("{\"ok\":false,\"error\":\"FFI encoding error\"}").unwrap())
@@ -95,33 +96,29 @@ pub unsafe extern "C" fn gamanga_ai_init(ort_dll_path: *const c_char) -> i32 {
 /// `req_json` must be either null or a valid NUL-terminated UTF-8 C string pointer.
 #[no_mangle]
 pub unsafe extern "C" fn gamanga_ai_call(req_json: *const c_char) -> *mut c_char {
-    if req_json.is_null() {
-        let resp = serde_json::to_string(&WorkerResponse::err(
-            None,
-            "Null request pointer passed to gamanga_ai_call".to_string(),
-        ))
-        .unwrap_or_default();
-        return to_c_string_ptr(&resp);
-    }
-
-    let req_str = match unsafe { CStr::from_ptr(req_json) }.to_str() {
-        Ok(s) => s.to_string(),
-        Err(e) => {
-            let resp = serde_json::to_string(&WorkerResponse::err(
+    let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
+        if req_json.is_null() {
+            return serde_json::to_string(&WorkerResponse::err(
                 None,
-                format!("Invalid UTF-8 in FFI request: {}", e),
+                "Null request pointer passed to gamanga_ai_call".to_string(),
             ))
             .unwrap_or_default();
-            return to_c_string_ptr(&resp);
         }
-    };
-
-    let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
+        let req_str = match unsafe { CStr::from_ptr(req_json) }.to_str() {
+            Ok(s) => s.to_string(),
+            Err(e) => {
+                return serde_json::to_string(&WorkerResponse::err(
+                    None,
+                    format!("Invalid UTF-8 in FFI request: {}", e),
+                ))
+                .unwrap_or_default();
+            }
+        };
         let (resp_json, _should_exit) = handle_json_command_locked(global_state(), &req_str);
         resp_json
     }));
 
-    match outcome {
+    panic::catch_unwind(AssertUnwindSafe(|| match outcome {
         Ok(resp_json) => to_c_string_ptr(&resp_json),
         Err(payload) => {
             recover_and_unload_on_panic();
@@ -137,7 +134,8 @@ pub unsafe extern "C" fn gamanga_ai_call(req_json: *const c_char) -> *mut c_char
             .unwrap_or_default();
             to_c_string_ptr(&resp)
         }
-    }
+    }))
+    .unwrap_or(std::ptr::null_mut())
 }
 
 /// Free a UTF-8 C string returned by `gamanga_ai_call`, `gamanga_ai_upscale_mem`, or `gamanga_ai_analyze_mem`.
@@ -255,7 +253,7 @@ pub unsafe extern "C" fn gamanga_ai_upscale_mem(
         handle_upscale_mem_locked(global_state(), &req_str, img_slice)
     }));
 
-    match outcome {
+    panic::catch_unwind(AssertUnwindSafe(|| match outcome {
         Ok((resp_json, maybe_rgba)) => {
             // CONSTRAINT: Allocate response CString before transferring pixel buffer ownership
             // so a null response pointer can never orphan a tracked native buffer.
@@ -286,7 +284,8 @@ pub unsafe extern "C" fn gamanga_ai_upscale_mem(
             .unwrap_or_default();
             to_c_string_ptr(&resp)
         }
-    }
+    }))
+    .unwrap_or(std::ptr::null_mut())
 }
 
 /// Execute local OCR + optional LaMa inpaint directly from encoded image bytes in memory.

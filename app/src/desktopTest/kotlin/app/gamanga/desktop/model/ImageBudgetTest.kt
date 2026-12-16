@@ -79,4 +79,23 @@ class ImageBudgetTest {
         val newRatio = hugePhoto.width.toFloat() / hugePhoto.height.toFloat()
         assertTrue(kotlin.math.abs(origRatio - newRatio) < 0.02f)
     }
+
+    @Test
+    fun `verticalTileScale caps ultra-tall and wide strips within width and total pixel budgets`() {
+        assertEquals(1f, verticalTileScale(800, 10_000))
+
+        val s1 = verticalTileScale(2048, 32_768)
+        assertTrue(s1 < 1f)
+        val w1 = (2048 * s1).toInt()
+        val h1 = (32_768 * s1).toInt()
+        assertTrue(w1 <= READER_TILE_MAX_WIDTH, "scaled width $w1 exceeds $READER_TILE_MAX_WIDTH")
+        assertTrue(w1.toLong() * h1.toLong() <= READER_TILE_MAX_TOTAL_PIXELS, "pixels ${w1.toLong() * h1} exceeds budget")
+
+        val s2 = verticalTileScale(4096, 40_000)
+        assertTrue(s2 < 1f)
+        val w2 = (4096 * s2).toInt()
+        val h2 = (40_000 * s2).toInt()
+        assertTrue(w2 <= READER_TILE_MAX_WIDTH, "scaled width $w2 exceeds $READER_TILE_MAX_WIDTH")
+        assertTrue(w2.toLong() * h2.toLong() <= READER_TILE_MAX_TOTAL_PIXELS, "pixels ${w2.toLong() * h2} exceeds budget")
+    }
 }

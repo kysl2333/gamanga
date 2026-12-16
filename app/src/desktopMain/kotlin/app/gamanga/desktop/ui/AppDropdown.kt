@@ -1,7 +1,6 @@
 package app.gamanga.desktop.ui
 
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -40,6 +39,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupProperties
+import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
 
@@ -66,6 +66,8 @@ internal fun AppCompactDropdown(
     triggerFontSize: TextUnit = 12.sp,
     triggerHorizontalPadding: Dp = 10.dp,
     triggerVerticalPadding: Dp = 5.dp,
+    showBorder: Boolean = true,
+    triggerBackgroundColor: Color? = null,
 ) {
     var expanded by remember { mutableStateOf(false) }
     val triggerInteraction = remember { MutableInteractionSource() }
@@ -73,15 +75,17 @@ internal fun AppCompactDropdown(
     val triggerShape = RoundedCornerShape(8.dp)
     val menuShape = RoundedCornerShape(12.dp)
     val density = LocalDensity.current
+    val reduceMotion = LocalReduceMotion.current
+    val baseTriggerBg = triggerBackgroundColor ?: Tokens.Color.BgElevatedSolid
 
     val triggerBg by animateColorAsState(
         targetValue = when {
-            !enabled -> Tokens.Color.BgElevatedSolid.copy(alpha = 0.7f)
-            expanded -> Tokens.Color.BgElevatedSolid
+            !enabled -> baseTriggerBg.copy(alpha = 0.7f)
+            expanded -> baseTriggerBg
             triggerHovered -> Tokens.Color.HoverNeutral
-            else -> Tokens.Color.BgElevatedSolid
+            else -> baseTriggerBg
         },
-        animationSpec = tween(120),
+        animationSpec = Tokens.Motion.tweenOrSnap(120, reduceMotion),
         label = "dropdownTriggerBg",
     )
     val triggerBorder by animateColorAsState(
@@ -90,7 +94,7 @@ internal fun AppCompactDropdown(
             triggerHovered && enabled -> Tokens.Color.TextTertiary.copy(alpha = 0.5f)
             else -> Tokens.Color.BorderHairline
         },
-        animationSpec = tween(120),
+        animationSpec = Tokens.Motion.tweenOrSnap(120, reduceMotion),
         label = "dropdownTriggerBorder",
     )
 
@@ -99,7 +103,7 @@ internal fun AppCompactDropdown(
             Modifier
                 .clip(triggerShape)
                 .background(triggerBg)
-                .border(1.dp, triggerBorder, triggerShape)
+                .then(if (showBorder) Modifier.border(1.dp, triggerBorder, triggerShape) else Modifier)
                 .hoverable(triggerInteraction, enabled = enabled)
                 .clickable(enabled = enabled) { expanded = !expanded }
                 .padding(horizontal = triggerHorizontalPadding, vertical = triggerVerticalPadding),
@@ -166,6 +170,7 @@ private fun AppDropdownOptionRow(
 ) {
     val rowInteraction = remember { MutableInteractionSource() }
     val rowHovered by rowInteraction.collectIsHoveredAsState()
+    val reduceMotion = LocalReduceMotion.current
     val itemShape = RoundedCornerShape(8.dp)
     val rowBg by animateColorAsState(
         targetValue = when {
@@ -173,7 +178,7 @@ private fun AppDropdownOptionRow(
             rowHovered -> Tokens.Color.HoverNeutral
             else -> Tokens.Color.HoverNeutral.copy(alpha = 0f)
         },
-        animationSpec = tween(100),
+        animationSpec = Tokens.Motion.tweenOrSnap(100, reduceMotion),
         label = "dropdownOptionBg",
     )
 

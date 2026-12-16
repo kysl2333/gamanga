@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -37,6 +38,7 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollbarAdapter
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -48,6 +50,7 @@ import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -84,9 +87,9 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.WindowPosition
 import androidx.compose.ui.window.rememberWindowState
@@ -99,7 +102,11 @@ import app.gamanga.desktop.data.CustomCoverStore
 import app.gamanga.desktop.data.DownloadManager
 import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.data.LocalLibraryTransfer
+import app.gamanga.desktop.data.LocalLibraryWatcher
+import app.gamanga.desktop.data.RemoteZhCatalogCache
+import app.gamanga.desktop.data.ScanIgnoreRules
 import app.gamanga.desktop.data.SourceConfig
+import app.gamanga.desktop.data.ZhSearch
 import app.gamanga.desktop.model.SourceType
 import app.gamanga.desktop.model.shouldTriggerAutoLibraryScan
 import app.gamanga.desktop.source.FolderImportMode
@@ -130,6 +137,7 @@ import app.gamanga.desktop.ui.common.rememberAppFileDialogState
 import app.gamanga.desktop.ui.detail.CoverPreviewRequest
 import app.gamanga.desktop.ui.detail.DetailCoverPreview
 import app.gamanga.desktop.ui.detail.DetailHost
+import app.gamanga.desktop.ui.detail.DetailMetaCache
 import app.gamanga.desktop.ui.detail.LocalCoverPreview
 import app.gamanga.desktop.ui.detail.rememberDetailHostState
 import app.gamanga.desktop.ui.library.CoverPickerDialog
@@ -149,6 +157,8 @@ import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -322,15 +332,27 @@ internal fun LocalLibraryScreen(
 ) {
     val allItems by repository.localLibraryItems.collectAsState()
     val shelfItems by repository.libraryItems.collectAsState()
+    val metaOverrides by repository.metaOverrides.collectAsState()
     val shelfKeySet = remember(shelfItems) {
         shelfItems.map { it.entry.source to it.entry.sourceMangaId }.toSet()
+    }
+    fun applyOverride(src: SourceType, manga: SourceManga): SourceManga {
+        val ov = metaOverrides["${src.name.lowercase()}:${manga.sourceId}"] ?: return manga
+        return manga.copy(
+            title = ov.customTitle?.takeIf { it.isNotBlank() } ?: manga.title,
+            author = ov.customAuthor?.takeIf { it.isNotBlank() } ?: manga.author,
+            description = ov.customDescription?.takeIf { it.isNotBlank() } ?: manga.description,
+            year = ov.customYear ?: manga.year,
+        )
     }
     val sourceRev by SourceConfig.revision.collectAsState()
     val configuredSelfHosted = remember(sourceRev) {
         SourceConfig.SELF_HOSTED_TYPES.filter { SourceConfig.isConfigured(it) }
     }
     // activeSource == null 表示「全部」视图（本地源 + 全部局域网源按源分区展示）
-    var activeSource by remember { mutableStateOf<SourceType?>(SourceType.LOCAL) }
+    var activeSource by remember {
+        mutableStateOf<SourceType?>(if (configuredSelfHosted.isNotEmpty()) null else SourceType.LOCAL)
+    }
     LaunchedEffect(configuredSelfHosted) {
         val current = activeSource
         if (current != null && current != SourceType.LOCAL && current !in configuredSelfHosted) {
@@ -376,6 +398,11 @@ internal fun LocalLibraryScreen(
     var remoteLoadingMore by remember { mutableStateOf(false) }
     var remoteError by remember { mutableStateOf<String?>(null) }
     var remoteReloadTick by remember { mutableIntStateOf(0) }
+    val remoteZhCache = remember { RemoteZhCatalogCache() }
+
+    LaunchedEffect(sourceRev) {
+        remoteZhCache.invalidate()
+    }
 
     LaunchedEffect(initialQuery) {
         val incoming = initialQuery?.trim().orEmpty()
@@ -397,24 +424,31 @@ internal fun LocalLibraryScreen(
             lanSearching = false
             return@LaunchedEffect
         }
+        delay(250L)
         lanSearching = true
         try {
-            val grouped = withContext(Dispatchers.IO) {
-                val out = linkedMapOf<SourceType, List<SourceManga>>()
-                for (src in configuredSelfHosted) {
-                    val items = runCatching {
-                        Sources.of(src)?.browseLibrary(
-                            libraryId = null,
-                            keyword = kw,
-                            page = 0,
-                            pageSize = 12,
-                        )?.items.orEmpty()
-                    }.getOrDefault(emptyList())
-                    if (items.isNotEmpty()) {
-                        out[src] = items
+            val grouped = coroutineScope {
+                configuredSelfHosted.map { src ->
+                    async(Dispatchers.IO) {
+                        val adapter = Sources.of(src)
+                        val items = if (adapter != null) {
+                            suspendRunCatching {
+                                remoteZhCache.browseWithZhFallback(
+                                    source = src,
+                                    adapter = adapter,
+                                    libraryId = null,
+                                    keyword = kw,
+                                    page = 0,
+                                    pageSize = 12,
+                                    applyOverride = { s, m -> applyOverride(s, m) },
+                                ).items
+                            }.getOrDefault(emptyList())
+                        } else {
+                            emptyList()
+                        }
+                        src to items
                     }
-                }
-                out
+                }.awaitAll().filter { it.second.isNotEmpty() }.toMap(linkedMapOf())
             }
             lanSearchResults = grouped
         } finally {
@@ -434,12 +468,23 @@ internal fun LocalLibraryScreen(
                 launch {
                     val result = suspendRunCatching {
                         withContext(Dispatchers.IO) {
-                            val pageData = Sources.of(src)?.browseLibrary(
-                                libraryId = null,
-                                keyword = kw,
-                                page = 0,
-                                pageSize = 24,
-                            ) ?: RemoteBrowsePage(emptyList(), false, 0)
+                            if (allViewReloadTick > 0) {
+                                remoteZhCache.invalidate(src)
+                            }
+                            val adapter = Sources.of(src)
+                            val pageData = if (adapter != null) {
+                                remoteZhCache.browseWithZhFallback(
+                                    source = src,
+                                    adapter = adapter,
+                                    libraryId = null,
+                                    keyword = kw,
+                                    page = 0,
+                                    pageSize = 24,
+                                    applyOverride = { s, m -> applyOverride(s, m) },
+                                )
+                            } else {
+                                RemoteBrowsePage(emptyList(), false, 0)
+                            }
                             AllViewRemoteGroup(
                                 items = pageData.items.distinctBy { it.sourceId },
                                 totalCount = pageData.totalCount,
@@ -480,12 +525,20 @@ internal fun LocalLibraryScreen(
         remoteError = null
         try {
             val pageData = withContext(Dispatchers.IO) {
-                Sources.of(src)?.browseLibrary(
-                    libraryId = selectedRemoteLibId,
-                    keyword = remoteSubmittedQuery,
-                    page = 0,
-                    pageSize = 36,
-                ) ?: RemoteBrowsePage(emptyList(), false, 0)
+                val adapter = Sources.of(src)
+                if (adapter != null) {
+                    remoteZhCache.browseWithZhFallback(
+                        source = src,
+                        adapter = adapter,
+                        libraryId = selectedRemoteLibId,
+                        keyword = remoteSubmittedQuery,
+                        page = 0,
+                        pageSize = 36,
+                        applyOverride = { s, m -> applyOverride(s, m) },
+                    )
+                } else {
+                    RemoteBrowsePage(emptyList(), false, 0)
+                }
             }
             remoteItems = pageData.items
             remotePage = 0
@@ -557,6 +610,7 @@ internal fun LocalLibraryScreen(
     var coverPickerFor by remember { mutableStateOf<String?>(null) }
     var coverBusy by remember { mutableStateOf(false) }
     var coverError by remember { mutableStateOf<String?>(null) }
+    var metaEditTarget by remember { mutableStateOf<Pair<SourceType, SourceManga>?>(null) }
     var pendingDeleteIds by remember { mutableStateOf<List<String>?>(null) }
     var deleteMoveToTrash by remember { mutableStateOf(false) }
     var trashEligibleCount by remember { mutableIntStateOf(0) }
@@ -601,8 +655,7 @@ internal fun LocalLibraryScreen(
         }
         val q = query.trim()
         val searched = if (q.isEmpty()) byTab else byTab.filter {
-            it.shelfItem.entry.title.contains(q, ignoreCase = true) ||
-                (it.shelfItem.entry.author?.contains(q, ignoreCase = true) == true)
+            ZhSearch.matches(it.shelfItem.entry.title, it.shelfItem.entry.author, q)
         }
         when (sortOrder) {
             LocalSortOrder.ADDED_DESC -> searched.sortedByDescending { it.addedAt }
@@ -704,10 +757,34 @@ internal fun LocalLibraryScreen(
         }
     }
 
+    val watcherSync by LocalLibraryWatcher.lastSyncEvent.collectAsState()
+    val initialWatcherSeq = remember { LocalLibraryWatcher.lastSyncEvent.value?.seq ?: 0L }
+    LaunchedEffect(watcherSync?.seq) {
+        val ev = watcherSync ?: return@LaunchedEffect
+        if (ev.seq <= initialWatcherSeq) return@LaunchedEffect
+        if (activeSource == SourceType.LOCAL || activeSource == null) {
+            refreshSeed++
+            if (ev.addedCount > 0 || ev.updatedCount > 0) {
+                notice = buildString {
+                    append("实时监听已同步：")
+                    if (ev.addedCount > 0) append("新增 ${ev.addedCount} 本")
+                    if (ev.addedCount > 0 && ev.updatedCount > 0) append(" · ")
+                    if (ev.updatedCount > 0) append("更新 ${ev.updatedCount} 本")
+                }
+            }
+        }
+    }
+
     // 打开书库浏览器或切回本地视图时，延迟一帧后台执行轻量增量扫描（45s 冷却，无变化静默不打扰）
     LaunchedEffect(activeSource) {
         if (activeSource != SourceType.LOCAL) return@LaunchedEffect
         delay(260L)
+        val localRoot = LocalLibraryTransfer.localLibraryRoot(repository)
+        val watcherCoversLocal = LocalLibraryWatcher.isWatchingLocalRoot(localRoot)
+        val hasSmbRoots = repository.smbWatchRoots().isNotEmpty()
+        if (watcherCoversLocal && !hasSmbRoots) {
+            return@LaunchedEffect
+        }
         val now = System.currentTimeMillis()
         if (!shouldTriggerAutoLibraryScan(LocalLibraryWindows.lastAutoScanAtMs, now, isScanning = refreshing)) {
             return@LaunchedEffect
@@ -715,7 +792,11 @@ internal fun LocalLibraryScreen(
         refreshing = true
         try {
             val report = withContext(Dispatchers.IO) {
-                LocalLibraryTransfer.scanRootIncrementally(repository, lightweightAuto = true)
+                LocalLibraryTransfer.scanRootIncrementally(
+                    repository = repository,
+                    lightweightAuto = true,
+                    includeLocalRoot = !watcherCoversLocal,
+                )
             }
             LocalLibraryWindows.lastAutoScanAtMs = System.currentTimeMillis()
             if (report.addedCount > 0 || report.updatedCount > 0) {
@@ -974,8 +1055,7 @@ internal fun LocalLibraryScreen(
                     null -> {
                         val q = allViewQuery.trim()
                         val localCount = if (q.isEmpty()) allItems.size else allItems.count {
-                            it.shelfItem.entry.title.contains(q, ignoreCase = true) ||
-                                (it.shelfItem.entry.author?.contains(q, ignoreCase = true) == true)
+                            ZhSearch.matches(it.shelfItem.entry.title, it.shelfItem.entry.author, q)
                         }
                         val anyLoading = allViewRemoteGroups.values.any { it.loading }
                         val remoteTotal = configuredSelfHosted.sumOf { src ->
@@ -1023,8 +1103,7 @@ internal fun LocalLibraryScreen(
                 val allViewLocalItems = remember(allItems, allViewQuery, sortOrder) {
                     val q = allViewQuery.trim()
                     val searched = if (q.isEmpty()) allItems else allItems.filter {
-                        it.shelfItem.entry.title.contains(q, ignoreCase = true) ||
-                            (it.shelfItem.entry.author?.contains(q, ignoreCase = true) == true)
+                        ZhSearch.matches(it.shelfItem.entry.title, it.shelfItem.entry.author, q)
                     }
                     when (sortOrder) {
                         LocalSortOrder.ADDED_DESC -> searched.sortedByDescending { it.addedAt }
@@ -1267,13 +1346,14 @@ internal fun LocalLibraryScreen(
                                 }
                                 else -> {
                                     items(group.items, key = { "all_${src.name}:${it.sourceId}" }) { manga ->
-                                        val inShelf = (src to manga.sourceId) in shelfKeySet
+                                        val displayManga = applyOverride(src, manga)
+                                        val inShelf = (src to displayManga.sourceId) in shelfKeySet
                                         RemoteLibraryCard(
                                             source = src,
-                                            manga = manga,
+                                            manga = displayManga,
                                             inShelf = inShelf,
-                                            onClick = { detail.open(manga, src) },
-                                            onContextMenu = { pos -> remoteCtxTarget = Triple(src, manga, pos) },
+                                            onClick = { detail.open(displayManga, src) },
+                                            onContextMenu = { pos -> remoteCtxTarget = Triple(src, displayManga, pos) },
                                         )
                                     }
                                 }
@@ -1508,13 +1588,14 @@ internal fun LocalLibraryScreen(
                                         )
                                     }
                                     items(remoteMatches, key = { "lan:${src.name}:${it.sourceId}" }) { manga ->
-                                        val inShelf = (src to manga.sourceId) in shelfKeySet
+                                        val displayManga = applyOverride(src, manga)
+                                        val inShelf = (src to displayManga.sourceId) in shelfKeySet
                                         RemoteLibraryCard(
                                             source = src,
-                                            manga = manga,
+                                            manga = displayManga,
                                             inShelf = inShelf,
-                                            onClick = { detail.open(manga, src) },
-                                            onContextMenu = { pos -> remoteCtxTarget = Triple(src, manga, pos) },
+                                            onClick = { detail.open(displayManga, src) },
+                                            onContextMenu = { pos -> remoteCtxTarget = Triple(src, displayManga, pos) },
                                         )
                                     }
                                 }
@@ -1596,7 +1677,10 @@ internal fun LocalLibraryScreen(
                             icon = DockIcons.Refresh,
                             text = if (remoteLoading) "刷新中…" else "刷新",
                             enabled = !remoteLoading,
-                            onClick = { remoteReloadTick++ },
+                            onClick = {
+                                remoteZhCache.invalidate(remoteSrc, selectedRemoteLibId)
+                                remoteReloadTick++
+                            },
                         )
                     }
                     if (remoteLibraries.size > 1) {
@@ -1649,6 +1733,26 @@ internal fun LocalLibraryScreen(
                     }
                 }
 
+                val shownRemoteItems = remember(
+                    remoteItems,
+                    remoteQuery,
+                    remoteSubmittedQuery,
+                    remoteSrc,
+                    selectedRemoteLibId,
+                    metaOverrides,
+                ) {
+                    val liveKw = remoteQuery.trim()
+                    if (liveKw.isEmpty() || liveKw == remoteSubmittedQuery.trim()) {
+                        remoteItems
+                    } else {
+                        val pool = remoteZhCache.peek(remoteSrc, selectedRemoteLibId) ?: remoteItems
+                        pool.filter { raw ->
+                            val display = applyOverride(remoteSrc, raw)
+                            ZhSearch.matches(display.title, display.author, liveKw)
+                        }
+                    }
+                }
+
                 Box(Modifier.fillMaxSize()) {
                     when {
                         remoteLoading && remoteItems.isEmpty() -> {
@@ -1684,11 +1788,14 @@ internal fun LocalLibraryScreen(
                                 ToolbarPillButton(
                                     icon = DockIcons.Refresh,
                                     text = "重试",
-                                    onClick = { remoteReloadTick++ },
+                                    onClick = {
+                                        remoteZhCache.invalidate(remoteSrc, selectedRemoteLibId)
+                                        remoteReloadTick++
+                                    },
                                 )
                             }
                         }
-                        remoteItems.isEmpty() -> {
+                        shownRemoteItems.isEmpty() -> {
                             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                                 MixText(
                                     text = "${sourceNameOf(remoteSrc)} 当前条件下暂无作品",
@@ -1715,14 +1822,15 @@ internal fun LocalLibraryScreen(
                                     verticalArrangement = Arrangement.spacedBy(Tokens.Grid.CoverGapV),
                                     modifier = Modifier.fillMaxSize(),
                                 ) {
-                                    items(remoteItems, key = { "${remoteSrc.name}:${it.sourceId}" }) { manga ->
-                                        val inShelf = (remoteSrc to manga.sourceId) in shelfKeySet
+                                    items(shownRemoteItems, key = { "${remoteSrc.name}:${it.sourceId}" }) { manga ->
+                                        val displayManga = applyOverride(remoteSrc, manga)
+                                        val inShelf = (remoteSrc to displayManga.sourceId) in shelfKeySet
                                         RemoteLibraryCard(
                                             source = remoteSrc,
-                                            manga = manga,
+                                            manga = displayManga,
                                             inShelf = inShelf,
-                                            onClick = { detail.open(manga, remoteSrc) },
-                                            onContextMenu = { pos -> remoteCtxTarget = Triple(remoteSrc, manga, pos) },
+                                            onClick = { detail.open(displayManga, remoteSrc) },
+                                            onContextMenu = { pos -> remoteCtxTarget = Triple(remoteSrc, displayManga, pos) },
                                         )
                                     }
                                     if (remoteHasMore) {
@@ -1961,14 +2069,20 @@ internal fun LocalLibraryScreen(
             )
         }
 
-        // 忽略清单三级弹窗（支持多选还原）
+        // 忽略清单与扫描规则三级弹窗（支持多选还原与扫描排除规则）
         if (ignoredDialogOpen) {
             IgnoredLocalPathsDialog(
                 repository = repository,
                 onDismiss = { ignoredDialogOpen = false },
                 onRestored = { restoredCount ->
+                    LocalLibraryWatcher.notifyIgnoreRulesChanged(repository)
                     ignoredDialogOpen = false
                     notice = if (restoredCount > 0) "已从忽略清单还原并收录 $restoredCount 部漫画" else "已移除所选忽略项"
+                },
+                onRulesSaved = {
+                    LocalLibraryWatcher.notifyIgnoreRulesChanged(repository)
+                    ignoredDialogOpen = false
+                    notice = "已保存扫描排除规则，下次扫描与实时监听时生效"
                 },
             )
         }
@@ -2028,6 +2142,15 @@ internal fun LocalLibraryScreen(
                     }
                 }
                 MenuSeparator()
+                MenuItemRow("编辑信息…", DockIcons.Sliders, false) {
+                    ctxTarget = null
+                    metaEditTarget = SourceType.LOCAL to SourceManga(
+                        sourceId = entry.sourceMangaId,
+                        title = entry.title,
+                        coverUrl = entry.coverUrl,
+                        author = entry.author,
+                    )
+                }
                 MenuItemRow(
                     label = if (hasCustomCover) "取消自定义封面" else "自定义封面",
                     icon = DockIcons.Picture,
@@ -2110,6 +2233,10 @@ internal fun LocalLibraryScreen(
                     }
                 }
                 MenuSeparator()
+                MenuItemRow("编辑信息…", DockIcons.Sliders, false) {
+                    remoteCtxTarget = null
+                    metaEditTarget = src to manga
+                }
                 MenuItemRow(
                     label = if (hasCustomCover) "取消自定义封面" else "自定义封面",
                     icon = DockIcons.Picture,
@@ -2164,6 +2291,34 @@ internal fun LocalLibraryScreen(
                     }
                 },
                 onPickUrl = { url -> applyCoverFromUrl(id, url) },
+            )
+        }
+
+        // 元数据覆写编辑弹窗（本地与局域网作品统一入口，不修改源文件/ComicInfo.xml）
+        metaEditTarget?.let { (editSrc, editManga) ->
+            MangaMetaEditDialog(
+                source = editSrc,
+                manga = editManga,
+                repository = repository,
+                onPickCover = { targetId ->
+                    coverError = null
+                    coverPickerFor = targetId
+                },
+                onClearCover = { targetId ->
+                    CustomCoverStore.clear(targetId)
+                    notice = "已恢复默认封面"
+                },
+                onSaved = { targetId ->
+                    metaEditTarget = null
+                    detail.reapplyMetaOverride(targetId)
+                    notice = "已保存漫画信息覆写"
+                },
+                onReset = { targetId ->
+                    metaEditTarget = null
+                    detail.reapplyMetaOverride(targetId)
+                    notice = "已恢复默认元数据"
+                },
+                onDismiss = { metaEditTarget = null },
             )
         }
 
@@ -2275,7 +2430,8 @@ internal fun LocalLibraryScreen(
                                     }
                                 }
                                 withContext(Dispatchers.IO) {
-                                    repository.removeLocalMangaData(ids, recordIgnored = !moveTrash)
+                                    // 交由 removeLocalMangaData 依据磁盘是否仍存在决定是否写入忽略名单（含移入回收站失败时兜底防复活）
+                                    repository.removeLocalMangaData(ids, recordIgnored = true)
                                 }
                                 pendingDeleteIds = null
                                 multi = false
@@ -2415,20 +2571,21 @@ private fun LocalLibraryCard(
     val lifted = hovered && (!multi || picked)
     val lift by animateDpAsState(if (lifted) 3.dp else 0.dp, tween(170), label = "localLift")
     val elevation by animateDpAsState(if (lifted) 18.dp else 5.dp, tween(170), label = "localElev")
-    var originInWindow by remember { mutableStateOf(IntOffset.Zero) }
+    val originInWindow = remember { IntArray(2) }
 
     Column(
         Modifier
             .onGloballyPositioned { coords ->
                 val o = coords.localToWindow(Offset.Zero)
-                originInWindow = IntOffset(o.x.roundToInt(), o.y.roundToInt())
+                originInWindow[0] = o.x.roundToInt()
+                originInWindow[1] = o.y.roundToInt()
             }
             .onPointerEvent(PointerEventType.Press) { event ->
                 when {
                     event.buttons.isSecondaryPressed -> {
                         val press = event.changes.first().position
                         event.changes.forEach { it.consume() }
-                        onContextMenu(Offset(originInWindow.x + press.x, originInWindow.y + press.y), !existsOnDisk)
+                        onContextMenu(Offset(originInWindow[0] + press.x, originInWindow[1] + press.y), !existsOnDisk)
                     }
                     event.buttons.isPrimaryPressed -> {
                         event.changes.forEach { it.consume() }
@@ -2460,7 +2617,7 @@ private fun LocalLibraryCard(
             val coverVersion by CustomCoverStore.version.collectAsState()
             val customCover = remember(coverVersion, entry.id) { CustomCoverStore.localUri(entry.id) }
             val remoteCover = entry.coverUrl
-            var coverUri by remember(remoteCover) { mutableStateOf(CoverCache.localUri(remoteCover)) }
+            var coverUri by remember(remoteCover) { mutableStateOf(CoverCache.peekLocalUri(remoteCover)) }
             LaunchedEffect(remoteCover, entry.source) {
                 if (remoteCover != null) coverUri = CoverCache.resolve(remoteCover, entry.source)
             }
@@ -2924,11 +3081,23 @@ private fun IgnoredLocalPathsDialog(
     repository: LibraryRepository,
     onDismiss: () -> Unit,
     onRestored: (Int) -> Unit,
+    onRulesSaved: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    var activeTab by remember { mutableIntStateOf(0) }
     var ignoredList by remember { mutableStateOf<List<Pair<String, Boolean>>>(emptyList()) }
     var selectedPaths by remember { mutableStateOf<Set<String>>(emptySet()) }
     var busy by remember { mutableStateOf(false) }
+
+    var defaultEnabled by remember {
+        mutableStateOf(repository.getPref(ScanIgnoreRules.PREF_SCAN_IGNORE_DEFAULT_ENABLED) != "0")
+    }
+    var rulesText by remember {
+        mutableStateOf(repository.getPref(ScanIgnoreRules.PREF_SCAN_IGNORE_RULES).orEmpty())
+    }
+    val compiledPreview = remember(rulesText, defaultEnabled) {
+        ScanIgnoreRules.compile(rulesText, defaultEnabled)
+    }
 
     LaunchedEffect(Unit) {
         val loaded = withContext(Dispatchers.IO) {
@@ -2942,135 +3111,514 @@ private fun IgnoredLocalPathsDialog(
 
     val allSelected = ignoredList.isNotEmpty() && ignoredList.all { it.first in selectedPaths }
 
+    Dialog(onDismissRequest = { if (!busy) onDismiss() }) {
+        Surface(
+            modifier = Modifier.width(500.dp).heightIn(max = 580.dp),
+            shape = RoundedCornerShape(Tokens.Radius.Dialog),
+            color = Tokens.Color.PanelCanvas,
+            shadowElevation = 24.dp,
+        ) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = DockIcons.Sliders,
+                            contentDescription = null,
+                            tint = Tokens.Color.AccentText,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        MixText(
+                            "忽略清单与扫描规则",
+                            style = Tokens.Type.Subtitle.toTextStyle(),
+                            color = Tokens.Color.TextPrimary,
+                        )
+                    }
+                    if (activeTab == 0 && ignoredList.isNotEmpty()) {
+                        MixText(
+                            text = if (allSelected) "取消全选" else "全选",
+                            style = Tokens.Type.Caption.toTextStyle().copy(fontWeight = FontWeight.Medium),
+                            color = Tokens.Color.AccentText,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable {
+                                    selectedPaths = if (allSelected) emptySet() else ignoredList.map { it.first }.toSet()
+                                }
+                                .padding(horizontal = 6.dp, vertical = 3.dp),
+                        )
+                    }
+                }
+
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(Tokens.Radius.Capsule))
+                        .background(Tokens.Color.PanelCard)
+                        .padding(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    listOf("已忽略路径", "扫描排除规则").forEachIndexed { idx, label ->
+                        val active = activeTab == idx
+                        Box(
+                            Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(Tokens.Radius.Capsule))
+                                .background(if (active) Tokens.Color.Accent else Color.Transparent)
+                                .clickable(enabled = !busy) { activeTab = idx }
+                                .padding(vertical = 7.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            MixText(
+                                text = label,
+                                style = Tokens.Type.Caption.toTextStyle().copy(
+                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                ),
+                                color = if (active) Tokens.Color.OnAccent else Tokens.Color.TextSecondary,
+                            )
+                        }
+                    }
+                }
+
+                if (activeTab == 0) {
+                    MixText(
+                        "仅记录从托管书库或刷新目录中移出的路径；勾选项可还原并重新加入书库浏览器。",
+                        style = Tokens.Type.Caption.toTextStyle(),
+                        color = Tokens.Color.TextSecondary,
+                    )
+                    if (ignoredList.isEmpty()) {
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .height(140.dp)
+                                .clip(RoundedCornerShape(Tokens.Radius.PanelCard))
+                                .background(Tokens.Color.PanelCard),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            MixText(
+                                "当前没有被忽略的本地漫画",
+                                style = Tokens.Type.Caption.toTextStyle(),
+                                color = Tokens.Color.TextTertiary,
+                            )
+                        }
+                    } else {
+                        LazyColumn(
+                            Modifier
+                                .fillMaxWidth()
+                                .height(220.dp)
+                                .clip(RoundedCornerShape(Tokens.Radius.PanelCard))
+                                .background(Tokens.Color.PanelCard)
+                                .padding(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            items(ignoredList, key = { it.first }) { (raw, exists) ->
+                                val checked = raw in selectedPaths
+                                val leaf = raw.substringAfterLast('\\').substringAfterLast('/').ifBlank { raw }
+                                Row(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(Tokens.Radius.Control))
+                                        .background(if (checked) Tokens.Color.HoverNeutral else Color.Transparent)
+                                        .clickable {
+                                            selectedPaths = if (checked) selectedPaths - raw else selectedPaths + raw
+                                        }
+                                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Checkbox(
+                                        checked = checked,
+                                        onCheckedChange = { on ->
+                                            selectedPaths = if (on) selectedPaths + raw else selectedPaths - raw
+                                        },
+                                        colors = CheckboxDefaults.colors(
+                                            checkedColor = Tokens.Color.Indicator,
+                                            checkmarkColor = if (Tokens.Color.IsDark) Tokens.Color.BgElevatedSolid else Tokens.Color.OnAccent,
+                                            uncheckedColor = Tokens.Color.TextTertiary,
+                                        ),
+                                    )
+                                    Column(Modifier.weight(1f)) {
+                                        MixText(
+                                            leaf,
+                                            style = Tokens.Type.Body.toTextStyle().copy(fontWeight = FontWeight.Medium),
+                                            color = Tokens.Color.TextPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        MixText(
+                                            raw,
+                                            style = Tokens.Type.Micro.toTextStyle(),
+                                            color = Tokens.Color.TextTertiary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    MixText(
+                                        if (exists) "可还原" else "已缺失",
+                                        style = Tokens.Type.Micro.toTextStyle(),
+                                        color = if (exists) Tokens.Color.TextSecondary else Tokens.Color.Danger,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(Tokens.Radius.PanelCard))
+                            .background(Tokens.Color.PanelCard)
+                            .clickable { defaultEnabled = !defaultEnabled }
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Checkbox(
+                            checked = defaultEnabled,
+                            onCheckedChange = { defaultEnabled = it },
+                            colors = CheckboxDefaults.colors(
+                                checkedColor = Tokens.Color.Indicator,
+                                checkmarkColor = if (Tokens.Color.IsDark) Tokens.Color.BgElevatedSolid else Tokens.Color.OnAccent,
+                                uncheckedColor = Tokens.Color.TextTertiary,
+                            ),
+                        )
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            MixText(
+                                "启用默认 NAS / 系统垃圾文件排除",
+                                style = Tokens.Type.Caption.toTextStyle().copy(fontWeight = FontWeight.Medium),
+                                color = Tokens.Color.TextPrimary,
+                            )
+                            MixText(
+                                ScanIgnoreRules.DEFAULT_PATTERNS.joinToString(", "),
+                                style = Tokens.Type.Micro.toTextStyle(),
+                                color = Tokens.Color.TextTertiary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    MixText(
+                        "自定义规则（每行一条，# 开头为注释；支持 Glob * / ** / ? 与 regex:<正则>）：",
+                        style = Tokens.Type.Caption.toTextStyle(),
+                        color = Tokens.Color.TextSecondary,
+                    )
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .height(140.dp)
+                            .clip(RoundedCornerShape(Tokens.Radius.PanelCard))
+                            .background(Tokens.Color.PanelCard)
+                            .then(
+                                if (compiledPreview.errors.isNotEmpty()) {
+                                    Modifier.border(1.dp, Tokens.Color.Danger, RoundedCornerShape(Tokens.Radius.PanelCard))
+                                } else {
+                                    Modifier
+                                },
+                            )
+                            .padding(12.dp),
+                    ) {
+                        if (rulesText.isEmpty()) {
+                            MixText(
+                                "例如：\n*.tmp\n**/raw/**\nregex:^\\[草稿\\].*",
+                                style = Tokens.Type.Caption.toTextStyle(),
+                                color = Tokens.Color.TextTertiary,
+                            )
+                        }
+                        BasicTextField(
+                            value = rulesText,
+                            onValueChange = { rulesText = it },
+                            textStyle = Tokens.Type.Caption.toTextStyle(AppFont.Ui).copy(color = Tokens.Color.TextPrimary),
+                            cursorBrush = SolidColor(Tokens.Color.Indicator),
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+                    if (compiledPreview.errors.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            compiledPreview.errors.take(3).forEach { err ->
+                                MixText(
+                                    "第 ${err.lineNumber} 行：${err.message}",
+                                    style = Tokens.Type.Micro.toTextStyle(),
+                                    color = Tokens.Color.Danger,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextAction("取消", enabled = !busy, onClick = onDismiss)
+                    if (activeTab == 0) {
+                        TextAction(
+                            if (busy) "还原中…" else if (selectedPaths.isEmpty()) "还原所选" else "还原 (${selectedPaths.size})",
+                            idleColor = Tokens.Color.AccentText,
+                            enabled = !busy && selectedPaths.isNotEmpty(),
+                            onClick = {
+                                busy = true
+                                val picks = selectedPaths.toList()
+                                scope.launch {
+                                    val count = withContext(Dispatchers.IO) {
+                                        LocalLibraryTransfer.restoreIgnoredAndImport(repository, picks)
+                                    }
+                                    busy = false
+                                    onRestored(count)
+                                }
+                            },
+                        )
+                    } else {
+                        TextAction(
+                            if (busy) "保存中…" else "保存规则",
+                            idleColor = Tokens.Color.AccentText,
+                            enabled = !busy && compiledPreview.errors.isEmpty(),
+                            onClick = {
+                                busy = true
+                                val trimmedRules = rulesText.trimEnd()
+                                val defFlag = if (defaultEnabled) "1" else "0"
+                                scope.launch {
+                                    withContext(Dispatchers.IO) {
+                                        repository.setPref(ScanIgnoreRules.PREF_SCAN_IGNORE_RULES, trimmedRules)
+                                        repository.setPref(ScanIgnoreRules.PREF_SCAN_IGNORE_DEFAULT_ENABLED, defFlag)
+                                    }
+                                    busy = false
+                                    onRulesSaved()
+                                }
+                            },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MangaMetaEditDialog(
+    source: SourceType,
+    manga: SourceManga,
+    repository: LibraryRepository,
+    onPickCover: (String) -> Unit,
+    onClearCover: (String) -> Unit,
+    onSaved: (String) -> Unit,
+    onReset: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val mangaId = remember(source, manga.sourceId) { "${source.name.lowercase()}:${manga.sourceId}" }
+    val existingOverride = remember(mangaId) { repository.metaOverrideOf(mangaId) }
+    val coverVersion by CustomCoverStore.version.collectAsState()
+    val hasCustomCover = remember(mangaId, coverVersion) { CustomCoverStore.has(mangaId) }
+
+    var baseManga by remember(mangaId) { mutableStateOf(DetailMetaCache.get(mangaId) ?: manga) }
+    val initialTitle = remember(mangaId) { existingOverride?.customTitle ?: baseManga.title }
+    val initialAuthor = remember(mangaId) { existingOverride?.customAuthor ?: baseManga.author.orEmpty() }
+    val initialYear = remember(mangaId) { (existingOverride?.customYear ?: baseManga.year)?.toString().orEmpty() }
+    val initialDesc = remember(mangaId) { existingOverride?.customDescription ?: baseManga.description.orEmpty() }
+
+    var titleText by remember(mangaId) { mutableStateOf(initialTitle) }
+    var authorText by remember(mangaId) { mutableStateOf(initialAuthor) }
+    var yearText by remember(mangaId) { mutableStateOf(initialYear) }
+    var descText by remember(mangaId) { mutableStateOf(initialDesc) }
+    var errorMsg by remember(mangaId) { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(mangaId) {
+        if (source != SourceType.LOCAL) return@LaunchedEffect
+        val cached = DetailMetaCache.get(mangaId)
+        val resolved = cached ?: withContext(Dispatchers.IO) {
+            val fast = LocalMangaSource.readFastRootComicInfo(manga.sourceId)
+            val inspected = if (fast == null || (existingOverride != null && fast.series == null && fast.title == null)) {
+                LocalMangaSource.decodePathId(manga.sourceId)?.let { LocalMangaSource.inspectPath(it)?.first }
+            } else {
+                null
+            }
+            val base = inspected ?: manga
+            if (fast != null) {
+                base.copy(
+                    title = fast.series ?: fast.title ?: base.title,
+                    author = fast.writer ?: base.author,
+                    year = fast.year ?: base.year,
+                    description = fast.summary ?: base.description,
+                    tags = fast.tags.ifEmpty { base.tags },
+                )
+            } else {
+                base
+            }
+        }
+        baseManga = resolved
+        if (existingOverride?.customTitle == null && titleText == initialTitle) {
+            titleText = resolved.title
+        }
+        if (existingOverride?.customAuthor == null && authorText == initialAuthor) {
+            authorText = resolved.author.orEmpty()
+        }
+        if (existingOverride?.customYear == null && yearText == initialYear) {
+            yearText = resolved.year?.toString().orEmpty()
+        }
+        if (existingOverride?.customDescription == null && descText == initialDesc) {
+            descText = resolved.description.orEmpty()
+        }
+    }
+
     AlertDialog(
-        onDismissRequest = { if (!busy) onDismiss() },
+        onDismissRequest = onDismiss,
         containerColor = Tokens.Color.BgElevatedSolid,
         titleContentColor = Tokens.Color.TextPrimary,
         textContentColor = Tokens.Color.TextSecondary,
         title = {
-            Row(
-                Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                MixText("忽略清单", style = Tokens.Type.Subtitle.toTextStyle(), color = Tokens.Color.TextPrimary)
-                if (ignoredList.isNotEmpty()) {
-                    MixText(
-                        text = if (allSelected) "取消全选" else "全选",
-                        style = Tokens.Type.Caption.toTextStyle().copy(fontWeight = FontWeight.Medium),
-                        color = Tokens.Color.AccentText,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .clickable {
-                                selectedPaths = if (allSelected) emptySet() else ignoredList.map { it.first }.toSet()
-                            }
-                            .padding(horizontal = 6.dp, vertical = 3.dp),
-                    )
-                }
-            }
+            MixText("编辑作品信息", style = Tokens.Type.Subtitle.toTextStyle(), color = Tokens.Color.TextPrimary)
         },
         text = {
-            Column(Modifier.width(440.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.width(440.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 MixText(
-                    "仅记录从托管书库或刷新目录中移出的路径；勾选项可还原并重新加入书库浏览器。",
+                    "仅覆写应用内展示信息，不会修改磁盘文件或内嵌 ComicInfo.xml。",
                     style = Tokens.Type.Caption.toTextStyle(),
                     color = Tokens.Color.TextSecondary,
                 )
-                if (ignoredList.isEmpty()) {
+                SmbFieldBox(
+                    label = "书名",
+                    value = titleText,
+                    onValueChange = { titleText = it; errorMsg = null },
+                    placeholder = baseManga.title,
+                )
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Box(Modifier.weight(1.4f)) {
+                        SmbFieldBox(
+                            label = "作者",
+                            value = authorText,
+                            onValueChange = { authorText = it; errorMsg = null },
+                            placeholder = baseManga.author ?: "可选",
+                        )
+                    }
+                    Box(Modifier.weight(1f)) {
+                        SmbFieldBox(
+                            label = "年份（1900–2100）",
+                            value = yearText,
+                            onValueChange = { yearText = it.filter { ch -> ch.isDigit() }.take(4); errorMsg = null },
+                            placeholder = baseManga.year?.toString() ?: "可选",
+                        )
+                    }
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    MixText("简介", style = Tokens.Type.Micro.toTextStyle(), color = Tokens.Color.TextSecondary)
                     Box(
                         Modifier
                             .fillMaxWidth()
-                            .height(120.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(Tokens.Color.BgSunken),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        MixText("当前没有被忽略的本地漫画", style = Tokens.Type.Caption.toTextStyle(), color = Tokens.Color.TextTertiary)
-                    }
-                } else {
-                    LazyColumn(
-                        Modifier
-                            .fillMaxWidth()
-                            .height(240.dp)
-                            .clip(RoundedCornerShape(10.dp))
+                            .height(84.dp)
+                            .clip(RoundedCornerShape(8.dp))
                             .background(Tokens.Color.BgSunken)
-                            .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(10.dp))
-                            .padding(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                            .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(8.dp))
+                            .padding(10.dp),
                     ) {
-                        items(ignoredList, key = { it.first }) { (raw, exists) ->
-                            val checked = raw in selectedPaths
-                            val leaf = raw.substringAfterLast('\\').substringAfterLast('/').ifBlank { raw }
-                            Row(
-                                Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(if (checked) Tokens.Color.HoverNeutral else Color.Transparent)
-                                    .clickable {
-                                        selectedPaths = if (checked) selectedPaths - raw else selectedPaths + raw
-                                    }
-                                    .padding(horizontal = 6.dp, vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Checkbox(
-                                    checked = checked,
-                                    onCheckedChange = { on ->
-                                        selectedPaths = if (on) selectedPaths + raw else selectedPaths - raw
-                                    },
-                                    colors = CheckboxDefaults.colors(
-                                        checkedColor = Tokens.Color.Indicator,
-                                        checkmarkColor = if (Tokens.Color.IsDark) Tokens.Color.BgElevatedSolid else Tokens.Color.OnAccent,
-                                        uncheckedColor = Tokens.Color.TextTertiary,
-                                    ),
-                                )
-                                Column(Modifier.weight(1f)) {
-                                    MixText(
-                                        leaf,
-                                        style = Tokens.Type.Body.toTextStyle().copy(fontWeight = FontWeight.Medium),
-                                        color = Tokens.Color.TextPrimary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    MixText(
-                                        raw,
-                                        style = Tokens.Type.Micro.toTextStyle(),
-                                        color = Tokens.Color.TextTertiary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                                MixText(
-                                    if (exists) "可还原" else "文件不存在",
-                                    style = Tokens.Type.Micro.toTextStyle(),
-                                    color = if (exists) Tokens.Color.TextSecondary else Tokens.Color.Danger,
-                                )
-                            }
+                        if (descText.isEmpty()) {
+                            MixText(
+                                baseManga.description?.takeIf { it.isNotBlank() } ?: "可选作品简介…",
+                                style = Tokens.Type.Caption.toTextStyle(),
+                                color = Tokens.Color.TextTertiary,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        BasicTextField(
+                            value = descText,
+                            onValueChange = { descText = it; errorMsg = null },
+                            textStyle = Tokens.Type.Caption.toTextStyle(AppFont.Ui).copy(color = Tokens.Color.TextPrimary),
+                            cursorBrush = SolidColor(Tokens.Color.Indicator),
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+                }
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Tokens.Color.BgSunken)
+                        .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(8.dp))
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    MixText(
+                        if (hasCustomCover) "封面：已设置自定义封面" else "封面：使用默认封面",
+                        style = Tokens.Type.Caption.toTextStyle(),
+                        color = Tokens.Color.TextSecondary,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextAction(
+                            if (hasCustomCover) "更换封面" else "自定义封面",
+                            idleColor = Tokens.Color.AccentText,
+                            onClick = { onPickCover(mangaId) },
+                        )
+                        if (hasCustomCover) {
+                            TextAction(
+                                "恢复默认",
+                                danger = true,
+                                onClick = { onClearCover(mangaId) },
+                            )
                         }
                     }
+                }
+                errorMsg?.let { msg ->
+                    MixText(msg, style = Tokens.Type.Micro.toTextStyle(), color = Tokens.Color.Danger)
                 }
             }
         },
         confirmButton = {
-            TextAction(
-                if (busy) "还原中…" else if (selectedPaths.isEmpty()) "还原所选" else "还原 (${selectedPaths.size})",
-                idleColor = Tokens.Color.AccentText,
-                enabled = !busy && selectedPaths.isNotEmpty(),
-                onClick = {
-                    busy = true
-                    val picks = selectedPaths.toList()
-                    scope.launch {
-                        val count = withContext(Dispatchers.IO) {
-                            LocalLibraryTransfer.restoreIgnoredAndImport(repository, picks)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (existingOverride != null) {
+                    TextAction(
+                        "恢复默认",
+                        danger = true,
+                        onClick = {
+                            repository.clearMangaMetaOverride(mangaId)
+                            onReset(mangaId)
+                        },
+                    )
+                }
+                TextAction(
+                    "保存",
+                    idleColor = Tokens.Color.AccentText,
+                    onClick = {
+                        val parsedYear = if (yearText.isBlank()) {
+                            null
+                        } else {
+                            yearText.toIntOrNull()?.takeIf { it in 1900..2100 } ?: run {
+                                errorMsg = "年份需为 1900–2100 之间的整数"
+                                return@TextAction
+                            }
                         }
-                        busy = false
-                        onRestored(count)
-                    }
-                },
-            )
+                        val trimmedTitle = titleText.trim()
+                        val trimmedAuthor = authorText.trim()
+                        val trimmedDesc = descText.trim()
+                        repository.saveMangaMetaOverride(
+                            mangaId = mangaId,
+                            customTitle = trimmedTitle.takeIf { it.isNotEmpty() && it != baseManga.title },
+                            customAuthor = trimmedAuthor.takeIf { it.isNotEmpty() && it != baseManga.author.orEmpty() },
+                            customDescription = trimmedDesc.takeIf { it.isNotEmpty() && it != baseManga.description.orEmpty() },
+                            customYear = parsedYear?.takeIf { it != baseManga.year },
+                            fallbackManga = baseManga,
+                            sourceType = source,
+                        )
+                        onSaved(mangaId)
+                    },
+                )
+            }
         },
         dismissButton = {
-            TextAction("取消", enabled = !busy, onClick = onDismiss)
+            TextAction("取消", onClick = onDismiss)
         },
     )
 }
@@ -3165,20 +3713,21 @@ private fun RemoteLibraryCard(
     val hovered by interaction.collectIsHoveredAsState()
     val lift by animateDpAsState(if (hovered) 3.dp else 0.dp, tween(170), label = "remoteLift")
     val elevation by animateDpAsState(if (hovered) 18.dp else 5.dp, tween(170), label = "remoteElev")
-    var originInWindow by remember { mutableStateOf(IntOffset.Zero) }
+    val originInWindow = remember { IntArray(2) }
 
     Column(
         Modifier
             .onGloballyPositioned { coords ->
                 val o = coords.localToWindow(Offset.Zero)
-                originInWindow = IntOffset(o.x.roundToInt(), o.y.roundToInt())
+                originInWindow[0] = o.x.roundToInt()
+                originInWindow[1] = o.y.roundToInt()
             }
             .onPointerEvent(PointerEventType.Press) { event ->
                 when {
                     event.buttons.isSecondaryPressed -> {
                         val press = event.changes.first().position
                         event.changes.forEach { it.consume() }
-                        onContextMenu(Offset(originInWindow.x + press.x, originInWindow.y + press.y))
+                        onContextMenu(Offset(originInWindow[0] + press.x, originInWindow[1] + press.y))
                     }
                     event.buttons.isPrimaryPressed -> {
                         event.changes.forEach { it.consume() }
@@ -3209,7 +3758,7 @@ private fun RemoteLibraryCard(
                 CustomCoverStore.localUri(remoteMangaId)
             }
             val remoteCover = manga.coverUrl
-            var coverUri by remember(remoteCover) { mutableStateOf(CoverCache.localUri(remoteCover)) }
+            var coverUri by remember(remoteCover) { mutableStateOf(CoverCache.peekLocalUri(remoteCover)) }
             LaunchedEffect(remoteCover, source, customCover) {
                 if (customCover == null && remoteCover != null) {
                     coverUri = CoverCache.resolve(remoteCover, source)

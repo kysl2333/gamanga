@@ -394,7 +394,7 @@ object AiTranslateRules {
             AiTranslateMode.FULL_PAGE ->
                 "请识别并按阅读顺序完整翻译整页漫画中的所有对白气泡与旁白为${targetLang.promptName}（忽略气泡外的手绘拟声词与背景音效字），为每个独立气泡标注完整覆盖全部文字笔画的 box_2d [ymin,xmin,ymax,xmax]（0~1000），直接输出紧凑 JSON。$langReinforce"
             AiTranslateMode.REGION ->
-                "请识别并翻译这张局部截图中的对白气泡与旁白文字（注意检查左右两侧及跨格的所有气泡，不可合并或漏译，忽略气泡外手绘拟声词与背景音效字）为${targetLang.promptName}。务必确保每个 box_2d [ymin,xmin,ymax,xmax]（0~1000，相对本裁剪图）完整覆盖该气泡从最顶字到最底字的全部文字区域，不可只框住顶部一小截，直接输出紧凑 JSON。$langReinforce"
+                "请识别并翻译这张局部截图中的对白气泡与旁白文字（注意检查左右两侧及跨格的所有气泡，不可合并或漏译，忽略气泡外手绘拟声词与背景音效字）为${targetLang.promptName}。若气泡内有多列竖排或换行文字，box_2d [ymin,xmin,ymax,xmax]（0~1000，相对本裁剪图）必须完整包住整个气泡内的全部文字（从最右列到最左列、最顶字到最底字），严禁只框住其中一列或顶部一小截，直接输出紧凑 JSON。$langReinforce"
         }
     }
 }

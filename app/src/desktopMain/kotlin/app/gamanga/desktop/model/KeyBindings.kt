@@ -74,6 +74,8 @@ enum class ShortcutAction(
     PREV_PAGE("shortcut.prevPage", "上一页 / 上滚", "页模式翻到上一页或条漫向上滚屏", KeyStrokeSpec("LEFT")),
     NEXT_CHAPTER("shortcut.nextChapter", "下一话", "切换至下一章节", KeyStrokeSpec("BRACKET_RIGHT")),
     PREV_CHAPTER("shortcut.prevChapter", "上一话", "切换至上一章节", KeyStrokeSpec("BRACKET_LEFT")),
+    SPREAD_SHIFT_PREV("shortcut.spreadShiftPrev", "双页向前偏移 1 页", "双页模式下临时调整配对起点（-1 页）", KeyStrokeSpec("COMMA")),
+    SPREAD_SHIFT_NEXT("shortcut.spreadShiftNext", "双页向后偏移 1 页", "双页模式下临时调整配对起点（+1 页）", KeyStrokeSpec("PERIOD")),
     TOGGLE_AUTO_SCROLL("shortcut.autoScroll", "自动滚动开关", "条漫模式下开启或暂停自动滚动", KeyStrokeSpec("SPACE")),
     TOGGLE_FULLSCREEN("shortcut.fullscreen", "切换全屏", "阅读器全屏与窗口模式互切", KeyStrokeSpec("F11")),
     TOGGLE_BOOKMARK("shortcut.bookmark", "添加 / 取消书签", "为当前阅读页添加或移除书签", KeyStrokeSpec("B")),

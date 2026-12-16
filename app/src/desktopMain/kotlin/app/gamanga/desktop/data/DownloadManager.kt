@@ -146,6 +146,7 @@ data class CacheUsage(val mangaId: String, val mangaTitle: String, val bytes: Lo
  */
 class DownloadManager(
     private val db: GamangaDatabase,
+    @Volatile
     private var rootDir: Path,
     private val libraryRepository: LibraryRepository? = null,
     private var maxParallelChapters: Int = 2,
@@ -524,8 +525,10 @@ class DownloadManager(
         jobs.clear()
         synchronized(queue) { queue.clear() }
         val rows = withDb {
-            queries.selectAllDownloads().executeAsList().also { list ->
-                list.forEach { queries.deleteDownload(it.id) }
+            db.transactionWithResult {
+                queries.selectAllDownloads().executeAsList().also {
+                    queries.clearAllDownloads()
+                }
             }
         }
         // 白名单删除：只删 DB 登记过的漫画目录（sanitize 规则与建目录时一致）。
@@ -880,8 +883,9 @@ class DownloadManager(
                     bytes.addAndGet(data.size.toLong())
                     recordRate(data.size.toLong())
                     val n = done.incrementAndGet()
+                    val stillActive = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]?.isActive != false
                     synchronized(dbLock) {
-                        if (taskExists(id)) {
+                        if (stillActive && !paused && id !in _pausedTasks.value && taskExists(id)) {
                             val cur = _tasks.value[id]
                             if (cur != null && n > cur.downloadedPages) {
                                 update(
@@ -899,19 +903,25 @@ class DownloadManager(
                 }
                 try {
                     if (type == SourceType.COPYMANGA) {
-                        var downloadedInRun = 0
-                        var delayBeforeFirstResumePage = !usedDiskPageCache && existingIndices.isNotEmpty()
-                        for ((i, page) in pages.withIndex()) {
+                        val pending = pages.withIndex().filter { (i, _) -> i !in existingIndices }
+                        var delayBeforeNextPair = !usedDiskPageCache && existingIndices.isNotEmpty()
+                        for (pair in pending.chunked(2)) {
                             if (!taskExists(id)) break
-                            if (i in existingIndices) continue
-                            if (downloadedInRun > 0 || delayBeforeFirstResumePage) {
+                            if (delayBeforeNextPair) {
                                 val paceMs = copymangaPageDelayMs().coerceAtLeast(0L)
                                 if (paceMs > 0L) delay(paceMs)
-                                delayBeforeFirstResumePage = false
                             }
-                            if (downloadOnePage(i, page)) {
-                                downloadedInRun++
+                            coroutineScope {
+                                pair.mapIndexed { pairIdx, (pageIdx, page) ->
+                                    async {
+                                        if (pairIdx > 0) {
+                                            delay(kotlin.random.Random.nextLong(40L, 90L))
+                                        }
+                                        downloadOnePage(pageIdx, page)
+                                    }
+                                }.awaitAll()
                             }
+                            delayBeforeNextPair = true
                         }
                     } else {
                         val gate = Semaphore(maxParallelPages)
@@ -951,6 +961,8 @@ class DownloadManager(
                     if (!taskExists(id)) return
                     db.mangaQueries.updateChapterPageCount(pages.size.toLong(), id)
                 }
+                val stillActiveAtEnd = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]?.isActive != false
+                if (!stillActiveAtEnd || paused || id in _pausedTasks.value) return
                 val finalSnapshot = synchronized(dbLock) { _tasks.value[id] } ?: task
                 if (!updateIfExists(
                         finalSnapshot.copy(
@@ -977,8 +989,9 @@ class DownloadManager(
             // 删除竞态：delete() 删行后协程才抛（如目录已删导致写文件失败），
             // 此时行已经没了——绝不能把 FAILED 写回去"复活"用户刚删掉的任务。
             if (!taskExists(id)) return
+            val latestSnapshot = synchronized(dbLock) { _tasks.value[id] } ?: task
             updateIfExists(
-                task.copy(
+                latestSnapshot.copy(
                     status = DownloadStatus.FAILED,
                     error = e.displayMessage(task.chapterName),
                 )

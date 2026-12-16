@@ -1,5 +1,6 @@
 package app.gamanga.desktop.source
 
+import app.gamanga.desktop.data.ScanIgnoreRules
 import app.gamanga.desktop.model.SourceType
 import java.io.ByteArrayInputStream
 import java.nio.charset.StandardCharsets
@@ -321,9 +322,6 @@ internal object LocalArchiveImageReader {
             }
         }.getOrNull()
     }
-
-    internal fun readOptionalEntry(archivePath: Path, exactOrSuffix: String): ByteArray? =
-        LocalArchiveContainer.readOptionalEntry(archivePath, exactOrSuffix)
 }
 
 /**
@@ -357,9 +355,14 @@ object LocalMangaSource : SourceAdapter {
     }
 
     /** 探测并构建本地路径（文件夹或 `.cbz` / `.zip`）对应的详情与章节目录。 */
-    fun inspectPath(path: Path, forceRefresh: Boolean = false): Pair<SourceManga, List<SourceChapter>>? {
+    fun inspectPath(
+        path: Path,
+        forceRefresh: Boolean = false,
+        ignoreRules: ScanIgnoreRules.CompiledRules = ScanIgnoreRules.defaultCompiled(),
+        scanRoot: Path? = null,
+    ): Pair<SourceManga, List<SourceChapter>>? {
         val norm = path.toAbsolutePath().normalize()
-        if (norm.isDirectory()) return inspectDirectory(norm, forceRefresh)
+        if (norm.isDirectory()) return inspectDirectory(norm, forceRefresh, ignoreRules, scanRoot)
         if (isSupportedArchivePath(norm)) return inspectArchive(norm, forceRefresh)
         return null
     }
@@ -433,8 +436,11 @@ object LocalMangaSource : SourceAdapter {
     fun discoverMangaTargets(
         path: Path,
         mode: FolderImportMode = FolderImportMode.AUTO_SMART,
+        ignoreRules: ScanIgnoreRules.CompiledRules = ScanIgnoreRules.defaultCompiled(),
+        scanRoot: Path? = null,
     ): List<Path> {
         val norm = path.toAbsolutePath().normalize()
+        val effectiveRoot = scanRoot?.toAbsolutePath()?.normalize() ?: norm
         if (!Files.exists(norm)) return emptyList()
         if (isSupportedArchivePath(norm)) return listOf(norm)
         if (!norm.isDirectory()) return emptyList()
@@ -442,11 +448,17 @@ object LocalMangaSource : SourceAdapter {
 
         val entries = runCatching { Files.list(norm).use { it.toList() } }.getOrDefault(emptyList())
             .map { it.toAbsolutePath().normalize() }
-            .filterNot { it.name.startsWith('.') || runCatching { it.isHidden() }.getOrDefault(false) }
+            .filterNot {
+                it.name.startsWith('.') ||
+                    runCatching { it.isHidden() }.getOrDefault(false) ||
+                    ignoreRules.isIgnored(effectiveRoot, it)
+            }
 
         val validChildren = entries.filter { child ->
             (child.isDirectory() || isSupportedArchivePath(child)) &&
-                runCatching { inspectPath(child)?.second?.isNotEmpty() == true }.getOrDefault(false)
+                runCatching {
+                    inspectPath(child, ignoreRules = ignoreRules, scanRoot = effectiveRoot)?.second?.isNotEmpty() == true
+                }.getOrDefault(false)
         }
 
         if (mode == FolderImportMode.BATCH_COLLECTION) {
@@ -515,7 +527,13 @@ object LocalMangaSource : SourceAdapter {
     )
     private val NUMERIC_DIR_REGEX = Regex("""^(?:v?\d{1,4}(?:[._-]\d{1,2})?)$""", RegexOption.IGNORE_CASE)
 
-    private fun inspectDirectory(dir: Path, forceRefresh: Boolean = false): Pair<SourceManga, List<SourceChapter>>? {
+    private fun inspectDirectory(
+        dir: Path,
+        forceRefresh: Boolean = false,
+        ignoreRules: ScanIgnoreRules.CompiledRules = ScanIgnoreRules.defaultCompiled(),
+        scanRoot: Path? = null,
+    ): Pair<SourceManga, List<SourceChapter>>? {
+        val effectiveRoot = scanRoot?.toAbsolutePath()?.normalize() ?: dir
         val comicInfo = dir.resolve("ComicInfo.xml").takeIf { it.isRegularFile() }
             ?.let { runCatching { Files.readAllBytes(it) }.getOrNull()?.let(::parseComicInfoXml) }
 
@@ -526,7 +544,7 @@ object LocalMangaSource : SourceAdapter {
 
         val chapterSources = mutableListOf<Triple<String, SourceChapter, String?>>()
         entries.forEach { child ->
-            if (child.name.startsWith('.')) return@forEach
+            if (child.name.startsWith('.') || ignoreRules.isIgnored(effectiveRoot, child)) return@forEach
             when {
                 child.isDirectory() -> {
                     val imgs = listDirImages(child)

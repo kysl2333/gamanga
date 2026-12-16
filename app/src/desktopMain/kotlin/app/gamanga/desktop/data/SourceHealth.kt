@@ -82,9 +82,14 @@ object SourceHealth {
      */
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    /** 启动或保存配置后静默自检（不阻塞界面、不受 composition 生命周期影响，默认跳过拷贝漫画）。 */
+    /** 启动保持静默（仅保留方法供显式后台触发场景调用，默认跳过拷贝漫画）。 */
     fun checkAllInBackground() {
         appScope.launch { suspendRunCatching { checkAll(skip = setOf(SourceType.COPYMANGA)) } }
+    }
+
+    /** 清空已有健康状态，恢复为未检测灰灯。 */
+    fun clear() {
+        _reports.value = emptyMap()
     }
 
     /** 全部源并发自检，结果写回 [reports]；被 [skip] 跳过的源保留既有报告不发请求。 */

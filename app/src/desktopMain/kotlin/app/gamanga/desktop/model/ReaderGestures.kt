@@ -9,6 +9,8 @@ import kotlin.math.pow
 
 /** 竖向连续模式下「适应高度」的列宽，超宽图锁到视口宽，长条图不低于最小占比。 */
 internal fun fitHeightColumnWidth(viewportWidth: Float, viewportHeight: Float, ratio: Float): Float {
+    if (!viewportWidth.isFinite() || viewportWidth <= 0f) return 0f
+    if (!viewportHeight.isFinite() || viewportHeight <= 0f || !ratio.isFinite() || ratio <= 0f) return viewportWidth
     val byHeight = viewportHeight * ratio
     return byHeight.coerceIn(viewportWidth * STRIP_MIN_WIDTH_FRACTION, viewportWidth)
 }
@@ -164,9 +166,10 @@ internal fun accumulatePageWheel(
     deltaY: Float,
     threshold: Float = PAGE_WHEEL_ACCUM_THRESHOLD,
 ): Pair<Int, Float> {
-    if (deltaY == 0f || threshold <= 0f) return 0 to previousAccum
+    val safePrev = if (previousAccum.isFinite()) previousAccum else 0f
+    if (!deltaY.isFinite() || deltaY == 0f || !threshold.isFinite() || threshold <= 0f) return 0 to safePrev
     // 反向滚动立刻清零旧方向残余，保证换向跟手
-    val base = if (previousAccum != 0f && (previousAccum > 0f) != (deltaY > 0f)) 0f else previousAccum
+    val base = if (safePrev != 0f && (safePrev > 0f) != (deltaY > 0f)) 0f else safePrev
     // 机械滚轮整格事件（|dy| >= 1.0）保持 1 格 = 1 屏，防止 Windows 3 行滚轮单格连跳 3 页
     if (abs(deltaY) >= 1f) {
         return (if (deltaY > 0f) 1 else -1) to 0f
@@ -185,8 +188,9 @@ internal fun wheelPageTurnTarget(current: Int, pageCount: Int, spread: Int, forw
 
 internal fun lastSpreadStart(pageCount: Int, count: Int): Int {
     if (pageCount <= 0) return 0
+    val safeCount = count.coerceAtLeast(1)
     val last = pageCount - 1
-    return (last - last.mod(count)).coerceAtLeast(0)
+    return (last - last.mod(safeCount)).coerceAtLeast(0)
 }
 
 internal fun panLimit(zoom: Float, contentSize: Float, viewportSize: Float): Float =

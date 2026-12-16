@@ -3,6 +3,7 @@ package app.gamanga.desktop.data
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -10,6 +11,8 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 
 /**
@@ -128,7 +131,9 @@ object CustomCoverStore {
                 // 先写 .part 再原子改名：避免半截文件被当成「已设置」的封面
                 val tmp = File(target.parentFile, target.name + ".part")
                 tmp.writeBytes(bytes)
-                if (!tmp.renameTo(target)) {
+                try {
+                    Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                } catch (_: Throwable) {
                     tmp.delete()
                     return@runCatching false
                 }
@@ -215,10 +220,14 @@ object CustomCoverStore {
         runCatching { commit((covers - oldMangaId) + (newMangaId to existing)) }
     }
 
+    private val commitLock = Any()
+
     private fun commit(next: Map<String, String>) {
-        state.value = next
-        runCatching { AppGraph.libraryRepository.setPref(PREF_KEY, encode(next)) }
-        _version.value += 1
+        synchronized(commitLock) {
+            state.value = next
+            runCatching { AppGraph.libraryRepository.setPref(PREF_KEY, encode(next)) }
+            _version.update { it + 1 }
+        }
     }
 
     private fun alive(path: String?): Boolean {

@@ -276,7 +276,7 @@ internal fun ReaderPrefetch(
         CompactReaderPrefetch(pages, mode, listState, pageKeys, maxDecodeSide, maxDecodePixels, currentPage)
         return
     }
-    val prefetchStart = remember { MutableStateFlow(0) }
+    val prefetchStart = remember(pages, mode) { MutableStateFlow(-1) }
 
     LaunchedEffect(pages, mode, isLocal, isSelfHosted, isQuotaLimited, maxDecodeSide, maxDecodePixels) {
         // **必须先把 pages 快照成本地 val**：它是 Compose state，在长生命周期的
@@ -337,8 +337,11 @@ internal fun ReaderPrefetch(
                         return@forEach
                     }
                     val job = launch {
+                        // 只要有任意前台可见页正在加载，后台预加载在占许可前立刻让路，不空占并发槽位。
+                        while (isActive && ImageCache.isForegroundBusy()) {
+                            delay(if (isSelfHosted || isLocal) 20L else 40L)
+                        }
                         permits.withPermit {
-                            // 只要有任意前台可见页正在加载，后台预加载立刻让路，确保 Komga/SMB 带宽 100% 优先给当前屏。
                             while (isActive && ImageCache.isForegroundBusy()) {
                                 delay(if (isSelfHosted || isLocal) 20L else 40L)
                             }
@@ -369,6 +372,7 @@ internal fun ReaderPrefetch(
             }
 
             prefetchStart.collect { start ->
+                if (start < 0) return@collect
                 val now = System.currentTimeMillis()
                 val fastMoving = shouldDebouncePrefetch(prevStart, start, now - lastEmitMs, isLocal = isLocal)
                 prevStart = start

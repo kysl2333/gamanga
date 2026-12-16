@@ -16,6 +16,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -36,7 +37,9 @@ import app.gamanga.desktop.data.DownloadManager
 import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * 漫画超分辨率（2× ONNX DirectML/CPU）可折叠设置与模型管理卡片。
@@ -64,6 +67,9 @@ internal fun UpscaleSettingsCard(
     val anyModelInstalled = installedByModel.values.any { it }
     val cpuSafeMode = remember(refreshTick, settings.gpuAcceleration) {
         LocalOcrNativeBridge.gpuSentinel.isCpuSafeMode()
+    }
+    val installedBytes by produceState(0L, refreshTick, downloadStateKey) {
+        value = withContext(Dispatchers.IO) { MangaUpscalePluginManager.totalInstalledBytes() }
     }
 
     fun updateSettings(next: UpscaleSettings, toast: String? = null) {
@@ -315,7 +321,7 @@ internal fun UpscaleSettingsCard(
         SettingsDivider()
         SettingsRow(
             title = "模型存放目录",
-            desc = "${MangaUpscalePluginManager.upscaleDir().absolutePath} · ${DownloadManager.formatBytes(MangaUpscalePluginManager.totalInstalledBytes())}",
+            desc = "${MangaUpscalePluginManager.upscaleDir().absolutePath} · ${DownloadManager.formatBytes(installedBytes)}",
         ) {
             Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),

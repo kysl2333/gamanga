@@ -107,6 +107,13 @@ internal object SettingsSearchIndex {
             title = "减弱动效",
             keywords = listOf("动效", "动画", "减弱", "无障碍", "跟随系统", "motion", "reduce"),
         ),
+        SettingsSearchItem(
+            id = "general.file_assoc",
+            category = SettingsCategory.GENERAL,
+            cardKey = "general.window",
+            title = "漫画压缩包文件关联",
+            keywords = listOf("关联", "默认程序", "cbz", "cbr", "cb7", "双击", "打开", "快速预览"),
+        ),
         // 阅读与快捷键
         SettingsSearchItem(
             id = "reading.shortcuts",
@@ -157,6 +164,13 @@ internal object SettingsSearchIndex {
             cardKey = "storage.cache",
             title = "在线阅读临时缓存上限",
             keywords = listOf("磁盘缓存", "lru", "省流量", "500mb", "缓存上限"),
+        ),
+        SettingsSearchItem(
+            id = "storage.local_watch",
+            category = SettingsCategory.LIBRARY_STORAGE,
+            cardKey = "storage.library",
+            title = "实时监听本地书库目录",
+            keywords = listOf("监听", "实时", "自动扫描", "本地书库", "watch", "增量", "新漫画"),
         ),
         // 源站与网络
         SettingsSearchItem(

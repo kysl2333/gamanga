@@ -251,7 +251,12 @@ internal fun SettingsCollapsibleCard(
             expanded = true
             highlighted = true
             delay(60)
-            runCatching { bringIntoView.bringIntoView() }
+            try {
+                bringIntoView.bringIntoView()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+            }
             delay(1500)
             highlighted = false
         }
@@ -380,7 +385,12 @@ internal fun SettingsCard(
         if (focus != null && cardKey != null && focus.cardKey == cardKey) {
             highlighted = true
             delay(60)
-            runCatching { bringIntoView.bringIntoView() }
+            try {
+                bringIntoView.bringIntoView()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+            }
             delay(1500)
             highlighted = false
         }

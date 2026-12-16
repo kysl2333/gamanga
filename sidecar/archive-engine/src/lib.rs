@@ -26,11 +26,12 @@ use win_interop::{
 const ARCHIVE_CORE_ABI_VERSION: u32 = 4;
 static LIVE_BUF_ALLOCS: AtomicU64 = AtomicU64::new(0);
 
-fn to_c_string_ptr(s: &str) -> *mut c_char {
-    let sanitized = if s.contains('\0') {
-        s.replace('\0', " ")
+fn to_c_string_ptr(s: impl Into<String>) -> *mut c_char {
+    let owned = s.into();
+    let sanitized = if owned.as_bytes().contains(&0) {
+        owned.replace('\0', " ")
     } else {
-        s.to_string()
+        owned
     };
     CString::new(sanitized)
         .map(CString::into_raw)
@@ -583,7 +584,7 @@ unsafe fn marshal_dpapi(
     }));
     match outcome {
         Ok(ptr) => ptr,
-        Err(_) => to_c_string_ptr(&format!(
+        Err(_) => to_c_string_ptr(format!(
             "{{\"ok\":false,\"error\":\"Rust panic in {}\"}}",
             op_name
         )),

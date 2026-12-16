@@ -1,5 +1,7 @@
 package app.gamanga.desktop.ui.library
 
+import androidx.compose.runtime.LaunchedEffect
+
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
@@ -184,7 +186,9 @@ internal fun ShelfCategoryBar(
     }
     val hasStack = orderedPills.size > 1
     var expanded by remember { mutableStateOf(false) }
-    if (!hasStack && expanded) expanded = false
+    LaunchedEffect(hasStack) {
+        if (!hasStack) expanded = false
+    }
 
     val canonicalPills = remember(allItems.size, categories, categoryCounts, uncategorizedCount) {
         orderedShelfCategoryPills(
@@ -527,13 +531,12 @@ internal fun CategoryManagerDialog(
                 .width(448.dp)
                 .shadow(
                     elevation = 24.dp,
-                    shape = RoundedCornerShape(Tokens.Radius.Drawer),
+                    shape = RoundedCornerShape(Tokens.Radius.Dialog),
                     ambientColor = Color(0x1A000000),
                     spotColor = Color(0x28000000),
-                )
-                .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(Tokens.Radius.Drawer)),
-            shape = RoundedCornerShape(Tokens.Radius.Drawer),
-            color = Tokens.Color.BgElevatedSolid,
+                ),
+            shape = RoundedCornerShape(Tokens.Radius.Dialog),
+            color = Tokens.Color.PanelCanvas,
         ) {
             Column(
                 Modifier.padding(horizontal = 22.dp, vertical = 20.dp),
@@ -542,22 +545,14 @@ internal fun CategoryManagerDialog(
                 Row(
                     Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Box(
-                        Modifier
-                            .size(36.dp)
-                            .clip(CircleShape)
-                            .background(Tokens.Color.AccentSoft),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = DockIcons.Sliders,
-                            contentDescription = null,
-                            tint = Tokens.Color.AccentText,
-                            modifier = Modifier.size(16.dp),
-                        )
-                    }
+                    Icon(
+                        imageVector = DockIcons.Sliders,
+                        contentDescription = null,
+                        tint = Tokens.Color.AccentText,
+                        modifier = Modifier.size(18.dp),
+                    )
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         MixText(
                             "管理书架分类",
@@ -605,9 +600,8 @@ internal fun CategoryManagerDialog(
                         Modifier
                             .fillMaxWidth()
                             .height(112.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(Tokens.Color.BgBase)
-                            .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(12.dp)),
+                            .clip(RoundedCornerShape(Tokens.Radius.PanelCard))
+                            .background(Tokens.Color.PanelCard),
                         contentAlignment = Alignment.Center,
                     ) {
                         Column(
@@ -630,19 +624,15 @@ internal fun CategoryManagerDialog(
                     LazyColumn(
                         Modifier
                             .fillMaxWidth()
-                            .height(minOf(276.dp, (categories.size * 50 + 14).dp))
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(Tokens.Color.BgBase)
-                            .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(12.dp))
-                            .padding(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(5.dp),
+                            .height(minOf(276.dp, (categories.size * 52 + 6).dp)),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         items(categories, key = { it.id }) { cat ->
                             val isEditing = editingId == cat.id
                             val rowInteraction = remember { MutableInteractionSource() }
                             val rowHovered by rowInteraction.collectIsHoveredAsState()
                             val rowBg by animateColorAsState(
-                                targetValue = if (rowHovered && !isEditing) Tokens.Color.HoverNeutral else Tokens.Color.BgElevatedSolid,
+                                targetValue = if (rowHovered && !isEditing) Tokens.Color.HoverNeutral else Tokens.Color.PanelCard,
                                 animationSpec = tween(Tokens.Motion.HoverMs),
                                 label = "catRowBg",
                             )
@@ -650,11 +640,10 @@ internal fun CategoryManagerDialog(
                             Row(
                                 Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(10.dp))
+                                    .clip(RoundedCornerShape(Tokens.Radius.PanelCard))
                                     .background(rowBg)
-                                    .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(10.dp))
                                     .hoverable(rowInteraction)
-                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
@@ -672,6 +661,7 @@ internal fun CategoryManagerDialog(
                                         value = editingName,
                                         onValueChange = { editingName = it; errorMsg = null },
                                         placeholder = "分类名",
+                                        containerColor = Tokens.Color.PanelCanvas,
                                         modifier = Modifier
                                             .weight(1f)
                                             .onPreviewKeyEvent { e ->
@@ -717,9 +707,9 @@ internal fun CategoryManagerDialog(
                                         editingName = cat.name
                                         errorMsg = null
                                     })
-                                    TextAction("删除", danger = true, onClick = {
-                                        pendingDeleteCategory = cat
-                                    })
+                                    CategoryDeleteTextAction(
+                                        onClick = { pendingDeleteCategory = cat },
+                                    )
                                 }
                             }
                         }
@@ -749,7 +739,8 @@ internal fun CategoryManagerDialog(
         val count = categoryCounts[target.id] ?: 0
         AlertDialog(
             onDismissRequest = { pendingDeleteCategory = null },
-            containerColor = Tokens.Color.BgElevatedSolid,
+            shape = RoundedCornerShape(Tokens.Radius.Dialog),
+            containerColor = Tokens.Color.PanelCanvas,
             titleContentColor = Tokens.Color.TextPrimary,
             textContentColor = Tokens.Color.TextSecondary,
             title = {
@@ -761,8 +752,8 @@ internal fun CategoryManagerDialog(
             },
             text = {
                 MixText(
-                    if (count > 0) "该分类下有 $count 部漫画，删除分类后漫画仍保留在书架中，仅移出此分类。"
-                    else "删除后不可恢复，书架中的漫画不受影响。",
+                    if (count > 0) "该分类下有 $count 部漫画，仅移出此分类，书架漫画不受影响。"
+                    else "删除后不可恢复。",
                     style = Tokens.Type.Body.toTextStyle(),
                     color = Tokens.Color.TextSecondary,
                 )
@@ -777,6 +768,40 @@ internal fun CategoryManagerDialog(
             dismissButton = {
                 TextAction("取消", onClick = { pendingDeleteCategory = null })
             },
+        )
+    }
+}
+
+@Composable
+private fun CategoryDeleteTextAction(
+    onClick: () -> Unit,
+) {
+    val reduced = LocalReduceMotion.current
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val color by animateColorAsState(
+        targetValue = if (hovered) Tokens.Color.Danger else Tokens.Color.TextTertiary,
+        animationSpec = Tokens.Motion.tweenOrSnap(160, reduced),
+        label = "catDeleteInk",
+    )
+    val bg by animateColorAsState(
+        targetValue = if (hovered) Tokens.Color.HoverNeutral else Tokens.Color.HoverNeutral.copy(alpha = 0f),
+        animationSpec = Tokens.Motion.tweenOrSnap(160, reduced),
+        label = "catDeleteBg",
+    )
+    Box(
+        Modifier
+            .clip(RoundedCornerShape(Tokens.Radius.Control))
+            .background(bg)
+            .hoverable(interaction)
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .padding(horizontal = Tokens.Space.Lg - Tokens.Space.Xs, vertical = Tokens.Space.Sm),
+    ) {
+        MixText(
+            text = "删除",
+            color = color,
+            fontSize = Tokens.Type.Body.size,
+            style = Tokens.Type.Body.copy(weight = FontWeight.Medium).toTextStyle(),
         )
     }
 }
@@ -975,14 +1000,14 @@ private fun CompactTextInput(
     onValueChange: (String) -> Unit,
     placeholder: String,
     modifier: Modifier = Modifier,
+    containerColor: Color = Tokens.Color.PanelCard,
 ) {
     Row(
         modifier
-            .height(34.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .background(Tokens.Color.BgSunken)
-            .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(8.dp))
-            .padding(horizontal = 10.dp),
+            .height(36.dp)
+            .clip(RoundedCornerShape(Tokens.Radius.PanelControl))
+            .background(containerColor)
+            .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {

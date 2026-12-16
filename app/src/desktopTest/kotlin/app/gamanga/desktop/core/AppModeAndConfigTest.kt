@@ -5,6 +5,7 @@ import app.gamanga.desktop.data.DownloadStatus
 import app.gamanga.desktop.data.DownloadTask
 import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.data.PageDiskCache
+import app.gamanga.desktop.data.ScanIgnoreRules
 import app.gamanga.desktop.data.WebDavClient
 import app.gamanga.desktop.data.backup.SettingsConfigCodec
 import app.gamanga.desktop.data.backup.SettingsSectionDefaults
@@ -215,5 +216,7 @@ class AppModeAndConfigTest {
         allDefaults.forEach { (k, v) ->
             assertTrue(SettingsConfigCodec.isExportablePref(k, v), "Default key $k should be exportable")
         }
+        assertTrue(SettingsConfigCodec.ALLOWLIST_KEYS.contains(ScanIgnoreRules.PREF_SCAN_IGNORE_RULES))
+        assertTrue(SettingsConfigCodec.ALLOWLIST_KEYS.contains(ScanIgnoreRules.PREF_SCAN_IGNORE_DEFAULT_ENABLED))
     }
 }

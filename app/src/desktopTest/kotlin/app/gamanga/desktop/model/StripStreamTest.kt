@@ -61,4 +61,38 @@ class StripStreamTest {
             it is StripFeedRow.Page && it.chapterIndex == 2 && it.pageIndex == 0
         } - removedRows))
     }
+
+    @Test
+    fun `trimStripChunks handles descending non-contiguous and empty first chunk accurately`() {
+        val desc = listOf(10, 9, 8, 7).map { idx ->
+            StripChapterChunk(idx, SourceChapter("c$idx", "第${idx}话", idx), pages("c$idx", 2))
+        }
+        assertEquals(flattenStripFeed(desc).size, countStripFeedRows(desc))
+        val (trimmedDesc, removedDesc) = trimStripChunks(desc, activeChapterIndex = 8, maxKeep = 3)
+        assertEquals(listOf(9, 8, 7), trimmedDesc.map { it.chapterIndex })
+        assertEquals(flattenStripFeed(desc).size - flattenStripFeed(trimmedDesc).size, removedDesc)
+        val descTargetRow = flattenStripFeed(desc).indexOfFirst {
+            it is StripFeedRow.Page && it.chapterIndex == 8 && it.pageIndex == 0
+        }
+        assertEquals(8 to 0, locateStripRow(flattenStripFeed(trimmedDesc), descTargetRow - removedDesc))
+
+        val nonContig = listOf(2, 15, 16, 17).map { idx ->
+            StripChapterChunk(idx, SourceChapter("c$idx", "第${idx}话", idx), pages("c$idx", 3))
+        }
+        val (trimmedNc, removedNc) = trimStripChunks(nonContig, activeChapterIndex = 16, maxKeep = 3)
+        assertEquals(listOf(15, 16, 17), trimmedNc.map { it.chapterIndex })
+        assertEquals(flattenStripFeed(nonContig).size - flattenStripFeed(trimmedNc).size, removedNc)
+
+        val emptyFirst = listOf(
+            StripChapterChunk(0, SourceChapter("c0", "第1话", 0), emptyList()),
+            StripChapterChunk(1, SourceChapter("c1", "第2话", 1), pages("c1", 2)),
+            StripChapterChunk(2, SourceChapter("c2", "第3话", 2), pages("c2", 2)),
+            StripChapterChunk(3, SourceChapter("c3", "第4话", 3), pages("c3", 2)),
+        )
+        assertEquals(flattenStripFeed(emptyFirst).size, countStripFeedRows(emptyFirst))
+        val (trimmedEmpty, removedEmpty) = trimStripChunks(emptyFirst, activeChapterIndex = 2, maxKeep = 3)
+        assertEquals(listOf(1, 2, 3), trimmedEmpty.map { it.chapterIndex })
+        assertEquals(0, removedEmpty)
+        assertEquals(flattenStripFeed(emptyFirst).size - flattenStripFeed(trimmedEmpty).size, removedEmpty)
+    }
 }

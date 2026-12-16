@@ -607,9 +607,18 @@ impl OcrPipeline {
             "orig_target_sizes" => size_tensor
         ])?;
 
-        let (_, labels) = outputs["labels"].try_extract_tensor::<i64>()?;
-        let (_, boxes) = outputs["boxes"].try_extract_tensor::<f32>()?;
-        let (_, scores) = outputs["scores"].try_extract_tensor::<f32>()?;
+        let (_, labels) = outputs
+            .get("labels")
+            .ok_or_else(|| anyhow!("Bubble detector missing 'labels' output"))?
+            .try_extract_tensor::<i64>()?;
+        let (_, boxes) = outputs
+            .get("boxes")
+            .ok_or_else(|| anyhow!("Bubble detector missing 'boxes' output"))?
+            .try_extract_tensor::<f32>()?;
+        let (_, scores) = outputs
+            .get("scores")
+            .ok_or_else(|| anyhow!("Bubble detector missing 'scores' output"))?
+            .try_extract_tensor::<f32>()?;
 
         let count = labels.len().min(scores.len()).min(boxes.len() / 4);
         let mut results = Vec::new();
@@ -759,7 +768,11 @@ impl OcrPipeline {
 
         let input = Tensor::from_array(([1usize, 3, rh as usize, rw as usize], data))?;
         let outputs = sess.run(ort::inputs!["x" => input])?;
-        let (shape, prob) = outputs[0].try_extract_tensor::<f32>()?;
+        let first_out = outputs
+            .values()
+            .next()
+            .ok_or_else(|| anyhow!("PP-OCR det model produced no outputs"))?;
+        let (shape, prob) = first_out.try_extract_tensor::<f32>()?;
         if shape.len() != 4 || shape[2] <= 0 || shape[3] <= 0 {
             return Ok(Vec::new());
         }
@@ -854,7 +867,11 @@ impl OcrPipeline {
 
         let input = Tensor::from_array(([1usize, 3, target_h as usize, target_w as usize], data))?;
         let outputs = sess.run(ort::inputs!["x" => input])?;
-        let (shape, logits) = outputs[0].try_extract_tensor::<f32>()?;
+        let first_out = outputs
+            .values()
+            .next()
+            .ok_or_else(|| anyhow!("PP-OCR rec model produced no outputs"))?;
+        let (shape, logits) = first_out.try_extract_tensor::<f32>()?;
         if shape.len() != 3 || shape[1] <= 0 || shape[2] <= 0 {
             return Ok(String::new());
         }
@@ -970,7 +987,11 @@ impl OcrPipeline {
 
         let input = Tensor::from_array(([1usize, 4, 512, 512], data))?;
         let outputs = sess.run(ort::inputs!["input" => input])?;
-        let (_, out_slice) = outputs[0].try_extract_tensor::<f32>()?;
+        let first_out = outputs
+            .values()
+            .next()
+            .ok_or_else(|| anyhow!("LaMa inpaint model produced no outputs"))?;
+        let (_, out_slice) = first_out.try_extract_tensor::<f32>()?;
         if out_slice.len() < 3 * plane {
             return Err(anyhow!("Unexpected LaMa output size"));
         }

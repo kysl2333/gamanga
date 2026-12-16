@@ -30,6 +30,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 /**
@@ -93,7 +94,36 @@ class LibraryRepository(private val db: GamangaDatabase) {
      * 直接清空重建——书架会被吃掉（该风险已由 GamangaDatabaseFactory 的迁移
      * 梯子消除，见 STEPS 的规矩；置顶仍留在 prefs，只是展示顺序，没必要搬）。
      */
+    /** 置顶 id 列表（按置顶先后排序）。 */
     private val pinnedIds = MutableStateFlow(readPinnedIds())
+
+    /** 用户自定义元数据覆写（独立于扫描与 ComicInfo.xml，重扫不覆盖）。 */
+    data class MangaMetaOverride(
+        val mangaId: String,
+        val customTitle: String?,
+        val customAuthor: String?,
+        val customDescription: String?,
+        val customYear: Int?,
+        val updatedAt: Long,
+    )
+
+    val metaOverrides: StateFlow<Map<String, MangaMetaOverride>> =
+        queries.selectAllMangaMetaOverrides()
+            .asFlow()
+            .mapToList(Dispatchers.IO)
+            .map { rows ->
+                rows.associate { row ->
+                    row.mangaId to MangaMetaOverride(
+                        mangaId = row.mangaId,
+                        customTitle = row.customTitle,
+                        customAuthor = row.customAuthor,
+                        customDescription = row.customDescription,
+                        customYear = row.customYear?.toInt(),
+                        updatedAt = row.updatedAt,
+                    )
+                }
+            }
+            .stateIn(scope, SharingStarted.Eagerly, emptyMap())
 
     /**
      * **库里所有 manga 行**的主键集合（不区分 `inLibrary`）。
@@ -200,14 +230,15 @@ class LibraryRepository(private val db: GamangaDatabase) {
             pinnedIds
         ) { rows, pinned -> rows to pinned }
             .map { (rows, pinned) ->
-                sortByPinned(rows, pinned) { it.id }.map { row ->
+                sortByPinned(rows, pinned) { it.id }.mapNotNull { row ->
+                    val src = runCatching { SourceType.valueOf(row.source) }.getOrNull() ?: return@mapNotNull null
                     val total = row.progressTotalPages ?: 0L
                     val page = row.progressPage ?: 0L
                     ShelfItem(
                         entry = MangaEntry(
                             id = row.id,
                             title = row.title,
-                            source = SourceType.valueOf(row.source),
+                            source = src,
                             sourceMangaId = row.sourceMangaId,
                             coverUrl = row.coverUrl,
                             author = row.author,
@@ -241,14 +272,15 @@ class LibraryRepository(private val db: GamangaDatabase) {
             pinnedIds
         ) { rows, pinned -> rows to pinned }
             .map { (rows, pinned) ->
-                rows.map { row ->
+                rows.mapNotNull { row ->
+                    val src = runCatching { SourceType.valueOf(row.source) }.getOrNull() ?: return@mapNotNull null
                     val total = row.progressTotalPages ?: 0L
                     val page = row.progressPage ?: 0L
                     val item = ShelfItem(
                         entry = MangaEntry(
                             id = row.id,
                             title = row.title,
-                            source = SourceType.valueOf(row.source),
+                            source = src,
                             sourceMangaId = row.sourceMangaId,
                             coverUrl = row.coverUrl,
                             author = row.author,
@@ -404,6 +436,8 @@ class LibraryRepository(private val db: GamangaDatabase) {
             queries.deleteProgressByManga(mangaId)
             queries.deleteChaptersByManga(mangaId)
             queries.deleteMangaCategoryByManga(mangaId)
+            queries.deleteMangaReaderPref(mangaId)
+            queries.deleteMangaMetaOverride(mangaId)
             queries.deleteManga(mangaId)
             queries.deleteBookmarksByManga(mangaId)
         }
@@ -440,6 +474,10 @@ class LibraryRepository(private val db: GamangaDatabase) {
                 // 顺序不能变：progress → chapter → manga（PRAGMA foreign_keys 实测不生效，级联是假的）
                 queries.deleteProgressByManga(id)
                 queries.deleteChaptersByManga(id)
+                queries.deleteMangaCategoryByManga(id)
+                queries.deleteMangaReaderPref(id)
+                queries.deleteMangaMetaOverride(id)
+                queries.deleteBookmarksByManga(id)
                 queries.deleteManga(id)
             }
         }
@@ -664,7 +702,8 @@ class LibraryRepository(private val db: GamangaDatabase) {
 
     /**
      * 清理本地漫画在应用内生成的全部记录（阅读进度、章节状态、单本设置、书签、自定义封面副本）。
-     * 仅对位于托管根目录或刷新目录中的路径记录忽略名单（避免刷新重新收录），外部独立路径绝不污染忽略名单。
+     * 仅对位于托管根目录或刷新目录中且磁盘上仍存在的路径记录忽略名单（避免刷新重新收录）；
+     * 已失效/不存在的路径与外部独立路径绝不污染忽略名单。
      */
     fun removeLocalMangaData(
         mangaIds: List<String>,
@@ -677,7 +716,9 @@ class LibraryRepository(private val db: GamangaDatabase) {
             mangaIds.mapNotNull { id ->
                 queries.selectMangaById(id).executeAsOneOrNull()?.sourceMangaId
                     ?.let { app.gamanga.desktop.source.LocalMangaSource.decodePathId(it) }
-                    ?.takeIf { path -> isManagedWatchPath(path, roots) }
+                    ?.takeIf { path ->
+                        isManagedWatchPath(path, roots) && java.nio.file.Files.exists(path)
+                    }
             }
         } else {
             emptyList()
@@ -688,6 +729,7 @@ class LibraryRepository(private val db: GamangaDatabase) {
                 queries.deleteChaptersByManga(id)
                 queries.deleteMangaCategoryByManga(id)
                 queries.deleteMangaReaderPref(id)
+                queries.deleteMangaMetaOverride(id)
                 queries.deleteBookmarksByManga(id)
                 queries.deleteManga(id)
             }
@@ -821,7 +863,12 @@ class LibraryRepository(private val db: GamangaDatabase) {
         val oldChapters = chaptersOf(oldLocalId)
         val oldProgress = progressOf(oldLocalId)
         val oldReaderPref = readerPrefOf(oldLocalId)
+        val oldMetaOverride = metaOverrideOf(oldLocalId)
         val oldBookmarks = bookmarksOf(oldLocalId)
+        val oldCategoryIds = queries.selectAllMangaCategories().executeAsList()
+            .filter { it.mangaId == oldLocalId }
+            .map { it.categoryId }
+            .distinct()
         val oldColorHex = oldManga.coverColorHex ?: String.format(
             "FF%06X",
             (newManga.title.hashCode() and 0x5F5F5F) or 0x909090,
@@ -903,6 +950,17 @@ class LibraryRepository(private val db: GamangaDatabase) {
                 )
             }
 
+            if (oldMetaOverride != null) {
+                queries.upsertMangaMetaOverride(
+                    mangaId = newLocalId,
+                    customTitle = oldMetaOverride.customTitle,
+                    customAuthor = oldMetaOverride.customAuthor,
+                    customDescription = oldMetaOverride.customDescription,
+                    customYear = oldMetaOverride.customYear?.toLong(),
+                    updatedAt = oldMetaOverride.updatedAt,
+                )
+            }
+
             oldBookmarks.forEach { bm ->
                 val matched = alignedChapters.firstOrNull { it.first.name == bm.chapterName }
                     ?: alignedChapters.firstOrNull()
@@ -919,9 +977,15 @@ class LibraryRepository(private val db: GamangaDatabase) {
                 )
             }
 
+            oldCategoryIds.forEach { catId ->
+                queries.insertMangaCategory(mangaId = newLocalId, categoryId = catId)
+            }
+
             queries.deleteProgressByManga(oldLocalId)
             queries.deleteChaptersByManga(oldLocalId)
+            queries.deleteMangaCategoryByManga(oldLocalId)
             queries.deleteMangaReaderPref(oldLocalId)
+            queries.deleteMangaMetaOverride(oldLocalId)
             queries.deleteBookmarksByManga(oldLocalId)
             queries.deleteManga(oldLocalId)
         }
@@ -961,8 +1025,24 @@ class LibraryRepository(private val db: GamangaDatabase) {
             return
         }
         val realChapters = chapters.filterNot { it.navigationOnly }
+        val existingById = existing.associateBy { it.id }
+        val changedChapters = realChapters.filter { ch ->
+            val cur = existingById["$localMangaId#${ch.id}"]
+            cur == null ||
+                cur.name != ch.name ||
+                cur.chapterIndex != ch.index.toLong() ||
+                (ch.pageCount > 0 && cur.pageCount != ch.pageCount.toLong())
+        }
+        val nextKindLinesToSave = if (realChapters.isEmpty()) {
+            null
+        } else {
+            buildChapterKindLines(realChapters).takeIf {
+                queries.selectPref("chapterKinds.$localMangaId").executeAsOneOrNull() != it
+            }
+        }
+        if (changedChapters.isEmpty() && nextKindLinesToSave == null) return
         db.transaction {
-            realChapters.forEach { ch ->
+            changedChapters.forEach { ch ->
                 val chapterId = "$localMangaId#${ch.id}"
                 queries.insertGhostChapter(chapterId, localMangaId, ch.name, ch.index.toLong())
                 queries.updateChapterMeta(
@@ -972,9 +1052,22 @@ class LibraryRepository(private val db: GamangaDatabase) {
                     id = chapterId,
                 )
             }
-            // 持久化完整已解析的章节类型（话 / 卷 / 番外），保证详情页离线首帧精准还原且不跳变
-            persistChapterKindsInTx(localMangaId, realChapters)
+            if (nextKindLinesToSave != null) {
+                queries.upsertPref("chapterKinds.$localMangaId", nextKindLinesToSave)
+            }
         }
+    }
+
+    private fun buildChapterKindLines(
+        realChapters: List<app.gamanga.desktop.source.SourceChapter>,
+    ): String {
+        val resolved = app.gamanga.desktop.source.resolveChapterKinds(realChapters)
+        return resolved
+            .filter { it.kind != app.gamanga.desktop.source.ChapterKind.UNKNOWN }
+            .joinToString("\n") { ch ->
+                val safeId = ch.id.replace("\t", " ").replace("\r", "").replace("\n", "")
+                "$safeId\t${ch.kind.name}"
+            }
     }
 
     private fun persistChapterKindsInTx(
@@ -982,14 +1075,7 @@ class LibraryRepository(private val db: GamangaDatabase) {
         realChapters: List<app.gamanga.desktop.source.SourceChapter>,
     ) {
         if (realChapters.isEmpty()) return
-        val resolved = app.gamanga.desktop.source.resolveChapterKinds(realChapters)
-        val kindLines = resolved
-            .filter { it.kind != app.gamanga.desktop.source.ChapterKind.UNKNOWN }
-            .joinToString("\n") { ch ->
-                val safeId = ch.id.replace("\t", " ").replace("\r", "").replace("\n", "")
-                "$safeId\t${ch.kind.name}"
-            }
-        queries.upsertPref("chapterKinds.$mangaId", kindLines)
+        queries.upsertPref("chapterKinds.$mangaId", buildChapterKindLines(realChapters))
     }
 
     /** 读取已缓存的章节类型映射（sourceChapterId -> ChapterKind），供详情页本地首帧还原「话 / 卷 / 番外」。 */
@@ -1062,6 +1148,10 @@ class LibraryRepository(private val db: GamangaDatabase) {
             targets.forEach { id ->
                 queries.deleteProgressByManga(id)
                 queries.deleteChaptersByManga(id)
+                queries.deleteMangaCategoryByManga(id)
+                queries.deleteMangaReaderPref(id)
+                queries.deleteMangaMetaOverride(id)
+                queries.deleteBookmarksByManga(id)
                 queries.deleteManga(id)
             }
         }
@@ -1293,6 +1383,7 @@ class LibraryRepository(private val db: GamangaDatabase) {
             queries.clearAllCategories()
             queries.clearContentPrefs()
             queries.clearAllMangaReaderPrefs()
+            queries.clearAllMangaMetaOverrides()
             queries.clearAllBookmarks()
         }
         // 内存里的派生状态也要跟着归零，否则界面要等重启才干净
@@ -1526,19 +1617,100 @@ class LibraryRepository(private val db: GamangaDatabase) {
     fun coverUrlOf(mangaId: String): String? =
         runCatching { queries.selectMangaById(mangaId).executeAsOneOrNull()?.coverUrl }.getOrNull()
 
-    /** 按本地 id 查单本漫画元数据（含已退回幽灵行的下载/历史作品）。 */
+    /** 按本地 id 查单本漫画元数据（含已退回幽灵行的下载/历史作品，已叠加用户元数据覆写）。 */
     fun entryById(mangaId: String): MangaEntry? = runCatching {
         queries.selectMangaById(mangaId).executeAsOneOrNull()?.let { row ->
+            val ov = metaOverrideOf(mangaId)
             MangaEntry(
                 id = row.id,
-                title = row.title,
+                title = ov?.customTitle?.takeIf { it.isNotBlank() } ?: row.title,
                 source = SourceType.valueOf(row.source),
                 sourceMangaId = row.sourceMangaId,
                 coverUrl = row.coverUrl,
-                author = row.author,
+                author = ov?.customAuthor?.takeIf { it.isNotBlank() } ?: row.author,
             )
         }
     }.getOrNull()
+
+    fun metaOverrideOf(mangaId: String): MangaMetaOverride? = runCatching {
+        queries.selectMangaMetaOverrideByManga(mangaId).executeAsOneOrNull()?.let { row ->
+            MangaMetaOverride(
+                mangaId = row.mangaId,
+                customTitle = row.customTitle,
+                customAuthor = row.customAuthor,
+                customDescription = row.customDescription,
+                customYear = row.customYear?.toInt(),
+                updatedAt = row.updatedAt,
+            )
+        }
+    }.getOrNull()
+
+    fun applyMetaOverride(
+        mangaId: String,
+        manga: app.gamanga.desktop.source.SourceManga,
+    ): app.gamanga.desktop.source.SourceManga {
+        val ov = metaOverrideOf(mangaId) ?: return manga
+        return manga.copy(
+            title = ov.customTitle?.takeIf { it.isNotBlank() } ?: manga.title,
+            author = ov.customAuthor?.takeIf { it.isNotBlank() } ?: manga.author,
+            description = ov.customDescription?.takeIf { it.isNotBlank() } ?: manga.description,
+            year = ov.customYear ?: manga.year,
+        )
+    }
+
+    fun saveMangaMetaOverride(
+        mangaId: String,
+        customTitle: String?,
+        customAuthor: String?,
+        customDescription: String?,
+        customYear: Int?,
+        fallbackManga: app.gamanga.desktop.source.SourceManga? = null,
+        sourceType: SourceType? = null,
+    ) {
+        val cleanTitle = customTitle?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanAuthor = customAuthor?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanDesc = customDescription?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanYear = customYear?.takeIf { it in 1900..2100 }
+        if (cleanTitle == null && cleanAuthor == null && cleanDesc == null && cleanYear == null) {
+            clearMangaMetaOverride(mangaId)
+            return
+        }
+        val now = System.currentTimeMillis()
+        db.transaction {
+            if (queries.selectMangaById(mangaId).executeAsOneOrNull() == null) {
+                val inferredType = sourceType ?: runCatching {
+                    SourceType.valueOf(mangaId.substringBefore(':').uppercase())
+                }.getOrDefault(SourceType.LOCAL)
+                val sourceId = fallbackManga?.sourceId ?: sourceMangaIdOf(mangaId)
+                val baseTitle = fallbackManga?.title ?: cleanTitle ?: sourceId
+                queries.insertGhostManga(
+                    id = mangaId,
+                    title = baseTitle,
+                    source = inferredType.name,
+                    sourceMangaId = sourceId,
+                    coverUrl = fallbackManga?.coverUrl,
+                    coverColorHex = String.format("FF%06X", DEFAULT_COVER_COLOR and 0xFFFFFFL),
+                    author = fallbackManga?.author,
+                )
+            }
+            queries.upsertMangaMetaOverride(
+                mangaId = mangaId,
+                customTitle = cleanTitle,
+                customAuthor = cleanAuthor,
+                customDescription = cleanDesc,
+                customYear = cleanYear?.toLong(),
+                updatedAt = now,
+            )
+        }
+        markSyncDataDirty()
+        _progressVersion.value += 1
+    }
+
+    fun clearMangaMetaOverride(mangaId: String) {
+        queries.deleteMangaMetaOverride(mangaId)
+        markSyncDataDirty()
+        _progressVersion.value += 1
+    }
 
     /** 检查该漫画是否仍有任意离线下载记录（换源时用于决定是否保留旧源下载目录）。 */
     fun hasDownloads(mangaId: String): Boolean =
@@ -1558,6 +1730,12 @@ class LibraryRepository(private val db: GamangaDatabase) {
      */
     fun deleteProgress(mangaId: String) {
         queries.deleteProgressByManga(mangaId)
+        _progressVersion.value += 1
+    }
+
+    /** 清空全部阅读历史记录（仅删 readingProgress 表，不动书架收藏与已下载章节）。 */
+    fun clearAllProgress() {
+        queries.deleteAllProgress()
         _progressVersion.value += 1
     }
 
@@ -1610,11 +1788,23 @@ class LibraryRepository(private val db: GamangaDatabase) {
 
     fun readerPrefOf(mangaId: String): ReaderSettings? =
         queries.selectMangaReaderPref(mangaId).executeAsOneOrNull()?.let { row ->
+            val gapDp = getPref(ReaderSettings.KEY_MANGA_DOUBLE_PAGE_GAP_PREFIX + mangaId)
+                ?.toIntOrNull()
+                ?.let(ReaderSettings::normalizeDoublePageGap)
+                ?: getPref(ReaderSettings.KEY_DOUBLE_PAGE_GAP)
+                    ?.toIntOrNull()
+                    ?.let(ReaderSettings::normalizeDoublePageGap)
+                ?: ReaderSettings.DEFAULT_DOUBLE_PAGE_GAP_DP
+            val antiMoire = (getPref(ReaderSettings.KEY_MANGA_ANTI_MOIRE_PREFIX + mangaId)
+                ?.takeIf { it.isNotEmpty() }
+                ?: getPref(ReaderSettings.KEY_ANTI_MOIRE)) != "0"
             ReaderSettings(
                 mode = ReaderMode.of(row.mode),
                 zoom = row.zoom.toFloat().coerceIn(ReaderSettings.ZOOM_MIN, ReaderSettings.ZOOM_MAX),
                 direction = ReaderDirection.of(row.direction),
                 coverOffset = row.coverOffset != 0L,
+                doublePageGapDp = gapDp,
+                antiMoire = antiMoire,
             )
         }
 
@@ -1627,6 +1817,14 @@ class LibraryRepository(private val db: GamangaDatabase) {
             coverOffset = if (settings.coverOffset) 1L else 0L,
             updatedAt = System.currentTimeMillis(),
         )
+        setPref(
+            ReaderSettings.KEY_MANGA_DOUBLE_PAGE_GAP_PREFIX + mangaId,
+            ReaderSettings.normalizeDoublePageGap(settings.doublePageGapDp).toString(),
+        )
+        setPref(
+            ReaderSettings.KEY_MANGA_ANTI_MOIRE_PREFIX + mangaId,
+            if (settings.antiMoire) "1" else "0",
+        )
     }
 
     fun saveMangaReaderPrefAsync(mangaId: String, settings: ReaderSettings) {
@@ -1634,7 +1832,11 @@ class LibraryRepository(private val db: GamangaDatabase) {
     }
 
     fun deleteMangaReaderPrefAsync(mangaId: String) {
-        writeScope.launch { queries.deleteMangaReaderPref(mangaId) }
+        writeScope.launch {
+            queries.deleteMangaReaderPref(mangaId)
+            setPref(ReaderSettings.KEY_MANGA_DOUBLE_PAGE_GAP_PREFIX + mangaId, "")
+            setPref(ReaderSettings.KEY_MANGA_ANTI_MOIRE_PREFIX + mangaId, "")
+        }
     }
 
     data class BookmarkEntry(
@@ -1900,11 +2102,12 @@ class LibraryRepository(private val db: GamangaDatabase) {
  * 稳定排序——同一档位内相对顺序不变，否则每次重排书架都会"洗牌"。
  * 纯函数，由 desktopTest 的 [LibraryOrderTest] 锁住。
  */
-internal fun <T> sortByPinned(items: List<T>, pinnedIds: List<String>, idOf: (T) -> String): List<T> =
-    items.sortedBy { item ->
-        val i = pinnedIds.indexOf(idOf(item))
-        if (i >= 0) i else Int.MAX_VALUE
-    }
+internal fun <T> sortByPinned(items: List<T>, pinnedIds: List<String>, idOf: (T) -> String): List<T> {
+    if (pinnedIds.isEmpty() || items.size <= 1) return items
+    val rank = HashMap<String, Int>(pinnedIds.size * 2)
+    pinnedIds.forEachIndexed { idx, id -> rank.putIfAbsent(id, idx) }
+    return items.sortedBy { item -> rank[idOf(item)] ?: Int.MAX_VALUE }
+}
 
 /** 置顶切换：没有则追加到末尾，已有则移除（纯函数，便于测试）。 */
 internal fun togglePinnedId(ids: List<String>, id: String): List<String> =

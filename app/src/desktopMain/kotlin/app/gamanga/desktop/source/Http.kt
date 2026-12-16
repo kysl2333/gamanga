@@ -111,14 +111,13 @@ object Http {
 
     fun currentProxy(): ProxyConfig = globalProxy
 
-    fun currentSourceProxies(): Map<SourceType, SourceProxyConfig> = sourceProxyOverrides
-
     fun configureSourceProxies(overrides: Map<SourceType, SourceProxyConfig>) {
         sourceProxyOverrides = overrides
         proxyPolicy = { type ->
             val cfg = overrides[type]
             cfg == null || cfg.mode != SourceProxyMode.DIRECT
         }
+        pruneStaleProxyClients()
     }
 
     /** 配置/清除代理（设置页保存时调；启动时由 Main.kt 从 pref 恢复）。 */
@@ -127,10 +126,30 @@ object Http {
         val cleanHost = host?.trim()?.ifBlank { null }
         val active = enabled && cleanHost != null && port in 1..65535
         globalProxy = ProxyConfig(active, cleanHost, port, normalized)
+        pruneStaleProxyClients()
         AppLog.i(
             "Proxy",
             if (active) "enabled ${normalized}://${cleanHost}:$port" else "disabled"
         )
+    }
+
+    private fun pruneStaleProxyClients() {
+        val activeEndpoints = buildSet {
+            val g = globalProxy
+            if (g.enabled && !g.host.isNullOrBlank() && g.port in 1..65535) {
+                add(ProxyEndpoint(g.host, g.port, g.protocol))
+            }
+            sourceProxyOverrides.values.forEach { cfg ->
+                if (cfg.isCustomValid) {
+                    add(ProxyEndpoint(cfg.host!!.trim(), cfg.port, normalizeProtocol(cfg.protocol)))
+                }
+            }
+        }
+        proxyClients.keys.toList().forEach { ep ->
+            if (ep !in activeEndpoints) {
+                proxyClients.remove(ep)?.let { old -> runCatching { old.shutdown() } }
+            }
+        }
     }
 
     /** 按协议造 ProxySelector：HTTP 用 JDK 内置；SOCKS5 自定义（HttpClient 认 SOCKS 类型的 selector）。 */
@@ -257,7 +276,7 @@ object Http {
                             val respEtag = conn.getHeaderField("ETag")?.trim()?.takeIf { it.isNotEmpty() }
                             val stream = if (status in 200..299) conn.inputStream else conn.errorStream
                             val bytes = if (discardBody) {
-                                runCatching { stream?.use { it.readBytes() } }
+                                runCatching { stream?.use { it.transferTo(java.io.OutputStream.nullOutputStream()) } }
                                 ByteArray(0)
                             } else {
                                 stream?.use { it.readBytes() } ?: ByteArray(0)
@@ -508,22 +527,24 @@ object Http {
                 bodyText
             }
         }
-        return kotlinx.coroutines.suspendCancellableCoroutine { continuation ->
-            val request = buildRequest(url, headers, null, SourceType.COPYMANGA, Duration.ofSeconds(8))
-            val future = clientFor(SourceType.COPYMANGA).sendAsync(request, HttpResponse.BodyHandlers.ofString(Charsets.UTF_8))
-            continuation.invokeOnCancellation { future.cancel(true) }
-            future.whenComplete { response, error ->
-                if (error != null) continuation.resumeWith(Result.failure(error.cause ?: error))
-                else if (response.statusCode() != 200) {
-                    val status = response.statusCode()
-                    val snippet = response.body().orEmpty().take(300)
-                    if (status in setOf(210, 429)) {
-                        classifyCopyRestriction(snippet, status)?.let { (kind, sec) ->
-                            CopyGuard.shared.report(kind, sec)
+        return withTransferDeadline(8_000L) {
+            kotlinx.coroutines.suspendCancellableCoroutine { continuation ->
+                val request = buildRequest(url, headers, null, SourceType.COPYMANGA, Duration.ofSeconds(8))
+                val future = clientFor(SourceType.COPYMANGA).sendAsync(request, HttpResponse.BodyHandlers.ofString(Charsets.UTF_8))
+                continuation.invokeOnCancellation { future.cancel(true) }
+                future.whenComplete { response, error ->
+                    if (error != null) continuation.resumeWith(Result.failure(error.cause ?: error))
+                    else if (response.statusCode() != 200) {
+                        val status = response.statusCode()
+                        val snippet = response.body().orEmpty().take(300)
+                        if (status in setOf(210, 429)) {
+                            classifyCopyRestriction(snippet, status)?.let { (kind, sec) ->
+                                CopyGuard.shared.report(kind, sec)
+                            }
                         }
-                    }
-                    continuation.resumeWith(Result.failure(HttpException("copy-api", status, snippet)))
-                } else continuation.resumeWith(Result.success(response.body()))
+                        continuation.resumeWith(Result.failure(HttpException("copy-api", status, snippet)))
+                    } else continuation.resumeWith(Result.success(response.body()))
+                }
             }
         }
     }
@@ -611,7 +632,7 @@ object Http {
                 val future = clientFor(null).sendAsync(request, HttpResponse.BodyHandlers.ofByteArray())
                 continuation.invokeOnCancellation { future.cancel(true) }
                 future.whenComplete { response, error ->
-                    if (error != null) continuation.resumeWith(Result.failure(error))
+                    if (error != null) continuation.resumeWith(Result.failure(error.cause ?: error))
                     else if (response.statusCode() !in 200..299)
                         continuation.resumeWith(Result.failure(HttpException(url, response.statusCode(), "thumbnail")))
                     else continuation.resumeWith(Result.success(response.body()))
@@ -845,6 +866,7 @@ internal fun isTransientImageFailure(error: Throwable): Boolean = when (error) {
     is CancellationException -> false
     is CopyRestrictedException -> false
     is java.net.http.HttpTimeoutException -> false
+    is java.net.SocketTimeoutException -> false
     is HttpException -> error.status in setOf(502, 504)
     is IOException -> true
     else -> false

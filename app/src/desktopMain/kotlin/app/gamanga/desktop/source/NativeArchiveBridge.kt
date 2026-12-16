@@ -393,18 +393,6 @@ internal object NativeArchiveBridge {
         File(PluginPaths.rootDir(), "translate/bin"),
     )
 
-    fun isPdfiumAvailable(): Boolean = ensureLoaded()?.pdfiumReady == true
-
-    fun isArchiveEngineAvailable(): Boolean = ensureLoaded()?.archiveReady == true
-
-    fun resetLoadAttempt() {
-        synchronized(loadLock) {
-            if (loadedState == null) {
-                loadAttempted = false
-            }
-        }
-    }
-
     private fun ensureLoaded(binDirs: List<File> = candidateBinDirs()): LoadedArchiveState? {
         loadedState?.let { return it }
         if (loadAttempted) return null

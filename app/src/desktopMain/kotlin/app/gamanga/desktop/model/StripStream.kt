@@ -73,21 +73,35 @@ internal fun locateStripRow(rows: List<StripFeedRow>, firstVisibleIndex: Int): P
     }
 }
 
+/** 纯算术计算条漫流展平后的总行数，避免裁剪时构造完整临时 Feed 列表。 */
+internal fun countStripFeedRows(chunks: List<StripChapterChunk>): Int {
+    var rows = 0
+    var emittedChunks = 0
+    for (chunk in chunks) {
+        if (chunk.pages.isEmpty()) continue
+        if (emittedChunks > 0) rows += 1
+        rows += chunk.pages.size
+        emittedChunks += 1
+    }
+    return rows
+}
+
 /**
  * 控制内存中同时挂载的条漫章节上限，裁剪已远去的前置章节并计算需要补偿扣减的行数。
- * 仅当总段数超过 [maxKeep] 且当前章至少领先首段 2 话时裁剪，避免切边界来回抖动。
+ * 仅当总段数超过 [maxKeep] 且当前章在流中至少领先首段 2 个位置时裁剪，兼容升序/降序及跨卷章节号。
  */
 internal fun trimStripChunks(
     chunks: List<StripChapterChunk>,
     activeChapterIndex: Int,
     maxKeep: Int = 3,
 ): Pair<List<StripChapterChunk>, Int> {
-    if (chunks.size <= maxKeep) return chunks to 0
-    val mutable = chunks.toMutableList()
-    while (mutable.size > maxKeep && activeChapterIndex - mutable.first().chapterIndex >= 2) {
-        mutable.removeAt(0)
-    }
-    if (mutable.size == chunks.size) return chunks to 0
-    val removedRows = flattenStripFeed(chunks).size - flattenStripFeed(mutable).size
-    return mutable to removedRows.coerceAtLeast(0)
+    val keep = maxKeep.coerceAtLeast(1)
+    if (chunks.size <= keep) return chunks to 0
+    val activePos = chunks.indexOfFirst { it.chapterIndex == activeChapterIndex }
+    if (activePos < 2) return chunks to 0
+    val dropCount = minOf(chunks.size - keep, activePos - 1)
+    if (dropCount <= 0) return chunks to 0
+    val kept = chunks.drop(dropCount)
+    val removedRows = countStripFeedRows(chunks) - countStripFeedRows(kept)
+    return kept to removedRows.coerceAtLeast(0)
 }

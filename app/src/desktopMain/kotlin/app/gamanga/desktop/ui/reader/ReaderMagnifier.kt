@@ -23,6 +23,7 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.isPrimaryPressed
 import androidx.compose.ui.input.pointer.isSecondaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
@@ -60,6 +61,9 @@ internal fun ReaderMagnifierHost(
 ) {
     var pointerPos by remember(enabled) { mutableStateOf<Offset?>(null) }
     val layer = rememberGraphicsLayer()
+    val lensPath = remember { Path() }
+    val density = LocalDensity.current
+    val borderStroke = remember(density) { Stroke(width = with(density) { 1.8.dp.toPx() }) }
 
     Box(
         modifier
@@ -99,9 +103,8 @@ internal fun ReaderMagnifierHost(
                     bottom = center.y + radius,
                 )
                 val corner = CornerRadius(24.dp.toPx(), 24.dp.toPx())
-                val lensPath = Path().apply {
-                    addRoundRect(RoundRect(rect, corner))
-                }
+                lensPath.reset()
+                lensPath.addRoundRect(RoundRect(rect, corner))
 
                 // 镜片外柔和暗影
                 drawRoundRect(
@@ -124,7 +127,7 @@ internal fun ReaderMagnifierHost(
                     topLeft = rect.topLeft,
                     size = rect.size,
                     cornerRadius = corner,
-                    style = Stroke(width = 1.8.dp.toPx()),
+                    style = borderStroke,
                 )
                 drawCircle(
                     color = Color(0x883B82F6),

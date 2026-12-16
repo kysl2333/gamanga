@@ -611,9 +611,11 @@ internal fun BackupRestoreSection(
             progress = mihonProgress,
             onSearch = { alias, title -> backupManager.searchMihonCandidatesStreaming(alias, title) },
             onImport = { choices, mode ->
+                mihonJob?.cancel()
                 mihonBusy = true
                 mihonProgress = MihonImportProgress(done = 0, total = choices.size, title = "")
-                mihonJob = scope.launch {
+                var launchedJob: Job? = null
+                launchedJob = scope.launch {
                     try {
                         val report = backupManager.importMihonSelection(bytes, choices, mode) { p ->
                             // CONSTRAINT: 桌面端回调在 IO 线程，直接写 Compose snapshot state 即可，切勿 launch 到 Dispatchers.Main。
@@ -632,11 +634,14 @@ internal fun BackupRestoreSection(
                     } catch (e: Exception) {
                         say("导入失败：${e.message ?: "未知错误"}", true)
                     } finally {
-                        mihonBusy = false
-                        mihonProgress = null
-                        mihonJob = null
+                        if (mihonJob === launchedJob) {
+                            mihonBusy = false
+                            mihonProgress = null
+                            mihonJob = null
+                        }
                     }
                 }
+                mihonJob = launchedJob
             },
             onCancelImport = {
                 mihonJob?.cancel()

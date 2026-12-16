@@ -48,6 +48,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -78,11 +79,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Popup
-import androidx.compose.ui.window.PopupProperties
 import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.data.SourceSearchState
 import app.gamanga.desktop.model.SourceType
@@ -92,6 +91,7 @@ import app.gamanga.desktop.source.domainOf
 import app.gamanga.desktop.source.sourceNameOf
 import app.gamanga.desktop.ui.ImageCache
 import app.gamanga.desktop.ui.RemoteImage
+import app.gamanga.desktop.ui.common.CopyTitleIconButton
 import app.gamanga.desktop.ui.shell.DockIcons
 import app.gamanga.desktop.ui.shell.DragStripHeight
 import app.gamanga.desktop.ui.shell.WaveIconButton
@@ -100,8 +100,6 @@ import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
 import kotlinx.coroutines.delay
-import java.awt.Toolkit
-import java.awt.datatransfer.StringSelection
 import kotlin.math.roundToInt
 
 /**
@@ -272,7 +270,7 @@ private fun <T> SourceGrid(
     keyOf: (T) -> String,
     card: @Composable (T) -> Unit,
 ) {
-    var expanded by remember(items.size, columns) { mutableStateOf(false) }
+    var expanded by remember(items, columns) { mutableStateOf(false) }
     val collapsed = !expanded && items.size > MaxCollapsedSearchItems
     val visible = if (expanded || !collapsed) items else items.take(MaxCollapsedSearchItems)
     val hidden = items.size - visible.size
@@ -286,7 +284,10 @@ private fun <T> SourceGrid(
                 horizontalArrangement = Arrangement.spacedBy(Tokens.Grid.CoverGapH),
             ) {
                 repeat(rowCount) { i ->
-                    Box(Modifier.weight(1f)) { card(visible[index + i]) }
+                    val item = visible[index + i]
+                    key(keyOf(item)) {
+                        Box(Modifier.weight(1f)) { card(item) }
+                    }
                 }
                 // 折叠卡占最后一排的最后一格
                 val showExpand = collapsed && index + rowCount == visible.size && rowCount < columns
@@ -361,16 +362,21 @@ private fun ExpandBadge(hidden: Int, onClick: () -> Unit) {
  */
 @Composable
 private fun SkeletonGrid(columns: Int) {
-    val transition = rememberInfiniteTransition(label = "skeleton")
-    val breath by transition.animateFloat(
-        initialValue = 0.45f,
-        targetValue = 0.85f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(1400, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "skeletonBreath",
-    )
+    val reduced = LocalReduceMotion.current
+    val breath = if (reduced) {
+        0.65f
+    } else {
+        val transition = rememberInfiniteTransition(label = "skeleton")
+        transition.animateFloat(
+            initialValue = 0.45f,
+            targetValue = 0.85f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(1400, easing = LinearEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "skeletonBreath",
+        ).value
+    }
     val totalSlots = MaxCollapsedSearchItems + 1
     Column(verticalArrangement = Arrangement.spacedBy(Tokens.Grid.CoverGapV)) {
         var remaining = totalSlots
@@ -773,127 +779,6 @@ fun SuccessCheckBadge(
                     rotationZ = 80f * (1f - p)
                 },
         )
-    }
-}
-
-/**
- * 书名旁轻量复制图标按钮（UI 规范通用件）：
- * 悬停或复制成功时弹出深色气泡提示（「复制书名」/「已复制」），
- * 复制成功后切换为 [Tokens.Color.Success] 实心绿底 + 白色打勾弹簧旋转动效，点击不穿透父卡片。
- */
-@OptIn(ExperimentalComposeUiApi::class)
-@Composable
-fun CopyTitleIconButton(
-    title: String,
-    modifier: Modifier = Modifier,
-    buttonSize: Dp = 20.dp,
-    iconSize: Dp = 12.dp,
-) {
-    val interaction = remember { MutableInteractionSource() }
-    val hovered by interaction.collectIsHoveredAsState()
-    var copied by remember(title) { mutableStateOf(false) }
-    val density = LocalDensity.current
-    val checkSwap by animateFloatAsState(
-        targetValue = if (copied) 1f else 0f,
-        animationSpec = spring(
-            dampingRatio = 0.62f,
-            stiffness = Spring.StiffnessMediumLow,
-        ),
-        label = "copyTitleCheckSwap",
-    )
-    val bgColor by animateColorAsState(
-        targetValue = when {
-            copied -> Tokens.Color.Success
-            hovered -> Tokens.Color.HoverNeutral
-            else -> Tokens.Color.HoverNeutral.copy(alpha = 0f)
-        },
-        animationSpec = tween(Tokens.Motion.HoverMs),
-        label = "copyTitleBg",
-    )
-    LaunchedEffect(copied) {
-        if (copied) {
-            delay(1_400)
-            copied = false
-        }
-    }
-    Box(modifier, contentAlignment = Alignment.Center) {
-        if (hovered || copied) {
-            val bubbleShape = RoundedCornerShape(6.dp)
-            val bubbleBg = if (Tokens.Color.IsDark) Tokens.Color.BgSunken else Tokens.Color.TextPrimary
-            val bubbleFg = if (Tokens.Color.IsDark) Tokens.Color.TextPrimary else Color.White
-            Popup(
-                alignment = Alignment.TopCenter,
-                offset = IntOffset(0, with(density) { (-(buttonSize.value + 8f)).dp.roundToPx() }),
-                properties = PopupProperties(focusable = false),
-            ) {
-                Box(
-                    Modifier
-                        .shadow(6.dp, bubbleShape, clip = false)
-                        .clip(bubbleShape)
-                        .background(bubbleBg)
-                        .border(1.dp, Tokens.Color.BorderHairline, bubbleShape)
-                        .padding(horizontal = 7.dp, vertical = 3.dp),
-                ) {
-                    MixText(
-                        text = if (copied) "已复制" else "复制书名",
-                        color = bubbleFg,
-                        fontSize = Tokens.Type.Micro.size,
-                        style = Tokens.Type.Micro.toTextStyle(),
-                    )
-                }
-            }
-        }
-        Box(
-            Modifier
-                .size(buttonSize)
-                .clip(RoundedCornerShape(if (copied) 999.dp else 5.dp))
-                .background(bgColor)
-                .hoverable(interaction)
-                .semantics { contentDescription = if (copied) "已复制书名" else "复制书名" }
-                .onPointerEvent(PointerEventType.Press) { event ->
-                    if (event.buttons.isPrimaryPressed) {
-                        event.changes.forEach { it.consume() }
-                        runCatching {
-                            Toolkit.getDefaultToolkit().systemClipboard.setContents(StringSelection(title), null)
-                            copied = true
-                        }
-                    }
-                },
-            contentAlignment = Alignment.Center,
-        ) {
-            if (checkSwap < 0.99f) {
-                Icon(
-                    imageVector = DockIcons.Copy,
-                    contentDescription = null,
-                    tint = if (hovered) Tokens.Color.TextPrimary else Tokens.Color.TextTertiary,
-                    modifier = Modifier
-                        .size(iconSize)
-                        .graphicsLayer {
-                            alpha = (1f - checkSwap).coerceIn(0f, 1f)
-                            val s = 1f - 0.35f * checkSwap
-                            scaleX = s
-                            scaleY = s
-                            rotationZ = -70f * checkSwap
-                        },
-                )
-            }
-            if (checkSwap > 0.01f) {
-                Icon(
-                    imageVector = DockIcons.Check,
-                    contentDescription = null,
-                    tint = Color.White,
-                    modifier = Modifier
-                        .size(iconSize)
-                        .graphicsLayer {
-                            alpha = checkSwap.coerceIn(0f, 1f)
-                            val s = 0.55f + 0.45f * checkSwap
-                            scaleX = s
-                            scaleY = s
-                            rotationZ = 80f * (1f - checkSwap)
-                        },
-                )
-            }
-        }
     }
 }
 

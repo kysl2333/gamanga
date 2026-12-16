@@ -44,8 +44,15 @@ object ZhSearch {
     /** 繁体字 → 简体字。空表 = 资源缺失，退化成普通匹配。 */
     private val tradToSimp: Map<Char, Char> by lazy { load() }
 
-    /** 汉字 → 拼音首字母（小写）。空表 = 资源缺失，拼音匹配自动关闭。 */
-    private val hanziInitial: Map<Char, Char> by lazy { loadPinyin() }
+    private data class PinyinTable(
+        val masks: LongArray,
+        val primary: CharArray,
+    )
+
+    private val pinyinTable: PinyinTable by lazy { loadPinyinTable() }
+
+    /** 汉字 → 拼音首字母位掩码（bit 0..25 = a..z，bit 26..35 = 0..9）。空数组 = 资源缺失。 */
+    private val hanziInitialsMask: LongArray get() = pinyinTable.masks
 
     /** 是否成功加载了字典（设置页/测试可据此判断简繁搜索是否生效）。 */
     val hasDictionary: Boolean get() = tradToSimp.isNotEmpty()
@@ -82,59 +89,132 @@ object ZhSearch {
      *    这样「海贼 王」能搜到「海贼王」，但「海贼 火影」不会误命中。
      * 4. 单个字也算命中（`contains` 天然支持）。
      */
-    fun matches(title: String, query: String): Boolean {
+    fun matches(title: String, query: String): Boolean = matches(title, null, query)
+
+    /**
+     * 书架搜索匹配（支持标题 + 作者联合检索、简繁归一化、多音字拼音首字母与中英数字混排）。
+     *
+     * 规则：
+     * 1. 查询词按空格拆成多个词时，**每个词都要命中**（`AND`），且每个词命中标题或作者任一即可；
+     * 2. 每个词优先按简繁归一化后的忽略大小写 `contains` 匹配；
+     * 3. 若词全由 ASCII 字母/数字组成，则额外尝试标题或作者的连续拼音首字母（含多音字与数字/字母原样保留）匹配。
+     */
+    fun matches(title: String, author: String?, query: String): Boolean {
         val q = query.trim()
         if (q.isEmpty()) return true
-        val haystack = normalize(title).lowercase()
-
-        // ① 简繁归一化后的普通包含匹配（原有逻辑）
+        val normTitle = normalize(title).lowercase()
+        val normAuthor = author?.takeIf { it.isNotBlank() }?.let { normalize(it).lowercase() }
         val words = q.split(' ', '\u3000').filter { it.isNotBlank() }
-        if (words.all { haystack.contains(normalize(it).lowercase()) }) return true
+        if (words.isEmpty()) return true
 
-        // ② 拼音首字母匹配：查询词全是字母时才试（避免「第1话」这种混排走错分支）
-        if (hanziInitial.isNotEmpty() && q.all { it in 'a'..'z' || it in 'A'..'Z' }) {
-            // 用**原始标题**算首字母，不用 normalize 后的：拼音与简繁无关，
-            // 而且归一化过程本身可能有损（字典错位事故就是教训）
-            val initials = initialsOf(title.lowercase())
-            if (initials.contains(q.lowercase())) return true
+        val pinyinLoaded = hanziInitialsMask.isNotEmpty()
+        return words.all { word ->
+            val normWord = normalize(word).lowercase()
+            if (normTitle.contains(normWord) || (normAuthor != null && normAuthor.contains(normWord))) {
+                return@all true
+            }
+            if (pinyinLoaded && word.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' }) {
+                return@all matchesPinyinContiguous(title, word, wordInitialsOnly = false) ||
+                    matchesPinyinContiguous(title, word, wordInitialsOnly = true) ||
+                    (author != null && (
+                        matchesPinyinContiguous(author, word, wordInitialsOnly = false) ||
+                            matchesPinyinContiguous(author, word, wordInitialsOnly = true)
+                        ))
+            }
+            false
+        }
+    }
+
+    private fun charMask(c: Char): Long = when {
+        c in 'a'..'z' -> 1L shl (c - 'a')
+        c in 'A'..'Z' -> 1L shl (c - 'A')
+        c in '0'..'9' -> 1L shl (26 + (c - '0'))
+        else -> if (hanziInitialsMask.isEmpty()) 0L else hanziInitialsMask[c.code]
+    }
+
+    private fun matchesPinyinContiguous(text: String, token: String, wordInitialsOnly: Boolean): Boolean {
+        if (token.isEmpty() || text.isEmpty()) return false
+        val target = LongArray(token.length) { i -> charMask(token[i]) }
+        if (target.any { it == 0L }) return false
+        val textMasks = LongArray(text.length)
+        var count = 0
+        var prevAsciiLetter = false
+        for (c in text) {
+            val isAsciiLetter = c in 'a'..'z' || c in 'A'..'Z'
+            if (wordInitialsOnly && isAsciiLetter && prevAsciiLetter) {
+                continue
+            }
+            prevAsciiLetter = isAsciiLetter
+            val m = charMask(c)
+            if (m != 0L) textMasks[count++] = m
+        }
+        if (count < target.size) return false
+        val limit = count - target.size
+        for (start in 0..limit) {
+            var matched = true
+            for (k in target.indices) {
+                if ((textMasks[start + k] and target[k]) == 0L) {
+                    matched = false
+                    break
+                }
+            }
+            if (matched) return true
         }
         return false
     }
 
     /**
-     * 把一串文字转成「拼音首字母串」：汉字取首字母，字母数字原样保留，其余（标点/空格）跳过。
+     * 把一串文字转成「拼音首字母串」：汉字取常用首字母，字母数字原样保留，其余（标点/空格）跳过。
      *
-     * 「鬼灭之刃 第1卷」→ `gmzr`（数字也保留的话是 `gmzr1`，这里数字保留更利于「第1卷」检索）。
+     * 「鬼灭之刃 第1卷」→ `gmzr1`。
      */
     fun initialsOf(text: String): String {
-        if (hanziInitial.isEmpty()) return ""
+        val primary = pinyinTable.primary
+        if (primary.isEmpty()) return ""
         val out = StringBuilder(text.length)
         for (c in text) {
             when {
                 c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9' -> out.append(c.lowercaseChar())
-                else -> hanziInitial[c]?.let { out.append(it) }
+                else -> {
+                    val ch = primary[c.code]
+                    if (ch != '\u0000') out.append(ch)
+                }
             }
         }
         return out.toString()
     }
 
-    private fun loadPinyin(): Map<Char, Char> = runCatching {
+    private fun loadPinyinTable(): PinyinTable = runCatching {
         val stream = ZhSearchAnchor::class.java.classLoader
             ?.getResourceAsStream("zh/pinyin-initials.txt")
-            ?: return@runCatching emptyMap()
+            ?: return@runCatching PinyinTable(LongArray(0), CharArray(0))
         val body = stream.use { it.readBytes().toString(Charsets.UTF_8) }
-        buildMap {
-            var i = 0
-            while (i + 1 < body.length) {
-                val ch = body[i]
-                val letter = body[i + 1]
-                if (ch != '\n' && letter != '\n') put(ch, letter)
-                i += 2
+        val table = LongArray(65536)
+        val primary = CharArray(65536)
+        body.lineSequence().forEach { line ->
+            if (line.length >= 2) {
+                val ch = line[0]
+                var mask = 0L
+                var first = '\u0000'
+                for (i in 1 until line.length) {
+                    val letter = line[i]
+                    if (letter in 'a'..'z') {
+                        if (first == '\u0000') first = letter
+                        mask = mask or (1L shl (letter - 'a'))
+                    }
+                }
+                if (mask != 0L) {
+                    table[ch.code] = table[ch.code] or mask
+                    if (primary[ch.code] == '\u0000' && first != '\u0000') {
+                        primary[ch.code] = first
+                    }
+                }
             }
         }
+        PinyinTable(table, primary)
     }.onFailure {
         AppLog.w("UI", "拼音首字母表加载失败，拼音搜索关闭：${it.message}")
-    }.getOrDefault(emptyMap())
+    }.getOrDefault(PinyinTable(LongArray(0), CharArray(0)))
 
     private fun load(): Map<Char, Char> = runCatching {
         val stream = ZhSearchAnchor::class.java.classLoader

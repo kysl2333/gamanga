@@ -5,6 +5,7 @@ import app.gamanga.desktop.core.translate.LocalOcrClient
 import app.gamanga.desktop.core.translate.LocalOcrNativeBridge
 import app.gamanga.desktop.model.DECODE_MAX_PIXELS
 import app.gamanga.desktop.model.DECODE_MAX_SIDE
+import app.gamanga.desktop.source.MediaAccess
 import app.gamanga.desktop.ui.ImageCache
 import app.gamanga.desktop.ui.PageBitmapPayload
 import kotlinx.coroutines.CancellationException
@@ -211,6 +212,7 @@ object MangaUpscaleService {
     internal data class PrefetchTarget(
         val url: String,
         val headers: Map<String, String>,
+        val mediaAccess: MediaAccess = MediaAccess.REMOTE_HTTP_ONLY,
     )
 
     /**
@@ -259,6 +261,7 @@ object MangaUpscaleService {
                                 maxSide = maxSide,
                                 maxPixels = maxPixels,
                                 isPrefetch = true,
+                                mediaAccess = target.mediaAccess,
                             )
                         }
                     } finally {
@@ -379,6 +382,7 @@ object MangaUpscaleService {
         maxSide: Int = DECODE_MAX_SIDE,
         maxPixels: Long = DECODE_MAX_PIXELS,
         isPrefetch: Boolean = false,
+        mediaAccess: MediaAccess = MediaAccess.REMOTE_HTTP_ONLY,
     ): PageBitmapPayload? {
         if (!MangaUpscalePluginManager.isModelReady(model)) return null
         val key = cacheKey(url, model, allowVerticalTiling)
@@ -406,6 +410,7 @@ object MangaUpscaleService {
                             key = key,
                             isPrefetch = isPrefetch,
                             promotedToForeground = promoted,
+                            mediaAccess = mediaAccess,
                         )
                     },
                 ).also { created ->
@@ -450,10 +455,11 @@ object MangaUpscaleService {
     private suspend fun prepareInputFile(
         url: String,
         headers: Map<String, String>,
+        mediaAccess: MediaAccess,
         tmpDir: File,
         token: String,
     ): PreparedUpscaleInput {
-        val rawBytes = ImageCache.fetchRawBytesForUpscale(url, headers) ?: return PreparedUpscaleInput.Unavailable
+        val rawBytes = ImageCache.fetchRawBytesForUpscale(url, headers, mediaAccess) ?: return PreparedUpscaleInput.Unavailable
         val (dims, workerBytes, workerExt, downscaledFrom) = runCatching {
             ImageCache.decodeSkiaImage(rawBytes).use { img ->
                 val d = img.width to img.height
@@ -515,6 +521,7 @@ object MangaUpscaleService {
         key: String,
         isPrefetch: Boolean,
         promotedToForeground: AtomicBoolean,
+        mediaAccess: MediaAccess,
     ): PageBitmapPayload? = withContext(Dispatchers.IO) {
         updateStatus(url, model, UpscalePageStatus.Processing)
         // CONSTRAINT: ABI v2+ 进程内 DLL 走全内存零磁盘通道（Rust 侧直接解码、SIMD 预降采样并直出 RGBA8888），
@@ -531,11 +538,12 @@ object MangaUpscaleService {
                 key = key,
                 isPrefetch = isPrefetch,
                 promotedToForeground = promotedToForeground,
+                mediaAccess = mediaAccess,
             )
         }
         val tmpDir = File(System.getProperty("java.io.tmpdir"), "gamanga-upscale-tmp").apply { mkdirs() }
         val token = UUID.randomUUID().toString().replace("-", "").take(12)
-        val prepared = prepareInputFile(url, headers, tmpDir, token)
+        val prepared = prepareInputFile(url, headers, mediaAccess, tmpDir, token)
         val ready = when (prepared) {
             is PreparedUpscaleInput.Ready -> prepared
             PreparedUpscaleInput.Unavailable -> {
@@ -626,8 +634,9 @@ object MangaUpscaleService {
         key: String,
         isPrefetch: Boolean,
         promotedToForeground: AtomicBoolean,
+        mediaAccess: MediaAccess,
     ): PageBitmapPayload? {
-        val rawBytes = ImageCache.fetchRawBytesForUpscale(url, headers)
+        val rawBytes = ImageCache.fetchRawBytesForUpscale(url, headers, mediaAccess)
         if (rawBytes == null || rawBytes.isEmpty()) {
             updateStatus(url, model, UpscalePageStatus.Failed)
             return null

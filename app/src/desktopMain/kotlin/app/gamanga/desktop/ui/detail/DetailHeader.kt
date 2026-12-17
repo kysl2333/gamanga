@@ -66,6 +66,7 @@ import androidx.compose.ui.unit.sp
 import app.gamanga.desktop.data.CoverCache
 import app.gamanga.desktop.model.SourceType
 import app.gamanga.desktop.source.SourceManga
+import app.gamanga.desktop.source.isHttpOrHttpsUrl
 import app.gamanga.desktop.ui.common.AppFileDialogMode
 import app.gamanga.desktop.ui.common.AppFileDialogRequest
 import app.gamanga.desktop.ui.common.LocalFileDialogState
@@ -284,7 +285,10 @@ internal fun DetailCover(
                                     e.changes.forEach { it.consume() }
                                 }
                                 e.buttons.isPrimaryPressed -> {
-                                    val previewUrl = coverUri ?: manga.coverUrl
+                                    val fallbackCover = manga.coverUrl?.takeIf {
+                                        sourceType == SourceType.LOCAL || isHttpOrHttpsUrl(it)
+                                    }
+                                    val previewUrl = coverUri ?: fallbackCover
                                     if (!previewUrl.isNullOrBlank()) {
                                         openCoverPreview?.invoke(
                                             CoverPreviewRequest(
@@ -302,13 +306,18 @@ internal fun DetailCover(
                     }
                 }
         ) {
+            val fallbackCover = manga.coverUrl?.takeIf {
+                sourceType == SourceType.LOCAL || isHttpOrHttpsUrl(it)
+            }
+            val displayCover = coverUri ?: fallbackCover
             RemoteImage(
-                url = coverUri ?: manga.coverUrl,
+                url = displayCover,
                 contentDescription = manga.title,
                 modifier = Modifier.fillMaxSize(),
                 contentScale = ContentScale.Crop,
                 maxDecodeSide = ImageCache.COVER_MAX_SIDE,
                 reloadKey = reloadKey,
+                mediaAccess = CoverCache.mediaAccessFor(displayCover, sourceType),
             )
             if (menuOpen) {
                 WindowMenu(position = menuAnchor, onDismiss = { menuOpen = false }) {
@@ -380,11 +389,33 @@ internal fun DetailHeaderIconButton(
     tooltip: String,
     onClick: () -> Unit,
     iconSize: Dp = 17.dp,
+    active: Boolean = false,
+    activeTint: Color = Tokens.Color.AccentText,
     hoverTint: Color = Tokens.Color.AccentText,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val reduced = LocalReduceMotion.current
+    val pulse = remember { androidx.compose.animation.core.Animatable(1f) }
+    var firstRender by remember { mutableStateOf(true) }
+    LaunchedEffect(active) {
+        if (firstRender) {
+            firstRender = false
+            return@LaunchedEffect
+        }
+        if (reduced) {
+            pulse.snapTo(1f)
+        } else {
+            pulse.snapTo(if (active) 1.24f else 0.88f)
+            pulse.animateTo(
+                targetValue = 1f,
+                animationSpec = androidx.compose.animation.core.spring(
+                    dampingRatio = androidx.compose.animation.core.Spring.DampingRatioMediumBouncy,
+                    stiffness = androidx.compose.animation.core.Spring.StiffnessMedium,
+                ),
+            )
+        }
+    }
     // CONSTRAINT: 零透明端必须使用 HoverNeutral.copy(alpha = 0f)，禁止 Color.Transparent，
     // 否则透明黑到浅灰的插值中途会闪现深灰。
     val bg by animateColorAsState(
@@ -393,7 +424,11 @@ internal fun DetailHeaderIconButton(
         label = "detailHeaderIconBg",
     )
     val tint by animateColorAsState(
-        targetValue = if (hovered) hoverTint else Tokens.Color.TextSecondary,
+        targetValue = when {
+            active -> activeTint
+            hovered -> hoverTint
+            else -> Tokens.Color.TextSecondary
+        },
         animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
         label = "detailHeaderIconTint",
     )
@@ -433,7 +468,13 @@ internal fun DetailHeaderIconButton(
                 imageVector = icon,
                 contentDescription = tooltip,
                 tint = tint,
-                modifier = Modifier.size(iconSize),
+                modifier = Modifier
+                    .size(iconSize)
+                    .graphicsLayer {
+                        val s = pulse.value
+                        scaleX = s
+                        scaleY = s
+                    },
             )
         }
     }
@@ -477,6 +518,7 @@ internal fun DetailActions(
             DetailButton(
                 text = continueLabel,
                 primary = true,
+                icon = DockIcons.BookOpen,
                 onClick = onRead,
                 modifier = Modifier.fillMaxWidth(),
             )

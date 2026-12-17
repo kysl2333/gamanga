@@ -40,9 +40,11 @@ class OpdsSource(
     private val cleanBase: String = baseUrl.trim().trimEnd('/')
     private val chapterRefs = ConcurrentHashMap<String, OpdsChapterRef>()
 
-    private fun headers(): Map<String, String> = buildMap {
+    private fun headersFor(targetUrl: String): Map<String, String> = buildMap {
         put("Accept", "application/opds+json, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.5")
-        putAll(authHeaders())
+        if (isSameOriginUrl(targetUrl, cleanBase)) {
+            putAll(authHeaders())
+        }
     }
 
     override suspend fun search(keyword: String, page: Int, pageSize: Int): List<SourceManga> =
@@ -54,12 +56,12 @@ class OpdsSource(
         page: Int,
         pageSize: Int,
     ): RemoteBrowsePage {
-        val rootBody = fetcher(cleanBase, headers())
+        val rootBody = fetcher(cleanBase, headersFor(cleanBase))
         val parsedRoot = parseOpdsFeed(rootBody, cleanBase)
         val kw = keyword.trim()
         val feed = if (kw.isNotEmpty() && !parsedRoot.searchTemplate.isNullOrBlank()) {
             val searchUrl = expandOpdsSearchTemplate(parsedRoot.searchTemplate, kw)
-            val searchBody = fetcher(searchUrl, headers())
+            val searchBody = fetcher(searchUrl, headersFor(searchUrl))
             parseOpdsFeed(searchBody, searchUrl)
         } else {
             parsedRoot
@@ -93,7 +95,7 @@ class OpdsSource(
 
     override suspend fun detail(mangaId: String): SourceManga? {
         val feedUrl = resolveOpdsUrl(cleanBase, mangaId)
-        val body = fetcher(feedUrl, headers())
+        val body = fetcher(feedUrl, headersFor(feedUrl))
         val feed = parseOpdsFeed(body, feedUrl)
         val first = feed.entries.firstOrNull()
         val title = feed.title?.takeIf { it.isNotBlank() } ?: first?.title ?: return null
@@ -109,7 +111,7 @@ class OpdsSource(
 
     override suspend fun chapters(mangaId: String): List<SourceChapter> {
         val feedUrl = resolveOpdsUrl(cleanBase, mangaId)
-        val body = fetcher(feedUrl, headers())
+        val body = fetcher(feedUrl, headersFor(feedUrl))
         val feed = parseOpdsFeed(body, feedUrl)
         val chapters = mutableListOf<SourceChapter>()
         feed.entries.forEach { entry ->
@@ -128,7 +130,7 @@ class OpdsSource(
 
     override suspend fun loadDetails(mangaId: String, forceRefresh: Boolean): SourceDetails {
         val feedUrl = resolveOpdsUrl(cleanBase, mangaId)
-        val body = fetcher(feedUrl, headers())
+        val body = fetcher(feedUrl, headersFor(feedUrl))
         val feed = parseOpdsFeed(body, feedUrl)
         val first = feed.entries.firstOrNull()
         val title = feed.title?.takeIf { it.isNotBlank() } ?: first?.title
@@ -160,19 +162,23 @@ class OpdsSource(
     override suspend fun pages(chapterId: String): List<PageImage> {
         val ref = chapterRefs[chapterId] ?: decodeOpdsChapterRef(chapterId) ?: return emptyList()
         val h = authHeaders()
+        fun pageHeadersFor(url: String): Map<String, String> =
+            if (h.isNotEmpty() && isSameOriginUrl(url, cleanBase)) h else emptyMap()
         if (ref.directPageUrls.isNotEmpty()) {
-            return ref.directPageUrls.map { url -> PageImage(url = url, headers = h) }
+            return ref.directPageUrls
+                .filter(::isHttpOrHttpsUrl)
+                .map { url -> PageImage(url = url, headers = pageHeadersFor(url)) }
         }
-        val template = ref.streamTemplate ?: return emptyList()
+        val template = ref.streamTemplate?.takeIf(::isOpdsHttpTemplateUrl) ?: return emptyList()
         if (ref.pageCount <= 0) return emptyList()
         val start = if (ref.zeroBased) 0 else 1
-        return (0 until ref.pageCount).map { offset ->
+        return (0 until ref.pageCount).mapNotNull { offset ->
             val pageNum = start + offset
             val url = template
                 .replace("{pageNumber}", pageNum.toString())
                 .replace("{page}", pageNum.toString())
                 .replace("{maxWidth}", "0")
-            PageImage(url = url, headers = h)
+            if (isHttpOrHttpsUrl(url)) PageImage(url = url, headers = pageHeadersFor(url)) else null
         }
     }
 }
@@ -233,8 +239,11 @@ internal fun parseOpds1AtomXml(xml: String, baseUrl: String): OpdsFeed {
         val rel = link.getAttribute("rel").trim()
         val href = link.getAttribute("href").trim()
         if (rel == "search" && href.isNotEmpty() && (href.contains("{searchTerms}") || href.contains("{query}"))) {
-            searchTemplate = resolveOpdsUrl(baseUrl, href)
-            break
+            val resolved = resolveOpdsHttpUrl(baseUrl, href, allowTemplate = true)
+            if (resolved != null) {
+                searchTemplate = resolved
+                break
+            }
         }
     }
 
@@ -263,9 +272,10 @@ internal fun parseOpds1AtomXml(xml: String, baseUrl: String): OpdsFeed {
             val href = link.getAttribute("href").trim()
             val mime = link.getAttribute("type").trim()
             if (href.isEmpty()) continue
-            val resolved = resolveOpdsUrl(baseUrl, href)
+            val isPseStream = rel == OPDS_PSE_REL || rel.endsWith("/opds-pse/stream")
+            val resolved = resolveOpdsHttpUrl(baseUrl, href, allowTemplate = isPseStream) ?: continue
             when {
-                rel == OPDS_PSE_REL || rel.endsWith("/opds-pse/stream") -> {
+                isPseStream -> {
                     streamHref = resolved
                     val countStr = link.getAttributeNS(OPDS_PSE_NS, "count").ifBlank {
                         link.getAttribute("pse:count")
@@ -319,7 +329,7 @@ internal fun parseOpds2Json(jsonText: String, baseUrl: String): OpdsFeed {
         val href = obj["href"]?.jsonPrimitive?.contentOrNull.orEmpty()
         val templated = obj["templated"]?.jsonPrimitive?.booleanOrNull == true
         if (rel == "search" && href.isNotBlank() && (templated || href.contains("{query}") || href.contains("{searchTerms}"))) {
-            searchTemplate = resolveOpdsUrl(baseUrl, href)
+            resolveOpdsHttpUrl(baseUrl, href, allowTemplate = true)?.let { searchTemplate = it }
         }
     }
 
@@ -335,18 +345,18 @@ internal fun parseOpds2Json(jsonText: String, baseUrl: String): OpdsFeed {
         val author = extractOpds2Authors(pMeta)
         val coverUrl = (pub["images"] as? JsonArray)
             ?.firstOrNull()?.let { (it as? JsonObject)?.get("href")?.jsonPrimitive?.contentOrNull }
-            ?.let { resolveOpdsUrl(baseUrl, it) }
+            ?.let { resolveOpdsHttpUrl(baseUrl, it) }
 
         val readingOrderUrls = (pub["readingOrder"] as? JsonArray)
             ?.mapNotNull { (it as? JsonObject)?.get("href")?.jsonPrimitive?.contentOrNull?.trim() }
             ?.filter { it.isNotEmpty() }
-            ?.map { resolveOpdsUrl(baseUrl, it) }
+            ?.mapNotNull { resolveOpdsHttpUrl(baseUrl, it) }
             .orEmpty()
 
         val selfHref = (pub["links"] as? JsonArray)
             ?.firstOrNull { (it as? JsonObject)?.get("rel")?.jsonPrimitive?.contentOrNull == "self" }
             ?.let { (it as? JsonObject)?.get("href")?.jsonPrimitive?.contentOrNull }
-            ?.let { resolveOpdsUrl(baseUrl, it) }
+            ?.let { resolveOpdsHttpUrl(baseUrl, it) }
         val id = selfHref ?: pMeta["identifier"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty().ifBlank { title }
 
         val chapterRef = if (readingOrderUrls.isNotEmpty()) {
@@ -369,7 +379,7 @@ internal fun parseOpds2Json(jsonText: String, baseUrl: String): OpdsFeed {
         val title = nav["title"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
         val href = nav["href"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
         if (title.isEmpty() || href.isEmpty()) return@forEach
-        val resolved = resolveOpdsUrl(baseUrl, href)
+        val resolved = resolveOpdsHttpUrl(baseUrl, href) ?: return@forEach
         entries += OpdsEntry(
             id = resolved,
             chapterId = resolved,
@@ -393,6 +403,37 @@ private fun extractOpds2Authors(meta: JsonObject): String? {
         else -> listOfNotNull(raw.jsonPrimitive.contentOrNull?.trim())
     }.filter { it.isNotEmpty() }.distinct()
     return names.joinToString(" / ").ifBlank { null }
+}
+
+private val OPDS_URI_TEMPLATE_VAR_REGEX = Regex("\\{[A-Za-z0-9_]+\\}")
+private val OPDS_EXPLICIT_SCHEME_REGEX = Regex("^[A-Za-z][A-Za-z0-9+.-]*:")
+
+internal fun isOpdsHttpTemplateUrl(url: String?): Boolean {
+    val raw = url?.trim().orEmpty()
+    if (raw.isEmpty()) return false
+    return isHttpOrHttpsUrl(raw.replace(OPDS_URI_TEMPLATE_VAR_REGEX, "0"))
+}
+
+/**
+ * 解析 OPDS 相对/绝对链接并强制约束为 HTTP/HTTPS 协议；
+ * 拒绝 `file:`、`cbz:`、`javascript:` 等非 Web 协议以防止远端书目注入本地文件读取。
+ */
+internal fun resolveOpdsHttpUrl(
+    baseUrl: String,
+    href: String,
+    allowTemplate: Boolean = false,
+): String? {
+    val trimmed = href.trim()
+    if (trimmed.isEmpty()) return null
+    if (OPDS_EXPLICIT_SCHEME_REGEX.containsMatchIn(trimmed) &&
+        !trimmed.startsWith("http://", ignoreCase = true) &&
+        !trimmed.startsWith("https://", ignoreCase = true)
+    ) {
+        return null
+    }
+    val resolved = resolveOpdsUrl(baseUrl, trimmed)
+    val ok = if (allowTemplate) isOpdsHttpTemplateUrl(resolved) else isHttpOrHttpsUrl(resolved)
+    return resolved.takeIf { ok }
 }
 
 internal fun resolveOpdsUrl(baseUrl: String, href: String): String {
@@ -435,11 +476,15 @@ internal fun decodeOpdsChapterRef(chapterId: String): OpdsChapterRef? {
         if (parts.size < 4) return null
         val count = parts[1].toIntOrNull() ?: return null
         val zero = parts[2] == "1"
-        val template = parts[3]
+        val template = parts[3].trim()
+        if (!isOpdsHttpTemplateUrl(template)) return null
         return OpdsChapterRef(streamTemplate = template, pageCount = count, zeroBased = zero)
     }
     if (chapterId.startsWith("urls:")) {
-        val urls = chapterId.removePrefix("urls:").split("\n").filter { it.isNotBlank() }
+        val urls = chapterId.removePrefix("urls:")
+            .split("\n")
+            .map(String::trim)
+            .filter(::isHttpOrHttpsUrl)
         if (urls.isEmpty()) return null
         return OpdsChapterRef(pageCount = urls.size, directPageUrls = urls)
     }

@@ -220,6 +220,62 @@ object SourceConfig {
     fun previewBase(type: SourceType, text: String): String =
         normalizeBase(text).ifBlank { baseUrl(type) }
 
+    /**
+     * 结构化校验草稿端点地址（兼容局域网 HTTP、IPv4、方括号 IPv6 与带查询串的 OPDS 入口）。
+     * - 拒绝空值、非 http/https、含内嵌 userinfo 或非法端口；
+     * - 服务根型自建源（Komga / Kavita）拒绝带查询串或片段并去掉尾部斜杠；
+     * - OPDS 允许携带路径与查询串。
+     */
+    private val explicitNonHttpSchemes = setOf("ftp", "ftps", "file", "mailto", "javascript", "data", "ws", "wss", "tel", "smb")
+    private val hostPortRemainder = Regex("^\\d{1,5}(?:/|\\?|#|$)")
+
+    fun validateEndpointUrl(type: SourceType, rawUrl: String): Result<String> {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isBlank()) return Result.failure(IllegalArgumentException("服务地址为空"))
+        val hasHttpScheme = trimmed.startsWith("http://", ignoreCase = true) ||
+            trimmed.startsWith("https://", ignoreCase = true)
+        if (!hasHttpScheme) {
+            if (trimmed.contains("://")) {
+                return Result.failure(IllegalArgumentException("仅支持 http 或 https 协议：$trimmed"))
+            }
+            val colonIdx = trimmed.indexOf(':')
+            if (colonIdx > 0 && !trimmed.startsWith("[")) {
+                val prefix = trimmed.substring(0, colonIdx)
+                val afterColon = trimmed.substring(colonIdx + 1)
+                val isKnownNonHttp = prefix.lowercase() in explicitNonHttpSchemes
+                val looksLikeSchemeNotPort = !hostPortRemainder.containsMatchIn(afterColon)
+                if (isKnownNonHttp || looksLikeSchemeNotPort) {
+                    return Result.failure(IllegalArgumentException("仅支持 http 或 https 协议：$trimmed"))
+                }
+            }
+        }
+        val withScheme = if (hasHttpScheme) trimmed else "https://$trimmed"
+        val uri = runCatching { java.net.URI(withScheme) }.getOrNull()
+            ?: return Result.failure(IllegalArgumentException("地址格式无效：$trimmed"))
+        val scheme = uri.scheme?.lowercase()
+        if (scheme != "http" && scheme != "https") {
+            return Result.failure(IllegalArgumentException("仅支持 http 或 https 协议：$trimmed"))
+        }
+        if (uri.host.isNullOrBlank()) {
+            return Result.failure(IllegalArgumentException("地址缺少有效主机名：$trimmed"))
+        }
+        if (uri.rawUserInfo != null) {
+            return Result.failure(IllegalArgumentException("地址中不支持内嵌账号密码，请使用下方鉴权输入框"))
+        }
+        if (uri.port != -1 && uri.port !in 1..65535) {
+            return Result.failure(IllegalArgumentException("端口号超出合法范围：${uri.port}"))
+        }
+        if (uri.rawFragment != null) {
+            return Result.failure(IllegalArgumentException("服务地址不应包含 # 片段标识"))
+        }
+        val allowQuery = type == SourceType.OPDS
+        if (!allowQuery && uri.rawQuery != null) {
+            return Result.failure(IllegalArgumentException("服务根地址不应包含查询参数（?…）"))
+        }
+        val clean = if (uri.rawQuery == null) withScheme.trimEnd('/') else withScheme
+        return Result.success(clean)
+    }
+
     /** UI 预览：输入框里的 UA（空 = 用内置）。 */
     fun previewUserAgent(type: SourceType, text: String): String? =
         text.trim().ifBlank { userAgent(type) }

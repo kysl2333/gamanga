@@ -448,11 +448,13 @@ internal fun CacheSettingsSection(
             cacheBusy = true
             scope.launch {
                 try {
-                    val err = withContext(Dispatchers.IO) { dm.relocate(target.toPath()) }
+                    val effectiveTarget = DownloadManager.resolveUserSelectedRoot(target.toPath())
+                    val err = withContext(Dispatchers.IO) { dm.relocate(effectiveTarget) }
                     if (err == null) {
-                        repository.setPref(LibraryRepository.PREF_DOWNLOAD_ROOT, target.absolutePath)
+                        val actualPath = dm.rootDir().toAbsolutePath().toString()
+                        repository.setPref(LibraryRepository.PREF_DOWNLOAD_ROOT, actualPath)
                         loadDownloadUsage()
-                        say("缓存位置已更改，文件已搬到 ${target.absolutePath}", false)
+                        say("缓存位置已更改，文件已搬到 $actualPath", false)
                     } else {
                         say(err, true)
                     }
@@ -828,14 +830,7 @@ internal fun CacheSettingsSection(
                                 try {
                                     val result = withContext(Dispatchers.IO) { CefRuntime.removeRuntime() }
                                     loadCefStats()
-                                    val (msg, isErr) = when {
-                                        result.runtimeSkipped ->
-                                            "已清理缓存（释放 ${DownloadManager.formatBytes(result.freedBytes)}），但跳过非受控的自定义内核目录；请手动确认后清理。" to true
-                                        result.remainingBytes > 0L ->
-                                            "已释放 ${DownloadManager.formatBytes(result.freedBytes)}，仍有 ${DownloadManager.formatBytes(result.remainingBytes)} 正被浏览器占用未能删除；请关闭并重启应用后再试。" to true
-                                        else ->
-                                            "已移除浏览器内核与缓存（释放 ${DownloadManager.formatBytes(result.freedBytes)}）。" to false
-                                    }
+                                    val (msg, isErr) = CefRuntime.formatRemoveFeedback(result, DownloadManager::formatBytes)
                                     say(msg, isErr)
                                 } finally {
                                     cefBusy = false

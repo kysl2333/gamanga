@@ -4,6 +4,7 @@ package app.gamanga.desktop.ui.shell
 internal enum class NavItem(val label: String) {
     RECOMMEND("推荐"),
     LIBRARY("书架"),
+    FAVORITES("收藏"),
     LOCAL_LIBRARY("本地书库"),
     BROWSE("浏览"),
     HISTORY("历史"),

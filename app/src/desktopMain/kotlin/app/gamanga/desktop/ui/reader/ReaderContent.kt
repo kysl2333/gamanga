@@ -132,6 +132,7 @@ internal fun PageSpread(
                 headers,
                 READER_DISPLAY_MAX_SIDE,
                 READER_DISPLAY_MAX_PIXELS,
+                mediaAccess = p.mediaAccess,
             ) ?: upscaleModel?.let { model ->
                 app.gamanga.desktop.core.upscale.MangaUpscaleService.peek(
                     p.url,
@@ -289,6 +290,7 @@ internal fun PageSpread(
                             upscaleGpu = upscaleGpu,
                             upscaleRevision = upscaleRevision,
                             antiMoire = antiMoire,
+                            mediaAccess = page.mediaAccess,
                             onRatioKnown = { r -> onPageRatioKnown(actualIdx, r) },
                         )
                         val overlayItems = pageTranslations[actualIdx]

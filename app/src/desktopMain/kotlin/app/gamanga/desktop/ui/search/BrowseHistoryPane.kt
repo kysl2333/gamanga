@@ -34,7 +34,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -51,18 +50,19 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.gamanga.desktop.data.BrowseHistoryEntry
-import app.gamanga.desktop.data.CoverCache
-import app.gamanga.desktop.data.CustomCoverStore
+import app.gamanga.desktop.ui.library.rememberMangaCoverUri
 import app.gamanga.desktop.source.sourceNameOf
 import app.gamanga.desktop.ui.shell.DockIcons
 import app.gamanga.desktop.ui.shell.DockMetrics
-import app.gamanga.desktop.ui.shell.RoundAction
 import app.gamanga.desktop.ui.shell.MenuItemRow
-import app.gamanga.desktop.ui.shell.TextAction
 import app.gamanga.desktop.ui.shell.MenuSeparator
+import app.gamanga.desktop.ui.shell.MultiActionItem
+import app.gamanga.desktop.ui.shell.MultiSelectActionBar
+import app.gamanga.desktop.ui.shell.TextAction
 import app.gamanga.desktop.ui.shell.UndoBar
 import app.gamanga.desktop.ui.shell.UndoRequest
 import app.gamanga.desktop.ui.shell.WindowMenu
+import app.gamanga.desktop.ui.shell.rememberMultiSelectState
 import app.gamanga.desktop.ui.shell.rememberUndoState
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
@@ -119,12 +119,14 @@ fun BrowseHistoryPane(
     modifier: Modifier = Modifier,
 ) {
     // 多选 / 右键菜单都是**页面级**的一个（每张卡各持一个 Popup 会在滚动时残留）
-    var multi by remember { mutableStateOf(false) }
-    var picked by remember { mutableStateOf(emptySet<String>()) }
+    val multiSelect = rememberMultiSelectState()
     var ctx by remember { mutableStateOf<CtxTarget?>(null) }
     // 三条删除路径共用一份回撤状态：连续删两次时新提示覆盖旧的并重置 6 秒倒计时
     val undo = rememberUndoState()
-    val coverVersion by CustomCoverStore.version.collectAsState()
+
+    LaunchedEffect(items) {
+        multiSelect.retainValid(items.mapTo(HashSet(items.size)) { it.key })
+    }
 
     /**
      * 三条删除路径的唯一入口：**先抓快照，再删，最后弹回撤条**。
@@ -162,7 +164,7 @@ fun BrowseHistoryPane(
                         item(span = { GridItemSpan(maxLineSpan) }, key = "sec-search-history") {
                             SearchHistorySection(
                                 keywords = searchHistory,
-                                multi = multi,
+                                multi = multiSelect.active,
                                 onPick = onPickSearchKeyword,
                                 onDelete = { kw ->
                                     onDeleteSearchKeyword(kw)
@@ -180,46 +182,38 @@ fun BrowseHistoryPane(
                         item(span = { GridItemSpan(maxLineSpan) }, key = "sec-browse-history") {
                             HistoryHeader(
                                 count = items.size,
-                                multi = multi,
+                                multi = multiSelect.active,
                                 onClearAll = {
                                     // 快照必须在清空之前取（清完 items 就是空列表了）
                                     val snapshot = items
-                                    multi = false
-                                    picked = emptySet()
+                                    multiSelect.exit()
                                     onClearAll()
                                     undo.show(UndoRequest("已清空浏览历史") { onRestore(snapshot) })
                                 },
                             )
                         }
                         items(items, key = { it.key }) { entry ->
-                            // 优先读自定义封面，其次读本地持久化封面缓存；未命中缓存时后台下载落盘
-                            val customCover = remember(entry.key, coverVersion) {
-                                CustomCoverStore.localUri(entry.key)
-                            }
-                            var cachedCover by remember(entry.coverUrl) {
-                                mutableStateOf(CoverCache.localUri(entry.coverUrl))
-                            }
-                            LaunchedEffect(entry.coverUrl, entry.source, customCover) {
-                                if (customCover == null && !entry.coverUrl.isNullOrBlank() && cachedCover == null) {
-                                    cachedCover = CoverCache.resolve(entry.coverUrl, entry.source)
-                                }
-                            }
+                            val coverUrl = rememberMangaCoverUri(
+                                mangaId = entry.key,
+                                remoteCoverUrl = entry.coverUrl,
+                                source = entry.source,
+                            )
                             SearchCard(
                                 title = entry.title,
-                                coverUrl = customCover ?: cachedCover ?: entry.coverUrl,
+                                coverUrl = coverUrl,
                                 placeholderColor = Tokens.Color.BgSunken,
                                 subtitle = sourceNameOf(entry.source),
-                                multi = multi,
-                                picked = entry.key in picked,
+                                sourceType = entry.source,
+                                multi = multiSelect.active,
+                                picked = entry.key in multiSelect.selectedIds,
                                 onClick = {
-                                    if (multi) {
-                                        picked = if (entry.key in picked) picked - entry.key
-                                        else picked + entry.key
+                                    if (multiSelect.active) {
+                                        multiSelect.toggle(entry.key)
                                     } else {
                                         onOpen(entry)
                                     }
                                 },
-                                onContextMenu = { pos -> if (!multi) ctx = CtxTarget(entry, pos) },
+                                onContextMenu = { pos -> if (!multiSelect.active) ctx = CtxTarget(entry, pos) },
                             )
                         }
                     } else {
@@ -247,33 +241,46 @@ fun BrowseHistoryPane(
         // 按钮藏在菜单栏下面」。根因就是这里写死 `padding(bottom = 18.dp)`——18dp 连 dock
         // 的顶边都够不着。现在和书架页读**同一份实测几何**：纵向 = dock 顶边 + 一段间距，
         // 横向 = dock 中心线偏移。以后 dock 怎么改，两页一起动。
-        MultiBar(
-            visible = multi,
-            count = picked.size,
-            onDelete = {
-                // 快照同样在删除之前取；picked 一清就查不到这批条目了
-                val targets = items.filter { it.key in picked }
-                picked = emptySet()
-                multi = false
-                deleteWithUndo(targets)
-            },
-            onExit = {
-                multi = false
-                picked = emptySet()
-            },
+        val allKeys = remember(items) { items.map { it.key } }
+        val allPicked = multiSelect.isAllSelected(allKeys)
+        val hasSelection = multiSelect.count > 0
+        MultiSelectActionBar(
+            visible = multiSelect.active,
+            actions = listOf(
+                MultiActionItem(
+                    icon = DockIcons.Pick,
+                    description = if (allPicked) "取消全选" else "全选",
+                    enabled = allKeys.isNotEmpty(),
+                    active = allPicked,
+                    onClick = { multiSelect.toggleSelectAll(allKeys) },
+                ),
+                MultiActionItem(
+                    icon = DockIcons.Trash,
+                    description = "删除所选",
+                    enabled = hasSelection,
+                    danger = hasSelection,
+                    badge = if (hasSelection) multiSelect.count.toString() else null,
+                    onClick = {
+                        val targets = items.filter { it.key in multiSelect.selectedIds }
+                        multiSelect.exit()
+                        deleteWithUndo(targets)
+                    },
+                ),
+                MultiActionItem(
+                    icon = DockIcons.Close,
+                    description = "退出多选",
+                    onClick = { multiSelect.exit() },
+                ),
+            ),
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(bottom = DockMetrics.floatingBottom)
                 .offset(x = DockMetrics.centerOffsetX),
         )
 
-        // 回撤条与多选条同一个位置（删除都会退出多选态），所以多选态下直接不挂：
-        // 否则 `MultiBar` 那 200ms 的淡出会和回撤条的浮起叠在同一处。
-        if (!multi) {
+        if (!multiSelect.active) {
             UndoBar(
                 state = undo,
-                // 只给对齐：底部让位（dock 高度 + 间距）由 `UndoBar` 内部统一加，
-                // 这里再给 bottom padding 会叠加成两份，条子被顶到半空
                 modifier = Modifier.align(Alignment.BottomCenter),
             )
         }
@@ -286,8 +293,7 @@ fun BrowseHistoryPane(
                 }
                 MenuItemRow("多选", DockIcons.Pick, danger = false) {
                     ctx = null
-                    multi = true
-                    picked = setOf(target.entry.key)
+                    multiSelect.enter(target.entry.key)
                 }
                 MenuSeparator()
                 MenuItemRow("删除记录", DockIcons.Trash, danger = true) {
@@ -443,57 +449,6 @@ private fun HistoryHeader(count: Int, multi: Boolean, onClearAll: () -> Unit) {
         if (!multi) {
             TextAction(text = "清除全部", danger = false, onClick = onClearAll)
         }
-    }
-}
-
-/**
- * 多选操作条：**与书架页同一套两个圆钮**（用户）。
- *
- * 用户给了书架那张图（红底垃圾桶 + 白底叉）说「历史页多选对齐书架页的按钮风格」。
- * 原来这里是白胶囊 + 「已选 N 部 / 删除 / 取消」三个文字键——同一功能两种长相。
- * 现在直接复用 `ui/shell/RoundAction`：删掉的份数挂在垃圾桶右上角标上，
- * 不再是左侧那行「已选 N 部」文字（书架页也没有这行）。
- */
-@Composable
-private fun MultiBar(
-    visible: Boolean,
-    count: Int,
-    onDelete: () -> Unit,
-    onExit: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val appear by animateFloatAsState(
-        targetValue = if (visible) 1f else 0f,
-        animationSpec = tween(200, easing = Tokens.Motion.DrawerEasing),
-        label = "multiBarAppear",
-    )
-    if (appear <= 0.01f) return
-    val enabled = visible && count > 0
-    Row(
-        modifier.graphicsLayer {
-            alpha = appear
-            // 与书架页一致：从下方 8dp 浮起（书架用 translationY，这里也用它，别用缩放）
-            translationY = (1f - appear) * 8.dp.toPx()
-        },
-        horizontalArrangement = Arrangement.spacedBy(14.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        RoundAction(
-            icon = DockIcons.Trash,
-            description = "删除所选",
-            danger = enabled,
-            enabled = enabled,
-            badge = if (count > 0) count.toString() else null,
-            onClick = onDelete,
-        )
-        RoundAction(
-            icon = DockIcons.Close,
-            description = "退出多选",
-            danger = false,
-            enabled = visible,
-            badge = null,
-            onClick = onExit,
-        )
     }
 }
 

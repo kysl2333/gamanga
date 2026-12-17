@@ -178,6 +178,7 @@ fun GlobalSearchPane(
                                 coverUrl = item.entry.coverUrl,
                                 placeholderColor = Color(item.coverColorArgb),
                                 subtitle = item.chapterLabel,
+                                sourceType = item.entry.source,
                                 onClick = { onOpenShelf(item) },
                             )
                         }
@@ -223,6 +224,7 @@ fun GlobalSearchPane(
                                             coverUrl = manga.coverUrl,
                                             placeholderColor = Tokens.Color.BgSunken,
                                             subtitle = manga.author,
+                                            sourceType = type,
                                             onClick = { onOpenSource(type, manga) },
                                         )
                                     }
@@ -588,6 +590,7 @@ internal fun SearchCard(
     multi: Boolean = false,
     picked: Boolean = false,
     onContextMenu: ((Offset) -> Unit)? = null,
+    sourceType: app.gamanga.desktop.model.SourceType? = null,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
@@ -656,6 +659,7 @@ internal fun SearchCard(
                     modifier = Modifier.fillMaxSize(),
                     contentScale = ContentScale.Crop,
                     maxDecodeSide = ImageCache.COVER_MAX_SIDE,
+                    mediaAccess = app.gamanga.desktop.data.CoverCache.mediaAccessFor(coverUrl, sourceType),
                 )
             }
             if (multi) {

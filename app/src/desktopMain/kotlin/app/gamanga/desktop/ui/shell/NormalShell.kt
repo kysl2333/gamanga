@@ -36,6 +36,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -432,23 +433,25 @@ private fun BottomDock(
             horizontalArrangement = Arrangement.spacedBy(DockGap),
         ) {
             visibleItems.forEach { item ->
-                DockButton(
-                    item = item,
-                    active = item == selected,
-                    downloading = downloading && item == NavItem.DOWNLOADS,
-                    searching = searchPhase == app.gamanga.desktop.ui.search.SearchStatus.Phase.Searching &&
-                        item == NavItem.BROWSE,
-                    // 下载完成 / 搜索完成都走同一套「绿底打勾」
-                    done = (showDone && item == NavItem.DOWNLOADS) ||
-                        (searchDone && item == NavItem.BROWSE),
-                    onClick = {
-                        onSelect(item)
-                        // 名字只在「点了」之后出现，1 秒后自动消失
-                        bubbleItem = item
-                        bubbleVisible = true
-                        bubbleSeq++
-                    },
-                )
+                key(item) {
+                    DockButton(
+                        item = item,
+                        active = item == selected,
+                        downloading = downloading && item == NavItem.DOWNLOADS,
+                        searching = searchPhase == app.gamanga.desktop.ui.search.SearchStatus.Phase.Searching &&
+                            item == NavItem.BROWSE,
+                        // 下载完成 / 搜索完成都走同一套「绿底打勾」
+                        done = (showDone && item == NavItem.DOWNLOADS) ||
+                            (searchDone && item == NavItem.BROWSE),
+                        onClick = {
+                            onSelect(item)
+                            // 名字只在「点了」之后出现，1 秒后自动消失
+                            bubbleItem = item
+                            bubbleVisible = true
+                            bubbleSeq++
+                        },
+                    )
+                }
             }
         }
         }

@@ -2,7 +2,9 @@ package app.gamanga.desktop.data
 
 import app.gamanga.desktop.core.AppLog
 import app.gamanga.desktop.core.AppModeStore
+import app.gamanga.desktop.core.SafeFileOps
 import app.gamanga.desktop.core.isLocalOrSelfHostedSource
+import app.gamanga.desktop.core.sanitizeText
 import app.gamanga.desktop.db.DownloadChapter
 import app.gamanga.desktop.db.GamangaDatabase
 import app.gamanga.desktop.db.SelectDownloadsWithTitle
@@ -11,6 +13,7 @@ import app.gamanga.desktop.source.CopyGuard
 import app.gamanga.desktop.source.CopyRestrictedException
 import app.gamanga.desktop.source.Http
 import app.gamanga.desktop.source.HttpException
+import app.gamanga.desktop.source.MediaAccess
 import app.gamanga.desktop.source.PageCache
 import app.gamanga.desktop.source.PageImage
 import app.gamanga.desktop.source.SourceChapter
@@ -38,6 +41,7 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.net.URI
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.Paths
 import java.nio.file.StandardCopyOption
@@ -95,6 +99,9 @@ private class StalePageCacheException(cause: Throwable) : Exception(cause)
  * 拒绝删除。杜绝「把系统或其他不相关文件删掉」的最坏情况。
  */
 private const val MARKER_NAME = ".gamanga-downloads"
+
+/** 已登记归属的漫画缓存子目录清单文件名（仅清单内对象允许自动孤儿清理）。 */
+private const val OWNED_DIRS_FILE = ".gamanga-owned-dirs.json"
 
 /**
  * 一个章节的下载任务（UI 直接消费）。
@@ -155,10 +162,10 @@ class DownloadManager(
         Sources.of(type)?.pages(chapterId) ?: emptyList()
     },
     private val fetchPage: suspend (PageImage, SourceType?) -> ByteArray = { page, type ->
-        Http.getBytes(
-            page.url,
-            page.requestHeaders(),
-            sourceType = type
+        Http.getImageBytes(
+            url = page.url,
+            headers = page.requestHeaders(),
+            sourceType = type,
         )
     },
     private val copyDirectory: (Path, Path) -> Unit = { source, target ->
@@ -180,6 +187,10 @@ class DownloadManager(
      * 单次读写只有几十微秒，串行化代价远小于风险。
      */
     private val dbLock = Any()
+
+    /** 受控漫画目录登记表：仅经本应用创建或数据库登记的目录名才允许进入自动孤儿清理。 */
+    private val ownedDirsLock = Any()
+    private val ownedMangaDirs = LinkedHashSet<String>()
 
     private inline fun <T> withDb(block: () -> T): T = synchronized(dbLock, block)
 
@@ -238,18 +249,9 @@ class DownloadManager(
     init {
         reloadFromDb()
         ensureMarker()
+        loadAndSeedOwnedMangaDirs()
         // 孤儿清理的判据是「**库里还有没有这一行 manga**」，不是「它在不在书架上」。
-        //
-        // 上一版订阅的是 `libraryItems`（只含 `inLibrary = 1`）→ 用户把漫画「移出书架」
-        // （软移出，只翻标志位，行还在）之后，这本书立刻被判成孤儿：
-        // 下载行删掉、磁盘目录 `deleteRecursively()`、内存镜像清空 —— 用户看到的就是
-        // 「移除书架后下载页这本漫画完全消失了」。而下载缓存按是**该留的**
-        // （「清除所有数据」都要保留下载缓存，更别说只是移出书架）。
-        //
-        // 换成 `allMangaIds` 后语义正确：
-        //  - 软移出（`hideFromLibrary`）：manga 行还在 → 下载保留 ✓
-        //  - 真删（`removeFromLibrary` / 多选删除）：manga 行没了，`downloadChapter` 已被
-        //    外键级联删掉，磁盘目录按孤儿清 ✓（这条路径本来就是对的）
+        // 仅清理已登记归属的漫画缓存目录，绝不用目录差集误删用户旁路子目录。
         libraryRepository?.let { repo ->
             scope.launch {
                 // null = 还没读到库，别动手（否则第一次 collect 的空集合会把缓存全清）
@@ -258,18 +260,107 @@ class DownloadManager(
         }
     }
 
+    private fun dirKey(name: String): String = SafeFileOps.normalizeRelativeKey(name)
+
+    private fun hasValidMarker(dir: Path = rootDir): Boolean =
+        !SafeFileOps.isLinkOrJunction(dir) &&
+            Files.isRegularFile(dir.resolve(MARKER_NAME), LinkOption.NOFOLLOW_LINKS)
+
     /**
-     * 确保缓存根目录有归属标记。
+     * 确保受控缓存根目录有归属标记。
      *
-     * 批量清理（全部清理 / 孤儿清理）动手前先查这个文件——没有标记的目录
-     * 「不是我们的缓存目录」，拒绝删除。默认位置和 relocate 的新位置都会建。
+     * CONSTRAINT: 若已存在的非空目录无标记且含数据库未登记的条目（用户配置误指含旁路文件的目录），
+     * 绝不自动盖章接管，防止后续清理误认为受控目录。
      */
     private fun ensureMarker() {
         runCatching {
-            Files.createDirectories(rootDir)
-            val marker = rootDir.resolve(MARKER_NAME).toFile()
-            if (!marker.exists()) marker.writeText("Gamanga downloads cache root\n")
+            if (SafeFileOps.isLinkOrJunction(rootDir)) {
+                AppLog.w("Download", "ensureMarker skipped symlink/junction root: $rootDir")
+                return
+            }
+            val marker = rootDir.resolve(MARKER_NAME)
+            if (Files.isRegularFile(marker, LinkOption.NOFOLLOW_LINKS)) return
+            if (Files.exists(rootDir, LinkOption.NOFOLLOW_LINKS)) {
+                val dbKnownKeys = withDb { queries.selectAllDownloads().executeAsList() }
+                    .mapTo(HashSet()) { dirKey(sanitizePathSegment(it.mangaId)) }
+                val allowedMetaKeys = setOf(MARKER_NAME, OWNED_DIRS_FILE, "$OWNED_DIRS_FILE.tmp")
+                    .mapTo(HashSet(), ::dirKey)
+                val hasForeign = Files.newDirectoryStream(rootDir).use { stream ->
+                    stream.any { child ->
+                        val key = dirKey(child.fileName?.toString().orEmpty())
+                        key !in allowedMetaKeys && key !in dbKnownKeys
+                    }
+                }
+                if (hasForeign) {
+                    AppLog.w("Download", "ensureMarker skipped unmanaged non-empty root: $rootDir")
+                    return
+                }
+            } else {
+                Files.createDirectories(rootDir)
+            }
+            Files.writeString(marker, "Gamanga downloads cache root\n")
         }.onFailure { AppLog.w("Download", "ensureMarker failed at $rootDir: ${it.message}") }
+    }
+
+    private fun loadAndSeedOwnedMangaDirs() {
+        val dbKnownDirs = withDb { queries.selectAllDownloads().executeAsList() }
+            .mapTo(LinkedHashSet()) { sanitizePathSegment(it.mangaId) }
+            .filter { it.isNotEmpty() }
+        val loaded = readOwnedMangaDirsFile(rootDir)
+        synchronized(ownedDirsLock) {
+            ownedMangaDirs.clear()
+            ownedMangaDirs.addAll(loaded)
+            val changed = ownedMangaDirs.addAll(dbKnownDirs)
+            if ((changed || !Files.exists(rootDir.resolve(OWNED_DIRS_FILE), LinkOption.NOFOLLOW_LINKS)) &&
+                hasValidMarker(rootDir) && ownedMangaDirs.isNotEmpty()
+            ) {
+                writeOwnedMangaDirsFile(rootDir, ownedMangaDirs)
+            }
+        }
+    }
+
+    private fun registerOwnedMangaDir(mangaId: String) {
+        val seg = sanitizePathSegment(mangaId)
+        if (seg.isEmpty()) return
+        synchronized(ownedDirsLock) {
+            if (ownedMangaDirs.add(seg) && hasValidMarker(rootDir)) {
+                writeOwnedMangaDirsFile(rootDir, ownedMangaDirs)
+            }
+        }
+    }
+
+    private fun unregisterOwnedMangaDirs(dirNames: Collection<String>) {
+        if (dirNames.isEmpty()) return
+        val dropKeys = dirNames.mapTo(HashSet(), ::dirKey)
+        synchronized(ownedDirsLock) {
+            if (ownedMangaDirs.removeAll { dirKey(it) in dropKeys } && hasValidMarker(rootDir)) {
+                writeOwnedMangaDirsFile(rootDir, ownedMangaDirs)
+            }
+        }
+    }
+
+    private fun snapshotOwnedMangaDirs(): Set<String> = synchronized(ownedDirsLock) {
+        ownedMangaDirs.toSet()
+    }
+
+    private fun readOwnedMangaDirsFile(dir: Path): Set<String> = runCatching {
+        val file = dir.resolve(OWNED_DIRS_FILE)
+        if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) return emptySet()
+        Json.parseToJsonElement(Files.readString(file)).jsonArray
+            .mapNotNull { it.jsonPrimitive.contentOrNull?.trim() }
+            .filter { it.isNotEmpty() && !it.contains('/') && !it.contains('\\') && it != "." && it != ".." }
+            .toSet()
+    }.getOrDefault(emptySet())
+
+    private fun writeOwnedMangaDirsFile(dir: Path, names: Set<String>) {
+        if (SafeFileOps.isLinkOrJunction(dir)) return
+        runCatching {
+            val payload = buildJsonArray { names.sorted().forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) } }
+            val tmp = dir.resolve("$OWNED_DIRS_FILE.tmp")
+            val target = dir.resolve(OWNED_DIRS_FILE)
+            Files.writeString(tmp, payload.toString())
+            Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING)
+        }.onFailure { AppLog.w("Download", "writeOwnedMangaDirsFile failed at $dir: ${it.message}") }
     }
 
     // ---- 对外 API ----
@@ -292,7 +383,7 @@ class DownloadManager(
             }) return emptyList()
         // 必须走 Path.toUri()：File.toURI() 在 Windows 上产出 `file:/D:/...`
         // （单斜杠），ImageCache 的 file:// 前缀匹配会漏。
-        return files.map { PageImage(url = it.toPath().toUri().toString()) }
+        return files.map { PageImage(url = it.toPath().toUri().toString(), mediaAccess = MediaAccess.TRUSTED_LOCAL) }
     }
 
     /**
@@ -341,6 +432,7 @@ class DownloadManager(
             )
             val now = System.currentTimeMillis()
             persist(task, now)
+            registerOwnedMangaDir(mangaId)
             _tasks.update { it + (id to task.copy(updatedAt = now)) }
             added += id
         }
@@ -366,7 +458,7 @@ class DownloadManager(
         withDb { queries.deleteDownload(chapterLocalId) }
         row?.let {
             sourceTypeOf(it.mangaId)?.let { type -> PageCache.invalidate(type, it.chapterId) }
-            chapterDir(it.mangaId, it.chapterId).toFile().deleteRecursively()
+            SafeFileOps.deleteTreeSafelyNoFollow(chapterDir(it.mangaId, it.chapterId), boundaryRoot = rootDir)
         }
         _tasks.update { it - chapterLocalId }
         _pausedTasks.update { it - chapterLocalId }
@@ -516,8 +608,8 @@ class DownloadManager(
      * @return false = 该目录没有归属标记（不是 Gamanga 缓存目录），未删任何东西。
      */
     fun clearAllCache(): Boolean {
-        if (!rootDir.resolve(MARKER_NAME).toFile().exists()) {
-            AppLog.w("Download", "clearAllCache rejected: no marker in ${rootDir.toAbsolutePath()}")
+        if (!hasValidMarker(rootDir)) {
+            AppLog.w("Download", "clearAllCache rejected: no valid marker in ${rootDir.toAbsolutePath()}")
             return false
         }
         // 先停在飞任务：协程每写一页前都查行，行没了它们会自停自清
@@ -531,15 +623,21 @@ class DownloadManager(
                 }
             }
         }
-        // 白名单删除：只删 DB 登记过的漫画目录（sanitize 规则与建目录时一致）。
-        // 并发删（一部一协程）：几千个小文件在 Windows 上串行删很慢——
-        // 用户实测「全部清理转圈挺久」。
-        val names = rows.map { sanitizePathSegment(it.mangaId) }.toSet()
-        runBlocking {
+        // 白名单删除：只删 DB 登记过的漫画目录（sanitize 规则与建目录时一致），绝不跟随重解析点。
+        val names = rows.map { sanitizePathSegment(it.mangaId) }.filter { it.isNotEmpty() }.toSet()
+        val deletedNames = runBlocking {
             names.map { name ->
-                async(Dispatchers.IO) { rootDir.resolve(name).toFile().deleteRecursively() }
-            }.awaitAll()
+                async(Dispatchers.IO) {
+                    val target = rootDir.resolve(name)
+                    val ok = SafeFileOps.deleteTreeSafelyNoFollow(target, boundaryRoot = rootDir)
+                    if (!ok) {
+                        AppLog.w("Download", "clearAllCache: skipped or locked entries under $target")
+                    }
+                    if (!Files.exists(target, LinkOption.NOFOLLOW_LINKS)) name else null
+                }
+            }.awaitAll().filterNotNull()
         }
+        unregisterOwnedMangaDirs(deletedNames)
         _tasks.value = emptyMap()
         _pausedTasks.value = emptySet()
         paused = false
@@ -569,15 +667,33 @@ class DownloadManager(
         if (newPath.startsWith(oldPath) || oldPath.startsWith(newPath)) {
             return "更改失败：新旧缓存目录不能互相包含"
         }
+        if (SafeFileOps.isLinkOrJunction(newRoot)) {
+            return "更改失败：目标目录是符号链接或目录联结，不能作为下载缓存位置"
+        }
         if (newRoot.isDangerousUserOrSystemRoot()) {
             val msg = "已拒绝：${newRoot.toAbsolutePath()} 是系统/个人目录，不能作为下载缓存位置"
             AppLog.w("Download", "relocate rejected: ${newRoot.toAbsolutePath()}")
             return msg
         }
         val whitelist = withDb { queries.selectAllDownloads().executeAsList() }
-            .map { sanitizePathSegment(it.mangaId) }.toSet()
-        if (whitelist.any { Files.exists(newRoot.resolve(it)) }) {
+            .map { sanitizePathSegment(it.mangaId) }.filter { it.isNotEmpty() }.toSet()
+        if (whitelist.any { Files.exists(newRoot.resolve(it), LinkOption.NOFOLLOW_LINKS) }) {
             return "更改失败：目标存在同名文件或漫画目录，请选择空目录"
+        }
+        if (Files.exists(newRoot, LinkOption.NOFOLLOW_LINKS)) {
+            if (!Files.isDirectory(newRoot, LinkOption.NOFOLLOW_LINKS)) {
+                return "更改失败：目标路径已存在同名文件，请选择空目录或专用缓存子目录"
+            }
+            val allowedMetaKeys = setOf(MARKER_NAME, OWNED_DIRS_FILE, "$OWNED_DIRS_FILE.tmp")
+                .mapTo(HashSet(), ::dirKey)
+            val hasForeign = runCatching {
+                Files.newDirectoryStream(newRoot).use { stream ->
+                    stream.any { child -> dirKey(child.fileName?.toString().orEmpty()) !in allowedMetaKeys }
+                }
+            }.getOrDefault(true)
+            if (hasForeign) {
+                return "更改失败：目标目录非空且包含其他文件，请选择空目录或专用缓存子目录"
+            }
         }
         val wasPaused = paused
         paused = true
@@ -609,24 +725,35 @@ class DownloadManager(
                 }
             }
             val marker = newRoot.resolve(MARKER_NAME)
-            if (!Files.exists(marker)) Files.writeString(marker, "Gamanga downloads cache root\n")
+            if (!Files.exists(marker, LinkOption.NOFOLLOW_LINKS)) {
+                Files.writeString(marker, "Gamanga downloads cache root\n")
+            }
+            writeOwnedMangaDirsFile(newRoot, whitelist)
             copied = true
         } catch (e: Exception) {
-            published.forEach { it.toFile().deleteRecursively() }
+            published.forEach { SafeFileOps.deleteTreeSafelyNoFollow(it, boundaryRoot = newRoot) }
             AppLog.e("Download", "relocate copy failed to ${newRoot.toAbsolutePath()}", e)
             return "更改失败：目标磁盘空间不足或没有写入权限"
         } finally {
-            staging?.toFile()?.deleteRecursively()
+            staging?.let { SafeFileOps.deleteTreeSafelyNoFollow(it, boundaryRoot = newRoot) }
             // 切根前仍保持暂停，避免恢复的协程在旧目录抢写。
             if (!copied) {
                 paused = wasPaused
                 if (!wasPaused) resumeInterrupted()
             }
         }
-        // 搬运成功：清空旧目录白名单部分、切换根目录、恢复被中断的下载
-        whitelist.forEach { name -> rootDir.resolve(name).toFile().deleteRecursively() }
+        // 搬运成功：安全清空旧目录白名单部分、切换根目录并更新登记表、恢复被中断的下载
+        val oldRoot = rootDir
+        whitelist.forEach { name ->
+            SafeFileOps.deleteTreeSafelyNoFollow(oldRoot.resolve(name), boundaryRoot = oldRoot)
+        }
         rootDir = newRoot
-        ensureMarker() // 新目录同样打上归属标记，后续清理才敢动手
+        ensureMarker()
+        synchronized(ownedDirsLock) {
+            ownedMangaDirs.clear()
+            ownedMangaDirs.addAll(whitelist)
+            writeOwnedMangaDirsFile(newRoot, ownedMangaDirs)
+        }
         paused = wasPaused
         if (!wasPaused) resumeInterrupted()
         AppLog.i("Download", "relocated root to ${newRoot.toAbsolutePath()} (${whitelist.size} manga dir(s))")
@@ -636,9 +763,8 @@ class DownloadManager(
     /** 当前下载缓存根目录。 */
     fun rootDir(): Path = rootDir
 
-    /** 目录占用字节（不存在/读不了返回 0）。 */
-    private fun dirSize(dir: Path): Long =
-        dir.toFile().walkTopDown().filter { it.isFile }.sumOf { it.length() }
+    /** 目录占用字节（不存在/读不了返回 0，绝不跟随符号链接或目录联结）。 */
+    private fun dirSize(dir: Path): Long = SafeFileOps.directoryBytesNoFollow(dir)
 
     // ---- 队列泵 ----
 
@@ -1003,7 +1129,7 @@ class DownloadManager(
             // 自清：任务行没了（被 delete 删掉）就把自己写的目录删掉。
             // delete() 也删，但协程可能比它晚一步刚建好目录——两边都删才收敛。
             if (!taskExists(id)) {
-                chapterDir(task.mangaId, task.chapterId).toFile().deleteRecursively()
+                SafeFileOps.deleteTreeSafelyNoFollow(chapterDir(task.mangaId, task.chapterId), boundaryRoot = rootDir)
             }
             pump() // 这一章让出槽位，队列里下一章补上
         }
@@ -1035,7 +1161,7 @@ class DownloadManager(
                 }
                 if ((e is HttpException && e.status in setOf(210, 429)) || e.isQuotaError || e.isGoneError) {
                     throw DownloadException(
-                        "第 $pageNo/$total 页下载失败：${e.message ?: "图片获取失败"}", e
+                        sanitizeText("第 $pageNo/$total 页下载失败：${e.message ?: "图片获取失败"}"), e
                     )
                 }
                 last = e
@@ -1043,13 +1169,15 @@ class DownloadManager(
             }
         }
         val reason = last?.message ?: last?.let { it::class.simpleName } ?: "未知错误"
-        throw DownloadException("第 $pageNo/$total 页下载失败（重试 ${PAGE_FETCH_ATTEMPTS} 次仍失败）：$reason", last)
+        throw DownloadException(sanitizeText("第 $pageNo/$total 页下载失败（重试 ${PAGE_FETCH_ATTEMPTS} 次仍失败）：$reason"), last)
     }
 
     /** 失败展示信息：已带上下文的（[DownloadException]）原样用，裸异常补上章节名。 */
     private fun Throwable.displayMessage(chapterName: String): String =
-        if (this is DownloadException) message ?: "下载失败"
-        else "《$chapterName》下载失败：${message ?: this::class.simpleName ?: "未知错误"}"
+        sanitizeText(
+            if (this is DownloadException) message ?: "下载失败"
+            else "《$chapterName》下载失败：${message ?: this::class.simpleName ?: "未知错误"}"
+        )
 
     // ---- 孤儿清理（移出书架后的磁盘文件 + DB 行）----
 
@@ -1060,34 +1188,41 @@ class DownloadManager(
      * **不是**书架条目 —— 移出书架是软移出（只翻 `inLibrary`），下载缓存必须留着。
      */
     private fun cleanupOrphans(liveMangaIds: Set<String>) {
-        // 归属标记检查：没有标记的目录不是我们的缓存目录
-        // （用户 pref 指错地方时），只清 DB 行/镜像，绝不动磁盘上的其他文件。
-        val marked = rootDir.resolve(MARKER_NAME).toFile().exists()
-        // 目录名是 sanitize 过的，比对时用同一套规则（防止"komiic:228"与
-        // "komiic_228"这类理论撞名误删——撞名时保留，偏安全）
-        val liveDirs = liveMangaIds.map { sanitizePathSegment(it) }.toSet()
-        if (marked) {
-            rootDir.toFile().listFiles()?.forEach { child ->
-                if (child.isDirectory && child.name !in liveDirs) child.deleteRecursively()
+        // 目录名是 sanitize 过的，比对时用同一套规则且在 Windows 下大小写不敏感
+        val liveDirKeys = liveMangaIds.mapTo(HashSet()) { dirKey(sanitizePathSegment(it)) }
+        val dbOrphanRows = withDb {
+            queries.selectAllDownloads().executeAsList().filter { it.mangaId !in liveMangaIds }
+        }
+        val staleMirrorTasks = _tasks.value.values.filter { it.mangaId !in liveMangaIds }
+
+        // CONSTRAINT: 绝不通过遍历 rootDir 差集授权删除；仅允许清理在登记表、DB 或任务镜像中
+        // 确有应用归属记录的孤儿漫画目录，旧目录中无可靠归属的旁路内容一律原样保留。
+        val ownedCandidates = buildSet {
+            addAll(snapshotOwnedMangaDirs())
+            dbOrphanRows.forEach { add(sanitizePathSegment(it.mangaId)) }
+            staleMirrorTasks.forEach { add(sanitizePathSegment(it.mangaId)) }
+        }.filter { it.isNotEmpty() && dirKey(it) !in liveDirKeys }
+
+        if (hasValidMarker(rootDir)) {
+            val removed = mutableListOf<String>()
+            ownedCandidates.forEach { dirName ->
+                val child = rootDir.resolve(dirName)
+                if (Files.exists(child, LinkOption.NOFOLLOW_LINKS)) {
+                    SafeFileOps.deleteTreeSafelyNoFollow(child, boundaryRoot = rootDir)
+                }
+                if (!Files.exists(child, LinkOption.NOFOLLOW_LINKS)) {
+                    removed += dirName
+                }
             }
+            unregisterOwnedMangaDirs(removed)
         } else {
-            AppLog.w("Download", "cleanupOrphans skipped disk sweep: no marker in $rootDir")
+            AppLog.w("Download", "cleanupOrphans skipped disk sweep: no valid marker in $rootDir")
         }
-        // DB 行：**真删**（`removeFromLibrary` / 多选删除）时 manga 行没了，
-        // ON DELETE CASCADE 已经把下载行带走；这里兜底「行还在」的形态
-        // （如手动改库、FK 未生效的连接）。软移出（`hideFromLibrary`）行还在 → 不会被清。
+
         withDb {
-            val orphanIds = queries.selectAllDownloads().executeAsList()
-                .filter { it.mangaId !in liveMangaIds }
-                .map { it.id }
-            orphanIds.forEach { queries.deleteDownload(it) }
+            dbOrphanRows.forEach { queries.deleteDownload(it.id) }
         }
-        // 镜像：不能靠查库行来定孤儿——外键级联先删行的路径下，
-        // selectAllDownloads 早已查不到它们，但内存镜像不会自己消失，
-        // UI 会挂着幽灵任务。镜像按 mangaId 直接收。
-        val staleMirrorIds = _tasks.value.values
-            .filter { it.mangaId !in liveMangaIds }
-            .map { it.id }
+        val staleMirrorIds = staleMirrorTasks.map { it.id }
         if (staleMirrorIds.isNotEmpty()) {
             _tasks.update { map -> map - staleMirrorIds.toSet() }
             _pausedTasks.update { set -> set - staleMirrorIds.toSet() }
@@ -1249,84 +1384,123 @@ class DownloadManager(
     internal fun readCachedPageList(
         dir: Path,
         now: Long = System.currentTimeMillis(),
-    ): List<PageImage>? = try {
-        val file = dir.resolve(PAGES_CACHE_FILE)
-        if (!Files.isRegularFile(file)) {
-            null
-        } else {
-            val root = Json.parseToJsonElement(Files.readString(file)).jsonObject
-            val savedAt = root["savedAt"]?.jsonPrimitive?.longOrNull ?: 0L
-            if (savedAt <= 0L || now - savedAt > PAGES_CACHE_TTL_MS) {
-                null
-            } else {
-                val rawPages = root["pages"]?.jsonArray.orEmpty()
-                if (rawPages.isEmpty()) {
-                    null
-                } else {
-                    val parsed = rawPages.map { el ->
-                        val obj = el.jsonObject
-                        val url = obj["url"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                        if (!url.startsWith("http://") && !url.startsWith("https://")) {
-                            return null
-                        }
-                        PageImage(
-                            url = url,
-                            referer = obj["referer"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() },
-                            width = obj["width"]?.jsonPrimitive?.intOrNull ?: 0,
-                            height = obj["height"]?.jsonPrimitive?.intOrNull ?: 0,
-                        )
-                    }
-                    parsed
-                }
-            }
-        }
-    } catch (_: Throwable) {
-        null
-    }
+    ): List<PageImage>? = Companion.readCachedPageList(dir, now)
 
     internal fun writeCachedPageList(
         dir: Path,
         pages: List<PageImage>,
         now: Long = System.currentTimeMillis(),
-    ) {
-        if (pages.isEmpty()) return
-        runCatching {
-            Files.createDirectories(dir)
-            val tmp = dir.resolve("$PAGES_CACHE_FILE.tmp")
-            val target = dir.resolve(PAGES_CACHE_FILE)
-            val root = buildJsonObject {
-                put("savedAt", now)
-                put(
-                    "pages",
-                    buildJsonArray {
-                        pages.forEach { p ->
-                            add(
-                                buildJsonObject {
-                                    put("url", p.url)
-                                    p.referer?.let { put("referer", it) }
-                                    if (p.width > 0) put("width", p.width)
-                                    if (p.height > 0) put("height", p.height)
-                                }
-                            )
-                        }
-                    },
-                )
-            }
-            Files.writeString(tmp, root.toString())
-            Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING)
-        }
-    }
+    ) = Companion.writeCachedPageList(dir, pages, now)
 
-    internal fun deleteCachedPageList(dir: Path) {
-        runCatching {
-            Files.deleteIfExists(dir.resolve(PAGES_CACHE_FILE))
-            Files.deleteIfExists(dir.resolve("$PAGES_CACHE_FILE.tmp"))
-        }
-    }
+    internal fun deleteCachedPageList(dir: Path) = Companion.deleteCachedPageList(dir)
 
     companion object {
         private const val PREF_DOWNLOAD_PAUSED = "download.paused"
         private const val PREF_DOWNLOAD_PAUSED_TASKS = "download.pausedTasks"
+
+        internal fun readCachedPageList(
+            dir: Path,
+            now: Long = System.currentTimeMillis(),
+        ): List<PageImage>? = try {
+            val file = dir.resolve(PAGES_CACHE_FILE)
+            if (!Files.isRegularFile(file)) {
+                null
+            } else {
+                val root = Json.parseToJsonElement(Files.readString(file)).jsonObject
+                val savedAt = root["savedAt"]?.jsonPrimitive?.longOrNull ?: 0L
+                if (savedAt <= 0L || now - savedAt > PAGES_CACHE_TTL_MS) {
+                    null
+                } else {
+                    val rawPages = root["pages"]?.jsonArray.orEmpty()
+                    if (rawPages.isEmpty()) {
+                        null
+                    } else {
+                        val parsed = rawPages.map { el ->
+                            val obj = el.jsonObject
+                            val url = obj["url"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                            if (!url.startsWith("http://") && !url.startsWith("https://")) {
+                                return null
+                            }
+                            // CONSTRAINT: 旧版断点缓存若残留敏感查询参数（如 apiKey），立即作废删除并重新拉取无凭据列表。
+                            if (Http.stripSensitiveQueryParams(url) != url) {
+                                deleteCachedPageList(dir)
+                                return null
+                            }
+                            PageImage(
+                                url = url,
+                                referer = obj["referer"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() },
+                                width = obj["width"]?.jsonPrimitive?.intOrNull ?: 0,
+                                height = obj["height"]?.jsonPrimitive?.intOrNull ?: 0,
+                            )
+                        }
+                        parsed
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+            null
+        }
+
+        internal fun writeCachedPageList(
+            dir: Path,
+            pages: List<PageImage>,
+            now: Long = System.currentTimeMillis(),
+        ) {
+            if (pages.isEmpty()) return
+            runCatching {
+                Files.createDirectories(dir)
+                val tmp = dir.resolve("$PAGES_CACHE_FILE.tmp")
+                val target = dir.resolve(PAGES_CACHE_FILE)
+                val root = buildJsonObject {
+                    put("savedAt", now)
+                    put(
+                        "pages",
+                        buildJsonArray {
+                            pages.forEach { p ->
+                                add(
+                                    buildJsonObject {
+                                        put("url", Http.stripSensitiveQueryParams(p.url))
+                                        p.referer?.let { put("referer", it) }
+                                        if (p.width > 0) put("width", p.width)
+                                        if (p.height > 0) put("height", p.height)
+                                    }
+                                )
+                            }
+                        },
+                    )
+                }
+                Files.writeString(tmp, root.toString())
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING)
+            }
+        }
+
+        internal fun deleteCachedPageList(dir: Path) {
+            runCatching {
+                Files.deleteIfExists(dir.resolve(PAGES_CACHE_FILE))
+                Files.deleteIfExists(dir.resolve("$PAGES_CACHE_FILE.tmp"))
+            }
+        }
+
+        /** 用户在设置中自选目录时自动建立的专用下载缓存子目录名。 */
+        const val DEDICATED_CACHE_SUBDIR = "gamanga-downloads"
+
+        /**
+         * 将用户在设置中选择的目录解析为专用下载缓存根目录：
+         * - 危险系统/个人目录或符号链接/联结原样返回，交由 [relocate] 明确拒绝；
+         * - 已是专用子目录名或已带缓存标记的目录直接使用；
+         * - 其他目录一律落到 `<selected>/gamanga-downloads`，与用户其他文件严格隔离。
+         */
+        fun resolveUserSelectedRoot(selected: Path): Path {
+            val norm = selected.toAbsolutePath().normalize()
+            if (norm.isDangerousUserOrSystemRoot() || SafeFileOps.isLinkOrJunction(norm)) return norm
+            val leaf = norm.fileName?.toString().orEmpty()
+            if (leaf.equals(DEDICATED_CACHE_SUBDIR, ignoreCase = true) ||
+                Files.isRegularFile(norm.resolve(MARKER_NAME), LinkOption.NOFOLLOW_LINKS)
+            ) {
+                return norm
+            }
+            return norm.resolve(DEDICATED_CACHE_SUBDIR)
+        }
 
         /** 本地章节 id：与 chapter 表同构（"<mangaId>#<sourceChapterId>"）。 */
         fun chapterLocalId(mangaId: String, sourceChapterId: String) = "$mangaId#$sourceChapterId"

@@ -48,6 +48,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -68,7 +69,12 @@ import app.gamanga.desktop.data.CustomCoverStore
 import app.gamanga.desktop.data.DownloadManager
 import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.data.ShelfCategoryFilter
+import app.gamanga.desktop.data.SmartCollectionRule
+import app.gamanga.desktop.data.TagFilterMode
+import app.gamanga.desktop.data.ZhSearch
 import app.gamanga.desktop.data.filterShelfByCategory
+import app.gamanga.desktop.data.filterShelfByTags
+import app.gamanga.desktop.data.matchesSmartCollectionRule
 import app.gamanga.desktop.model.MangaEntry
 import app.gamanga.desktop.model.SourceType
 import app.gamanga.desktop.source.Http
@@ -87,15 +93,15 @@ import app.gamanga.desktop.ui.search.SearchTopBar
 import app.gamanga.desktop.ui.stats.StatsButton
 import app.gamanga.desktop.ui.search.dismissSearchFocusOnOutsidePress
 import app.gamanga.desktop.ui.search.rememberSearchBarBounds
-import app.gamanga.desktop.ui.shell.RoundAction
 import app.gamanga.desktop.ui.shell.DockIcons
-import app.gamanga.desktop.ui.shell.MenuItemRow
-import app.gamanga.desktop.ui.shell.MenuSeparator
-import app.gamanga.desktop.ui.shell.TextAction
-import app.gamanga.desktop.ui.shell.WindowMenu
 import app.gamanga.desktop.ui.shell.DockMetrics
+import app.gamanga.desktop.ui.shell.FavoriteActiveTint
+import app.gamanga.desktop.ui.shell.MultiActionItem
+import app.gamanga.desktop.ui.shell.MultiSelectActionBar
+import app.gamanga.desktop.ui.shell.TextAction
 import app.gamanga.desktop.ui.shell.UndoBar
 import app.gamanga.desktop.ui.shell.UndoRequest
+import app.gamanga.desktop.ui.shell.rememberMultiSelectState
 import app.gamanga.desktop.ui.shell.rememberUndoState
 import app.gamanga.desktop.ui.migrate.SourceMigrateDialog
 import app.gamanga.desktop.ui.theme.MixText
@@ -172,6 +178,9 @@ fun BookshelfScreen(
     }
     val categories by repository.categories.collectAsState()
     val mangaCategoryMap by repository.mangaCategoryMap.collectAsState()
+    val tags by repository.tags.collectAsState()
+    val mangaTagMap by repository.mangaTagMap.collectAsState()
+    val smartCollections by repository.smartCollections.collectAsState()
     val updateFeed by repository.updateFeed.collectAsState()
     // 章节刷新：每本书「有几话是没看过的」（key = 本地漫画 id），以及是否正在刷新
     val rawChapterUpdates by ChapterRefresh.pending.collectAsState()
@@ -187,6 +196,11 @@ fun BookshelfScreen(
 
     var query by remember { mutableStateOf("") }
     var selectedCategoryFilter by remember { mutableStateOf<ShelfCategoryFilter>(ShelfCategoryFilter.All) }
+    var selectedTagIds by remember { mutableStateOf(emptySet<String>()) }
+    var tagFilterMode by remember { mutableStateOf(TagFilterMode.AND) }
+    var activeSmartCollectionId by remember { mutableStateOf<String?>(null) }
+    var filterDrawerOpen by remember { mutableStateOf(false) }
+    var saveSmartDialogOpen by remember { mutableStateOf(false) }
     var localShowUpdateFeed by remember { mutableStateOf(false) }
     val effectiveShowUpdateFeed = showUpdateFeed ?: localShowUpdateFeed
     fun setUpdateFeedVisible(visible: Boolean) {
@@ -195,8 +209,16 @@ fun BookshelfScreen(
     }
     var categoryManagerOpen by remember { mutableStateOf(false) }
     var assignCategoryTargetIds by remember { mutableStateOf<List<String>?>(null) }
-    var multi by remember { mutableStateOf(false) }
-    var picked by remember { mutableStateOf(emptySet<String>()) }
+    val multiSelect = rememberMultiSelectState()
+    var tagEditItem by remember { mutableStateOf<LibraryRepository.ShelfItem?>(null) }
+    /** 右键菜单：目标条目 + 按下点的窗口坐标（null = 关）。 */
+    var ctx by remember { mutableStateOf<LibraryContextTarget?>(null) }
+    val undo = rememberUndoState()
+    val scope = rememberCoroutineScope()
+    var coverHint by remember { mutableStateOf<String?>(null) }
+    val coverController = rememberCustomCoverController(undo, scope)
+    var migrateTarget by remember { mutableStateOf<MangaEntry?>(null) }
+    val detail = rememberDetailHostState(repository, downloadManager)
 
     LaunchedEffect(categories) {
         val current = selectedCategoryFilter
@@ -212,38 +234,6 @@ fun BookshelfScreen(
     LaunchedEffect(pureLocalMode) {
         if (pureLocalMode) setUpdateFeedVisible(false)
     }
-    /** 右键菜单：目标条目 + 按下点的窗口坐标（null = 关）。 */
-    var ctx by remember { mutableStateOf<CtxTarget?>(null) }
-    /**
-     * 回撤条（共用件 `ui/shell/UndoBar.kt`）。「移出书架」「设置 / 取消自定义封面」都往这儿发，
-     * 停留计时、新旧提示互相覆盖由 `UndoState` 统一管——页面自己再写一个 `delay(6000)`
-     * 会和它抢（连续操作时前一条的计时器会把后一条提前清掉）。
-     */
-    val undo = rememberUndoState()
-    /** 自定义封面的网络下载 / 本地读文件用（两者都是 IO，不能挂在 UI 线程上）。 */
-    val scope = rememberCoroutineScope()
-    /** 自定义封面失败时的轻提示（不弹回撤条：没有可撤销的动作）。 */
-    var coverHint by remember { mutableStateOf<String?>(null) }
-    /**
-     * 自定义封面弹窗的目标 manga id（null = 关着）。
-     *
-     * 不再直接弹系统 `JFileChooser`，改成项目自己的选图弹窗
-     * （本地文件 / 网络链接两种来源，见 `CoverPickerDialog`）。
-     */
-    var coverPickerFor by remember { mutableStateOf<String?>(null) }
-    /** 网络链接下载中（弹窗里显示「处理中…」并锁住按钮）。 */
-    var coverBusy by remember { mutableStateOf(false) }
-    /** 弹窗内的错误提示（链接写错 / 下载失败 / 文件不是图片）。 */
-    var coverError by remember { mutableStateOf<String?>(null) }
-    /** 换源弹窗的目标（null = 关着）。 */
-    var migrateTarget by remember { mutableStateOf<MangaEntry?>(null) }
-    /**
-     * 详情二级页宿主。
-     *
-     * 口径：「在书架页点击漫画封面时，在**该书架页内**展示二级详情页」。
-     * 上一版是跳到浏览页再弹，等于把用户从书架拽走，回来还要重新找位置。
-     */
-    val detail = rememberDetailHostState(repository, downloadManager)
 
     fun openDetailByLocalId(localId: String, showMigratedHint: Boolean = false) {
         scope.launch {
@@ -272,12 +262,31 @@ fun BookshelfScreen(
         openDetailByLocalId(targetId, showMigratedHint = true)
     }
 
-    val categoryScoped = remember(all, mangaCategoryMap, selectedCategoryFilter) {
-        filterShelfByCategory(all, mangaCategoryMap, selectedCategoryFilter)
+    val activeSmartRule = remember(activeSmartCollectionId, smartCollections) {
+        val sc = smartCollections.firstOrNull { it.id == activeSmartCollectionId } ?: return@remember null
+        SmartCollectionRule.decode(sc.ruleJson)
     }
-    val filtered = remember(categoryScoped, query) {
-        if (query.isBlank()) categoryScoped
-        else categoryScoped.filter { it.entry.title.contains(query.trim(), ignoreCase = true) }
+    // 统一过滤管线：书架主库 → 分类/智能合集 → 标签 AND/OR → ZhSearch 拼音搜索
+    val filtered = remember(all, mangaCategoryMap, selectedCategoryFilter, activeSmartRule, mangaTagMap, selectedTagIds, tagFilterMode, query) {
+        val scoped = filterShelfByCategory(all, mangaCategoryMap, selectedCategoryFilter)
+        val smartScoped = if (activeSmartRule != null) {
+            scoped.filter { item ->
+                matchesSmartCollectionRule(
+                    item = item,
+                    mangaCategoryIds = mangaCategoryMap[item.entry.id].orEmpty(),
+                    mangaTagIds = mangaTagMap[item.entry.id].orEmpty(),
+                    rule = activeSmartRule,
+                )
+            }
+        } else {
+            scoped
+        }
+        val tagScoped = filterShelfByTags(smartScoped, mangaTagMap, selectedTagIds, tagFilterMode)
+        if (query.isBlank()) tagScoped
+        else tagScoped.filter { ZhSearch.matches(it.entry.title, it.entry.author, query) }
+    }
+    LaunchedEffect(filtered) {
+        multiSelect.retainValid(filtered.mapTo(HashSet(filtered.size)) { it.entry.id })
     }
     // 继续阅读：有阅读记录的前 4 部，按最近阅读时间倒序。搜索时不出这一区（结果就是一区）
     val continueItems = remember(filtered, query) {
@@ -305,79 +314,9 @@ fun BookshelfScreen(
     fun removeItems(ids: List<String>) {
         if (ids.isEmpty()) return
         repository.hideFromLibrary(ids)
-        // 文案保持「已移出 N 项」，回撤仍是 restoreToLibrary（只翻 inLibrary 标志，进度不丢）
         undo.show(UndoRequest("已移出 ${ids.size} 项") { repository.restoreToLibrary(ids) })
         coverHint = null
-        picked = emptySet()
-        multi = false
-    }
-
-    /**
-     * 应用一张新封面（本地文件 / 网络图片共用）。
-     *
-     * **prevPath 必须在写盘之前读**——写完再读拿到的就是新路径，
-     * 撤销会「恢复成刚设置的那张」，等于没撤销。
-     */
-    fun applyCover(id: String, bytes: ByteArray) {
-        val prevPath = CustomCoverStore.localPath(id)
-        if (!CustomCoverStore.setFromBytes(id, bytes)) {
-            // 复制失败（磁盘满 / 文件被独占 / 不是图片）：轻提示，不给回撤（没有生效的动作可撤）
-            undo.dismiss()
-            coverError = "封面设置失败：这个文件不是可用的图片"
-            return
-        }
-        if (coverPickerFor == id) {
-            coverPickerFor = null
-            coverError = null
-        }
-        undo.show(
-            UndoRequest("已设置自定义封面") {
-                // 之前没有自定义封面 → 撤回到「用源站封面」；有 → 指回原来那张图
-                if (prevPath == null) CustomCoverStore.clear(id)
-                else CustomCoverStore.setToPath(id, prevPath)
-            }
-        )
-    }
-
-    /**
-     * 从网络链接设置封面（用户：「一种是网络链接下载图片」）。
-     *
-     * 下载在 IO 线程、**存的是字节不是链接**：原站删图 / 防盗链 / 改域名都不影响已设好的封面。
-     * 失败原因原样带到弹窗里（用户要能判断是链接写错还是站点挡了）。
-     */
-    fun applyCoverFromUrl(id: String, url: String) {
-        if (!url.startsWith("http://") && !url.startsWith("https://")) {
-            coverError = "链接要以 http:// 或 https:// 开头"
-            return
-        }
-        coverBusy = true
-        coverError = null
-        scope.launch {
-            try {
-                val result = suspendRunCatching { withContext(Dispatchers.IO) { Http.getBytes(url) } }
-                result.fold(
-                    onSuccess = { bytes ->
-                        if (bytes.isEmpty()) {
-                            coverError = "这个链接没有返回图片内容"
-                        } else {
-                            applyCover(id, bytes)
-                        }
-                    },
-                    onFailure = { e ->
-                        coverError = "下载失败：${e.message ?: "网络不可用"}"
-                    },
-                )
-            } finally {
-                coverBusy = false
-            }
-        }
-    }
-
-    /** 取消自定义封面：同样先记 prevPath，回撤时指回原文件（[CustomCoverStore.clear] 不删文件）。 */
-    fun clearCustomCover(id: String) {
-        val prevPath = CustomCoverStore.localPath(id) ?: return
-        CustomCoverStore.clear(id)
-        undo.show(UndoRequest("已取消自定义封面") { CustomCoverStore.setToPath(id, prevPath) })
+        multiSelect.exit()
     }
 
     fun importDroppedToLocalLibrary(files: List<java.io.File>) {
@@ -409,7 +348,7 @@ fun BookshelfScreen(
 
     var draggingFiles by remember { mutableStateOf(false) }
     RegisterFileDropTarget(
-        enabled = active && coverPickerFor == null && detail.selected == null,
+        enabled = active && !coverController.isOpen && detail.selected == null,
         onDragStateChange = { draggingFiles = it },
         onFilesDropped = ::importDroppedToLocalLibrary,
     )
@@ -439,6 +378,7 @@ fun BookshelfScreen(
         if (effectiveShowUpdateFeed) {
             detail.close()
             ctx = null
+            multiSelect.exit()
         }
     }
     Box(Modifier.fillMaxSize().dismissSearchFocusOnOutsidePress(searchBounds)) {
@@ -497,14 +437,25 @@ fun BookshelfScreen(
                 onOpenRecommend = if (showRecommend) onOpenRecommend else null,
                 onOpenLocalLibrary = onOpenLocalLibrary,
             )
-        } else if (filtered.isEmpty() && query.isNotBlank()) {
-            EmptyShelf(text = "当前分类下没有「${query.trim()}」")
         } else {
-                ShelfGrid(
+            val hasActiveOrgFilter = activeSmartCollectionId != null || selectedTagIds.isNotEmpty()
+            val reduced = LocalReduceMotion.current
+            BoxWithConstraints(Modifier.fillMaxSize().clipToBounds()) {
+                val targetDrawerWidth = (maxWidth * 0.25f).coerceIn(228.dp, 284.dp)
+                val drawerShadowBleed = 26.dp
+                val drawerWidthPx = with(density) { targetDrawerWidth.toPx() }
+                // 仅动画 GPU 层 progress，避免逐帧修改 Dp 宽度导致右侧 LazyVerticalGrid 重新计算列数与缩放图片
+                val drawerProgress by animateFloatAsState(
+                    targetValue = if (filterDrawerOpen) 1f else 0f,
+                    animationSpec = Tokens.Motion.tweenOrSnap(220, reduced, Tokens.Motion.DrawerEasing),
+                    label = "libraryFilterDrawerProgress",
+                )
+                Box(Modifier.fillMaxSize()) {
+                    ShelfGrid(
                     continueItems = continueItems,
                     allItems = filtered,
-                    multi = multi,
-                    picked = picked,
+                    multi = multiSelect.active,
+                    picked = multiSelect.selectedIds,
                     onSeeAllHistory = onSeeAllHistory,
                     // 每本书的新章节数（卡片右上角绿点）+ 标题旁刷新按钮的状态
                     chapterUpdates = chapterUpdates,
@@ -523,26 +474,54 @@ fun BookshelfScreen(
                             coverHint = found.message
                         }
                     },
-                    modifier = Modifier.nestedScroll(topBarNestedScroll),
-                    topBarContent = if (showShelfCategories) {
-                        {
-                            ShelfCategoryBar(
-                                allItems = all,
-                                categories = categories,
-                                categoryMap = mangaCategoryMap,
-                                selected = selectedCategoryFilter,
-                                hasUnreadUpdates = chapterUpdates.isNotEmpty(),
-                                onSelect = { selectedCategoryFilter = it },
-                                onManageCategories = { categoryManagerOpen = true },
-                                onOpenUpdateFeed = { setUpdateFeedVisible(true) },
-                                showUpdateFeedButton = false,
-                            )
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(start = if (filterDrawerOpen) targetDrawerWidth else 0.dp)
+                        .graphicsLayer {
+                            if (filterDrawerOpen && drawerProgress < 0.999f) {
+                                translationX = (drawerProgress - 1f) * 18.dp.toPx()
+                            } else if (!filterDrawerOpen && drawerProgress > 0.001f) {
+                                translationX = drawerProgress * 18.dp.toPx()
+                            } else {
+                                translationX = 0f
+                            }
                         }
-                    } else {
-                        null
+                        .nestedScroll(topBarNestedScroll),
+                    topBarContent = {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            LibraryFilterToggleButton(
+                                expanded = filterDrawerOpen,
+                                hasActiveFilter = hasActiveOrgFilter,
+                                onClick = { filterDrawerOpen = !filterDrawerOpen },
+                            )
+                            if (showShelfCategories) {
+                                Box(Modifier.weight(1f)) {
+                                    ShelfCategoryBar(
+                                        allItems = all,
+                                        categories = categories,
+                                        categoryMap = mangaCategoryMap,
+                                        selected = selectedCategoryFilter,
+                                        hasUnreadUpdates = chapterUpdates.isNotEmpty(),
+                                        onSelect = { selectedCategoryFilter = it },
+                                        onManageCategories = { categoryManagerOpen = true },
+                                        onOpenUpdateFeed = { setUpdateFeedVisible(true) },
+                                        showUpdateFeedButton = false,
+                                    )
+                                }
+                            }
+                        }
                     },
                     emptyContent = if (filtered.isEmpty()) {
                         {
+                            val emptyMessage = when {
+                                query.isNotBlank() -> "当前筛选下没有「${query.trim()}」"
+                                hasActiveOrgFilter -> "当前筛选条件下暂无漫画"
+                                else -> "该分类下暂无漫画"
+                            }
                             Box(
                                 Modifier.fillMaxWidth().padding(vertical = 120.dp),
                                 contentAlignment = Alignment.Center,
@@ -552,13 +531,18 @@ fun BookshelfScreen(
                                     verticalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
                                     MixText(
-                                        "该分类下暂无漫画",
+                                        emptyMessage,
                                         color = Tokens.Color.TextSecondary,
                                         fontSize = Tokens.Type.Subtitle.size,
                                     )
                                     EmptyShelfAction(
-                                        text = "查看全部",
-                                        onClick = { selectedCategoryFilter = ShelfCategoryFilter.All },
+                                        text = if (hasActiveOrgFilter || query.isNotBlank()) "重置筛选" else "查看全部",
+                                        onClick = {
+                                            query = ""
+                                            selectedCategoryFilter = ShelfCategoryFilter.All
+                                            activeSmartCollectionId = null
+                                            selectedTagIds = emptySet()
+                                        },
                                     )
                                 }
                             }
@@ -569,16 +553,12 @@ fun BookshelfScreen(
                         // 卡片收不到事件。
                         // 这里先主动清焦点，再走原来的逻辑。
                         focus.clearFocus()
-                        if (multi) {
-                            picked = if (item.entry.id in picked) picked - item.entry.id
-                            else picked + item.entry.id
+                        if (multiSelect.active) {
+                            multiSelect.toggle(item.entry.id)
                         } else {
-                            // 「进入该漫画详情页后（绿点）消失」——点开即视为看过
                             scope.launch(kotlinx.coroutines.Dispatchers.IO) {
                                 ChapterRefresh.clear(repository, item.entry.id)
                             }
-                            // **留在书架页**弹出二级详情页，不跳浏览页。
-                            // 封面/作者从书架条目带上，面板第一帧就有内容（不必等网络）。
                             detail.open(
                                 SourceManga(
                                     sourceId = item.entry.sourceMangaId,
@@ -590,10 +570,49 @@ fun BookshelfScreen(
                             )
                         }
                     },
-                    // 多选态下**一律不弹**右键菜单。
-                    // 上一版把这个判断漏在了页面层，卡片照样上报，于是菜单还是出来了。
-                    onCardContextMenu = { item, pos -> if (!multi) ctx = CtxTarget(item, pos) },
+                    onCardContextMenu = { item, pos -> if (!multiSelect.active) ctx = LibraryContextTarget(item, pos) },
                 )
+                    if (filterDrawerOpen || drawerProgress > 0.001f) {
+                        LibraryFilterDrawer(
+                            smartCollections = smartCollections,
+                            activeSmartCollectionId = activeSmartCollectionId,
+                            tags = tags,
+                            selectedTagIds = selectedTagIds,
+                            tagMode = tagFilterMode,
+                            canSaveSmartCollection = selectedTagIds.isNotEmpty() || selectedCategoryFilter is ShelfCategoryFilter.Category,
+                            onSelectSmartCollection = { sc -> activeSmartCollectionId = sc?.id },
+                            onDeleteSmartCollection = { id ->
+                                if (activeSmartCollectionId == id) activeSmartCollectionId = null
+                                repository.deleteSmartCollection(id)
+                            },
+                            onToggleTag = { id ->
+                                selectedTagIds = if (id in selectedTagIds) selectedTagIds - id else selectedTagIds + id
+                            },
+                            onDeleteTag = { id ->
+                                selectedTagIds = selectedTagIds - id
+                                repository.deleteTag(id)
+                                coverHint = "已删除标签"
+                            },
+                            onReorderTags = { ids ->
+                                repository.reorderTags(ids)
+                            },
+                            onToggleTagMode = {
+                                tagFilterMode = if (tagFilterMode == TagFilterMode.AND) TagFilterMode.OR else TagFilterMode.AND
+                            },
+                            onClearTags = { selectedTagIds = emptySet() },
+                            onOpenSaveSmartCollection = { saveSmartDialogOpen = true },
+                            onClose = { filterDrawerOpen = false },
+                            modifier = Modifier
+                                .width(targetDrawerWidth + drawerShadowBleed)
+                                .graphicsLayer {
+                                    val totalSlidePx = drawerWidthPx + with(density) { drawerShadowBleed.toPx() }
+                                    translationX = (drawerProgress - 1f) * totalSlidePx
+                                    alpha = drawerProgress.coerceIn(0f, 1f)
+                                },
+                        )
+                    }
+                }
+            }
         }
 
         // 顶栏浮在内容之上（不占布局），底部接一段渐变让封面自然淡出
@@ -638,68 +657,84 @@ fun BookshelfScreen(
         // 第三次报同一个问题 → **不再手算常量**位置改由 [DockMetrics]
         // 里 dock 的实测矩形决定（纵向 = dock 顶边 + 20dp，横向 = dock 中心线）。
         // dock 尺寸以后怎么改，这两个圆钮都不会再被盖住或偏一边。
-        MultiActions(
-            visible = multi && !effectiveShowUpdateFeed,
-            count = picked.size,
-            onAssignCategory = { assignCategoryTargetIds = picked.toList() },
-            onDelete = { removeItems(picked.toList()) },
-            onExit = {
-                multi = false
-                picked = emptySet()
-            },
+        val visibleIds = remember(filtered) { filtered.map { it.entry.id } }
+        val pickedItems = remember(all, multiSelect.selectedIds) { all.filter { it.entry.id in multiSelect.selectedIds } }
+        val allPickedFavorite = pickedItems.isNotEmpty() && pickedItems.all { it.isFavorite }
+        val allFilteredPicked = multiSelect.isAllSelected(visibleIds)
+        val hasSelection = multiSelect.count > 0
+        MultiSelectActionBar(
+            visible = multiSelect.active && !effectiveShowUpdateFeed,
+            actions = listOf(
+                MultiActionItem(
+                    icon = DockIcons.Pick,
+                    description = if (allFilteredPicked) "取消全选" else "全选",
+                    enabled = visibleIds.isNotEmpty(),
+                    active = allFilteredPicked,
+                    onClick = { multiSelect.toggleSelectAll(visibleIds) },
+                ),
+                MultiActionItem(
+                    icon = if (allPickedFavorite) DockIcons.HeartFilled else DockIcons.Heart,
+                    description = if (allPickedFavorite) "取消收藏所选" else "添加到收藏",
+                    enabled = hasSelection,
+                    active = allPickedFavorite,
+                    activeTint = FavoriteActiveTint,
+                    onClick = {
+                        val targetFav = !allPickedFavorite
+                        val ids = pickedItems.map { it.entry.id }
+                        if (ids.isNotEmpty()) {
+                            repository.setFavoriteMany(ids, targetFav)
+                            if (targetFav) {
+                                undo.dismiss()
+                                coverHint = "已将 ${ids.size} 项加入收藏"
+                            } else {
+                                coverHint = null
+                                undo.show(
+                                    UndoRequest("已取消收藏 ${ids.size} 项") {
+                                        repository.setFavoriteMany(ids, true)
+                                    },
+                                )
+                            }
+                            multiSelect.exit()
+                        }
+                    },
+                ),
+                MultiActionItem(
+                    icon = DockIcons.Folder,
+                    description = "归类所选",
+                    enabled = hasSelection,
+                    onClick = { assignCategoryTargetIds = multiSelect.selectedIds.toList() },
+                ),
+                MultiActionItem(
+                    icon = DockIcons.Trash,
+                    description = "移出书架",
+                    enabled = hasSelection,
+                    danger = hasSelection,
+                    badge = if (hasSelection) multiSelect.count.toString() else null,
+                    onClick = { removeItems(multiSelect.selectedIds.toList()) },
+                ),
+                MultiActionItem(
+                    icon = DockIcons.Close,
+                    description = "退出多选",
+                    onClick = { multiSelect.exit() },
+                ),
+            ),
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(bottom = DockMetrics.floatingBottom)
                 .offset(x = DockMetrics.centerOffsetX),
         )
 
-        // 回撤条：与多选组同位置（互斥：删除后 multi 已退出）
-        // 位置（dock 上方 + 一段间距）由 UndoBar 内部统一定义一次，
-        // 这里只负责「底部居中」——四处调用点各算一遍必然飘。
         UndoBar(state = undo, modifier = Modifier.align(Alignment.BottomCenter))
 
-        // 封面操作失败的轻提示：同一位置、同一观感，但没有「撤销」（没有生效的动作可撤）
-        CoverHint(
+        FloatingHintBar(
             text = coverHint,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                // 与多选组 / 回撤条同一套底部口径（读 dock 实测几何），否则同样会被 dock 盖住
                 .padding(bottom = DockMetrics.floatingBottom)
                 .offset(x = DockMetrics.centerOffsetX),
         )
 
-        // 自定义封面弹窗：本地文件 / 网络链接两种来源
-        coverPickerFor?.let { id ->
-            CoverPickerDialog(
-                busy = coverBusy,
-                error = coverError,
-                onDismiss = {
-                    if (!coverBusy) {
-                        coverPickerFor = null
-                        coverError = null
-                    }
-                },
-                onPickFile = { file ->
-                    // 读文件放到 IO 上：几 MB 的图在主线程读会卡一帧
-                    scope.launch {
-                        coverBusy = true
-                        try {
-                            val bytes = withContext(Dispatchers.IO) {
-                                suspendRunCatching { file.readBytes() }.getOrNull()
-                            }
-                            if (bytes == null || bytes.isEmpty()) {
-                                coverError = "读不到这个文件（可能被占用或没有权限）"
-                            } else {
-                                applyCover(id, bytes)
-                            }
-                        } finally {
-                            coverBusy = false
-                        }
-                    }
-                },
-                onPickUrl = { url -> applyCoverFromUrl(id, url) },
-            )
-        }
+        CustomCoverHost(coverController)
 
         // 换源弹窗（整页最前）：迁移成功后弹出新换源作品详情页
         migrateTarget?.let { target ->
@@ -715,53 +750,54 @@ fun BookshelfScreen(
         }
 
         ctx?.let { target ->
-            ShelfContextMenu(
+            LibraryItemContextMenu(
                 target = target,
+                primaryLabel = "开始阅读",
                 pureLocalMode = pureLocalMode,
                 onDismiss = { ctx = null },
-                onRead = {
+                onPrimary = {
                     ctx = null
                     onResume(target.item)
                 },
                 onToggleRead = {
                     ctx = null
-                    // 整本已读（unreadCount == 0）时这一项是「标记未读」，否则「标记已读」。
-                    // 「右键标记已读后这个已读漫画的右键标记已读变为标记未读」。
                     val id = target.item.entry.id
                     if (target.item.unreadCount == 0L) repository.markAllUnread(id)
                     else repository.markAllRead(id)
                 },
-                onEnterMulti = {
-                    ctx = null
-                    multi = true
-                    picked = setOf(target.item.entry.id)
-                },
                 onTogglePin = {
                     ctx = null
-                    // 「右键置顶选项没有了」——上一版重写菜单时漏了这一项，
-                    // 而 `repository.togglePin` 一直在，只是没入口
                     repository.togglePin(target.item.entry.id)
+                },
+                onToggleFavorite = {
+                    ctx = null
+                    val next = repository.toggleFavorite(target.item.entry.id)
+                    coverHint = if (next) "已加入收藏" else "已取消收藏"
                 },
                 onSetCategories = {
                     ctx = null
                     assignCategoryTargetIds = listOf(target.item.entry.id)
                 },
+                onEditTags = {
+                    ctx = null
+                    tagEditItem = target.item
+                },
+                onCopyTitle = {
+                    ctx = null
+                    if (copyMangaTitleToClipboard(target.item.entry.title)) {
+                        coverHint = "已复制标题"
+                    }
+                },
+                onEnterMulti = {
+                    ctx = null
+                    multiSelect.enter(target.item.entry.id)
+                },
                 onToggleCustomCover = {
                     ctx = null
-                    // 有自定义封面 → 「取消自定义封面」；没有 → 「自定义封面」。
-                    // 判断和菜单文案同源（都读 CustomCoverStore.has），不会出现
-                    // 「菜单写自定义、点了却执行取消」的错位。
-                    val id = target.item.entry.id
-                    if (CustomCoverStore.has(id)) {
-                        clearCustomCover(id)
-                    } else {
-                        coverError = null
-                        coverPickerFor = id
-                    }
+                    coverController.toggleCustomCover(target.item.entry.id)
                 },
                 onMigrate = {
                     ctx = null
-                    // 书架条目就是 MangaEntry（含本地 id 与源信息），换源弹窗直接吃它
                     migrateTarget = target.item.entry
                 },
                 onOpenBrowser = {
@@ -771,12 +807,25 @@ fun BookshelfScreen(
                         domainOf(target.item.entry.source),
                     )
                 },
-                onRemove = {
+                destructiveLabel = "移出书架",
+                onDestructive = {
                     ctx = null
                     removeItems(listOf(target.item.entry.id))
                 },
             )
         }
+
+        LibraryTagEditorHost(
+            item = tagEditItem,
+            allTags = tags,
+            mangaTagMap = mangaTagMap,
+            repository = repository,
+            onDismiss = { tagEditItem = null },
+            onSaved = {
+                tagEditItem = null
+                coverHint = "标签已更新"
+            },
+        )
 
         // 详情二级页：宿主自带遮罩 + 底部上滑面板 + 换源弹窗。
         // 声明在右键菜单之后 = 画在菜单之上（点封面进来的面板要盖住一切）。
@@ -788,6 +837,33 @@ fun BookshelfScreen(
             onOpenBrowser = onOpenBrowser,
         )
 
+        if (saveSmartDialogOpen) {
+            val catIds = when (val cf = selectedCategoryFilter) {
+                is ShelfCategoryFilter.Category -> setOf(cf.id)
+                else -> emptySet()
+            }
+            val currentRule = SmartCollectionRule(
+                includeAllCategoryIds = catIds,
+                includeAllTagIds = if (tagFilterMode == TagFilterMode.AND) selectedTagIds else emptySet(),
+                includeAnyTagIds = if (tagFilterMode == TagFilterMode.OR) selectedTagIds else emptySet(),
+            )
+            SaveSmartCollectionDialog(
+                initialRule = currentRule,
+                categories = categories,
+                tags = tags,
+                onDismiss = { saveSmartDialogOpen = false },
+                onSave = { name, rule, pinned ->
+                    val res = repository.saveSmartCollection(rawName = name, rule = rule, pinToBar = pinned)
+                    if (res.isSuccess) {
+                        saveSmartDialogOpen = false
+                        coverHint = "已保存智能合集「$name」"
+                        null
+                    } else {
+                        res.exceptionOrNull()?.message ?: "保存失败"
+                    }
+                },
+            )
+        }
         if (categoryManagerOpen) {
             val counts = remember(all, categories, mangaCategoryMap) {
                 categories.associate { cat ->
@@ -829,9 +905,8 @@ fun BookshelfScreen(
                         chosen.forEach { catId -> repository.assignCategoryToManga(targetIds, catId) }
                     }
                     assignCategoryTargetIds = null
-                    if (multi) {
-                        multi = false
-                        picked = emptySet()
+                    if (multiSelect.active) {
+                        multiSelect.exit()
                     }
                     coverHint = "已更新分类"
                 },
@@ -871,9 +946,6 @@ fun BookshelfScreen(
         }
     }
 }
-
-/** 右键菜单的目标（条目 + 窗口坐标）。 */
-private data class CtxTarget(val item: LibraryRepository.ShelfItem, val position: Offset)
 
 /**
  * 顶栏浮层：**完全透明**，只有搜索框和搜索键浮在封面上。
@@ -1055,7 +1127,7 @@ private fun ShelfGrid(
                         onAction = onSeeAllHistory,
                     )
                 }
-                items(continueItems, key = { "cont-${it.entry.id}" }) { item ->
+                items(continueItems, key = { "cont-${it.entry.id}" }, contentType = { "shelf-card" }) { item ->
                     ShelfCard(
                         item = item,
                         multi = multi,
@@ -1084,7 +1156,7 @@ private fun ShelfGrid(
                         onRefresh = onRefreshChapters,
                     )
                 }
-                items(allItems, key = { "all-${it.entry.id}" }) { item ->
+                items(allItems, key = { "all-${it.entry.id}" }, contentType = { "shelf-card" }) { item ->
                     ShelfCard(
                         item = item,
                         multi = multi,
@@ -1206,169 +1278,3 @@ private fun ChapterRefreshButton(refreshing: Boolean, updates: Int, onClick: () 
         }
     }
 }
-
-/**
- * 多选操作组：圆形删除（带数量角标）+ 圆形退出。
- *
- * 原型里它在 dock 正上方，两个 52dp 圆钮浮入（透明度 + 8dp 上移）。
- * `visible=false` 时**保留布局但不可点**，避免进出多选时整页跳动。
- */
-@Composable
-private fun MultiActions(
-    visible: Boolean,
-    count: Int,
-    onAssignCategory: () -> Unit,
-    onDelete: () -> Unit,
-    onExit: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val appear by animateFloatAsState(
-        targetValue = if (visible) 1f else 0f,
-        animationSpec = tween(180),
-        label = "multiAppear",
-    )
-    Row(
-        modifier
-            .graphicsLayer {
-                alpha = appear
-                translationY = (1f - appear) * 8.dp.toPx()
-            },
-        horizontalArrangement = Arrangement.spacedBy(14.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        val enabled = visible && count > 0
-        RoundAction(
-            icon = DockIcons.Folder,
-            description = "归类所选",
-            danger = false,
-            enabled = enabled,
-            badge = null,
-            onClick = onAssignCategory,
-        )
-        RoundAction(
-            icon = DockIcons.Trash,
-            description = "删除所选",
-            danger = enabled,
-            enabled = enabled,
-            badge = if (count > 0) count.toString() else null,
-            onClick = onDelete,
-        )
-        RoundAction(
-            icon = DockIcons.Close,
-            description = "退出多选",
-            danger = false,
-            enabled = visible,
-            badge = null,
-            onClick = onExit,
-        )
-    }
-}
-
-/**
- * 轻提示：只有文字，没有「撤销」。
- *
- * 为什么需要它：设封面失败（复制不了文件）时**不能弹回撤条**——没有生效的动作可撤，
- * 给一个点不动的「撤销」比不给更糟。但也不能静默（用户点了菜单什么都没发生）。
- * 所以沿用回撤条的观感（白卡 + 细边 + 大阴影 + 圆角），只去掉那个键，
- * 并且出现时先 `undo.dismiss()`——UI-SPEC 第 7 节「同一屏最多一条状态提示」。
- */
-@Composable
-private fun CoverHint(text: String?, modifier: Modifier = Modifier) {
-    val appear by animateFloatAsState(
-        targetValue = if (text != null) 1f else 0f,
-        animationSpec = tween(180),
-        label = "coverHintAppear",
-    )
-    if (appear <= 0.01f) return
-    val shape = RoundedCornerShape(Tokens.Radius.Card)
-    Box(
-        modifier
-            .graphicsLayer { alpha = appear; translationY = (1f - appear) * 10.dp.toPx() }
-            .shadow(
-                elevation = Tokens.Elevation.Overlay,
-                shape = shape,
-                clip = false,
-                ambientColor = Color(0x14000000),
-                spotColor = Color(0x26000000),
-            )
-            .clip(shape)
-            .background(Tokens.Color.BgElevatedSolid)
-            .border(1.dp, Tokens.Color.BorderHairline, shape)
-            .padding(horizontal = 18.dp, vertical = 11.dp),
-    ) {
-        MixText(
-            text = text.orEmpty(),
-            color = Tokens.Color.TextPrimary,
-            fontSize = Tokens.Type.Body.size,
-            style = Tokens.Type.Body.toTextStyle(),
-        )
-    }
-}
-
-
-/**
- * 右键菜单（页面级唯一实例）。
- *
- * 定位沿用旧书架页的教训：`DropdownMenu` 的 `offset` 是相对锚点的另一套坐标空间，
- * 喂格子内坐标会弹到窗口别处。这里用 [Popup] + [PopupPositionProvider]，
- * 直接把**窗口绝对坐标**当菜单左上角，再按窗口尺寸夹取。
- */
-@Composable
-private fun ShelfContextMenu(
-    target: CtxTarget,
-    pureLocalMode: Boolean = false,
-    onDismiss: () -> Unit,
-    onRead: () -> Unit,
-    onToggleRead: () -> Unit,
-    onEnterMulti: () -> Unit,
-    onTogglePin: () -> Unit,
-    onSetCategories: () -> Unit,
-    onToggleCustomCover: () -> Unit,
-    onMigrate: () -> Unit,
-    onOpenBrowser: () -> Unit,
-    onRemove: () -> Unit,
-) {
-    WindowMenu(position = target.position, onDismiss = onDismiss) {
-        CtxItem("开始阅读", DockIcons.Play, danger = false, onClick = onRead)
-        CtxItem(
-            label = if (target.item.unreadCount == 0L) "标记未读" else "标记已读",
-            icon = DockIcons.Check,
-            danger = false,
-            onClick = onToggleRead,
-        )
-        MenuSeparator()
-        CtxItem(
-            label = if (target.item.pinned) "取消置顶" else "置顶",
-            icon = DockIcons.Pin,
-            danger = false,
-            onClick = onTogglePin,
-        )
-        CtxItem("设置分类…", DockIcons.Folder, danger = false, onClick = onSetCategories)
-        CtxItem("多选", DockIcons.Pick, danger = false, onClick = onEnterMulti)
-        MenuSeparator()
-        // 「自定义封面 / 取消自定义封面」共用一颗图标：语义是「这本的封面图」，
-        // 换文案已经说清是设置还是取消，换图标反而要用户重新认一遍。
-        CtxItem(
-            label = if (CustomCoverStore.has(target.item.entry.id)) "取消自定义封面" else "自定义封面",
-            icon = DockIcons.Picture,
-            danger = false,
-            onClick = onToggleCustomCover,
-        )
-        if (target.item.entry.source != SourceType.LOCAL && !pureLocalMode) {
-            // 换源：源站 404 / 改版 / 被风控时，把这本书整本搬到别的源（章节与进度按对齐关系迁移）
-            CtxItem("换源…", DockIcons.Globe, danger = false, onClick = onMigrate)
-            CtxItem("在浏览器打开", DockIcons.External, danger = false, onClick = onOpenBrowser)
-        }
-        MenuSeparator()
-        CtxItem("移出书架", DockIcons.Trash, danger = true, onClick = onRemove)
-    }
-}
-
-/** 菜单项：与浏览历史右键菜单共用（唯一实现在 `ui/shell/ContextMenu.kt`）。 */
-@Composable
-private fun CtxItem(
-    label: String,
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    danger: Boolean,
-    onClick: () -> Unit,
-) = MenuItemRow(label = label, icon = icon, danger = danger, onClick = onClick)

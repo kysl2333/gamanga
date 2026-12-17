@@ -2,13 +2,13 @@ package app.gamanga.desktop.core.webview
 
 import app.gamanga.desktop.core.AppLog
 import app.gamanga.desktop.core.PluginPaths
+import app.gamanga.desktop.core.SafeFileOps
 import me.friwi.jcefmaven.CefAppBuilder
 import org.cef.CefApp
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.StandardCopyOption
-import java.nio.file.attribute.BasicFileAttributes
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.swing.SwingUtilities
@@ -29,7 +29,12 @@ object CefRuntime {
         val remainingBytes: Long,
         val runtimeSkipped: Boolean,
         val fullyRemoved: Boolean,
+        val cacheSkipped: Boolean = false,
     )
+
+    internal const val RUNTIME_MARKER_NAME = ".gamanga-cef-runtime"
+    internal const val RUNTIME_MANIFEST_NAME = ".gamanga-cef-manifest"
+    internal const val CACHE_MARKER_NAME = ".gamanga-cef-cache"
 
     private val started = AtomicBoolean(false)
     private var pump: Timer? = null
@@ -82,6 +87,7 @@ object CefRuntime {
             builder.setProgressHandler { stage, _ -> progress(stage.name) }
             // CONSTRAINT: setInstallDir 遇到部分已存在目录/联结形态时可能抛 IOException，保留 runCatching 回退原生默认行为。
             val cefDir = cefRootDir()
+            val cefDirWasEmptyOrMissing = !cefDir.exists() || cefDir.listFiles()?.isEmpty() == true
             AppLog.i("Cef", "CEF 目录=${cefDir.absolutePath}（存在=${cefDir.isDirectory}，非ASCII=${containsNonAscii(cefDir.absolutePath)}）")
             runCatching { builder.setInstallDir(cefDir) }
                 .onFailure { AppLog.w("Cef", "setInstallDir 失败，回退 jcefmaven 默认（cwd/jcef-bundle）", it) }
@@ -101,7 +107,9 @@ object CefRuntime {
                 // ColorType 构造参数顺序为 (alpha, red, green, blue)
                 background_color = ColorType(255, 255, 255, 255)
                 // CONSTRAINT: 必须显式设置 cache_path 与 persist_session_cookies，否则登录态 cookie 仅存内存、重启即丢失。
-                cache_path = cacheDir().apply { mkdirs() }.absolutePath
+                val cache = cacheDir().apply { mkdirs() }
+                writeCacheMarker(cache)
+                cache_path = cache.absolutePath
                 persist_session_cookies = true
                 runCatching {
                     val logDir = File(
@@ -129,6 +137,10 @@ object CefRuntime {
             startupStage = "启动中"
             val startedAt = System.currentTimeMillis()
             builder.build()
+            val managedDefaults = defaultAsciiCandidates() + File(appHomeDir(), "jcef-bundle")
+            if (cefDirWasEmptyOrMissing || isManagedDefaultDir(cefDir, managedDefaults)) {
+                writeRuntimeOwnership(cefDir, overwriteManifest = true)
+            }
             startupStage = "就绪"
             started.set(true)
             AppLog.i("Cef", "就绪（${System.currentTimeMillis() - startedAt}ms）内核=${bundleDir().absolutePath}")
@@ -221,24 +233,7 @@ object CefRuntime {
      * CONSTRAINT: Windows 上 `mklink /J` 创建的目录联结在 JDK 中 `isSymbolicLink` 可能返回 false，
      * 必须联合检查 `BasicFileAttributes.isOther` 与 `toRealPath()` 规范路径差异，防止搬迁或删除误伤开发联结。
      */
-    internal fun isLinkOrJunction(dir: File): Boolean {
-        val path = dir.toPath()
-        if (runCatching { Files.isSymbolicLink(path) }.getOrDefault(false)) return true
-        val attrs = runCatching {
-            Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
-        }.getOrNull()
-        if (attrs != null && (attrs.isSymbolicLink || attrs.isOther)) return true
-        if (dir.exists()) {
-            // 用 NOFOLLOW_LINKS 归一化父路径（消除 Windows 8.3 短路径如 RUNNER~1 与真实长名的差异），
-            // 再与跟随链接后的 toRealPath() 对比，仅当 dir 本身为链接/联结时才返回 true。
-            val noFollowReal = runCatching { path.toRealPath(LinkOption.NOFOLLOW_LINKS).toString() }.getOrNull()
-            val real = runCatching { path.toRealPath().toString() }.getOrNull()
-            if (noFollowReal != null && real != null && !noFollowReal.equals(real, ignoreCase = true)) {
-                return true
-            }
-        }
-        return false
-    }
+    internal fun isLinkOrJunction(dir: File): Boolean = SafeFileOps.isLinkOrJunction(dir.toPath())
 
     /** 检查候选目录或其首个已存在祖先目录是否具备写权限（通过真实探针文件验证）。 */
     internal fun isWritableDirCandidate(dir: File): Boolean {
@@ -339,9 +334,13 @@ object CefRuntime {
             }
 
             if (!movedAtomically) {
-                if (staging.exists()) staging.deleteRecursively()
+                val stagingBoundary = targetParent.toPath()
+                val sourceBoundary = bundled.absoluteFile.parentFile?.toPath()
+                if (staging.exists()) {
+                    SafeFileOps.deleteTreeSafelyNoFollow(staging.toPath(), boundaryRoot = stagingBoundary)
+                }
                 try {
-                    val copied = bundled.copyRecursively(staging, overwrite = true)
+                    val copied = SafeFileOps.copyTreeSafelyNoFollow(bundled.toPath(), staging.toPath())
                     if (!copied || !verifyCopiedTree(bundled, staging)) {
                         error("内核复制到暂存目录后完整性校验未通过")
                     }
@@ -355,15 +354,20 @@ object CefRuntime {
                     }
                 } finally {
                     if (staging.exists()) {
-                        runCatching { staging.deleteRecursively() }
+                        runCatching {
+                            SafeFileOps.deleteTreeSafelyNoFollow(staging.toPath(), boundaryRoot = stagingBoundary)
+                        }
                     }
                 }
-                val cleanedSource = runCatching { bundled.deleteRecursively() }.getOrDefault(false)
+                val cleanedSource = runCatching {
+                    SafeFileOps.deleteTreeSafelyNoFollow(bundled.toPath(), boundaryRoot = sourceBoundary)
+                }.getOrDefault(false)
                 if (!cleanedSource && bundled.exists()) {
                     AppLog.w("Cef", "目标内核已就位，但原内核目录未能完全清理：${bundled.absolutePath}")
                 }
             }
 
+            writeRuntimeOwnership(target, overwriteManifest = true)
             AppLog.i("Cef", "内核搬迁完成：${target.absolutePath}")
             true
         }.onFailure {
@@ -385,67 +389,195 @@ object CefRuntime {
         return true
     }
 
-    /** 判断目录内是否包含 CEF 核心原生库。 */
-    internal fun hasNativeLib(dir: File): Boolean =
-        dir.isDirectory && dir.walkTopDown().any {
-            it.isFile && it.length() > 0L && (
-                it.name.equals("libcef.dll", true) ||
-                    it.name == "libcef.so" ||
-                    it.name == "Chromium Embedded Framework"
-                )
+    /** 判断目录内是否包含 CEF 核心原生库（绝不跟随嵌套符号链接或目录联结）。 */
+    internal fun hasNativeLib(dir: File): Boolean {
+        val abs = dir.toPath().toAbsolutePath().normalize()
+        if (!Files.isDirectory(abs, LinkOption.NOFOLLOW_LINKS) || SafeFileOps.isLinkOrJunction(abs)) return false
+        return SafeFileOps.listRegularRelativePathsNoFollow(abs).any { rel ->
+            val name = rel.substringAfterLast('/')
+            val matchesName = name.equals("libcef.dll", true) ||
+                name == "libcef.so" ||
+                name == "Chromium Embedded Framework"
+            matchesName && runCatching { Files.size(abs.resolve(rel)) > 0L }.getOrDefault(false)
         }
+    }
 
-    /** 递归统计目录占用；目录不存在返回 0。 */
-    internal fun directoryBytes(dir: File): Long =
-        if (!dir.isDirectory) 0L else dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+    /** 递归统计目录内真实载荷占用（不跟随重解析点，排除内部归属元数据文件）；目录不存在返回 0。 */
+    internal fun directoryBytes(dir: File): Long {
+        val abs = dir.toPath().toAbsolutePath().normalize()
+        val total = SafeFileOps.directoryBytesNoFollow(abs)
+        if (total <= 0L) return 0L
+        val metaBytes = listOf(RUNTIME_MARKER_NAME, RUNTIME_MANIFEST_NAME, CACHE_MARKER_NAME).sumOf { name ->
+            val f = abs.resolve(name)
+            if (Files.isRegularFile(f, LinkOption.NOFOLLOW_LINKS) && !SafeFileOps.isLinkOrJunction(f)) {
+                runCatching { Files.size(f) }.getOrDefault(0L)
+            } else {
+                0L
+            }
+        }
+        return (total - metaBytes).coerceAtLeast(0L)
+    }
 
     fun runtimeBytes(): Long = directoryBytes(cefRootDir())
 
     fun cacheBytes(): Long = directoryBytes(cacheDir())
 
+    private fun isManagedDefaultDir(dir: File, managedDefaultRoots: List<File>): Boolean {
+        val norm = dir.absoluteFile.toPath().normalize().toString()
+        return managedDefaultRoots.any {
+            it.absoluteFile.toPath().normalize().toString().equals(norm, ignoreCase = true)
+        }
+    }
+
+    /** 为受控 CEF 运行时目录写入归属标记与文件清单；受控安装/搬迁完成时可传 [overwriteManifest] 刷新清单。 */
+    internal fun writeRuntimeOwnership(dir: File, overwriteManifest: Boolean = false) {
+        val abs = dir.toPath().toAbsolutePath().normalize()
+        if (!Files.isDirectory(abs, LinkOption.NOFOLLOW_LINKS) || SafeFileOps.isLinkOrJunction(abs)) return
+        runCatching {
+            val marker = abs.resolve(RUNTIME_MARKER_NAME)
+            if (!Files.exists(marker, LinkOption.NOFOLLOW_LINKS)) {
+                Files.writeString(marker, "Gamanga CEF runtime root\n")
+            }
+            val manifest = abs.resolve(RUNTIME_MANIFEST_NAME)
+            if (overwriteManifest || !Files.exists(manifest, LinkOption.NOFOLLOW_LINKS)) {
+                val entries = SafeFileOps.listRegularRelativePathsNoFollow(abs)
+                    .filterNot { it == RUNTIME_MANIFEST_NAME || it == RUNTIME_MARKER_NAME }
+                    .sorted()
+                if (entries.isNotEmpty()) {
+                    Files.writeString(manifest, entries.joinToString("\n") + "\n")
+                }
+            }
+        }.onFailure { AppLog.w("Cef", "写入 CEF 归属清单失败：${dir.absolutePath}", it) }
+    }
+
+    internal fun writeCacheMarker(dir: File) {
+        val abs = dir.toPath().toAbsolutePath().normalize()
+        if (!Files.isDirectory(abs, LinkOption.NOFOLLOW_LINKS) || SafeFileOps.isLinkOrJunction(abs)) return
+        runCatching {
+            val marker = abs.resolve(CACHE_MARKER_NAME)
+            if (!Files.exists(marker, LinkOption.NOFOLLOW_LINKS)) {
+                Files.writeString(marker, "Gamanga CEF cache root\n")
+            }
+        }.onFailure { AppLog.w("Cef", "写入 CEF 缓存标记失败：${dir.absolutePath}", it) }
+    }
+
+    internal fun readRuntimeManifest(dir: File): Set<String>? {
+        val abs = dir.toPath().toAbsolutePath().normalize()
+        val manifest = abs.resolve(RUNTIME_MANIFEST_NAME)
+        if (!Files.isRegularFile(manifest, LinkOption.NOFOLLOW_LINKS)) return null
+        return runCatching {
+            val lines = Files.readAllLines(manifest)
+                .map { it.trim().replace('\\', '/') }
+                .filter { it.isNotEmpty() && !it.startsWith("/") && !it.split('/').contains("..") }
+                .toMutableSet()
+            lines += RUNTIME_MANIFEST_NAME
+            lines += RUNTIME_MARKER_NAME
+            lines.toSet()
+        }.getOrNull()
+    }
+
     /**
-     * 校验待移除的内核目录归属，避免显式 `-Dgamanga.cef.dir` 误指普通目录或联结导致误删用户文件。
+     * 校验待移除的内核目录归属：仅放行受控默认目录或带应用归属标记/安装清单的目录，
+     * 仅凭目录内出现 `libcef.dll` 不再授予整树删除权限，防止误删混合自定义目录。
      */
     internal fun isOwnedRuntimeDir(dir: File, managedDefaultRoots: List<File>): Boolean {
         val abs = dir.absoluteFile
         if (abs.parentFile == null) return false // 拒绝任何盘符根目录
         if (isLinkOrJunction(abs)) return false // 拒绝递归删除符号链接或目录联结
-        val norm = abs.toPath().normalize().toString()
-        if (managedDefaultRoots.any { it.absoluteFile.toPath().normalize().toString().equals(norm, ignoreCase = true) }) {
-            return true
-        }
-        return hasNativeLib(abs)
+        if (isManagedDefaultDir(abs, managedDefaultRoots)) return true
+        val absPath = abs.toPath().toAbsolutePath().normalize()
+        return Files.isRegularFile(absPath.resolve(RUNTIME_MARKER_NAME), LinkOption.NOFOLLOW_LINKS) ||
+            Files.isRegularFile(absPath.resolve(RUNTIME_MANIFEST_NAME), LinkOption.NOFOLLOW_LINKS)
     }
+
+    /**
+     * 校验待移除的 CEF 缓存目录归属，拒绝盘符根目录、符号链接/目录联结及未登记目录。
+     */
+    internal fun isOwnedCacheDir(dir: File, managedCacheRoots: List<File>): Boolean {
+        val abs = dir.absoluteFile
+        if (abs.parentFile == null) return false
+        if (isLinkOrJunction(abs)) return false
+        if (isManagedDefaultDir(abs, managedCacheRoots)) return true
+        val absPath = abs.toPath().toAbsolutePath().normalize()
+        return Files.isRegularFile(absPath.resolve(CACHE_MARKER_NAME), LinkOption.NOFOLLOW_LINKS)
+    }
+
+    /** 统一两个设置入口的内核移除结果提示文案，避免跳过受保护目录时误报已移除。 */
+    fun formatRemoveFeedback(
+        result: RemoveResult,
+        formatBytes: (Long) -> String,
+    ): Pair<String, Boolean> = when {
+        result.runtimeSkipped && result.cacheSkipped ->
+            "已跳过非受控或联结形态的内核与缓存目录（未删除任何文件）；请手动确认后清理。" to true
+        result.runtimeSkipped ->
+            "已清理缓存（释放 ${formatBytes(result.freedBytes)}），但跳过非受控或联结形态的自定义内核目录；请手动确认后清理。" to true
+        result.cacheSkipped ->
+            "已处理内核目录（释放 ${formatBytes(result.freedBytes)}），但跳过非受控或联结形态的缓存目录；请手动确认后清理。" to true
+        !result.fullyRemoved || result.remainingBytes > 0L ->
+            "已释放 ${formatBytes(result.freedBytes)}，仍有 ${formatBytes(result.remainingBytes)} 未能删除（可能正被进程占用或包含受保护链接）；请关闭并重启应用后再试。" to true
+        else ->
+            "已移除浏览器内核与缓存（释放 ${formatBytes(result.freedBytes)}）。" to false
+    }
+
+    internal fun defaultCacheRoots(): List<File> = listOf(
+        File(
+            System.getenv("LOCALAPPDATA") ?: System.getProperty("user.home"),
+            "Gamanga/cef-cache",
+        ),
+    )
 
     /**
      * 移除浏览器内核与运行时缓存（设置页「移除内核」调用）。
      *
-     * 只删归属受控的 [cefRootDir] 与 [cacheDir]，不碰数据库、封面、下载。
+     * 只删归属受控的 [cefRootDir] 与 [cacheDir]，不碰数据库、封面、下载，且绝不跟随嵌套重解析点。
      * 返回真实磁盘差值与残留量；运行中 DLL 被占用导致删除不全时如实上报。
      */
-    fun removeRuntime(): RemoveResult {
-        val runtimeDir = cefRootDir()
-        val managedDefaults = defaultAsciiCandidates() + File(appHomeDir(), "jcef-bundle")
-        val owned = isOwnedRuntimeDir(runtimeDir, managedDefaults)
-        return removeRuntimeDirs(runtimeDir, cacheDir(), runtimeOwned = owned)
+    fun removeRuntime(): RemoveResult = removeRuntimeFor(
+        runtimeDir = cefRootDir(),
+        cache = cacheDir(),
+        managedDefaultRoots = defaultAsciiCandidates() + File(appHomeDir(), "jcef-bundle"),
+        managedCacheRoots = defaultCacheRoots(),
+    )
+
+    internal fun removeRuntimeFor(
+        runtimeDir: File,
+        cache: File,
+        managedDefaultRoots: List<File>,
+        managedCacheRoots: List<File>,
+    ): RemoveResult {
+        val runtimeOwned = isOwnedRuntimeDir(runtimeDir, managedDefaultRoots)
+        val cacheOwned = isOwnedCacheDir(cache, managedCacheRoots)
+        return removeRuntimeDirs(runtimeDir, cache, runtimeOwned = runtimeOwned, cacheOwned = cacheOwned)
     }
 
     internal fun removeRuntimeDirs(
         runtimeDir: File,
         cacheDir: File,
         runtimeOwned: Boolean,
+        cacheOwned: Boolean = true,
     ): RemoveResult {
-        val runtimeBefore = if (runtimeOwned) directoryBytes(runtimeDir) else 0L
-        val cacheBefore = directoryBytes(cacheDir)
+        val runtimeManifest = if (runtimeOwned && runtimeDir.exists()) readRuntimeManifest(runtimeDir) else null
+        val runtimeBefore = if (runtimeOwned) {
+            SafeFileOps.directoryBytesNoFollow(runtimeDir.toPath(), runtimeManifest)
+        } else {
+            0L
+        }
+        val cacheBefore = if (cacheOwned) SafeFileOps.directoryBytesNoFollow(cacheDir.toPath()) else 0L
         var runtimeSkipped = false
+        var cacheSkipped = false
+        var runtimeDeleteOk = true
+        var cacheDeleteOk = true
 
         if (runtimeDir.exists()) {
-            if (runtimeOwned) {
-                val ok = runCatching { runtimeDir.deleteRecursively() }
-                    .onFailure { AppLog.w("Cef", "删除内核目录异常", it) }
-                    .getOrDefault(false)
-                if (!ok && runtimeDir.exists()) {
-                    AppLog.w("Cef", "内核目录未能完全删除（可能正被进程占用）：${runtimeDir.absolutePath}")
+            if (runtimeOwned && !isLinkOrJunction(runtimeDir)) {
+                runtimeDeleteOk = runCatching {
+                    SafeFileOps.deleteTreeSafelyNoFollow(
+                        target = runtimeDir.toPath(),
+                        allowedRelativePaths = runtimeManifest,
+                    )
+                }.onFailure { AppLog.w("Cef", "删除内核目录异常", it) }.getOrDefault(false)
+                if (!runtimeDeleteOk) {
+                    AppLog.w("Cef", "内核目录未能完全删除（可能正被进程占用或含嵌套链接）：${runtimeDir.absolutePath}")
                 }
             } else {
                 runtimeSkipped = true
@@ -454,29 +586,43 @@ object CefRuntime {
         }
 
         if (cacheDir.exists()) {
-            val ok = runCatching { cacheDir.deleteRecursively() }
-                .onFailure { AppLog.w("Cef", "删除内核缓存异常", it) }
-                .getOrDefault(false)
-            if (!ok && cacheDir.exists()) {
-                AppLog.w("Cef", "内核缓存未能完全删除（可能正被进程占用）：${cacheDir.absolutePath}")
+            if (cacheOwned && !isLinkOrJunction(cacheDir)) {
+                cacheDeleteOk = runCatching {
+                    SafeFileOps.deleteTreeSafelyNoFollow(cacheDir.toPath())
+                }.onFailure { AppLog.w("Cef", "删除内核缓存异常", it) }.getOrDefault(false)
+                if (!cacheDeleteOk) {
+                    AppLog.w("Cef", "内核缓存未能完全删除（可能正被进程占用或含嵌套链接）：${cacheDir.absolutePath}")
+                }
+            } else {
+                cacheSkipped = true
+                AppLog.w("Cef", "跳过非受控或联结形态的内核缓存删除：${cacheDir.absolutePath}")
             }
         }
 
-        val runtimeAfter = if (runtimeOwned) directoryBytes(runtimeDir) else 0L
-        val cacheAfter = directoryBytes(cacheDir)
+        val runtimeAfter = if (runtimeOwned) {
+            SafeFileOps.directoryBytesNoFollow(runtimeDir.toPath(), runtimeManifest)
+        } else {
+            0L
+        }
+        val cacheAfter = if (cacheOwned) SafeFileOps.directoryBytesNoFollow(cacheDir.toPath()) else 0L
         val freed = ((runtimeBefore + cacheBefore) - (runtimeAfter + cacheAfter)).coerceAtLeast(0L)
         val remaining = runtimeAfter + cacheAfter
-        val fullyRemoved = !runtimeSkipped && remaining == 0L && !runtimeDir.exists() && !cacheDir.exists()
+        val untrackedNativeRemains = runtimeManifest != null && hasNativeLib(runtimeDir)
+        val runtimeDone = !runtimeSkipped && runtimeDeleteOk && runtimeAfter == 0L && !untrackedNativeRemains &&
+            (runtimeManifest != null || !runtimeDir.exists())
+        val cacheDone = !cacheSkipped && cacheDeleteOk && cacheAfter == 0L && !cacheDir.exists()
+        val fullyRemoved = runtimeDone && cacheDone
 
         AppLog.i(
             "Cef",
-            "移除内核结束：释放=${freed / 1024 / 1024}MB，残留=${remaining / 1024 / 1024}MB，跳过内核=$runtimeSkipped，完全移除=$fullyRemoved",
+            "移除内核结束：释放=${freed / 1024 / 1024}MB，残留=${remaining / 1024 / 1024}MB，跳过内核=$runtimeSkipped，跳过缓存=$cacheSkipped，完全移除=$fullyRemoved",
         )
         return RemoveResult(
             freedBytes = freed,
             remainingBytes = remaining,
             runtimeSkipped = runtimeSkipped,
             fullyRemoved = fullyRemoved,
+            cacheSkipped = cacheSkipped,
         )
     }
 

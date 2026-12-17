@@ -27,12 +27,14 @@ data class AppModeSettings(
     val pureLocalMode: Boolean = false,
     val showRecommend: Boolean = true,
     val showShelfCategories: Boolean = true,
+    val showFavorites: Boolean = true,
     val searchAsSecondaryPage: Boolean = false,
 ) {
     companion object {
         const val KEY_PURE_LOCAL_MODE = "ui.pureLocalMode"
         const val KEY_SHOW_RECOMMEND = "ui.showRecommend"
         const val KEY_SHOW_SHELF_CATEGORIES = "ui.showShelfCategories"
+        const val KEY_SHOW_FAVORITES = "ui.showFavorites"
         const val KEY_SEARCH_AS_SECONDARY_PAGE = "ui.searchAsSecondaryPage"
     }
 }
@@ -46,16 +48,25 @@ internal fun isLocalOrSelfHostedSource(type: SourceType): Boolean =
  *
  * CONSTRAINT: 底部 Dock 瘦身仅针对纯本地看书模式；正常模式保持原有 5 项不变。
  */
-internal fun visibleDockItemsFor(settings: AppModeSettings): List<NavItem> =
+internal fun visibleDockItemsFor(settings: AppModeSettings): List<NavItem> = buildList {
+    add(NavItem.LIBRARY)
+    if (settings.showFavorites) add(NavItem.FAVORITES)
     if (settings.pureLocalMode) {
-        listOf(NavItem.LIBRARY, NavItem.LOCAL_LIBRARY, NavItem.DOWNLOADS, NavItem.SETTINGS)
+        add(NavItem.LOCAL_LIBRARY)
+        add(NavItem.DOWNLOADS)
+        add(NavItem.SETTINGS)
     } else {
-        listOf(NavItem.LIBRARY, NavItem.BROWSE, NavItem.HISTORY, NavItem.DOWNLOADS, NavItem.SETTINGS)
+        add(NavItem.BROWSE)
+        add(NavItem.HISTORY)
+        add(NavItem.DOWNLOADS)
+        add(NavItem.SETTINGS)
     }
+}
 
 /** 当模式或模块开关变化时，将不可用的当前导航页平滑回退到书架页。 */
 internal fun sanitizeNavForMode(current: NavItem, settings: AppModeSettings): NavItem = when {
     current == NavItem.RECOMMEND && !settings.showRecommend -> NavItem.LIBRARY
+    current == NavItem.FAVORITES && !settings.showFavorites -> NavItem.LIBRARY
     settings.pureLocalMode && (current == NavItem.BROWSE || current == NavItem.HISTORY) -> NavItem.LIBRARY
     !settings.pureLocalMode && current == NavItem.LOCAL_LIBRARY -> NavItem.LIBRARY
     else -> current
@@ -121,6 +132,7 @@ object AppModeStore {
             pureLocalMode = repository.getPref(AppModeSettings.KEY_PURE_LOCAL_MODE) == "1",
             showRecommend = repository.getPref(AppModeSettings.KEY_SHOW_RECOMMEND) != "0",
             showShelfCategories = repository.getPref(AppModeSettings.KEY_SHOW_SHELF_CATEGORIES) != "0",
+            showFavorites = repository.getPref(AppModeSettings.KEY_SHOW_FAVORITES) != "0",
             searchAsSecondaryPage = repository.getPref(AppModeSettings.KEY_SEARCH_AS_SECONDARY_PAGE) == "1",
         )
     }
@@ -142,6 +154,10 @@ object AppModeStore {
         repository.setPrefAsync(
             AppModeSettings.KEY_SHOW_SHELF_CATEGORIES,
             if (next.showShelfCategories) "1" else "0",
+        )
+        repository.setPrefAsync(
+            AppModeSettings.KEY_SHOW_FAVORITES,
+            if (next.showFavorites) "1" else "0",
         )
         repository.setPrefAsync(
             AppModeSettings.KEY_SEARCH_AS_SECONDARY_PAGE,

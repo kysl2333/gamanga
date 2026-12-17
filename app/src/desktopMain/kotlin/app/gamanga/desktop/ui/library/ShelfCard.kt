@@ -48,6 +48,7 @@ import app.gamanga.desktop.data.CoverCache
 import app.gamanga.desktop.data.CustomCoverStore
 import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.source.sourceNameOf
+import app.gamanga.desktop.ui.shell.FavoriteActiveTint
 import app.gamanga.desktop.ui.ImageCache
 import app.gamanga.desktop.ui.RemoteImage
 import app.gamanga.desktop.ui.shell.DockIcons
@@ -147,23 +148,11 @@ internal fun ShelfCard(
                 )
                 .background(Color(item.coverColorArgb))
         ) {
-            // 封面优先级：**自定义封面 > 本地缓存的源站封面 > 源站地址**。
-            // 自定义封面必须最先判——用户特意换的图不该被缓存或网络结果盖掉。
-            // `coverVersion` 进 remember 的 key：换封面后 URL 变了要重新查一次
-            // （只查一次字符串，不是每帧）。
-            val remoteCover = item.entry.coverUrl
-            val coverVersion by CustomCoverStore.version.collectAsState()
-            val customCover = remember(coverVersion, item.entry.id) {
-                CustomCoverStore.localUri(item.entry.id)
-            }
-            var coverUri by remember(remoteCover) { mutableStateOf(CoverCache.peekLocalUri(remoteCover)) }
-            LaunchedEffect(remoteCover, item.entry.source) {
-                if (remoteCover != null) coverUri = CoverCache.resolve(remoteCover, item.entry.source)
-            }
-            // 「最优适配」：自定义封面也走 Crop——填满 3:4 框、居中裁切、不变形不拉伸。
-            // 用户选这张图就是为了看见它，填满比留白更接近「封面」的语义；
-            // 与源站封面同一套参数，整墙看过去不会一半铺满一半留边。
-            val cover = customCover ?: coverUri ?: remoteCover
+            val cover = rememberMangaCoverUri(
+                mangaId = item.entry.id,
+                remoteCoverUrl = item.entry.coverUrl,
+                source = item.entry.source,
+            )
             if (cover != null) {
                 RemoteImage(
                     url = cover,
@@ -171,6 +160,7 @@ internal fun ShelfCard(
                     modifier = Modifier.fillMaxSize(),
                     contentScale = ContentScale.Crop,
                     maxDecodeSide = ImageCache.COVER_MAX_SIDE,
+                    mediaAccess = CoverCache.mediaAccessFor(cover, item.entry.source),
                 )
             }
 
@@ -203,6 +193,26 @@ internal fun ShelfCard(
                         .background(Tokens.Color.BgElevatedSolid.copy(alpha = 0.90f), RoundedCornerShape(6.dp))
                         .padding(horizontal = 6.dp, vertical = 2.dp),
                 )
+            }
+
+            if (item.isFavorite) {
+                Box(
+                    Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 7.dp, bottom = if (item.percent > 0) 10.dp else 7.dp)
+                        .size(22.dp)
+                        .shadow(2.dp, CircleShape, clip = false, ambientColor = Color(0x18000000), spotColor = Color(0x28000000))
+                        .clip(CircleShape)
+                        .background(Tokens.Color.BgElevatedSolid.copy(alpha = 0.90f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = DockIcons.HeartFilled,
+                        contentDescription = "已收藏",
+                        tint = FavoriteActiveTint,
+                        modifier = Modifier.size(12.dp),
+                    )
+                }
             }
 
             if (multi) {

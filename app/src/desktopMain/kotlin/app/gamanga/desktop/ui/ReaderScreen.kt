@@ -1164,11 +1164,12 @@ fun ReaderScreen(
                         maxSide = READER_DISPLAY_MAX_SIDE,
                         maxPixels = READER_DISPLAY_MAX_PIXELS,
                         allowVerticalTiling = allowTiling,
+                        mediaAccess = nextPage.mediaAccess,
                     )
                 ) {
                     return@mapNotNull null
                 }
-                MangaUpscaleService.PrefetchTarget(nextPage.url, nextHeaders)
+                MangaUpscaleService.PrefetchTarget(nextPage.url, nextHeaders, nextPage.mediaAccess)
             }
             MangaUpscaleService.updatePrefetchWindow(
                 keepUrls = visibleUrls + candidateUrls,
@@ -2322,6 +2323,7 @@ fun ReaderScreen(
                     onClose = onClose,
                     onDoubleClickDrag = ::toggleFullscreen,
                     coverUrl = barCoverUrl,
+                    coverMediaAccess = CoverCache.mediaAccessFor(barCoverUrl, target.type),
                     onOpenDetail = {
                         detail.open(
                             SourceManga(
@@ -2581,6 +2583,7 @@ fun ReaderScreen(
                                                     upscaleGpu = upscaleSettings.gpuAcceleration,
                                                     upscaleRevision = upscaleRevision,
                                                     antiMoire = currentSettings.antiMoire,
+                                                    mediaAccess = row.page.mediaAccess,
                                                     onRatioKnown = { real ->
                                                         if (row.chapterIndex == index &&
                                                             learnedRatio <= 0f &&
@@ -2639,6 +2642,7 @@ fun ReaderScreen(
                                             upscaleGpu = upscaleSettings.gpuAcceleration,
                                             upscaleRevision = upscaleRevision,
                                             antiMoire = currentSettings.antiMoire,
+                                            mediaAccess = page.mediaAccess,
                                             onRatioKnown = { real ->
                                                 // CONSTRAINT: 仅在顶部区域学习占位比例，滑到中后段再改会导致整列高度变化引发跳页。
                                                 if (learnedRatio <= 0f &&

@@ -1203,4 +1203,150 @@ class DownloadManagerTest {
         assertNull(db.downloadQueries.selectDownloadById("komiic:228#286").executeAsOneOrNull())
         assertFalse(Files.exists(chapterDirOf("komiic:228", "286")))
     }
+
+    @Test
+    fun `orphan cleanup preserves foreign subdirectories on first collect soft hide and hard delete`() = runBlocking {
+        importManga()
+        // 模拟已有归属标记的旧缓存目录中混有用户旁路子目录
+        Files.writeString(rootDir.resolve(".gamanga-downloads"), "Gamanga downloads cache root\n")
+        val foreignDir = rootDir.resolve("我的照片").toFile().apply {
+            mkdirs()
+            resolve("family.jpg").writeText("precious-photo")
+        }
+        val m = manager(withRepository = true)
+        m.enqueue("komiic:228", listOf(SourceChapter(id = "286", name = "286", index = 0)))
+        awaitIdle(m)
+        assertTrue(chapterDirOf("komiic:228", "286").toFile().exists())
+
+        // 首次订阅与软移出书架均不得伤及旁路子目录，也不清已下载漫画
+        repository.hideFromLibrary(listOf("komiic:228"))
+        delay(200)
+        assertTrue(foreignDir.resolve("family.jpg").isFile, "软移出书架不得删除旁路子目录")
+        assertTrue(chapterDirOf("komiic:228", "286").toFile().exists(), "软移出书架应保留离线下载")
+
+        // 真删漫画：仅回收确有归属记录的孤儿漫画目录，旁路子目录必须完好
+        repository.removeFromLibrary("komiic:228")
+        withTimeout(5_000) {
+            while (chapterDirOf("komiic:228", "286").toFile().exists() ||
+                m.tasks.value.containsKey("komiic:228#286")
+            ) delay(20)
+        }
+        assertTrue(foreignDir.resolve("family.jpg").isFile && foreignDir.resolve("family.jpg").readText() == "precious-photo")
+    }
+
+    @Test
+    fun `unmanaged non-empty root without marker is not auto-stamped and refuses clearAllCache`() = runBlocking {
+        importManga()
+        val foreignRoot = Files.createTempDirectory("gamanga-dl-unmanaged-")
+        try {
+            val userDoc = foreignRoot.resolve("工作文档").toFile().apply {
+                mkdirs()
+                resolve("report.txt").writeText("keep-me")
+            }
+            val m = DownloadManager(
+                db = db,
+                rootDir = foreignRoot,
+                libraryRepository = repository,
+                pagesOf = ::pagesOf,
+                fetchPage = ::fetchPage,
+            )
+            delay(200)
+            assertFalse(Files.exists(foreignRoot.resolve(".gamanga-downloads")), "含外来文件的无标记目录不得自动盖章")
+            assertFalse(m.clearAllCache(), "未归属目录必须拒绝全清")
+            assertTrue(userDoc.resolve("report.txt").isFile && userDoc.resolve("report.txt").readText() == "keep-me")
+        } finally {
+            foreignRoot.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `relocate rejects non-empty foreign target and resolveUserSelectedRoot isolates dedicated subdir`() = runBlocking {
+        importManga()
+        val m = manager()
+        m.enqueue("komiic:228", listOf(SourceChapter(id = "286", name = "286", index = 0)))
+        awaitIdle(m)
+
+        val userFolder = Files.createTempDirectory("gamanga-dl-user-folder-")
+        try {
+            val userFile = userFolder.resolve("notes.txt").toFile().apply { writeText("stay-safe") }
+            val directErr = m.relocate(userFolder)
+            assertNotNull(directErr, "直接迁移到非空外来目录必须被拒绝")
+            assertTrue(userFile.isFile && userFile.readText() == "stay-safe")
+
+            val dedicated = DownloadManager.resolveUserSelectedRoot(userFolder)
+            assertEquals(DownloadManager.DEDICATED_CACHE_SUBDIR, dedicated.fileName.toString())
+            assertNull(m.relocate(dedicated), "迁入专用缓存子目录应成功")
+            assertTrue(m.isCompleted("komiic:228#286"))
+            assertTrue(userFile.isFile && userFile.readText() == "stay-safe", "用户外层目录文件必须完好")
+        } finally {
+            userFolder.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `Windows nested junction inside manga dir is not traversed during clearAllCache`() = runBlocking {
+        if (!System.getProperty("os.name").lowercase().contains("win")) return@runBlocking
+        importManga()
+        val m = manager()
+        m.enqueue("komiic:228", listOf(SourceChapter(id = "286", name = "286", index = 0)))
+        awaitIdle(m)
+
+        val external = Files.createTempDirectory("gamanga-dl-ext-target-").toFile()
+        val externalFile = external.resolve("precious.txt").apply { writeText("must-survive") }
+        val mangaDir = rootDir.resolve(DownloadManager.sanitizePathSegment("komiic:228")).toFile()
+        val nestedJunction = mangaDir.resolve("linked-external")
+
+        val proc = ProcessBuilder(
+            "cmd", "/c", "mklink", "/J", nestedJunction.absolutePath, external.absolutePath,
+        ).redirectErrorStream(true).start()
+        assertEquals(0, proc.waitFor(), "创建嵌套目录联结失败")
+
+        try {
+            assertTrue(m.clearAllCache())
+            assertTrue(externalFile.isFile && externalFile.readText() == "must-survive", "嵌套联结指向的外部文件必须完好")
+            assertFalse(chapterDirOf("komiic:228", "286").toFile().exists(), "真实下载章节目录仍应被清理")
+        } finally {
+            Files.deleteIfExists(nestedJunction.toPath())
+            external.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `legacy upgrade without ownership file seeds from DB and preserves foreign dirs`() = runBlocking {
+        importManga()
+        val m1 = manager()
+        m1.enqueue("komiic:228", listOf(SourceChapter(id = "286", name = "286", index = 0)))
+        awaitIdle(m1)
+        // 模拟老版本目录：有 .gamanga-downloads 标记与 DB 记录，但尚无 .gamanga-owned-dirs.json，且混有用户旁路目录
+        Files.deleteIfExists(rootDir.resolve(".gamanga-owned-dirs.json"))
+        val foreign = rootDir.resolve("旁路照片").toFile().apply {
+            mkdirs()
+            resolve("a.jpg").writeText("keep")
+        }
+
+        val m2 = manager(withRepository = true)
+        assertTrue(Files.isRegularFile(rootDir.resolve(".gamanga-owned-dirs.json")), "升级启动应由 DB 补齐归属登记表")
+
+        repository.removeFromLibrary("komiic:228")
+        withTimeout(5_000) {
+            while (chapterDirOf("komiic:228", "286").toFile().exists() || m2.tasks.value.isNotEmpty()) delay(20)
+        }
+        assertTrue(foreign.resolve("a.jpg").isFile && foreign.resolve("a.jpg").readText() == "keep")
+        assertTrue(m2.tasks.value.isEmpty())
+    }
+
+    @Test
+    fun `relocate onto existing regular file reports file conflict instead of non-empty dir`() = runBlocking {
+        importManga()
+        val m = manager()
+        val parent = Files.createTempDirectory("gamanga-dl-file-target-")
+        try {
+            val regularFile = parent.resolve("not-a-dir.txt").also { Files.writeString(it, "hello") }
+            val err = m.relocate(regularFile)
+            assertNotNull(err)
+            assertTrue(err.contains("同名文件"), "应明确提示目标已存在同名文件，实际：$err")
+        } finally {
+            parent.toFile().deleteRecursively()
+        }
+    }
 }

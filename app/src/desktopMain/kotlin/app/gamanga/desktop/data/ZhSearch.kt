@@ -18,8 +18,8 @@ import app.gamanga.desktop.core.AppLog
  *
  * 规则：查询词**全是字母**时，额外把书名转成拼音首字母串再 contains
  * （「鬼灭之刃」→ `gmzr`，所以敲 `g` 或 `gmz` 都能命中）。
- * 字典是 `pypinyin` 生成的 `resources/zh/pinyin-initials.txt`（20892 字 / 82KB），
- * 多音字取最常用读音 —— 对首字母检索这是正确取舍。
+ * 字典来自 `resources/zh/pinyin-initials.txt`（按行存储 `<汉字><去重首字母串>`，剔除非 BMP 字符），
+ * 运行期编码为 64-bit 位掩码（bit 0..25 = a..z，bit 26..35 = 0..9），支持多音字、中英数字混排与英文首字母缩写。
  *
  * 字典是 OpenCC 的 `TSCharacters`（Apache-2.0）压成的单字表
  * （`resources/zh/ts-characters.txt`，3221 对，20KB；生成脚本 `tools/gen-zh-map.py`）。

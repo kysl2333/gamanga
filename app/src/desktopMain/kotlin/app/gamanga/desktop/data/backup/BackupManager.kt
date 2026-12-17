@@ -17,6 +17,7 @@ import app.gamanga.desktop.data.backupFilename
 import app.gamanga.desktop.data.joinRelativePath
 import app.gamanga.desktop.db.GamangaDatabase
 import app.gamanga.desktop.model.SourceType
+import app.gamanga.desktop.source.Http
 import app.gamanga.desktop.source.SourceAdapter
 import app.gamanga.desktop.source.SourceManga
 import app.gamanga.desktop.source.Sources
@@ -98,6 +99,9 @@ class BackupManager(
         val mangaCategoryRows = queries.selectAllMangaCategories().executeAsList().filter { it.mangaId in libraryIds }
         val bookmarkRows = queries.selectAllBookmarks().executeAsList().filter { it.mangaId in libraryIds }
         val metaOverrideRows = queries.selectAllMangaMetaOverrides().executeAsList().filter { it.mangaId in libraryIds }
+        val tagRows = queries.selectAllTags().executeAsList()
+        val mangaTagRows = queries.selectAllMangaTags().executeAsList().filter { it.mangaId in libraryIds }
+        val smartCollectionRows = queries.selectAllSmartCollections().executeAsList()
 
         return BackupSnapshot(
             format = FORMAT_NAME,
@@ -109,10 +113,13 @@ class BackupManager(
                     title = m.title,
                     source = m.source,
                     sourceMangaId = m.sourceMangaId,
-                    coverUrl = m.coverUrl,
+                    coverUrl = m.coverUrl?.let(Http::stripSensitiveQueryParams),
                     coverColorHex = m.coverColorHex,
                     author = m.author,
                     addedAt = m.addedAt,
+                    inLibrary = m.inLibrary != 0L,
+                    isFavorite = m.isFavorite != 0L,
+                    bangumiSubjectId = m.bangumiSubjectId?.toInt(),
                 )
             },
             chapters = chapterRows.map { c ->
@@ -135,7 +142,7 @@ class BackupManager(
                     updatedAt = p.updatedAt,
                 )
             },
-            prefs = prefRows.associate { it.key to it.value_ },
+            prefs = prefRows.associate { it.key to sanitizeBackupPrefValue(it.key, it.value_) },
             categories = categoryRows.map { cat ->
                 BackupCategoryRecord(cat.id, cat.name, cat.sortOrder, cat.createdAt)
             },
@@ -154,6 +161,15 @@ class BackupManager(
                     customYear = ov.customYear?.toInt(),
                     updatedAt = ov.updatedAt,
                 )
+            },
+            tags = tagRows.map { t ->
+                BackupTagRecord(t.id, t.name, t.normalizedName, t.createdAt)
+            },
+            mangaTags = mangaTagRows.map { mt ->
+                BackupMangaTagRecord(mt.mangaId, mt.tagId)
+            },
+            smartCollections = smartCollectionRows.map { sc ->
+                BackupSmartCollectionRecord(sc.id, sc.name, sc.ruleJson, sc.pinToBar != 0L, sc.sortOrder, sc.updatedAt)
             },
         )
     }
@@ -186,26 +202,46 @@ class BackupManager(
         db.transaction {
             // 顺序即外键依赖：manga → chapter / progress / category / bookmark；prefs 无依赖放最后
             for (m in snapshot.manga) {
-                queries.insertManga(
+                val cleanCoverUrl = m.coverUrl?.let(Http::stripSensitiveQueryParams)
+                queries.insertLocalManga(
                     id = m.id,
                     title = m.title,
                     source = m.source,
                     sourceMangaId = m.sourceMangaId,
-                    coverUrl = m.coverUrl,
+                    coverUrl = cleanCoverUrl,
                     coverColorHex = m.coverColorHex,
                     author = m.author,
                     addedAt = m.addedAt,
+                    inLibrary = if (m.inLibrary) 1L else 0L,
                 )
-                queries.updateMangaMeta(
-                    title = m.title,
-                    source = m.source,
-                    sourceMangaId = m.sourceMangaId,
-                    coverUrl = m.coverUrl,
-                    coverColorHex = m.coverColorHex,
-                    author = m.author,
-                    addedAt = m.addedAt,
-                    id = m.id,
-                )
+                if (m.inLibrary) {
+                    queries.updateMangaMeta(
+                        title = m.title,
+                        source = m.source,
+                        sourceMangaId = m.sourceMangaId,
+                        coverUrl = cleanCoverUrl,
+                        coverColorHex = m.coverColorHex,
+                        author = m.author,
+                        addedAt = m.addedAt,
+                        id = m.id,
+                    )
+                } else {
+                    queries.updateMangaMetaKeepLibrary(
+                        title = m.title,
+                        source = m.source,
+                        sourceMangaId = m.sourceMangaId,
+                        coverUrl = cleanCoverUrl,
+                        coverColorHex = m.coverColorHex,
+                        author = m.author,
+                        id = m.id,
+                    )
+                }
+                if (m.isFavorite) {
+                    queries.setFavoriteFlag(1L, m.id)
+                }
+                m.bangumiSubjectId?.let { bgmId ->
+                    queries.setBangumiSubjectId(bgmId.toLong(), m.id)
+                }
                 mangaCount++
             }
             val knownMangaIds = queries.selectAllMangaIds().executeAsList().toHashSet()
@@ -307,9 +343,89 @@ class BackupManager(
                     updatedAt = ov.updatedAt,
                 )
             }
+            val tagIdRemap = hashMapOf<String, String>()
+            for (tag in snapshot.tags) {
+                val cleanName = tag.name.trim()
+                if (cleanName.isEmpty()) continue
+                val norm = tag.normalizedName.ifBlank { app.gamanga.desktop.data.normalizeTagKey(cleanName) }
+                val existing = queries.selectTagByNormalizedName(norm).executeAsOneOrNull()
+                if (existing != null) {
+                    tagIdRemap[tag.id] = existing.id
+                } else {
+                    queries.insertTagOrIgnore(tag.id, cleanName, norm, tag.createdAt)
+                    val inserted = queries.selectTagByNormalizedName(norm).executeAsOneOrNull()
+                    if (inserted != null) {
+                        tagIdRemap[tag.id] = inserted.id
+                    } else {
+                        val newId = java.util.UUID.randomUUID().toString()
+                        queries.insertTagOrIgnore(newId, cleanName, norm, tag.createdAt)
+                        val fallback = queries.selectTagByNormalizedName(norm).executeAsOneOrNull()
+                        tagIdRemap[tag.id] = fallback?.id ?: newId
+                    }
+                }
+            }
+            val validTagIds = queries.selectAllTags().executeAsList().mapTo(HashSet()) { it.id }
+            for (mt in snapshot.mangaTags) {
+                if (mt.mangaId !in knownMangaIds) continue
+                val resolvedTagId = tagIdRemap[mt.tagId] ?: mt.tagId
+                if (resolvedTagId !in validTagIds) continue
+                queries.insertMangaTag(mt.mangaId, resolvedTagId)
+            }
+            val existingScById = queries.selectAllSmartCollections().executeAsList().associateBy { it.id }.toMutableMap()
+            val existingScByName = existingScById.values.associateBy { it.name }.toMutableMap()
+            for (sc in snapshot.smartCollections) {
+                val cleanName = sc.name.trim()
+                if (cleanName.isEmpty()) continue
+                val remappedRuleJson = app.gamanga.desktop.data.SmartCollectionRule.remapRuleJson(
+                    raw = sc.ruleJson,
+                    categoryIdRemap = categoryIdRemap,
+                    tagIdRemap = tagIdRemap,
+                )
+                val byId = existingScById[sc.id]
+                val byName = existingScByName[cleanName]
+                val target = byId ?: byName
+                if (target != null) {
+                    if (sc.updatedAt > target.updatedAt) {
+                        val nameOwner = existingScByName[cleanName]
+                        if (nameOwner == null || nameOwner.id == target.id) {
+                            queries.updateSmartCollection(
+                                name = cleanName,
+                                ruleJson = remappedRuleJson,
+                                pinToBar = if (sc.pinToBar) 1L else 0L,
+                                sortOrder = sc.sortOrder,
+                                updatedAt = sc.updatedAt,
+                                id = target.id,
+                            )
+                            existingScByName.remove(target.name)
+                            val updated = target.copy(
+                                name = cleanName,
+                                ruleJson = remappedRuleJson,
+                                pinToBar = if (sc.pinToBar) 1L else 0L,
+                                sortOrder = sc.sortOrder,
+                                updatedAt = sc.updatedAt,
+                            )
+                            existingScById[target.id] = updated
+                            existingScByName[cleanName] = updated
+                        }
+                    }
+                } else {
+                    queries.insertSmartCollectionOrIgnore(
+                        id = sc.id,
+                        name = cleanName,
+                        ruleJson = remappedRuleJson,
+                        pinToBar = if (sc.pinToBar) 1L else 0L,
+                        sortOrder = sc.sortOrder,
+                        updatedAt = sc.updatedAt,
+                    )
+                    queries.selectSmartCollectionByName(cleanName).executeAsOneOrNull()?.let { inserted ->
+                        existingScById[inserted.id] = inserted
+                        existingScByName[inserted.name] = inserted
+                    }
+                }
+            }
             for ((key, value) in snapshot.prefs) {
                 if (skipDeviceLocalPrefs && isSensitiveOrDeviceLocalPref(key, value)) continue
-                queries.upsertPref(key, value)
+                queries.upsertPref(key, sanitizeBackupPrefValue(key, value))
                 prefsCount++
             }
         }
@@ -343,7 +459,9 @@ class BackupManager(
         val maxMangaAdded = queries.selectAllManga().executeAsList().maxOfOrNull { it.addedAt } ?: 0L
         val maxBookmarkCreated = queries.selectAllBookmarks().executeAsList().maxOfOrNull { it.createdAt } ?: 0L
         val maxOverrideUpdated = queries.selectAllMangaMetaOverrides().executeAsList().maxOfOrNull { it.updatedAt } ?: 0L
-        val dbLatest = maxOf(maxProgress, maxChapterOpened, maxMangaAdded, maxBookmarkCreated, maxOverrideUpdated)
+        val maxTagCreated = queries.selectAllTags().executeAsList().maxOfOrNull { it.createdAt } ?: 0L
+        val maxScUpdated = queries.selectAllSmartCollections().executeAsList().maxOfOrNull { it.updatedAt } ?: 0L
+        val dbLatest = maxOf(maxProgress, maxChapterOpened, maxMangaAdded, maxBookmarkCreated, maxOverrideUpdated, maxTagCreated, maxScUpdated)
         return maxOf(fileModifiedAt, dbLatest)
     }
 

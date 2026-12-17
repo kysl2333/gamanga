@@ -1,7 +1,12 @@
 package app.gamanga.desktop.ui
 
+import app.gamanga.desktop.data.CoverCache
 import app.gamanga.desktop.data.PageDiskCache
+import app.gamanga.desktop.model.SourceType
 import app.gamanga.desktop.source.Http
+import app.gamanga.desktop.source.MediaAccess
+import app.gamanga.desktop.source.MediaRoute
+import app.gamanga.desktop.source.routeMediaRef
 import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.*
 import org.junit.After
@@ -188,22 +193,96 @@ class ImageCacheLoadingTest {
         val target = tempDir.resolve("cover.png")
         val fileUrl = target.toUri().toString()
         try {
-            assertNull(ImageCache.load(fileUrl, foreground = true, maxSide = ImageCache.COVER_MAX_SIDE))
+            assertNull(
+                ImageCache.load(
+                    fileUrl,
+                    foreground = true,
+                    maxSide = ImageCache.COVER_MAX_SIDE,
+                    mediaAccess = MediaAccess.TRUSTED_LOCAL,
+                )
+            )
             java.nio.file.Files.write(target, png)
             assertNull(
-                ImageCache.load(fileUrl, foreground = true, maxSide = ImageCache.COVER_MAX_SIDE),
+                ImageCache.load(
+                    fileUrl,
+                    foreground = true,
+                    maxSide = ImageCache.COVER_MAX_SIDE,
+                    mediaAccess = MediaAccess.TRUSTED_LOCAL,
+                ),
                 "冷却期内未清除失败缓存时应继续短路",
             )
             ImageCache.clearFailedLocal()
             assertNotNull(
-                ImageCache.load(fileUrl, foreground = true, maxSide = ImageCache.COVER_MAX_SIDE),
+                ImageCache.load(
+                    fileUrl,
+                    foreground = true,
+                    maxSide = ImageCache.COVER_MAX_SIDE,
+                    mediaAccess = MediaAccess.TRUSTED_LOCAL,
+                ),
                 "清除本地失败记录后无需手动逐张重试即可立即重新加载",
             )
-            Unit
         } finally {
             ImageCache.clearAllForTest()
             runCatching { java.nio.file.Files.deleteIfExists(target) }
             runCatching { java.nio.file.Files.deleteIfExists(tempDir) }
+        }
+    }
+
+    @Test
+    fun `remote media access never reads local files or archives while trusted local allows them`(): Unit = runBlocking {
+        val tempDir = Files.createTempDirectory("gamanga-media-route-")
+        val target = tempDir.resolve("secret.png")
+        Files.write(target, png)
+        val fileUrl = target.toUri().toString()
+        val archiveUrl = app.gamanga.desktop.source.LocalArchiveImageReader.buildUri(tempDir.resolve("secret.cbz"), "001.jpg")
+        val prevCoverDir = CoverCache.overrideDirForTest
+        CoverCache.overrideDirForTest = tempDir.resolve("covers").toFile().apply { mkdirs() }
+        try {
+            var localFileReads = 0
+            var localArchiveReads = 0
+            var httpReads = 0
+
+            assertNull(
+                ImageCache.loadBytesForRoute(
+                    url = fileUrl,
+                    mediaAccess = MediaAccess.REMOTE_HTTP_ONLY,
+                    readLocalFile = { localFileReads++; png },
+                    readLocalArchive = { localArchiveReads++; png },
+                    fetchHttp = { httpReads++; png },
+                )
+            )
+            assertNull(
+                ImageCache.loadBytesForRoute(
+                    url = archiveUrl,
+                    mediaAccess = MediaAccess.REMOTE_HTTP_ONLY,
+                    readLocalFile = { localFileReads++; png },
+                    readLocalArchive = { localArchiveReads++; png },
+                    fetchHttp = { httpReads++; png },
+                )
+            )
+            assertEquals(0, localFileReads, "REMOTE_HTTP_ONLY 不得触发本地文件读取")
+            assertEquals(0, localArchiveReads, "REMOTE_HTTP_ONLY 不得触发本地归档读取")
+            assertEquals(0, httpReads, "被拒绝的协议不得触发 HTTP 读取")
+
+            assertNull(ImageCache.load(fileUrl, foreground = true, mediaAccess = MediaAccess.REMOTE_HTTP_ONLY))
+            assertNotNull(ImageCache.load(fileUrl, foreground = true, mediaAccess = MediaAccess.TRUSTED_LOCAL))
+
+            assertTrue(routeMediaRef(fileUrl, MediaAccess.REMOTE_HTTP_ONLY) is MediaRoute.Rejected)
+            assertTrue(routeMediaRef(archiveUrl, MediaAccess.REMOTE_HTTP_ONLY) is MediaRoute.Rejected)
+            assertTrue(routeMediaRef(fileUrl, MediaAccess.TRUSTED_LOCAL) is MediaRoute.LocalFile)
+            assertTrue(routeMediaRef(archiveUrl, MediaAccess.TRUSTED_LOCAL) is MediaRoute.LocalArchive)
+            assertTrue(routeMediaRef("https://cdn.example/1.png", MediaAccess.REMOTE_HTTP_ONLY) is MediaRoute.HttpUrl)
+
+            assertNull(CoverCache.resolve(fileUrl, SourceType.OPDS))
+            assertNull(CoverCache.resolve(archiveUrl, SourceType.OPDS))
+            assertEquals(MediaAccess.REMOTE_HTTP_ONLY, CoverCache.mediaAccessFor(fileUrl, SourceType.OPDS))
+            assertEquals(MediaAccess.TRUSTED_LOCAL, CoverCache.mediaAccessFor(fileUrl, SourceType.LOCAL))
+            val cachedCover = CoverCache.resolve(fileUrl, SourceType.LOCAL)
+            assertNotNull(cachedCover)
+            assertEquals(MediaAccess.TRUSTED_LOCAL, CoverCache.mediaAccessFor(cachedCover, SourceType.OPDS))
+        } finally {
+            CoverCache.overrideDirForTest = prevCoverDir
+            tempDir.toFile().deleteRecursively()
         }
     }
 }

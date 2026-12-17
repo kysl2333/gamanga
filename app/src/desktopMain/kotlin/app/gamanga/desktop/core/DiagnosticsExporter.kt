@@ -67,9 +67,9 @@ private val SANITIZE_HOME_REGEX = Regex("""/home/[^/\s"']+""")
 private val SANITIZE_JSON_SECRET_REGEX =
     Regex("""(?im)("(?:cookie|set-cookie|authorization|token|password|passwd|secret|api_key|apiKey)"\s*:\s*")([^"]*)(")""")
 private val SANITIZE_HEADER_SECRET_REGEX =
-    Regex("""(?im)\b(Cookie|Set-Cookie|Authorization|X-Image-Ticket)\b(\s*[:=]\s*)([^\r\n"']+)""")
+    Regex("""(?im)\b(Cookie|Set-Cookie|Authorization|Proxy-Authorization|X-API-Key|X-Image-Ticket)\b(\s*[:=]\s*)([^\r\n"']+)""")
 private val SANITIZE_QUERY_SECRET_REGEX =
-    Regex("""(?i)\b(token|password|passwd|secret|api_key)=([^&\s"']+)""")
+    Regex("""(?i)\b(token|access_token|password|passwd|secret|api_key|apiKey|auth_key|authKey)=([^&\s"']+)""")
 private val SANITIZE_URL_AUTH_REGEX =
     Regex("""([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]+:[^/\s@]+@)""")
 private val SANITIZE_BEARER_REGEX =

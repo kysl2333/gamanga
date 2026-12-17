@@ -60,6 +60,7 @@ object SettingsSectionDefaults {
         AppModeSettings.KEY_PURE_LOCAL_MODE to "0",
         AppModeSettings.KEY_SHOW_RECOMMEND to "1",
         AppModeSettings.KEY_SHOW_SHELF_CATEGORIES to "1",
+        AppModeSettings.KEY_SHOW_FAVORITES to "1",
         AppModeSettings.KEY_SEARCH_AS_SECONDARY_PAGE to "0",
         AppMotionStore.PREF_MOTION_MODE to MotionMode.SYSTEM.key,
         AppThemeStore.PREF_THEME_MODE to AppThemeMode.SYSTEM.key,
@@ -131,6 +132,7 @@ object SettingsConfigCodec {
         add(AppModeSettings.KEY_PURE_LOCAL_MODE)
         add(AppModeSettings.KEY_SHOW_RECOMMEND)
         add(AppModeSettings.KEY_SHOW_SHELF_CATEGORIES)
+        add(AppModeSettings.KEY_SHOW_FAVORITES)
         add(AppModeSettings.KEY_SEARCH_AS_SECONDARY_PAGE)
         add(UpdateChecker.PREF_AUTO_CHECK)
         // 书库与缓存参数（不含本机路径）

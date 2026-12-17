@@ -1,9 +1,27 @@
 package app.gamanga.desktop.source
 
+import app.gamanga.desktop.data.BrowseHistoryEntry
+import app.gamanga.desktop.data.BrowseHistoryStore
+import app.gamanga.desktop.data.DownloadManager
+import app.gamanga.desktop.data.LibraryRepository
+import app.gamanga.desktop.data.SourceConfig
+import app.gamanga.desktop.data.SourceEndpoint
+import app.gamanga.desktop.data.decodeUpdateFeedJson
+import app.gamanga.desktop.data.encodeUpdateFeedJson
+import app.gamanga.desktop.data.backup.BackupMangaRecord
+import app.gamanga.desktop.data.backup.BackupSnapshot
+import app.gamanga.desktop.data.backup.encodeBackupSnapshotJson
+import app.gamanga.desktop.data.backup.parseBackupSnapshotJson
+import app.gamanga.desktop.model.SourceType
+import app.gamanga.desktop.model.UpdateFeedEntry
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.nio.file.Files
 
 class KavitaSourceTest {
 
@@ -71,7 +89,8 @@ class KavitaSourceTest {
         assertEquals(true, authExchanged)
         assertEquals(1, hits.size)
         assertEquals("42", hits[0].sourceId)
-        assertEquals("http://nas.local:5000/api/Image/series-cover?seriesId=42&apiKey=$stubAuth", hits[0].coverUrl)
+        assertEquals("http://nas.local:5000/api/Image/series-cover?seriesId=42", hits[0].coverUrl)
+        assertFalse(hits[0].coverUrl.orEmpty().contains("apiKey", ignoreCase = true))
 
         val detail = source.detail("42")
         assertNotNull(detail)
@@ -88,8 +107,212 @@ class KavitaSourceTest {
 
         val pages = source.pages("101")
         assertEquals(3, pages.size)
-        assertEquals("http://nas.local:5000/api/Reader/image?chapterId=101&page=0&apiKey=$stubAuth", pages[0].url)
-        assertEquals("http://nas.local:5000/api/Reader/image?chapterId=101&page=2&apiKey=$stubAuth", pages[2].url)
+        assertEquals("http://nas.local:5000/api/Reader/image?chapterId=101&page=0", pages[0].url)
+        assertEquals("http://nas.local:5000/api/Reader/image?chapterId=101&page=2", pages[2].url)
+        assertFalse(pages.any { it.url.contains("apiKey", ignoreCase = true) })
         assertEquals("Bearer jwt-abc", pages[0].requestHeaders()["Authorization"])
+    }
+
+    @Test
+    fun `wire-time kavita media auth attaches apiKey only for same-origin media endpoints`() {
+        val allowed = setOf("http://nas.local:5000")
+        val headers = mapOf("x-api-key" to "secret-kavita-key")
+
+        val coverWire = attachKavitaMediaAuthIfNeeded(
+            url = "http://nas.local:5000/api/Image/series-cover?seriesId=42",
+            headers = headers,
+            type = SourceType.KAVITA,
+            allowedOrigins = allowed,
+            authPolicy = AuthHeaderPolicy.ExplicitOnly(allowed),
+        )
+        assertEquals("http://nas.local:5000/api/Image/series-cover?seriesId=42&apiKey=secret-kavita-key", coverWire)
+
+        val pageWire = attachKavitaMediaAuthIfNeeded(
+            url = "http://nas.local:5000/api/Reader/image?chapterId=101&page=0",
+            headers = headers,
+            type = SourceType.KAVITA,
+            allowedOrigins = allowed,
+            authPolicy = AuthHeaderPolicy.ExplicitOnly(allowed),
+        )
+        assertEquals("http://nas.local:5000/api/Reader/image?chapterId=101&page=0&apiKey=secret-kavita-key", pageWire)
+
+        val crossOrigin = attachKavitaMediaAuthIfNeeded(
+            url = "http://evil.example:5000/api/Image/series-cover?seriesId=42",
+            headers = headers,
+            type = SourceType.KAVITA,
+            allowedOrigins = allowed,
+            authPolicy = AuthHeaderPolicy.ExplicitOnly(allowed),
+        )
+        assertEquals("http://evil.example:5000/api/Image/series-cover?seriesId=42", crossOrigin)
+
+        val nonMedia = attachKavitaMediaAuthIfNeeded(
+            url = "http://nas.local:5000/api/Series/42",
+            headers = headers,
+            type = SourceType.KAVITA,
+            allowedOrigins = allowed,
+            authPolicy = AuthHeaderPolicy.ExplicitOnly(allowed),
+        )
+        assertEquals("http://nas.local:5000/api/Series/42", nonMedia)
+
+        val noAuthPolicy = attachKavitaMediaAuthIfNeeded(
+            url = "http://nas.local:5000/api/Image/series-cover?seriesId=42",
+            headers = headers,
+            type = SourceType.KAVITA,
+            allowedOrigins = allowed,
+            authPolicy = AuthHeaderPolicy.None,
+        )
+        assertEquals("http://nas.local:5000/api/Image/series-cover?seriesId=42", noAuthPolicy)
+    }
+
+    @Test
+    fun `sensitive query params are stripped from http errors, browse history, backups, and download cache`() {
+        val dirtyUrl = "http://nas.local:5000/api/Image/series-cover?seriesId=42&apiKey=top-secret-123&token=tok-9"
+        val cleanUrl = Http.stripSensitiveQueryParams(dirtyUrl)
+        assertEquals("http://nas.local:5000/api/Image/series-cover?seriesId=42", cleanUrl)
+
+        val ex = HttpException(dirtyUrl, 500, "failed for $dirtyUrl")
+        assertFalse(ex.url.contains("top-secret-123"))
+        assertFalse(ex.message.orEmpty().contains("top-secret-123"))
+        assertFalse(ex.snippet.contains("top-secret-123"))
+
+        val historyEncoded = BrowseHistoryStore.encode(
+            listOf(
+                BrowseHistoryEntry(
+                    source = SourceType.KAVITA,
+                    sourceMangaId = "42",
+                    title = "测试",
+                    coverUrl = dirtyUrl,
+                    author = null,
+                    visitedAt = 1L,
+                )
+            )
+        )
+        assertFalse(historyEncoded.contains("top-secret-123"))
+        val decodedHistory = BrowseHistoryStore.decode(historyEncoded)
+        assertEquals(cleanUrl, decodedHistory.single().coverUrl)
+
+        val snapshot = BackupSnapshot(
+            createdAt = 1L,
+            manga = listOf(
+                BackupMangaRecord(
+                    id = "kavita:42",
+                    title = "测试",
+                    source = SourceType.KAVITA.name,
+                    sourceMangaId = "42",
+                    coverUrl = dirtyUrl,
+                    coverColorHex = null,
+                    author = null,
+                    addedAt = 1L,
+                )
+            ),
+            chapters = emptyList(),
+            prefs = mapOf(
+                "browse.history" to """[{"source":"KAVITA","sourceMangaId":"42","title":"测试","coverUrl":"$dirtyUrl","visitedAt":1}]"""
+            ),
+        )
+        val backupBytes = encodeBackupSnapshotJson(snapshot)
+        assertFalse(backupBytes.decodeToString().contains("top-secret-123"))
+        val parsed = parseBackupSnapshotJson(backupBytes.decodeToString())
+        assertEquals(cleanUrl, parsed.manga.single().coverUrl)
+        assertFalse(parsed.prefs["browse.history"].orEmpty().contains("top-secret-123"))
+
+        val tempDir = Files.createTempDirectory("gamanga-dl-cache-clean-")
+        try {
+            val dirtyCacheFile = tempDir.resolve(".pages-cache.json")
+            Files.writeString(
+                dirtyCacheFile,
+                """{"savedAt":${System.currentTimeMillis()},"pages":[{"url":"http://nas.local:5000/api/Reader/image?chapterId=1&page=0&apiKey=leak-key"}]}""",
+            )
+            val readDirty = DownloadManager.readCachedPageList(tempDir)
+            assertNull(readDirty)
+            assertFalse(Files.exists(dirtyCacheFile))
+
+            DownloadManager.writeCachedPageList(
+                tempDir,
+                listOf(PageImage(url = "http://nas.local:5000/api/Reader/image?chapterId=1&page=0&apiKey=leak-key")),
+            )
+            assertTrue(Files.exists(dirtyCacheFile))
+            assertFalse(Files.readString(dirtyCacheFile).contains("leak-key"))
+            val readClean = DownloadManager.readCachedPageList(tempDir)
+            assertEquals("http://nas.local:5000/api/Reader/image?chapterId=1&page=0", readClean?.single()?.url)
+        } finally {
+            tempDir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `update feed encoding decoding and backup snapshot strip sensitive query params`() {
+        val dirtyUrl = "http://nas.local:5000/api/Image/series-cover?seriesId=42&apiKey=feed-secret-789&token=tok-5"
+        val cleanUrl = "http://nas.local:5000/api/Image/series-cover?seriesId=42"
+
+        val entry = UpdateFeedEntry(
+            mangaId = "kavita:42",
+            title = "测试更新",
+            source = SourceType.KAVITA,
+            sourceMangaId = "42",
+            coverUrl = dirtyUrl,
+            author = "作者",
+            addedCount = 2,
+            latestChapterName = "第 3 话",
+            totalChapters = 3,
+            detectedAt = 1000L,
+        )
+        val encoded = encodeUpdateFeedJson(listOf(entry))
+        assertFalse(encoded.contains("feed-secret-789"))
+        assertFalse(encoded.contains("tok-5"))
+
+        val rawDirtyJson = """[{"mangaId":"kavita:42","title":"测试更新","source":"KAVITA","sourceMangaId":"42","coverUrl":"$dirtyUrl","addedCount":2,"totalChapters":3,"detectedAt":1000}]"""
+        val decoded = decodeUpdateFeedJson(rawDirtyJson)
+        assertEquals(1, decoded.size)
+        assertEquals(cleanUrl, decoded.single().coverUrl)
+
+        val snapshot = BackupSnapshot(
+            createdAt = 1L,
+            manga = emptyList(),
+            chapters = emptyList(),
+            prefs = mapOf(LibraryRepository.PREF_UPDATE_FEED to rawDirtyJson),
+        )
+        val backupJson = encodeBackupSnapshotJson(snapshot).decodeToString()
+        assertFalse(backupJson.contains("feed-secret-789"))
+        assertFalse(backupJson.contains("tok-5"))
+        val parsed = parseBackupSnapshotJson(backupJson)
+        val parsedFeed = decodeUpdateFeedJson(parsed.prefs[LibraryRepository.PREF_UPDATE_FEED])
+        assertEquals(cleanUrl, parsedFeed.single().coverUrl)
+    }
+
+    @Test
+    fun `inferSourceType distinguishes komga and kavita on same host with different ports`() {
+        val prevLoaded = SourceConfig.loaded
+        val prevRaw = SourceConfig.rawSnapshot()
+        val tempFile = Files.createTempFile("gamanga-source-config-", ".json").toFile()
+        try {
+            val testConfig = mapOf(
+                SourceType.KOMGA to SourceEndpoint(baseUrl = "http://nas.local:25600"),
+                SourceType.KAVITA to SourceEndpoint(baseUrl = "http://nas.local:5000"),
+            )
+            tempFile.writeText(SourceConfig.encode(testConfig), Charsets.UTF_8)
+            SourceConfig.load(tempFile)
+
+            assertEquals(
+                SourceType.KAVITA,
+                inferSourceType("http://nas.local:5000/api/Image/series-cover?seriesId=42"),
+            )
+            assertEquals(
+                SourceType.KAVITA,
+                inferSourceType("http://nas.local:5000/api/Reader/image?chapterId=101&page=0"),
+            )
+            assertEquals(
+                SourceType.KOMGA,
+                inferSourceType("http://nas.local:25600/api/v1/series/1/thumbnail"),
+            )
+        } finally {
+            if (prevLoaded && prevRaw.isNotEmpty()) {
+                tempFile.writeText(SourceConfig.encode(prevRaw), Charsets.UTF_8)
+                SourceConfig.load(tempFile)
+            } else {
+                SourceConfig.reset()
+            }
+            tempFile.delete()
+        }
     }
 }

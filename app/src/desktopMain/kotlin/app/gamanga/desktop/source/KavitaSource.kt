@@ -190,10 +190,11 @@ class KavitaSource(
         val count = parseKavitaPageCount(body)
         if (count <= 0) return emptyList()
         val h = currentHeaders() - "Accept"
-        val keySuffix = if (cleanKey.isNotEmpty()) "&apiKey=${URLEncoder.encode(cleanKey, Charsets.UTF_8)}" else ""
+        // CONSTRAINT: 正文与封面 URL 严禁内联 apiKey，防止凭据落入 SQLite、备份、断点缓存与错误日志；
+        // 兼容旧版 Kavita 媒体端点时由 Http 出站层在同源目的地校验通过后临时附加。
         return (0 until count).map { pageIndex ->
             PageImage(
-                url = "$cleanBase/api/Reader/image?chapterId=$id&page=$pageIndex$keySuffix",
+                url = "$cleanBase/api/Reader/image?chapterId=$id&page=$pageIndex",
                 headers = h,
             )
         }
@@ -202,10 +203,9 @@ class KavitaSource(
 
 private val kavitaJson = Json { ignoreUnknownKeys = true; isLenient = true }
 
-private fun kavitaCoverUrl(baseUrl: String, seriesId: String, apiKey: String): String {
+private fun kavitaCoverUrl(baseUrl: String, seriesId: String, @Suppress("UNUSED_PARAMETER") apiKey: String = ""): String {
     val cleanBase = baseUrl.trimEnd('/')
-    val keySuffix = if (apiKey.isNotBlank()) "&apiKey=${URLEncoder.encode(apiKey.trim(), Charsets.UTF_8)}" else ""
-    return "$cleanBase/api/Image/series-cover?seriesId=$seriesId$keySuffix"
+    return "$cleanBase/api/Image/series-cover?seriesId=$seriesId"
 }
 
 internal fun parseKavitaLibraries(jsonText: String): List<RemoteLibrary> {

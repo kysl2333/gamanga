@@ -1,6 +1,7 @@
 package app.gamanga.desktop.core.translate
 
 import app.gamanga.desktop.core.PluginPaths
+import app.gamanga.desktop.source.AuthHeaderPolicy
 import app.gamanga.desktop.source.Http
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -16,16 +17,8 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
-import java.net.InetSocketAddress
-import java.net.Proxy
-import java.net.ProxySelector
-import java.net.SocketAddress
 import java.net.URI
-import java.net.http.HttpClient
-import java.net.http.HttpRequest
-import java.net.http.HttpResponse
 import java.security.MessageDigest
-import java.time.Duration
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.coroutineContext
 
@@ -128,7 +121,6 @@ object LocalOcrPluginManager {
             return@withContext Result.failure(IllegalStateException("该扩展包正在下载中"))
         }
 
-        val client = buildDownloadClient()
         val totalApprox = spec.files.sumOf { it.approxBytes.coerceAtLeast(1L) }
         var completedPrefixBytes = 0L
 
@@ -160,7 +152,6 @@ object LocalOcrPluginManager {
                     }
                     val attempt = runCatching {
                         downloadSingleFile(
-                            client = client,
                             url = url,
                             target = target,
                             expectedSha256 = artifact.sha256,
@@ -220,7 +211,6 @@ object LocalOcrPluginManager {
     private const val RANGE_PARALLEL_CHUNKS = 4
 
     private suspend fun downloadSingleFile(
-        client: HttpClient,
         url: String,
         target: File,
         expectedSha256: String,
@@ -229,7 +219,7 @@ object LocalOcrPluginManager {
         val part = File(target.parentFile, "${target.name}.part")
         try {
             val rangedOk = try {
-                tryMultiThreadRangeDownload(client, url, part, onBytes)
+                tryMultiThreadRangeDownload(url, part, onBytes)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (_: Throwable) {
@@ -237,7 +227,7 @@ object LocalOcrPluginManager {
             }
 
             if (!rangedOk) {
-                downloadSingleStream(client, url, part, onBytes)
+                downloadSingleStream(url, part, onBytes)
             }
             if (part.length() <= 0L) {
                 throw IllegalStateException("下载文件为空")
@@ -266,20 +256,21 @@ object LocalOcrPluginManager {
 
     /** 若远端支持 HTTP Range 且文件 ≥ 4 MB，则启用 4 线程分片并发下载加速；否则返回 false 回退单流。 */
     private suspend fun tryMultiThreadRangeDownload(
-        client: HttpClient,
         url: String,
         part: File,
         onBytes: (read: Long, total: Long) -> Unit,
     ): Boolean {
-        val headReq = HttpRequest.newBuilder(URI.create(url))
-            .timeout(Duration.ofSeconds(15))
-            .header("User-Agent", "Gamanga-PluginDownloader/1.0")
-            .method("HEAD", HttpRequest.BodyPublishers.noBody())
-            .build()
-        val headResp = client.send(headReq, HttpResponse.BodyHandlers.discarding())
-        if (headResp.statusCode() !in 200..299) return false
-        val acceptRanges = headResp.headers().firstValue("Accept-Ranges").orElse("")
-        val totalLen = headResp.headers().firstValueAsLong("Content-Length").orElse(-1L)
+        val headResp = Http.executeRaw(
+            method = "HEAD",
+            url = url,
+            headers = mapOf("User-Agent" to "Gamanga-PluginDownloader/1.0"),
+            timeoutMillis = 15_000L,
+            authPolicy = AuthHeaderPolicy.None,
+            discardBody = true,
+        )
+        if (headResp.status !in 200..299) return false
+        val acceptRanges = headResp.acceptRanges
+        val totalLen = headResp.contentLength
         if (!acceptRanges.contains("bytes", ignoreCase = true) || totalLen < RANGE_CHUNK_THRESHOLD_BYTES) {
             return false
         }
@@ -296,24 +287,26 @@ object LocalOcrPluginManager {
                 if (start >= totalLen) return@mapNotNull null
                 val end = ((idx + 1) * chunkSize - 1L).coerceAtMost(totalLen - 1L)
                 async(Dispatchers.IO) {
-                    val req = HttpRequest.newBuilder(URI.create(url))
-                        .timeout(Duration.ofMinutes(10))
-                        .header("User-Agent", "Gamanga-PluginDownloader/1.0")
-                        .header("Range", "bytes=$start-$end")
-                        .GET()
-                        .build()
-                    val resp = client.send(req, HttpResponse.BodyHandlers.ofInputStream())
-                    if (resp.statusCode() != 206) {
-                        resp.body().close()
-                        throw IllegalStateException("Range HTTP ${resp.statusCode()}")
-                    }
-                    resp.body().use { input ->
+                    Http.openStream(
+                        method = "GET",
+                        url = url,
+                        headers = mapOf(
+                            "User-Agent" to "Gamanga-PluginDownloader/1.0",
+                            "Range" to "bytes=$start-$end",
+                        ),
+                        connectTimeoutMillis = 15_000L,
+                        readTimeoutMillis = 10L * 60_000L,
+                        authPolicy = AuthHeaderPolicy.None,
+                    ) { resp ->
+                        if (resp.status != 206) {
+                            throw IllegalStateException("Range HTTP ${resp.status}")
+                        }
                         RandomAccessFile(part, "rw").use { raf ->
                             raf.seek(start)
                             val buf = ByteArray(64 * 1024)
                             while (true) {
                                 coroutineContext.ensureActive()
-                                val n = input.read(buf)
+                                val n = resp.body.read(buf)
                                 if (n < 0) break
                                 raf.write(buf, 0, n)
                                 val current = readTotal.addAndGet(n.toLong())
@@ -334,30 +327,29 @@ object LocalOcrPluginManager {
     }
 
     private suspend fun downloadSingleStream(
-        client: HttpClient,
         url: String,
         part: File,
         onBytes: (read: Long, total: Long) -> Unit,
     ) {
-        val req = HttpRequest.newBuilder(URI.create(url))
-            .timeout(Duration.ofMinutes(10))
-            .header("User-Agent", "Gamanga-PluginDownloader/1.0")
-            .GET()
-            .build()
-        val resp = client.send(req, HttpResponse.BodyHandlers.ofInputStream())
-        if (resp.statusCode() !in 200..299) {
-            resp.body().close()
-            throw IllegalStateException("HTTP ${resp.statusCode()}")
-        }
-        val contentLength = resp.headers().firstValueAsLong("Content-Length").orElse(-1L)
-        resp.body().use { input ->
+        Http.openStream(
+            method = "GET",
+            url = url,
+            headers = mapOf("User-Agent" to "Gamanga-PluginDownloader/1.0"),
+            connectTimeoutMillis = 15_000L,
+            readTimeoutMillis = 10L * 60_000L,
+            authPolicy = AuthHeaderPolicy.None,
+        ) { resp ->
+            if (resp.status !in 200..299) {
+                throw IllegalStateException("HTTP ${resp.status}")
+            }
+            val contentLength = resp.firstHeader("Content-Length")?.toLongOrNull() ?: -1L
             FileOutputStream(part).use { out ->
                 val buf = ByteArray(64 * 1024)
                 var readTotal = 0L
                 var lastEmit = 0L
                 while (true) {
                     coroutineContext.ensureActive()
-                    val n = input.read(buf)
+                    val n = resp.body.read(buf)
                     if (n < 0) break
                     out.write(buf, 0, n)
                     readTotal += n
@@ -383,39 +375,5 @@ object LocalOcrPluginManager {
             }
         }
         return digest.digest().joinToString("") { "%02x".format(it) }
-    }
-
-    private val downloadClientLock = Any()
-    @Volatile private var cachedDownloadProxyKey: String? = null
-    @Volatile private var cachedDownloadClient: HttpClient? = null
-
-    private fun buildDownloadClient(): HttpClient {
-        val proxy = Http.currentProxy()
-        val key = if (proxy.enabled && !proxy.host.isNullOrBlank() && proxy.port in 1..65535) {
-            "${proxy.protocol.uppercase()}:${proxy.host}:${proxy.port}"
-        } else {
-            "DIRECT"
-        }
-        val existing = cachedDownloadClient
-        if (existing != null && cachedDownloadProxyKey == key) return existing
-        return synchronized(downloadClientLock) {
-            val recheck = cachedDownloadClient
-            if (recheck != null && cachedDownloadProxyKey == key) return@synchronized recheck
-            val builder = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(15))
-                .followRedirects(HttpClient.Redirect.NORMAL)
-            if (key != "DIRECT") {
-                val type = if (proxy.protocol.equals("SOCKS5", ignoreCase = true)) Proxy.Type.SOCKS else Proxy.Type.HTTP
-                val addr = InetSocketAddress(proxy.host, proxy.port)
-                builder.proxy(object : ProxySelector() {
-                    override fun select(uri: URI?): List<Proxy> = listOf(Proxy(type, addr))
-                    override fun connectFailed(uri: URI?, sa: SocketAddress?, ioe: java.io.IOException?) {}
-                })
-            }
-            val created = builder.build()
-            cachedDownloadProxyKey = key
-            cachedDownloadClient = created
-            created
-        }
     }
 }

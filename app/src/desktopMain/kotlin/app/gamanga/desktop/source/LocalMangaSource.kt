@@ -712,7 +712,7 @@ object LocalMangaSource : SourceAdapter {
         return when {
             chapterId.startsWith("d_") -> {
                 val dir = decodePathId(chapterId.removePrefix("d_")) ?: return emptyList()
-                listDirImages(dir).map { file -> PageImage(url = file.toUri().toString()) }
+                listDirImages(dir).map { file -> PageImage(url = file.toUri().toString(), mediaAccess = MediaAccess.TRUSTED_LOCAL) }
             }
             chapterId.startsWith("z_") -> {
                 val archive = decodePathId(chapterId.removePrefix("z_")) ?: return emptyList()
@@ -720,7 +720,7 @@ object LocalMangaSource : SourceAdapter {
                 LocalArchiveContainer.inspect(archive)
                     ?.orderedImageEntries
                     .orEmpty()
-                    .map { entryName -> PageImage(url = LocalArchiveImageReader.buildUri(archive, entryName)) }
+                    .map { entryName -> PageImage(url = LocalArchiveImageReader.buildUri(archive, entryName), mediaAccess = MediaAccess.TRUSTED_LOCAL) }
             }
             chapterId.startsWith("s_") -> {
                 val body = chapterId.removePrefix("s_")
@@ -736,7 +736,7 @@ object LocalMangaSource : SourceAdapter {
                         dir == subPrefix
                     }
                     .sortedWith(::naturalCompare)
-                    .map { entryName -> PageImage(url = LocalArchiveImageReader.buildUri(archive, entryName)) }
+                    .map { entryName -> PageImage(url = LocalArchiveImageReader.buildUri(archive, entryName), mediaAccess = MediaAccess.TRUSTED_LOCAL) }
             }
             else -> emptyList()
         }

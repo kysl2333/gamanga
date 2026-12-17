@@ -80,9 +80,11 @@ import app.gamanga.desktop.ui.shell.UndoBar
 import app.gamanga.desktop.ui.shell.UndoRequest
 import app.gamanga.desktop.ui.shell.WindowMenu
 import app.gamanga.desktop.ui.shell.rememberUndoState
+import app.gamanga.desktop.ui.library.rememberMangaCoverUri
 import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
+import app.gamanga.desktop.ui.theme.pressScale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -100,17 +102,17 @@ import kotlin.math.roundToInt
  * - 首屏卡片按序淡入上浮（错峰 55ms），滚出首屏后新组合卡片直接以不透明态渲染。
  */
 
-/** 卡片固定高度：152 = 上下内边距 12×2 + 封面 128（3:4 → 宽 96）。 */
-private val CardHeight = 152.dp
+/** 卡片固定高度：156 = 上下内边距 14×2 + 封面 128（3:4 → 宽 96）。 */
+private val CardHeight = 156.dp
 
-/** 内容区左右留白（与书架页同一个值，两页切换时标题不横移）。 */
+/** 内容区左右留白（与书架/下载页一致）。 */
 private val PagePaddingH = 40.dp
 
 /** 两列之间的横向间距 / 行间距。 */
-private val CardGapH = 16.dp
-private val CardGapV = 14.dp
+private val CardGapH = 18.dp
+private val CardGapV = 16.dp
 
-/** 内容最大宽度：窗口再宽也不把卡片拉成一条 900dp 的横条。 */
+/** 内容最大宽度：页头、筛选栏与两列卡片统一居中对齐。 */
 private val ContentMaxWidth = 1180.dp
 
 /** 错峰：相邻两张卡的启动间隔（毫秒）。 */
@@ -257,29 +259,37 @@ fun HistoryScreen(
         }
     }
 
-    Box(Modifier.fillMaxSize()) {
-        Column(Modifier.fillMaxSize()) {
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+        Column(
+            Modifier
+                .widthIn(max = ContentMaxWidth)
+                .fillMaxSize(),
+        ) {
             HistoryHeader(count = entries.size)
-            Row(Modifier.fillMaxWidth().padding(horizontal = PagePaddingH).padding(bottom = Tokens.Space.Md), horizontalArrangement = Arrangement.spacedBy(Tokens.Space.Sm), verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = PagePaddingH)
+                    .padding(bottom = Tokens.Space.Lg),
+                horizontalArrangement = Arrangement.spacedBy(Tokens.Space.Sm),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 listOf("全部记录", "最近一天", "最近七天").forEach { label ->
                     app.gamanga.desktop.ui.shell.PageFilter(label, period == label) { period = label }
                 }
                 Spacer(Modifier.weight(1f))
-                MixText("${visibleEntries.size} 部漫画", color = Tokens.Color.TextTertiary, fontSize = Tokens.Type.Caption.size, style = Tokens.Type.Caption.toTextStyle())
+                MixText(
+                    text = "${visibleEntries.size} 部漫画",
+                    color = Tokens.Color.TextTertiary,
+                    fontSize = Tokens.Type.Caption.size,
+                    style = Tokens.Type.Caption.toTextStyle().copy(fontFeatureSettings = "tnum"),
+                )
                 if (entries.isNotEmpty()) {
-                    Box(
-                        Modifier
-                            .clip(RoundedCornerShape(Tokens.Radius.Control))
-                            .primaryPress(enabled = resuming == null) { showClearAllConfirm = true }
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
-                    ) {
-                        MixText(
-                            text = "清空全部",
-                            color = Tokens.Color.Danger,
-                            fontSize = Tokens.Type.Caption.size,
-                            style = Tokens.Type.Caption.toTextStyle().copy(fontWeight = FontWeight.Medium),
-                        )
-                    }
+                    Spacer(Modifier.width(Tokens.Space.Xs))
+                    ClearAllHistoryButton(
+                        enabled = resuming == null,
+                        onClick = { showClearAllConfirm = true },
+                    )
                 }
             }
 
@@ -292,7 +302,7 @@ fun HistoryScreen(
                     modifier = Modifier.padding(
                         start = PagePaddingH,
                         end = PagePaddingH,
-                        bottom = Tokens.Space.Sm,
+                        bottom = Tokens.Space.Md,
                     ),
                 )
             }
@@ -300,38 +310,32 @@ fun HistoryScreen(
             if (visibleEntries.isEmpty()) {
                 EmptyHistory(filtered = entries.isNotEmpty())
             } else {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-                    LazyVerticalGrid(
-                        columns = GridCells.Fixed(2),
-                        modifier = Modifier
-                            .widthIn(max = ContentMaxWidth)
-                            .fillMaxWidth()
-                            .fillMaxHeight(),
-                        contentPadding = PaddingValues(
-                            start = PagePaddingH,
-                            end = PagePaddingH,
-                            top = Tokens.Space.Xs,
-                            // 底部给 dock 让位：这是**滚动内容**的一部分，不是固定白带——
-                            // 滚到底时最后一行能完整停在 dock 上方，书名不会被永久遮住。
-                            bottom = DockReservedHeight + Tokens.Space.Lg,
-                        ),
-                        horizontalArrangement = Arrangement.spacedBy(CardGapH),
-                        verticalArrangement = Arrangement.spacedBy(CardGapV),
-                    ) {
-                        itemsIndexed(visibleEntries, key = { _, e -> e.mangaId }) { index, entry ->
-                            HistoryCard(
-                                entry = entry,
-                                index = index,
-                                entranceDone = entranceDone,
-                                busy = resuming == entry.mangaId,
-                                enabled = resuming == null,
-                                onResume = { resume(entry) },
-                                // 卡片主键进入二级详情，「继续阅读」位于右下角文字动作。
-                                onOpenDetail = { openDetail(entry) },
-                                onDelete = { deleteEntry(entry) },
-                                onContextMenu = { pos -> ctx = HistoryCtx(entry, pos) },
-                            )
-                        }
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(2),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    contentPadding = PaddingValues(
+                        start = PagePaddingH,
+                        end = PagePaddingH,
+                        top = Tokens.Space.Xs,
+                        bottom = DockReservedHeight + Tokens.Space.Lg,
+                    ),
+                    horizontalArrangement = Arrangement.spacedBy(CardGapH),
+                    verticalArrangement = Arrangement.spacedBy(CardGapV),
+                ) {
+                    itemsIndexed(visibleEntries, key = { _, e -> e.mangaId }) { index, entry ->
+                        HistoryCard(
+                            entry = entry,
+                            index = index,
+                            entranceDone = entranceDone,
+                            busy = resuming == entry.mangaId,
+                            enabled = resuming == null,
+                            onResume = { resume(entry) },
+                            onOpenDetail = { openDetail(entry) },
+                            onDelete = { deleteEntry(entry) },
+                            onContextMenu = { pos -> ctx = HistoryCtx(entry, pos) },
+                        )
                     }
                 }
             }
@@ -437,6 +441,45 @@ fun HistoryScreen(
 
 /** 右键菜单的目标（条目 + 窗口坐标）。 */
 private data class HistoryCtx(val entry: HistoryEntry, val position: Offset)
+
+/** 清空全部历史按钮：洁净白底框 + 极细边框 + 悬停微灰 + 按压轻缩。 */
+@Composable
+private fun ClearAllHistoryButton(
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val reduced = LocalReduceMotion.current
+    val shape = RoundedCornerShape(Tokens.Radius.Control)
+    val bg by animateColorAsState(
+        targetValue = if (hovered && enabled) Tokens.Color.HoverNeutral else Tokens.Color.PanelCard,
+        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
+        label = "clearAllHistoryBg",
+    )
+    Box(
+        Modifier
+            .pressScale(interaction, reduced)
+            .clip(shape)
+            .background(bg)
+            .border(1.dp, Tokens.Color.BorderHairline, shape)
+            .hoverable(interaction, enabled = enabled)
+            .primaryPress(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        MixText(
+            text = "清空全部",
+            color = when {
+                !enabled -> Tokens.Color.TextTertiary
+                hovered -> Tokens.Color.TextPrimary
+                else -> Tokens.Color.TextSecondary
+            },
+            fontSize = Tokens.Type.Caption.size,
+            style = Tokens.Type.Caption.toTextStyle().copy(fontWeight = FontWeight.Medium),
+        )
+    }
+}
 
 /**
  * 页头：标题 + 计数 + 一句操作提示。
@@ -593,11 +636,11 @@ private fun HistoryCard(
             .clip(shape)
             .background(Tokens.Color.BgElevatedSolid)
             .border(1.dp, Tokens.Color.BorderHairline, shape)
-            .padding(Tokens.Space.Md),
+            .padding(14.dp),
         verticalAlignment = Alignment.Top,
     ) {
         HistoryCover(entry = entry, busy = busy, onClick = onOpenDetail)
-        Spacer(Modifier.width(Tokens.Space.Md))
+        Spacer(Modifier.width(14.dp))
         Column(Modifier.weight(1f).fillMaxHeight()) {
             MixText(
                 text = entry.title,
@@ -607,7 +650,7 @@ private fun HistoryCard(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            Spacer(Modifier.height(5.dp))
+            Spacer(Modifier.height(6.dp))
             MixText(
                 text = buildString {
                     append(entry.chapterName ?: "（章节名未记录）")
@@ -619,7 +662,7 @@ private fun HistoryCard(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            Spacer(Modifier.height(3.dp))
+            Spacer(Modifier.height(4.dp))
             MixText(
                 text = "${sourceNameOf(entry.source)} · ${relativeTime(entry.updatedAt)}",
                 color = Tokens.Color.TextTertiary,
@@ -689,25 +732,19 @@ private fun HistoryCover(entry: HistoryEntry, busy: Boolean, onClick: () -> Unit
             .background(Tokens.Color.ImagePlaceholder)
             .primaryPress(onClick = onClick),
     ) {
-        val coverVersion by CustomCoverStore.version.collectAsState()
-        val customCover = remember(entry.mangaId, coverVersion) {
-            CustomCoverStore.localUri(entry.mangaId)
-        }
-        if (customCover != null || entry.coverUrl != null) {
-            var coverUri by remember(entry.coverUrl) {
-                mutableStateOf(CoverCache.peekLocalUri(entry.coverUrl))
-            }
-            LaunchedEffect(entry.coverUrl, entry.source, customCover) {
-                if (customCover == null && coverUri == null && !entry.coverUrl.isNullOrBlank()) {
-                    coverUri = CoverCache.resolve(entry.coverUrl, entry.source)
-                }
-            }
+        val cover = rememberMangaCoverUri(
+            mangaId = entry.mangaId,
+            remoteCoverUrl = entry.coverUrl,
+            source = entry.source,
+        )
+        if (cover != null) {
             RemoteImage(
-                url = customCover ?: coverUri ?: entry.coverUrl.orEmpty(),
+                url = cover,
                 contentDescription = entry.title,
                 modifier = Modifier.fillMaxSize(),
                 contentScale = ContentScale.Crop,
                 maxDecodeSide = ImageCache.COVER_MAX_SIDE,
+                mediaAccess = CoverCache.mediaAccessFor(cover, entry.source),
             )
         }
 

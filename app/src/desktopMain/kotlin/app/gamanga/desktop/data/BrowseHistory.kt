@@ -1,6 +1,7 @@
 package app.gamanga.desktop.data
 
 import app.gamanga.desktop.model.SourceType
+import app.gamanga.desktop.source.Http
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -63,7 +64,16 @@ data class BrowseHistoryEntry(
  */
 class BrowseHistoryStore(private val repo: LibraryRepository) {
 
-    private val _items = MutableStateFlow(decode(repo.getPref(LibraryRepository.PREF_BROWSE_HISTORY)))
+    private val _items = MutableStateFlow(loadAndSanitizeInitial())
+
+    private fun loadAndSanitizeInitial(): List<BrowseHistoryEntry> {
+        val raw = repo.getPref(LibraryRepository.PREF_BROWSE_HISTORY)
+        val decoded = decode(raw)
+        if (!raw.isNullOrBlank() && containsSensitiveUrlInRawJson(raw)) {
+            repo.setPref(LibraryRepository.PREF_BROWSE_HISTORY, encode(decoded))
+        }
+        return decoded
+    }
 
     /** 浏览历史（最近点开的在前）。 */
     val items: StateFlow<List<BrowseHistoryEntry>> = _items.asStateFlow()
@@ -76,7 +86,11 @@ class BrowseHistoryStore(private val repo: LibraryRepository) {
      */
     fun record(entry: BrowseHistoryEntry) {
         val now = System.currentTimeMillis()
-        val next = (listOf(entry.copy(visitedAt = now)) + _items.value.filterNot { it.key == entry.key })
+        val sanitized = entry.copy(
+            coverUrl = entry.coverUrl?.let(Http::stripSensitiveQueryParams),
+            visitedAt = now,
+        )
+        val next = (listOf(sanitized) + _items.value.filterNot { it.key == entry.key })
             .take(MAX_ENTRIES)
         commit(next)
     }
@@ -151,7 +165,7 @@ class BrowseHistoryStore(private val repo: LibraryRepository) {
                         put("source", e.source.name)
                         put("sourceMangaId", e.sourceMangaId)
                         put("title", e.title)
-                        put("coverUrl", e.coverUrl)
+                        put("coverUrl", e.coverUrl?.let(Http::stripSensitiveQueryParams))
                         put("author", e.author)
                         put("visitedAt", e.visitedAt)
                     }
@@ -177,12 +191,19 @@ class BrowseHistoryStore(private val repo: LibraryRepository) {
                         source = type,
                         sourceMangaId = sid,
                         title = title,
-                        coverUrl = o["coverUrl"]?.jsonPrimitive?.contentOrNull,
+                        coverUrl = o["coverUrl"]?.jsonPrimitive?.contentOrNull?.let(Http::stripSensitiveQueryParams),
                         author = o["author"]?.jsonPrimitive?.contentOrNull,
                         visitedAt = o["visitedAt"]?.jsonPrimitive?.longOrNull ?: 0L,
                     )
                 }
             }.getOrElse { emptyList() }
         }
+
+        private fun containsSensitiveUrlInRawJson(json: String): Boolean = runCatching {
+            Json.parseToJsonElement(json).jsonArray.any { el ->
+                val rawUrl = el.jsonObject["coverUrl"]?.jsonPrimitive?.contentOrNull ?: return@any false
+                Http.stripSensitiveQueryParams(rawUrl) != rawUrl
+            }
+        }.getOrDefault(false)
     }
 }

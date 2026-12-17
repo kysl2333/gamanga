@@ -405,7 +405,7 @@ fun main(args: Array<String>) {
         onCloseRequest = ::onWindowCloseRequest,
         state = windowState,
         visible = !BossKeyTray.hidden,
-        title = AppVersion.TITLE,
+        title = AppVersion.NAME_ZH,
         // 无系统边框：标题栏、边框、系统按钮全部自绘
         undecorated = true,
         // 必须透明，否则四角会露出窗口底色，圆角等于白做

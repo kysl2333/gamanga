@@ -14,7 +14,10 @@ CREATE TABLE manga (
   -- R-123：1 = 在书架里；0 = 「幽灵行」，只为历史/进度存书名与封面（书架外试读也会写）。
   -- **所有书架语义的查询必须过滤 inLibrary = 1**，否则试读过的书会凭空出现在书架上。
   -- 加列已同步 GamangaDatabaseFactory.STEPS 的 v7。
-  inLibrary INTEGER NOT NULL DEFAULT 1
+  inLibrary INTEGER NOT NULL DEFAULT 1,
+  -- 独立收藏星标（与 inLibrary 双向解耦）与关联 Bangumi 条目 ID（Schema v15）。
+  isFavorite INTEGER NOT NULL DEFAULT 0,
+  bangumiSubjectId INTEGER
 );
 
 CREATE TABLE chapter (
@@ -33,6 +36,7 @@ CREATE INDEX chapter_mangaId_chapterIndex ON chapter(mangaId, chapterIndex);
 CREATE INDEX chapter_mangaId_isRead ON chapter(mangaId, isRead);
 CREATE INDEX manga_inLibrary_addedAt ON manga(inLibrary, addedAt DESC);
 CREATE INDEX manga_source_addedAt ON manga(source, addedAt DESC);
+CREATE INDEX manga_isFavorite_addedAt ON manga(isFavorite, addedAt DESC);
 
 CREATE TABLE readingProgress (
   mangaId TEXT NOT NULL PRIMARY KEY,
@@ -149,6 +153,9 @@ SELECT m.id AS id,
        m.coverUrl AS coverUrl, m.coverColorHex AS coverColorHex,
        COALESCE(NULLIF(o.customAuthor, ''), m.author) AS author,
        m.addedAt AS addedAt,
+       m.isFavorite AS isFavorite,
+       m.bangumiSubjectId AS bangumiSubjectId,
+       (SELECT COUNT(*) FROM chapter c WHERE c.mangaId = m.id) AS chapterCount,
        (SELECT COUNT(*) FROM chapter c WHERE c.mangaId = m.id AND c.isRead = 0) AS unreadCount,
        p.page AS progressPage,
        p.totalPages AS progressTotalPages,
@@ -161,6 +168,39 @@ LEFT JOIN readingProgress p ON p.mangaId = m.id
 LEFT JOIN chapter pc ON pc.id = p.chapterId
 WHERE m.inLibrary = 1
 ORDER BY m.addedAt DESC;
+
+-- 独立「收藏」视图查询：严格按 isFavorite = 1 过滤，与 inLibrary 双向解耦。
+selectFavoritesWithProgress:
+SELECT m.id AS id,
+       COALESCE(NULLIF(o.customTitle, ''), m.title) AS title,
+       m.source AS source, m.sourceMangaId AS sourceMangaId,
+       m.coverUrl AS coverUrl, m.coverColorHex AS coverColorHex,
+       COALESCE(NULLIF(o.customAuthor, ''), m.author) AS author,
+       m.addedAt AS addedAt,
+       m.isFavorite AS isFavorite,
+       m.bangumiSubjectId AS bangumiSubjectId,
+       (SELECT COUNT(*) FROM chapter c WHERE c.mangaId = m.id) AS chapterCount,
+       (SELECT COUNT(*) FROM chapter c WHERE c.mangaId = m.id AND c.isRead = 0) AS unreadCount,
+       p.page AS progressPage,
+       p.totalPages AS progressTotalPages,
+       p.updatedAt AS progressUpdatedAt,
+       pc.name AS progressChapterName,
+       pc.chapterIndex AS progressChapterIndex
+FROM manga m
+LEFT JOIN mangaMetaOverride o ON o.mangaId = m.id
+LEFT JOIN readingProgress p ON p.mangaId = m.id
+LEFT JOIN chapter pc ON pc.id = p.chapterId
+WHERE m.isFavorite = 1
+ORDER BY m.addedAt DESC;
+
+setFavoriteFlag:
+UPDATE manga SET isFavorite = ? WHERE id = ?;
+
+setBangumiSubjectId:
+UPDATE manga SET bangumiSubjectId = ? WHERE id = ?;
+
+selectFavoriteMangaIds:
+SELECT id FROM manga WHERE isFavorite = 1;
 
 selectLocalLibraryWithProgress:
 SELECT m.id AS id,
@@ -406,9 +446,9 @@ DELETE FROM manga;
 selectAllMangaIds:
 SELECT id FROM manga;
 
--- 保留下来的书退回「幽灵行」：书架清空（初始状态），但下载页仍能按 id join 到书名。
+-- 保留下来的书退回「幽灵行」：书架与收藏清空（初始状态），但下载页仍能按 id join 到书名。
 clearLibraryFlags:
-UPDATE manga SET inLibrary = 0;
+UPDATE manga SET inLibrary = 0, isFavorite = 0, bangumiSubjectId = NULL;
 
 -- 配置类 prefs 也一起清（恢复初始安装状态），**只留下载根目录**：
 -- 删了它，磁盘上已下载的图片就找不回来了 —— 那不是「清数据」，是「弄丢文件」。
@@ -419,7 +459,7 @@ DELETE FROM appPrefs WHERE key <> 'download.root';
 -- **只导出书架内的书**（R-123）：幽灵行只服务本机历史，导出后恢复会变成「凭空多出
 -- 一堆没入架的书」，而恢复路径走 insertManga（inLibrary 恒为 1）。历史本就不是备份目标。
 selectAllManga:
-SELECT * FROM manga WHERE inLibrary = 1;
+SELECT * FROM manga WHERE inLibrary = 1 OR isFavorite = 1;
 
 -- 单本是否存在（2026-10-29 R-159：标记已读补行前判断外键目标在不在）
 selectMangaById:
@@ -587,3 +627,87 @@ DELETE FROM mangaMetaOverride WHERE mangaId = ?;
 
 clearAllMangaMetaOverrides:
 DELETE FROM mangaMetaOverride;
+
+-- ---- 统一纯粹标签与智能合集（v15）----
+
+CREATE TABLE tag (
+  id TEXT NOT NULL PRIMARY KEY,
+  name TEXT NOT NULL,
+  normalizedName TEXT NOT NULL UNIQUE,
+  createdAt INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE mangaTag (
+  mangaId TEXT NOT NULL,
+  tagId TEXT NOT NULL,
+  PRIMARY KEY (mangaId, tagId),
+  FOREIGN KEY (mangaId) REFERENCES manga(id) ON DELETE CASCADE,
+  FOREIGN KEY (tagId) REFERENCES tag(id) ON DELETE CASCADE
+);
+CREATE INDEX mangaTag_tagId_mangaId ON mangaTag(tagId, mangaId);
+
+CREATE TABLE smartCollection (
+  id TEXT NOT NULL PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  ruleJson TEXT NOT NULL,
+  pinToBar INTEGER NOT NULL DEFAULT 1,
+  sortOrder INTEGER NOT NULL DEFAULT 0,
+  updatedAt INTEGER NOT NULL DEFAULT 0
+);
+
+selectAllTags:
+SELECT * FROM tag ORDER BY createdAt ASC, name ASC;
+
+selectTagByNormalizedName:
+SELECT * FROM tag WHERE normalizedName = ? LIMIT 1;
+
+insertTagOrIgnore:
+INSERT OR IGNORE INTO tag (id, name, normalizedName, createdAt) VALUES (?, ?, ?, ?);
+
+deleteTag:
+DELETE FROM tag WHERE id = ?;
+
+deleteMangaTagByTag:
+DELETE FROM mangaTag WHERE tagId = ?;
+
+selectAllMangaTags:
+SELECT mangaId, tagId FROM mangaTag;
+
+insertMangaTag:
+INSERT OR IGNORE INTO mangaTag (mangaId, tagId) VALUES (?, ?);
+
+deleteMangaTagByManga:
+DELETE FROM mangaTag WHERE mangaId = ?;
+
+deleteMangaTag:
+DELETE FROM mangaTag WHERE mangaId = ? AND tagId = ?;
+
+clearAllTags:
+DELETE FROM tag;
+
+clearAllMangaTags:
+DELETE FROM mangaTag;
+
+selectAllSmartCollections:
+SELECT * FROM smartCollection ORDER BY sortOrder ASC, updatedAt DESC;
+
+selectSmartCollectionById:
+SELECT * FROM smartCollection WHERE id = ? LIMIT 1;
+
+selectSmartCollectionByName:
+SELECT * FROM smartCollection WHERE name = ? LIMIT 1;
+
+insertSmartCollectionOrIgnore:
+INSERT OR IGNORE INTO smartCollection (id, name, ruleJson, pinToBar, sortOrder, updatedAt)
+VALUES (?, ?, ?, ?, ?, ?);
+
+updateSmartCollection:
+UPDATE smartCollection
+SET name = :name, ruleJson = :ruleJson, pinToBar = :pinToBar, sortOrder = :sortOrder, updatedAt = :updatedAt
+WHERE id = :id;
+
+deleteSmartCollection:
+DELETE FROM smartCollection WHERE id = ?;
+
+clearAllSmartCollections:
+DELETE FROM smartCollection;

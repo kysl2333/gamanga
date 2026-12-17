@@ -836,4 +836,127 @@ class PluginAndTranslateTest {
         assertTrue(b1.width <= 0.32f, "多气泡不应水平炸成横条，实际 width=${b1.width}")
         assertTrue(b2.width <= 0.32f, "多气泡不应水平炸成横条，实际 width=${b2.width}")
     }
+
+    @Test
+    fun freeModeIsolatesSavedPaidApiKeyAndRestrictsOutboundAuthOrigin() {
+        val paidKey = listOf("fixture", "paid", "secret", "001").joinToString("-")
+        val freeSettings = AiTranslateSettings(
+            provider = AiProviderPreset.BILIBILI_INDEX_TRANSLATE,
+            baseUrl = "http://127.0.0.1:18080/v1",
+            apiKey = paidKey,
+            model = "Index-Translate",
+        )
+        assertEquals(AiProviderPreset.BILIBILI_INDEX_TRANSLATE.defaultApiKey, freeSettings.effectiveApiKey)
+        assertFalse(freeSettings.effectiveApiKey.contains(paidKey))
+        assertEquals(AiProviderPreset.BILIBILI_INDEX_TRANSLATE.baseUrl, freeSettings.authorizedAuthOrigin)
+
+        val freeHeaders = AiTranslateClient.buildOutboundHeaders(
+            settings = freeSettings,
+            targetUrl = "http://127.0.0.1:18080/v1/chat/completions",
+            extraHeaders = mapOf("Content-Type" to "application/json"),
+        )
+        assertNull(freeHeaders["Authorization"])
+        assertFalse(freeHeaders.values.any { it.contains(paidKey) })
+
+        val paidSettings = freeSettings.copy(
+            provider = AiProviderPreset.OPENAI,
+            baseUrl = "https://api.openai.com/v1",
+            model = "gpt-4o-mini",
+        )
+        assertEquals(paidKey, paidSettings.effectiveApiKey)
+        assertEquals("https://api.openai.com/v1", paidSettings.authorizedAuthOrigin)
+
+        val sameOriginHeaders = AiTranslateClient.buildOutboundHeaders(
+            settings = paidSettings,
+            targetUrl = "https://api.openai.com/v1/chat/completions",
+        )
+        assertEquals("Bearer $paidKey", sameOriginHeaders["Authorization"])
+
+        val crossOriginHeaders = AiTranslateClient.buildOutboundHeaders(
+            settings = paidSettings,
+            targetUrl = "https://mirror.example.com/v1/chat/completions",
+        )
+        assertNull(crossOriginHeaders["Authorization"])
+
+        val switchedFree = paidSettings.switchMode(useFree = true)
+        assertEquals(AiProviderPreset.BILIBILI_INDEX_TRANSLATE, switchedFree.provider)
+        assertEquals(AiProviderPreset.BILIBILI_INDEX_TRANSLATE.defaultApiKey, switchedFree.effectiveApiKey)
+        assertEquals(paidKey, switchedFree.apiKey, "切到免费模式时应保留内存中的付费密钥供切回恢复")
+        val switchedBack = switchedFree.switchMode(useFree = false)
+        assertEquals(paidKey, switchedBack.effectiveApiKey)
+    }
+
+    @Test
+    fun freeModeLiveRequestNeverLeaksPaidKeyAndCrossOriginRedirectStripsAuth() = kotlinx.coroutines.runBlocking {
+        val paidKey = listOf("fixture", "paid", "secret", "002").joinToString("-")
+        val primary = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        val otherOrigin = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        val primaryAuths = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val otherAuths = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val okPayload = """{"choices":[{"message":{"content":"OK"}}]}""".toByteArray(Charsets.UTF_8)
+
+        otherOrigin.createContext("/v1/chat/completions") { exchange ->
+            otherAuths.add(exchange.requestHeaders.getFirst("Authorization").orEmpty())
+            exchange.responseHeaders.add("Content-Type", "application/json")
+            exchange.sendResponseHeaders(200, okPayload.size.toLong())
+            exchange.responseBody.use { it.write(okPayload) }
+            exchange.close()
+        }
+        otherOrigin.start()
+
+        val otherPort = otherOrigin.address.port
+        primary.createContext("/free/v1/models") { exchange ->
+            primaryAuths.add(exchange.requestHeaders.getFirst("Authorization").orEmpty())
+            val modelsBody = """{"data":[{"id":"Index-Translate"}]}""".toByteArray(Charsets.UTF_8)
+            exchange.responseHeaders.add("Content-Type", "application/json")
+            exchange.sendResponseHeaders(200, modelsBody.size.toLong())
+            exchange.responseBody.use { it.write(modelsBody) }
+            exchange.close()
+        }
+        primary.createContext("/free/v1/chat/completions") { exchange ->
+            primaryAuths.add(exchange.requestHeaders.getFirst("Authorization").orEmpty())
+            exchange.responseHeaders.add("Content-Type", "application/json")
+            exchange.sendResponseHeaders(200, okPayload.size.toLong())
+            exchange.responseBody.use { it.write(okPayload) }
+            exchange.close()
+        }
+        primary.createContext("/redirect/v1/chat/completions") { exchange ->
+            primaryAuths.add(exchange.requestHeaders.getFirst("Authorization").orEmpty())
+            exchange.responseHeaders.add("Location", "http://127.0.0.1:$otherPort/v1/chat/completions")
+            exchange.sendResponseHeaders(302, -1)
+            exchange.close()
+        }
+        primary.start()
+
+        try {
+            val primaryPort = primary.address.port
+            val freeSettings = AiTranslateSettings(
+                provider = AiProviderPreset.BILIBILI_INDEX_TRANSLATE,
+                baseUrl = "http://127.0.0.1:$primaryPort/free/v1",
+                apiKey = paidKey,
+                model = "Index-Translate",
+            )
+            val freeRes = AiTranslateClient.testConnection(freeSettings)
+            assertTrue(freeRes.ok, "免费模式本地探活应成功: ${freeRes.message}")
+            val modelsRes = AiTranslateClient.fetchModels(freeSettings)
+            assertTrue(modelsRes.isSuccess, "免费模式拉取模型列表应成功")
+            assertEquals(listOf("", ""), primaryAuths, "免费模式所有出站接口绝不得携带保存的付费密钥")
+
+            primaryAuths.clear()
+            val paidRes = AiTranslateClient.testConnection(
+                AiTranslateSettings(
+                    provider = AiProviderPreset.CUSTOM,
+                    baseUrl = "http://127.0.0.1:$primaryPort/redirect/v1",
+                    apiKey = paidKey,
+                    model = "test-model",
+                )
+            )
+            assertTrue(paidRes.ok, "跨源重定向后应能拿到目标响应: ${paidRes.message}")
+            assertEquals(listOf("Bearer $paidKey"), primaryAuths, "同源首跳应携带授权头")
+            assertEquals(listOf(""), otherAuths, "跨源重定向目标不得收到授权头")
+        } finally {
+            primary.stop(0)
+            otherOrigin.stop(0)
+        }
+    }
 }

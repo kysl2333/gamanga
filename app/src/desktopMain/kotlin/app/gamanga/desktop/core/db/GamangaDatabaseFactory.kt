@@ -309,6 +309,50 @@ object GamangaDatabaseFactory {
                     "FOREIGN KEY (mangaId) REFERENCES manga(id) ON DELETE CASCADE)",
                 0
             )
+        },
+        Step(15) { driver ->
+            addColumnIfMissing(driver, "manga", "isFavorite INTEGER NOT NULL DEFAULT 0")
+            addColumnIfMissing(driver, "manga", "bangumiSubjectId INTEGER")
+            driver.execute(
+                null,
+                "CREATE INDEX IF NOT EXISTS manga_isFavorite_addedAt ON manga(isFavorite, addedAt DESC)",
+                0
+            )
+            driver.execute(
+                null,
+                "CREATE TABLE IF NOT EXISTS tag (" +
+                    "id TEXT NOT NULL PRIMARY KEY, " +
+                    "name TEXT NOT NULL, " +
+                    "normalizedName TEXT NOT NULL UNIQUE, " +
+                    "createdAt INTEGER NOT NULL DEFAULT 0)",
+                0
+            )
+            driver.execute(
+                null,
+                "CREATE TABLE IF NOT EXISTS mangaTag (" +
+                    "mangaId TEXT NOT NULL, " +
+                    "tagId TEXT NOT NULL, " +
+                    "PRIMARY KEY (mangaId, tagId), " +
+                    "FOREIGN KEY (mangaId) REFERENCES manga(id) ON DELETE CASCADE, " +
+                    "FOREIGN KEY (tagId) REFERENCES tag(id) ON DELETE CASCADE)",
+                0
+            )
+            driver.execute(
+                null,
+                "CREATE INDEX IF NOT EXISTS mangaTag_tagId_mangaId ON mangaTag(tagId, mangaId)",
+                0
+            )
+            driver.execute(
+                null,
+                "CREATE TABLE IF NOT EXISTS smartCollection (" +
+                    "id TEXT NOT NULL PRIMARY KEY, " +
+                    "name TEXT NOT NULL UNIQUE, " +
+                    "ruleJson TEXT NOT NULL, " +
+                    "pinToBar INTEGER NOT NULL DEFAULT 1, " +
+                    "sortOrder INTEGER NOT NULL DEFAULT 0, " +
+                    "updatedAt INTEGER NOT NULL DEFAULT 0)",
+                0
+            )
         }
     )
 

@@ -150,7 +150,7 @@ object BossKeyTray {
                     onExit = { triggerExit() },
                 )
 
-                val icon = TrayIcon(scaled, AppVersion.TITLE).apply {
+                val icon = TrayIcon(scaled, AppVersion.NAME_ZH).apply {
                     isImageAutoSize = true
                     addMouseListener(
                         object : MouseAdapter() {
@@ -425,6 +425,18 @@ object BossKeyTray {
 }
 
 /**
+ * 按事件源组件与焦点管理器解析 AWT 按键事件所属窗口，供全局快捷键与内嵌浏览器复用。
+ */
+internal fun resolveEventWindow(
+    e: KeyEvent,
+    kfm: KeyboardFocusManager = KeyboardFocusManager.getCurrentKeyboardFocusManager(),
+): Window? = when (val comp = e.component) {
+    is Window -> comp
+    null -> null
+    else -> SwingUtilities.getWindowAncestor(comp)
+} ?: kfm.activeWindow ?: kfm.focusedWindow
+
+/**
  * AWT 窗口级按键分发器：绕过 Compose 节点焦点丢失与中文输入法 IME 字符映射限制，
  * 确保全局「隐藏到托盘」与阅读器窗口快捷键在任意时刻稳定生效。
  */
@@ -447,9 +459,7 @@ object AppKeyDispatcher {
                 bossKeyHandler?.invoke()
                 return@KeyEventDispatcher true
             }
-            val targetWindow = (e.component?.let { SwingUtilities.getWindowAncestor(it) })
-                ?: KeyboardFocusManager.getCurrentKeyboardFocusManager().activeWindow
-                ?: KeyboardFocusManager.getCurrentKeyboardFocusManager().focusedWindow
+            val targetWindow = resolveEventWindow(e)
             val handler = targetWindow?.let { windowHandlers[it] } ?: return@KeyEventDispatcher false
             handler(e)
         }

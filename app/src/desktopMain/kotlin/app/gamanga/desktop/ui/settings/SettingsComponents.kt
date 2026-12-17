@@ -18,6 +18,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.hoverable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
@@ -35,6 +36,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -45,8 +48,6 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.LocalContentColor
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -59,8 +60,8 @@ import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -100,7 +101,7 @@ internal fun SettingsContentFrame(
 ) {
     Column(
         Modifier.fillMaxSize().verticalScroll(scroll)
-            .padding(horizontal = 24.dp)
+            .padding(horizontal = 32.dp)
             .padding(top = 28.dp, bottom = 110.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
@@ -300,10 +301,11 @@ internal fun SettingsCollapsibleCard(
         Row(
             Modifier
                 .fillMaxWidth()
+                .heightIn(min = 54.dp)
                 .background(headerBg)
                 .hoverable(headerInteraction)
                 .primaryPress { expanded = !expanded }
-                .padding(horizontal = 18.dp, vertical = 13.dp),
+                .padding(horizontal = 20.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (statusColor != null) {
@@ -424,12 +426,12 @@ internal fun SettingsCard(
 @Composable
 internal fun SettingsDivider() {
     Box(
-        Modifier.fillMaxWidth().padding(horizontal = 18.dp).height(1.dp)
+        Modifier.fillMaxWidth().padding(horizontal = 20.dp).height(1.dp)
             .background(Tokens.Color.BorderHairline)
     )
 }
 
-/** 左标题右控件的一行设置；可选 [help] 渲染标题旁 `?` 问号气泡。 */
+/** 左标题右控件的一行设置；统一最小行高 52dp 与 20dp 水平留白，避免开关/按钮/分段行高参差不齐。 */
 @Composable
 internal fun SettingsRow(
     title: String,
@@ -438,7 +440,10 @@ internal fun SettingsRow(
     trailing: @Composable () -> Unit,
 ) {
     Row(
-        Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp),
+        Modifier
+            .fillMaxWidth()
+            .heightIn(min = 52.dp)
+            .padding(horizontal = 20.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
@@ -456,7 +461,7 @@ internal fun SettingsRow(
                 MixText(desc, color = Tokens.Color.TextSecondary, fontSize = 11.5.sp)
             }
         }
-        Spacer(Modifier.width(18.dp))
+        Spacer(Modifier.width(20.dp))
         trailing()
     }
 }
@@ -469,7 +474,7 @@ internal fun SettingsStackRow(
     help: String? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp)) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp)) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -720,22 +725,64 @@ internal fun SettingsSegmented(label: String, selected: Boolean, onClick: () -> 
     }
 }
 
+/** 紧凑桌面端开关（40×22dp）：避免 Material 3 Switch 48dp 最小触控框把设置行撑高到 72dp。 */
 @Composable
 internal fun SettingsSwitch(checked: Boolean, onCheckedChange: (Boolean) -> Unit, enabled: Boolean = true) {
-    Switch(
-        checked = checked,
-        onCheckedChange = onCheckedChange,
-        enabled = enabled,
-        modifier = Modifier.scale(.84f),
-        colors = SwitchDefaults.colors(
-            checkedThumbColor = Tokens.Color.SwitchThumbOn,
-            checkedTrackColor = Tokens.Color.Indicator,
-            checkedBorderColor = Color.Transparent,
-            uncheckedThumbColor = Tokens.Color.SwitchThumbOff,
-            uncheckedTrackColor = Tokens.Color.SwitchTrackOff,
-            uncheckedBorderColor = Color.Transparent,
-        ),
+    val reduced = LocalReduceMotion.current
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val focused by interaction.collectIsFocusedAsState()
+    val trackColor by animateColorAsState(
+        targetValue = when {
+            checked && hovered -> Tokens.Color.Indicator.copy(alpha = 0.88f)
+            checked -> Tokens.Color.Indicator
+            hovered -> Tokens.Color.SwitchTrackOff.copy(alpha = 0.82f)
+            else -> Tokens.Color.SwitchTrackOff
+        },
+        animationSpec = Tokens.Motion.tweenOrSnap(150, reduced),
+        label = "settingsSwitchTrack",
     )
+    val thumbColor by animateColorAsState(
+        targetValue = if (checked) Tokens.Color.SwitchThumbOn else Tokens.Color.SwitchThumbOff,
+        animationSpec = Tokens.Motion.tweenOrSnap(150, reduced),
+        label = "settingsSwitchThumb",
+    )
+    val thumbOffset by animateDpAsState(
+        targetValue = if (checked) 18.dp else 0.dp,
+        animationSpec = Tokens.Motion.tweenOrSnap(160, reduced, Tokens.Motion.DrawerEasing),
+        label = "settingsSwitchThumbX",
+    )
+    Box(
+        Modifier
+            .size(width = 40.dp, height = 22.dp)
+            .graphicsLayer { alpha = if (enabled) 1f else 0.45f }
+            .clip(CircleShape)
+            .background(trackColor)
+            .then(
+                if (focused) Modifier.border(1.5.dp, Tokens.Color.Indicator.copy(alpha = 0.65f), CircleShape)
+                else Modifier
+            )
+            .hoverable(interaction, enabled = enabled)
+            .toggleable(
+                value = checked,
+                interactionSource = interaction,
+                indication = null,
+                enabled = enabled,
+                role = Role.Switch,
+                onValueChange = onCheckedChange,
+            )
+            .padding(2.dp),
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        Box(
+            Modifier
+                .offset(x = thumbOffset)
+                .size(18.dp)
+                .shadow(1.5.dp, CircleShape, clip = false, ambientColor = Color(0x18000000), spotColor = Color(0x28000000))
+                .clip(CircleShape)
+                .background(thumbColor),
+        )
+    }
 }
 
 @Composable

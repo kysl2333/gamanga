@@ -5,8 +5,10 @@ import app.gamanga.desktop.data.CoverCache
 import app.gamanga.desktop.data.SourceConfig
 import app.gamanga.desktop.source.Http
 import app.gamanga.desktop.source.LocalArchiveImageReader
+import app.gamanga.desktop.source.MediaRoute
 import app.gamanga.desktop.source.NativeArchiveBridge
 import app.gamanga.desktop.source.fetchKomgaFallbackCoverBytes
+import app.gamanga.desktop.source.routeMediaRef
 import app.gamanga.desktop.ui.ImageCache
 import app.gamanga.desktop.model.SourceType
 import kotlinx.coroutines.Dispatchers
@@ -90,27 +92,25 @@ internal suspend fun writeCoverTo(
     withContext(Dispatchers.IO) {
         val url = coverUrl?.takeIf { it.isNotBlank() } ?: error("这本书没有封面地址")
         target.parentFile?.mkdirs()
-        // CONSTRAINT: 仅 LOCAL 源允许读取 file: 或 cbz:// 本地路径，防止恶意远端源注入本地 URI 任意读取本机文件。
-        if (type == SourceType.LOCAL) {
-            if (url.startsWith("file:", ignoreCase = true)) {
-                val original = runCatching { File(URI(url)) }.getOrNull()
+        // CONSTRAINT: 仅受信任本地源或应用受管封面目录允许读取 file: 或 cbz:// 本地路径，防止恶意远端源注入本地 URI 任意读取本机文件。
+        when (val route = routeMediaRef(url, CoverCache.mediaAccessFor(url, type))) {
+            is MediaRoute.LocalFile -> {
+                val original = runCatching { File(URI(route.uri)) }.getOrNull()
                 if (original != null && original.isFile) {
                     original.copyTo(target, overwrite = true)
                     return@withContext
                 }
-            } else if (LocalArchiveImageReader.isLocalArchiveUri(url)) {
-                val archiveBytes = runCatching { LocalArchiveImageReader.readBytes(url) }.getOrNull()
+            }
+            is MediaRoute.LocalArchive -> {
+                val archiveBytes = runCatching { LocalArchiveImageReader.readBytes(route.uri) }.getOrNull()
                 if (archiveBytes != null && archiveBytes.isNotEmpty()) {
                     val outBytes = transcodeInternalCoverIfNeeded(archiveBytes, target)
                     target.writeBytes(outBytes)
                     return@withContext
                 }
             }
-        } else {
-            val scheme = runCatching { URI(url).scheme?.lowercase() }.getOrNull()
-            require(scheme == "http" || scheme == "https") {
-                "非本地源封面仅允许 http/https 协议"
-            }
+            is MediaRoute.HttpUrl -> Unit
+            is MediaRoute.Rejected -> error("非本地源封面仅允许 http/https 协议")
         }
         val local = CoverCache.localUri(url)
         if (local != null && local.startsWith("file:", ignoreCase = true)) {

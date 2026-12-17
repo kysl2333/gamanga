@@ -1151,12 +1151,17 @@ private fun UpdateFeedCard(
                 .clip(RoundedCornerShape(6.dp))
                 .background(Tokens.Color.BgSunken),
         ) {
+            val displayCover = localCover ?: entry.coverUrl?.takeIf {
+                entry.source == app.gamanga.desktop.model.SourceType.LOCAL ||
+                    app.gamanga.desktop.source.isHttpOrHttpsUrl(it)
+            }
             RemoteImage(
-                url = localCover ?: entry.coverUrl,
+                url = displayCover,
                 contentDescription = entry.title,
                 modifier = Modifier.fillMaxSize(),
                 contentScale = ContentScale.Crop,
                 maxDecodeSide = ImageCache.COVER_MAX_SIDE,
+                mediaAccess = CoverCache.mediaAccessFor(displayCover, entry.source),
             )
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {

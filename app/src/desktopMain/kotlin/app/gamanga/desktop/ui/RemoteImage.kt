@@ -52,6 +52,9 @@ import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.roundToInt
 import app.gamanga.desktop.source.Http
+import app.gamanga.desktop.source.MediaAccess
+import app.gamanga.desktop.source.MediaRoute
+import app.gamanga.desktop.source.routeMediaRef
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
@@ -129,19 +132,21 @@ fun RemoteImage(
     alignment: Alignment = Alignment.Center,
     /** 渲染期网点抗摩尔纹开关（仅在未启用超分且缩小倍率明显时生效）。 */
     antiMoire: Boolean = false,
+    /** 媒体访问边界：默认只允许远端 HTTP(S)，仅受信任本地文件/归档显式传 TRUSTED_LOCAL。 */
+    mediaAccess: MediaAccess = MediaAccess.REMOTE_HTTP_ONLY,
 ) {
     val applyAntiMoire = antiMoire && upscaleModel == null
-    // CONSTRAINT: state 必须按 (url, headers, maxDecodeSide, maxDecodePixels, allowVerticalTiling) 重建，避免换页或切档位复用上一张位图。
-    val cached = remember(url, headers, maxDecodeSide, maxDecodePixels, allowVerticalTiling) {
-        if (allowVerticalTiling) ImageCache.peekTiles(url, headers, maxDecodeSide, maxDecodePixels, allowVerticalTiling = true)
-        else ImageCache.peekPayload(url, headers, maxDecodeSide, maxDecodePixels)
+    // CONSTRAINT: state 必须按 (url, headers, mediaAccess, maxDecodeSide, maxDecodePixels, allowVerticalTiling) 重建，避免换页或切档位复用上一张位图。
+    val cached = remember(url, headers, mediaAccess, maxDecodeSide, maxDecodePixels, allowVerticalTiling) {
+        if (allowVerticalTiling) ImageCache.peekTiles(url, headers, maxDecodeSide, maxDecodePixels, allowVerticalTiling = true, mediaAccess = mediaAccess)
+        else ImageCache.peekPayload(url, headers, maxDecodeSide, maxDecodePixels, mediaAccess = mediaAccess)
     }
-    val payloadState = remember(url, headers, maxDecodeSide, maxDecodePixels, allowVerticalTiling) { mutableStateOf(cached) }
-    var finished by remember(url, headers, maxDecodeSide, maxDecodePixels, allowVerticalTiling) { mutableStateOf(cached != null) }
-    var retryKey by remember(url, headers, maxDecodeSide, maxDecodePixels, allowVerticalTiling) { androidx.compose.runtime.mutableIntStateOf(0) }
-    var consumedRetryKey by remember(url, headers, maxDecodeSide, maxDecodePixels, allowVerticalTiling) { androidx.compose.runtime.mutableIntStateOf(0) }
-    var consumedReloadKey by remember(url, headers, maxDecodeSide, maxDecodePixels, allowVerticalTiling) { androidx.compose.runtime.mutableIntStateOf(reloadKey) }
-    var ratio by remember(url) {
+    val payloadState = remember(url, headers, mediaAccess, maxDecodeSide, maxDecodePixels, allowVerticalTiling) { mutableStateOf(cached) }
+    var finished by remember(url, headers, mediaAccess, maxDecodeSide, maxDecodePixels, allowVerticalTiling) { mutableStateOf(cached != null) }
+    var retryKey by remember(url, headers, mediaAccess, maxDecodeSide, maxDecodePixels, allowVerticalTiling) { androidx.compose.runtime.mutableIntStateOf(0) }
+    var consumedRetryKey by remember(url, headers, mediaAccess, maxDecodeSide, maxDecodePixels, allowVerticalTiling) { androidx.compose.runtime.mutableIntStateOf(0) }
+    var consumedReloadKey by remember(url, headers, mediaAccess, maxDecodeSide, maxDecodePixels, allowVerticalTiling) { androidx.compose.runtime.mutableIntStateOf(reloadKey) }
+    var ratio by remember(url, mediaAccess) {
         mutableFloatStateOf(
             cached?.takeIf { it.totalWidth > 0 && it.totalHeight > 0 }
                 ?.let { it.totalWidth.toFloat() / it.totalHeight }
@@ -155,12 +160,12 @@ fun RemoteImage(
             onRatioKnown?.invoke(real)
         }
     }
-    LaunchedEffect(url, headers, maxDecodeSide, maxDecodePixels, allowVerticalTiling, retryKey, reloadKey, loadEnabled, loadDelayMillis) {
+    LaunchedEffect(url, headers, mediaAccess, maxDecodeSide, maxDecodePixels, allowVerticalTiling, retryKey, reloadKey, loadEnabled, loadDelayMillis) {
         if (!loadEnabled) return@LaunchedEffect
         val hit = payloadState.value ?: if (allowVerticalTiling) {
-            ImageCache.peekTiles(url, headers, maxDecodeSide, maxDecodePixels, allowVerticalTiling = true)
+            ImageCache.peekTiles(url, headers, maxDecodeSide, maxDecodePixels, allowVerticalTiling = true, mediaAccess = mediaAccess)
         } else {
-            ImageCache.peekPayload(url, headers, maxDecodeSide, maxDecodePixels)
+            ImageCache.peekPayload(url, headers, maxDecodeSide, maxDecodePixels, mediaAccess = mediaAccess)
         }
         if (hit != null) {
             // CONSTRAINT: 先同步上报真实宽高比再写入 payload，确保同一帧完成布局与绘制，
@@ -196,6 +201,7 @@ fun RemoteImage(
                     retryFailed = manualRetry,
                     maxSide = maxDecodeSide,
                     maxPixels = maxDecodePixels,
+                    mediaAccess = mediaAccess,
                 )
             } else {
                 ImageCache.loadTiles(
@@ -206,6 +212,7 @@ fun RemoteImage(
                     maxSide = maxDecodeSide,
                     maxPixels = maxDecodePixels,
                     allowVerticalTiling = false,
+                    mediaAccess = mediaAccess,
                 )
             }
         } catch (e: kotlinx.coroutines.CancellationException) {
@@ -219,12 +226,12 @@ fun RemoteImage(
         if (loadedPayload != null) onLoadSuccess?.invoke()
     }
     val payload by payloadState
-    var upscaledPayload by remember(url, headers, upscaleModel, allowVerticalTiling, upscaleRevision) {
+    var upscaledPayload by remember(url, headers, mediaAccess, upscaleModel, allowVerticalTiling, upscaleRevision) {
         mutableStateOf(
             if (upscaleModel != null) MangaUpscaleService.peek(url, upscaleModel, allowVerticalTiling) else null,
         )
     }
-    LaunchedEffect(url, headers, upscaleModel, upscaleGpu, allowVerticalTiling, payload, loadEnabled, upscaleRevision) {
+    LaunchedEffect(url, headers, mediaAccess, upscaleModel, upscaleGpu, allowVerticalTiling, payload, loadEnabled, upscaleRevision) {
         if (!loadEnabled || url.isNullOrBlank() || upscaleModel == null || payload == null) {
             if (upscaleModel == null) upscaledPayload = null
             return@LaunchedEffect
@@ -246,6 +253,7 @@ fun RemoteImage(
             allowVerticalTiling = allowVerticalTiling,
             maxSide = maxDecodeSide,
             maxPixels = maxDecodePixels,
+            mediaAccess = mediaAccess,
         )
         if (enhanced != null) {
             upscaledPayload = enhanced
@@ -665,17 +673,24 @@ object ImageCache {
         headers: Map<String, String>,
         maxSide: Int = DECODE_MAX_SIDE,
         maxPixels: Long = DECODE_MAX_PIXELS,
+        mediaAccess: MediaAccess = MediaAccess.REMOTE_HTTP_ONLY,
     ): String {
-        val base = url + '|' + headers.entries.joinToString { "${it.key}=${it.value}" }
+        val base = url + '|' + headers.entries.joinToString { "${it.key}=${it.value}" } +
+            if (mediaAccess == MediaAccess.TRUSTED_LOCAL) "|local=1" else ""
         return if (maxSide == DECODE_MAX_SIDE && maxPixels == DECODE_MAX_PIXELS) base else "$base|s=$maxSide|p=$maxPixels"
     }
 
     private fun tileKeyOf(baseKey: String): String = "$baseKey|tile=1"
 
-    fun isLocalSeekThumbSupported(url: String?): Boolean {
+    fun isLocalSeekThumbSupported(
+        url: String?,
+        mediaAccess: MediaAccess = MediaAccess.REMOTE_HTTP_ONLY,
+    ): Boolean {
         if (url.isNullOrBlank()) return false
-        return url.startsWith("file:", ignoreCase = true) ||
-            app.gamanga.desktop.source.LocalArchiveImageReader.isLocalArchiveUri(url)
+        return when (routeMediaRef(url, mediaAccess)) {
+            is MediaRoute.LocalFile, is MediaRoute.LocalArchive -> true
+            is MediaRoute.HttpUrl, is MediaRoute.Rejected -> false
+        }
     }
 
     fun peekSeekThumb(url: String?): ImageBitmap? {
@@ -687,28 +702,33 @@ object ImageCache {
     private const val SEEK_THUMB_MAX_FILE_BYTES = 32L * 1024L * 1024L
 
     /**
-     * 专供本地阅读器进度条的实时轻量缩略图加载：仅读取本地文件或本地归档，严禁触发网络请求。
+     * 专供本地阅读器进度条的实时轻量缩略图加载：仅读取受信任本地文件或本地归档，严禁触发网络请求。
      * 大尺寸 JPEG/PNG 在 ImageIO 解码期跳过多余像素行避免全尺寸峰值分配，PDF 由 PDFium 直接低分渲染。
      */
-    suspend fun loadLocalSeekThumb(url: String?): ImageBitmap? {
-        if (url.isNullOrBlank() || !isLocalSeekThumbSupported(url)) return null
+    suspend fun loadLocalSeekThumb(
+        url: String?,
+        mediaAccess: MediaAccess = MediaAccess.REMOTE_HTTP_ONLY,
+    ): ImageBitmap? {
+        if (url.isNullOrBlank()) return null
+        val route = routeMediaRef(url, mediaAccess)
+        if (route !is MediaRoute.LocalFile && route !is MediaRoute.LocalArchive) return null
         peekSeekThumb(url)?.let { return it }
         return seekThumbPermits.withPermit {
             peekSeekThumb(url)?.let { return@withPermit it }
             kotlinx.coroutines.withTimeoutOrNull(SEEK_THUMB_TIMEOUT_MS) {
                 withContext(Dispatchers.IO) {
                     try {
-                        val bytes = when {
-                            url.startsWith("file:", ignoreCase = true) -> {
-                                val path = java.nio.file.Paths.get(java.net.URI(url))
+                        val bytes = when (route) {
+                            is MediaRoute.LocalFile -> {
+                                val path = java.nio.file.Paths.get(java.net.URI(route.uri))
                                 if (!java.nio.file.Files.isRegularFile(path)) return@withContext null
                                 val size = java.nio.file.Files.size(path)
                                 if (size <= 0L || size > SEEK_THUMB_MAX_FILE_BYTES) return@withContext null
                                 java.nio.file.Files.readAllBytes(path)
                             }
-                            app.gamanga.desktop.source.LocalArchiveImageReader.isLocalArchiveUri(url) ->
-                                app.gamanga.desktop.source.LocalArchiveImageReader.readBytesForThumbnail(url, SEEK_THUMB_MAX_SIDE)
-                            else -> null
+                            is MediaRoute.LocalArchive ->
+                                app.gamanga.desktop.source.LocalArchiveImageReader.readBytesForThumbnail(route.uri, SEEK_THUMB_MAX_SIDE)
+                            is MediaRoute.HttpUrl, is MediaRoute.Rejected -> null
                         } ?: return@withContext null
                         val bmp = decodeSeekThumbnail(bytes, SEEK_THUMB_MAX_SIDE)
                         val payload = PageBitmapPayload(listOf(bmp), cappedByBudget = false)
@@ -847,17 +867,19 @@ object ImageCache {
         headers: Map<String, String> = emptyMap(),
         maxSide: Int = DECODE_MAX_SIDE,
         maxPixels: Long = DECODE_MAX_PIXELS,
-    ): ImageBitmap? = peekPayload(url, headers, maxSide, maxPixels)?.primary
+        mediaAccess: MediaAccess = MediaAccess.REMOTE_HTTP_ONLY,
+    ): ImageBitmap? = peekPayload(url, headers, maxSide, maxPixels, mediaAccess)?.primary
 
     internal fun peekPayload(
         url: String?,
         headers: Map<String, String> = emptyMap(),
         maxSide: Int = DECODE_MAX_SIDE,
         maxPixels: Long = DECODE_MAX_PIXELS,
+        mediaAccess: MediaAccess = MediaAccess.REMOTE_HTTP_ONLY,
     ): PageBitmapPayload? {
         if (url == null) return null
         val pool = poolFor(maxSide)
-        val key = baseKeyOf(url, headers, maxSide, maxPixels)
+        val key = baseKeyOf(url, headers, maxSide, maxPixels, mediaAccess)
         return synchronized(pool) { pool.entries[key] }
     }
 
@@ -867,10 +889,11 @@ object ImageCache {
         maxSide: Int = DECODE_MAX_SIDE,
         maxPixels: Long = DECODE_MAX_PIXELS,
         allowVerticalTiling: Boolean = true,
+        mediaAccess: MediaAccess = MediaAccess.REMOTE_HTTP_ONLY,
     ): PageBitmapPayload? {
         if (url == null) return null
         val pool = poolFor(maxSide)
-        val baseKey = baseKeyOf(url, headers, maxSide, maxPixels)
+        val baseKey = baseKeyOf(url, headers, maxSide, maxPixels, mediaAccess)
         return synchronized(pool) {
             if (allowVerticalTiling && !isCoverRequest(maxSide)) {
                 pool.entries[tileKeyOf(baseKey)]
@@ -886,10 +909,11 @@ object ImageCache {
         headers: Map<String, String> = emptyMap(),
         maxSide: Int = DECODE_MAX_SIDE,
         maxPixels: Long = DECODE_MAX_PIXELS,
+        mediaAccess: MediaAccess = MediaAccess.REMOTE_HTTP_ONLY,
     ): Boolean {
         if (url == null) return false
         val pool = poolFor(maxSide)
-        val baseKey = baseKeyOf(url, headers, maxSide, maxPixels)
+        val baseKey = baseKeyOf(url, headers, maxSide, maxPixels, mediaAccess)
         val tileKey = tileKeyOf(baseKey)
         return synchronized(pool) {
             pool.entries.containsKey(baseKey) || pool.entries.containsKey(tileKey)
@@ -902,10 +926,11 @@ object ImageCache {
         maxSide: Int = DECODE_MAX_SIDE,
         maxPixels: Long = DECODE_MAX_PIXELS,
         allowVerticalTiling: Boolean = false,
+        mediaAccess: MediaAccess = MediaAccess.REMOTE_HTTP_ONLY,
     ): Boolean {
         if (url == null) return false
         val pool = poolFor(maxSide)
-        val baseKey = baseKeyOf(url, headers, maxSide, maxPixels)
+        val baseKey = baseKeyOf(url, headers, maxSide, maxPixels, mediaAccess)
         return synchronized(pool) {
             if (allowVerticalTiling && !isCoverRequest(maxSide)) {
                 pool.entries.containsKey(tileKeyOf(baseKey)) ||
@@ -956,8 +981,28 @@ object ImageCache {
     private const val LOCAL_FAIL_COOLDOWN_MS = 10_000L
     private const val LOCAL_LOAD_TIMEOUT_MS = 15_000L
 
-    private fun isLocalUri(url: String): Boolean =
-        url.startsWith("file:", ignoreCase = true) || app.gamanga.desktop.source.LocalArchiveImageReader.isLocalArchiveUri(url)
+    private fun isLocalRoute(url: String, mediaAccess: MediaAccess): Boolean =
+        when (routeMediaRef(url, mediaAccess)) {
+            is MediaRoute.LocalFile, is MediaRoute.LocalArchive -> true
+            is MediaRoute.HttpUrl, is MediaRoute.Rejected -> false
+        }
+
+    internal suspend fun loadBytesForRoute(
+        url: String,
+        mediaAccess: MediaAccess,
+        readLocalFile: suspend (String) -> ByteArray = { uri ->
+            java.nio.file.Files.readAllBytes(java.nio.file.Paths.get(java.net.URI(uri)))
+        },
+        readLocalArchive: suspend (String) -> ByteArray = { uri ->
+            app.gamanga.desktop.source.LocalArchiveImageReader.readBytes(uri)
+        },
+        fetchHttp: suspend (String) -> ByteArray,
+    ): ByteArray? = when (val route = routeMediaRef(url, mediaAccess)) {
+        is MediaRoute.LocalFile -> readLocalFile(route.uri)
+        is MediaRoute.LocalArchive -> readLocalArchive(route.uri)
+        is MediaRoute.HttpUrl -> fetchHttp(route.url)
+        is MediaRoute.Rejected -> null
+    }
 
     internal fun clearAllForTest() {
         synchronized(pagePool) { pagePool.clearLocked() }
@@ -1061,7 +1106,8 @@ object ImageCache {
         headers: Map<String, String>,
         maxSide: Int = DECODE_MAX_SIDE,
         maxPixels: Long = DECODE_MAX_PIXELS,
-    ): Boolean = !failedAt.containsKey(baseKeyOf(url, headers, maxSide, maxPixels))
+        mediaAccess: MediaAccess = MediaAccess.REMOTE_HTTP_ONLY,
+    ): Boolean = !failedAt.containsKey(baseKeyOf(url, headers, maxSide, maxPixels, mediaAccess))
 
     /**
      * 解码并在超限时等比降采样。
@@ -1214,13 +1260,11 @@ object ImageCache {
     internal suspend fun fetchRawBytesForUpscale(
         url: String,
         headers: Map<String, String>,
+        mediaAccess: MediaAccess = MediaAccess.REMOTE_HTTP_ONLY,
     ): ByteArray? = withContext(Dispatchers.IO) {
         try {
-            val isLocalZip = app.gamanga.desktop.source.LocalArchiveImageReader.isLocalArchiveUri(url)
-            when {
-                url.startsWith("file:", ignoreCase = true) -> java.nio.file.Files.readAllBytes(java.nio.file.Paths.get(java.net.URI(url)))
-                isLocalZip -> app.gamanga.desktop.source.LocalArchiveImageReader.readBytes(url)
-                else -> fetchImageBytesShared(url, headers, isCover = false, useDiskCache = true)
+            loadBytesForRoute(url, mediaAccess) { httpUrl ->
+                fetchImageBytesShared(httpUrl, headers, isCover = false, useDiskCache = true)
             }
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
@@ -1336,6 +1380,7 @@ object ImageCache {
         maxPixels: Long = DECODE_MAX_PIXELS,
         allowVerticalTiling: Boolean = false,
         cancelOnNoWaiters: Boolean = true,
+        mediaAccess: MediaAccess = MediaAccess.REMOTE_HTTP_ONLY,
     ): ImageBitmap? = loadTiles(
         url = url,
         headers = headers,
@@ -1345,6 +1390,7 @@ object ImageCache {
         maxPixels = maxPixels,
         allowVerticalTiling = allowVerticalTiling,
         cancelOnNoWaiters = cancelOnNoWaiters,
+        mediaAccess = mediaAccess,
     )?.primary
 
     internal suspend fun loadTiles(
@@ -1356,18 +1402,21 @@ object ImageCache {
         maxPixels: Long = DECODE_MAX_PIXELS,
         allowVerticalTiling: Boolean = true,
         cancelOnNoWaiters: Boolean = true,
+        mediaAccess: MediaAccess = MediaAccess.REMOTE_HTTP_ONLY,
     ): PageBitmapPayload? {
         if (url == null) return null
-        peekTiles(url, headers, maxSide, maxPixels, allowVerticalTiling)?.let { return it }
-        val baseKey = baseKeyOf(url, headers, maxSide, maxPixels)
+        if (routeMediaRef(url, mediaAccess) is MediaRoute.Rejected) return null
+        peekTiles(url, headers, maxSide, maxPixels, allowVerticalTiling, mediaAccess)?.let { return it }
+        val baseKey = baseKeyOf(url, headers, maxSide, maxPixels, mediaAccess)
         val flightKey = if (allowVerticalTiling && !isCoverRequest(maxSide)) tileKeyOf(baseKey) else baseKey
         val pool = poolFor(maxSide)
+        val localRoute = isLocalRoute(url, mediaAccess)
 
         if (!retryFailed) {
             val failedTs = failedAt[baseKey]
             if (failedTs != null) {
                 // 本地/SMB 图片在断盘恢复后应可自动自愈，超过冷却期自动放行；远端 HTTP 仍保持需显式重试
-                if (isLocalUri(url) && System.currentTimeMillis() - failedTs >= LOCAL_FAIL_COOLDOWN_MS) {
+                if (localRoute && System.currentTimeMillis() - failedTs >= LOCAL_FAIL_COOLDOWN_MS) {
                     failedAt.remove(baseKey)
                 } else {
                     return null
@@ -1379,8 +1428,8 @@ object ImageCache {
                 val promoted = java.util.concurrent.atomic.AtomicBoolean(foreground)
                 Flight(
                     job = decodeScope.async(start = CoroutineStart.LAZY) {
-                        peekTiles(url, headers, maxSide, maxPixels, allowVerticalTiling)
-                            ?: downloadAndDecode(url, headers, baseKey, maxSide, maxPixels, allowVerticalTiling, pool) {
+                        peekTiles(url, headers, maxSide, maxPixels, allowVerticalTiling, mediaAccess)
+                            ?: downloadAndDecode(url, headers, baseKey, maxSide, maxPixels, allowVerticalTiling, pool, mediaAccess) {
                                 promoted.get()
                             }
                     },
@@ -1400,7 +1449,7 @@ object ImageCache {
         if (trackForeground) foregroundLoads.incrementAndGet()
         try {
             flight.job.start()
-            return if (isLocalUri(url)) {
+            return if (localRoute) {
                 kotlinx.coroutines.withTimeoutOrNull(LOCAL_LOAD_TIMEOUT_MS) { flight.job.await() }
             } else {
                 flight.job.await()
@@ -1425,60 +1474,69 @@ object ImageCache {
         maxPixels: Long,
         allowVerticalTiling: Boolean,
         pool: Pool,
+        mediaAccess: MediaAccess,
         isForeground: () -> Boolean = { false },
     ): PageBitmapPayload? {
         return try {
+            val route = routeMediaRef(url, mediaAccess)
+            if (route is MediaRoute.Rejected) return null
             val payload = withContext(Dispatchers.IO) {
-                val isLocalZip = app.gamanga.desktop.source.LocalArchiveImageReader.isLocalArchiveUri(url)
-                val isFileUri = url.startsWith("file:", ignoreCase = true)
-                val useDiskCache = !isCoverRequest(maxSide) && !isFileUri && !isLocalZip
-                if (isFileUri) {
-                    val bytes = java.nio.file.Files.readAllBytes(java.nio.file.Paths.get(java.net.URI(url)))
-                    decodeGuarded(bytes, maxSide, maxPixels, allowVerticalTiling, pool, isForeground)
-                } else if (isLocalZip) {
-                    val bytes = app.gamanga.desktop.source.LocalArchiveImageReader.readBytes(url)
-                    decodeGuarded(bytes, maxSide, maxPixels, allowVerticalTiling, pool, isForeground)
-                } else if (useDiskCache) {
-                    val bytes = fetchImageBytesShared(url, headers, isCover = false, useDiskCache = true)
-                    val decoded = runCatching {
+                when (route) {
+                    is MediaRoute.LocalFile -> {
+                        val bytes = java.nio.file.Files.readAllBytes(java.nio.file.Paths.get(java.net.URI(route.uri)))
                         decodeGuarded(bytes, maxSide, maxPixels, allowVerticalTiling, pool, isForeground)
                     }
-                    if (decoded.isSuccess) {
-                        decoded.getOrThrow()
-                    } else {
-                        val err = decoded.exceptionOrNull()!!
-                        if (err is OutOfMemoryError || err is kotlinx.coroutines.CancellationException) throw err
-                        synchronized(recentRawLock) {
-                            recentRawBytes.remove(rawKeyOf(url, headers))?.let { recentRawTotalBytes -= it.size }
-                        }
-                        PageDiskCache.remove(url)
-                        val netBytes = fetchImageBytes(url, headers, isCover = false)
-                        putRecentRaw(rawKeyOf(url, headers), netBytes)
-                        decodeGuarded(netBytes, maxSide, maxPixels, allowVerticalTiling, pool, isForeground).also {
-                            decodeScope.launch { runCatching { PageDiskCache.put(url, netBytes) } }
-                        }
-                    }
-                } else {
-                    val primaryResult = runCatching {
-                        val bytes = fetchImageBytes(url, headers, isCover = isCoverRequest(maxSide))
+                    is MediaRoute.LocalArchive -> {
+                        val bytes = app.gamanga.desktop.source.LocalArchiveImageReader.readBytes(route.uri)
                         decodeGuarded(bytes, maxSide, maxPixels, allowVerticalTiling, pool, isForeground)
                     }
-                    if (primaryResult.isSuccess) {
-                        primaryResult.getOrThrow()
-                    } else {
-                        val err = primaryResult.exceptionOrNull()!!
-                        if (err is OutOfMemoryError || err is kotlinx.coroutines.CancellationException) throw err
-                        val fallbackBytes = if (isCoverRequest(maxSide)) {
-                            app.gamanga.desktop.source.fetchKomgaFallbackCoverBytes(url, headers)
+                    is MediaRoute.HttpUrl -> {
+                        val httpUrl = route.url
+                        val useDiskCache = !isCoverRequest(maxSide)
+                        if (useDiskCache) {
+                            val bytes = fetchImageBytesShared(httpUrl, headers, isCover = false, useDiskCache = true)
+                            val decoded = runCatching {
+                                decodeGuarded(bytes, maxSide, maxPixels, allowVerticalTiling, pool, isForeground)
+                            }
+                            if (decoded.isSuccess) {
+                                decoded.getOrThrow()
+                            } else {
+                                val err = decoded.exceptionOrNull()!!
+                                if (err is OutOfMemoryError || err is kotlinx.coroutines.CancellationException) throw err
+                                synchronized(recentRawLock) {
+                                    recentRawBytes.remove(rawKeyOf(httpUrl, headers))?.let { recentRawTotalBytes -= it.size }
+                                }
+                                PageDiskCache.remove(httpUrl)
+                                val netBytes = fetchImageBytes(httpUrl, headers, isCover = false)
+                                putRecentRaw(rawKeyOf(httpUrl, headers), netBytes)
+                                decodeGuarded(netBytes, maxSide, maxPixels, allowVerticalTiling, pool, isForeground).also {
+                                    decodeScope.launch { runCatching { PageDiskCache.put(httpUrl, netBytes) } }
+                                }
+                            }
                         } else {
-                            null
-                        }
-                        if (fallbackBytes != null) {
-                            decodeGuarded(fallbackBytes, maxSide, maxPixels, allowVerticalTiling, pool, isForeground)
-                        } else {
-                            throw err
+                            val primaryResult = runCatching {
+                                val bytes = fetchImageBytes(httpUrl, headers, isCover = isCoverRequest(maxSide))
+                                decodeGuarded(bytes, maxSide, maxPixels, allowVerticalTiling, pool, isForeground)
+                            }
+                            if (primaryResult.isSuccess) {
+                                primaryResult.getOrThrow()
+                            } else {
+                                val err = primaryResult.exceptionOrNull()!!
+                                if (err is OutOfMemoryError || err is kotlinx.coroutines.CancellationException) throw err
+                                val fallbackBytes = if (isCoverRequest(maxSide)) {
+                                    app.gamanga.desktop.source.fetchKomgaFallbackCoverBytes(httpUrl, headers)
+                                } else {
+                                    null
+                                }
+                                if (fallbackBytes != null) {
+                                    decodeGuarded(fallbackBytes, maxSide, maxPixels, allowVerticalTiling, pool, isForeground)
+                                } else {
+                                    throw err
+                                }
+                            }
                         }
                     }
+                    is MediaRoute.Rejected -> throw IllegalArgumentException("Rejected media route")
                 }
             }
             failedAt.remove(baseKey)

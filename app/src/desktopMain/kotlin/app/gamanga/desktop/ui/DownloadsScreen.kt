@@ -504,7 +504,8 @@ private fun DownloadsContent(
                     item(key = "gap:$mangaId") { Spacer(Modifier.height(Tokens.Space.Md)) }
                     item(key = "header:$mangaId") {
                         val title = resolveDownloadGroupTitle(mangaId, list, metadata)
-                        val sourceName = DownloadManager.sourceTypeOf(mangaId)?.let(::sourceNameOf)
+                        val sourceType = DownloadManager.sourceTypeOf(mangaId)
+                        val sourceName = sourceType?.let(::sourceNameOf)
                         val completedChapters = list.count { it.status == DownloadStatus.COMPLETED }
                         val hasDownloading = list.any {
                             it.status == DownloadStatus.DOWNLOADING && !paused && it.id !in pausedTasks
@@ -515,6 +516,7 @@ private fun DownloadsContent(
                         }
                         DownloadGroupHeader(title, metadata[mangaId]?.coverUrl, list.size,
                             sourceName = sourceName,
+                            sourceType = sourceType,
                             hasDownloading = hasDownloading,
                             hasPaused = hasPaused,
                             expanded = collapsed[mangaId] != true,
@@ -986,6 +988,7 @@ internal fun DownloadGroupHeader(
     onExportAll: (() -> Unit)? = null,
     onMoveToLocal: (() -> Unit)? = null,
     sourceName: String? = null,
+    sourceType: app.gamanga.desktop.model.SourceType? = null,
     hasDownloading: Boolean = false,
     hasPaused: Boolean = false,
 ) {
@@ -1018,7 +1021,17 @@ internal fun DownloadGroupHeader(
                     .semantics { contentDescription = "查看详情：$title"; onClick { onOpenDetail(); true } }
                     .primaryClick(onClick = onOpenDetail),
             ) {
-                RemoteImage(localCover ?: coverUrl, null, Modifier.fillMaxSize(), maxDecodeSide = ImageCache.COVER_MAX_SIDE)
+                val displayCover = localCover ?: coverUrl?.takeIf {
+                    sourceType == app.gamanga.desktop.model.SourceType.LOCAL ||
+                        app.gamanga.desktop.source.isHttpOrHttpsUrl(it)
+                }
+                RemoteImage(
+                    url = displayCover,
+                    contentDescription = null,
+                    modifier = Modifier.fillMaxSize(),
+                    maxDecodeSide = ImageCache.COVER_MAX_SIDE,
+                    mediaAccess = app.gamanga.desktop.data.CoverCache.mediaAccessFor(displayCover, sourceType),
+                )
             }
         }
         Row(

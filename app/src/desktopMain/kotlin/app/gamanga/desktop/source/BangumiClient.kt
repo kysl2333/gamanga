@@ -6,20 +6,20 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
-import java.net.URI
 import java.net.URLEncoder
-import java.net.http.HttpRequest
-import java.net.http.HttpResponse
 import app.gamanga.desktop.core.AppVersion
-import java.time.Duration
 
 /** Official directory API; deliberately separate from readable manga sources. */
 object BangumiClient {
+    class AuthException(val statusCode: Int, message: String) : IllegalStateException(message)
+    class NetworkException(message: String, cause: Throwable? = null) : java.io.IOException(message, cause)
+
     data class Item(
         val id: Int, val title: String, val coverUrl: String?, val score: Double?, val rank: Int?,
         val original: String = "", val summary: String = "", val tags: List<String> = emptyList(),
         val info: List<Pair<String, String>> = emptyList(), val votes: Map<Int, Int> = emptyMap(),
         val collections: Map<String, Int> = emptyMap(), val platform: String = "", val relation: String = "",
+        val tagCounts: List<Pair<String, Int>> = emptyList(),
     )
     data class Page(val items: List<Item>, val total: Int)
     data class Person(val id: Int, val name: String, val image: String?, val role: String, val character: Boolean)
@@ -51,43 +51,57 @@ object BangumiClient {
         val lifetime = if (path.matches(Regex("/v0/subjects/\\d+"))) 86_400_000 else 600_000
         if (cacheable && !forceRefresh) cache[cacheKey]?.takeIf { System.currentTimeMillis() - it.first < lifetime }?.let { return@withContext it.second }
         gate.withLock {
-            // 250ms 礼貌间隔（比原 1000ms 快 4 倍），释放锁后再发起网络请求避免单次慢请求阻塞全部并发请求
-            delay((250 - (System.nanoTime() - lastRequest) / 1_000_000).coerceAtLeast(0))
+            // 500ms 礼貌间隔（参考 Bangumi API 最佳实践），释放锁后再发起网络请求避免阻塞并发请求
+            delay((500 - (System.nanoTime() - lastRequest) / 1_000_000).coerceAtLeast(0))
             lastRequest = System.nanoTime()
         }
-        val builder = HttpRequest.newBuilder(URI.create(base + path)).timeout(Duration.ofSeconds(20))
-            .header("User-Agent", "${AppVersion.UA_PRODUCT} (personal desktop comic reader)")
-            .header("Accept", "application/json")
-        if (token.isNotBlank()) builder.header("Authorization", "Bearer $token")
-        if (body != null) builder.header("Content-Type", "application/json")
-        builder.method(method, if (body == null) HttpRequest.BodyPublishers.noBody() else HttpRequest.BodyPublishers.ofString(body))
-        val req = builder.build()
-        val http = Http.resolveClient(null)
+        val headers = buildMap {
+            put("User-Agent", "${AppVersion.UA_PRODUCT} (personal desktop comic reader)")
+            put("Accept", "application/json")
+            if (token.isNotBlank()) put("Authorization", "Bearer $token")
+            if (body != null) put("Content-Type", "application/json")
+        }
+        val authPolicy = if (token.isNotBlank()) AuthHeaderPolicy.ExplicitOnly(setOf(base)) else AuthHeaderPolicy.None
         var lastErr: Throwable? = null
         for (attempt in 0..1) {
             if (attempt > 0) delay(700)
             val response = try {
-                http.send(req, HttpResponse.BodyHandlers.ofString())
+                Http.executeRaw(
+                    method = method,
+                    url = base + path,
+                    headers = headers,
+                    body = body,
+                    sourceType = null,
+                    timeoutMillis = 20_000L,
+                    authPolicy = authPolicy,
+                )
             } catch (e: java.io.IOException) {
                 lastErr = e
                 continue
             }
-            val code = response.statusCode()
+            val code = response.status
             if (code in 200..299) {
-                return@withContext response.body().also {
+                return@withContext response.body.toString(Charsets.UTF_8).also {
                     if (cacheable) {
                         if (cache.size >= 128) cache.clear()
                         cache[cacheKey] = System.currentTimeMillis() to it
                     }
                 }
             }
+            if (code == 401 || code == 403) {
+                throw AuthException(code, "Bangumi 鉴权失败（HTTP $code），请检查 Access Token 或权限")
+            }
             if (code in setOf(502, 503, 504) && attempt == 0) {
-                lastErr = IllegalStateException("Bangumi HTTP $code")
+                lastErr = NetworkException("Bangumi 服务暂时不可用（HTTP $code）")
                 continue
             }
             error("Bangumi HTTP $code")
         }
-        throw (lastErr ?: IllegalStateException("Bangumi request failed"))
+        val err = lastErr
+        if (err is java.io.IOException && err !is NetworkException) {
+            throw NetworkException("无法连接 Bangumi（${err.message ?: err::class.simpleName}）", err)
+        }
+        throw (err ?: IllegalStateException("Bangumi request failed"))
     }
     suspend fun search(keyword: String = "", category: String = "全部", sort: String = "rank", offset: Int = 0, forceRefresh: Boolean = false): Page {
         val body = buildJsonObject {
@@ -162,12 +176,18 @@ object BangumiClient {
         val rating = o["rating"] as? JsonObject
         val counts = rating?.get("count") as? JsonObject
         val collection = o["collection"] as? JsonObject
+        val rawTagCounts = (o["tags"] as? JsonArray).orEmpty().mapNotNull { el ->
+            val obj = el as? JsonObject ?: return@mapNotNull null
+            val name = obj.text("name").trim().ifBlank { return@mapNotNull null }
+            name to obj.number("count")
+        }.sortedByDescending { it.second }
         return Item(id, title, (o["images"] as? JsonObject)?.let { it.text("large").ifBlank { it.text("medium") } }?.ifBlank { null },
             rating?.get("score")?.jsonPrimitive?.doubleOrNull?.takeIf { it > 0 },
             (rating?.get("rank") ?: o["rank"])?.jsonPrimitive?.intOrNull?.takeIf { it > 0 },
-            o.text("name"), o.text("summary"), (o["tags"] as? JsonArray).orEmpty().mapNotNull { (it as? JsonObject)?.text("name") },
+            o.text("name"), o.text("summary"), rawTagCounts.map { it.first },
             (o["infobox"] as? JsonArray).orEmpty().mapNotNull { (it as? JsonObject)?.let { info -> info.text("key") to valueText(info["value"]) } },
-            (1..10).associateWith { counts?.number(it.toString()) ?: 0 }, collection?.mapValues { it.value.jsonPrimitive.intOrNull ?: 0 }.orEmpty(), o.text("platform"), o.text("relation"))
+            (1..10).associateWith { counts?.number(it.toString()) ?: 0 }, collection?.mapValues { it.value.jsonPrimitive.intOrNull ?: 0 }.orEmpty(), o.text("platform"), o.text("relation"),
+            rawTagCounts)
     }
     private fun valueText(v: JsonElement?): String = when(v) { is JsonPrimitive -> v.content; is JsonArray -> v.joinToString("、") { if (it is JsonObject) it.text("v") else valueText(it) }; else -> "" }
     private fun JsonObject.text(k: String) = (this[k] as? JsonPrimitive)?.contentOrNull.orEmpty()

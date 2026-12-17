@@ -31,19 +31,25 @@ class DiagnosticsExporterTest {
             path2=/Users/alice/Documents/test
             Cookie: session_id=secret123; uid=42
             X-Image-Ticket: ticket-xyz-999
+            X-API-Key: kavita-api-secret
+            Proxy-Authorization: Basic dXNlcjpwYXNz
             Authorization: Bearer my-jwt-token
             {"cookie":"abc","token":"xyz","baseUrl":"https://example.com"}
             proxy=http://alice:superpass@127.0.0.1:7890
-            url=https://site.test/api?token=abcd&page=1
+            url=https://site.test/api?token=abcd&apiKey=kavita-query-secret&auth_key=ak-secret&page=1
         """.trimIndent()
 
         val cleaned = sanitizeText(raw, userName = "alice", homeDir = """C:\Users\alice""")
         assertFalse(cleaned.contains("alice", ignoreCase = true))
         assertFalse(cleaned.contains("secret123"))
         assertFalse(cleaned.contains("ticket-xyz-999"))
+        assertFalse(cleaned.contains("kavita-api-secret"))
+        assertFalse(cleaned.contains("dXNlcjpwYXNz"))
         assertFalse(cleaned.contains("my-jwt-token"))
         assertFalse(cleaned.contains("superpass"))
         assertFalse(cleaned.contains("token=abcd"))
+        assertFalse(cleaned.contains("kavita-query-secret"))
+        assertFalse(cleaned.contains("ak-secret"))
         assertTrue(cleaned.contains("%USERPROFILE%"))
         assertTrue(cleaned.contains("https://example.com"))
         assertTrue(cleaned.contains("http://***@127.0.0.1:7890"))

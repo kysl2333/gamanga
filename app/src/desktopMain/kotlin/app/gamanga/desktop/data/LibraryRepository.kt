@@ -8,11 +8,14 @@ import app.gamanga.desktop.core.db.GamangaDatabaseFactory
 import app.gamanga.desktop.data.backup.refreshRuntimeStores
 import app.gamanga.desktop.db.MangaQueries
 import app.gamanga.desktop.db.GamangaDatabase
+import app.gamanga.desktop.source.Http
 import app.gamanga.desktop.source.SourceChapter
 import app.gamanga.desktop.model.Chapter
 import app.gamanga.desktop.model.HistoryEntry
 import app.gamanga.desktop.model.MangaCategory
 import app.gamanga.desktop.model.MangaEntry
+import app.gamanga.desktop.model.MangaTag
+import app.gamanga.desktop.model.SmartCollection
 import app.gamanga.desktop.model.ReaderDirection
 import app.gamanga.desktop.model.ReaderMode
 import app.gamanga.desktop.model.ReaderSettings
@@ -215,6 +218,12 @@ class LibraryRepository(private val db: GamangaDatabase) {
         val percent: Int,
         /** 最近阅读时间戳；0 = 没读过。「继续阅读」按它倒序取前 4。 */
         val lastReadAt: Long,
+        /** 是否已收藏（❤，与 inLibrary 双向解耦）。 */
+        val isFavorite: Boolean = false,
+        /** 关联的 Bangumi 条目 ID（供后续评论/进度同步复用）。 */
+        val bangumiSubjectId: Int? = null,
+        /** 章节总数（供智能合集准确判定「已读完」）。 */
+        val chapterCount: Int = 0,
     ) {
         /** 卡片第二行左侧文案：「第 12 话」，没读过给「未读」。 */
         val chapterLabel: String
@@ -251,6 +260,46 @@ class LibraryRepository(private val db: GamangaDatabase) {
                         // totalPages = 0 说明进度行存在但页数未知（老数据），按 0% 显示而不是除零
                         percent = if (total > 0L) ((page + 1) * 100 / total).toInt().coerceIn(0, 100) else 0,
                         lastReadAt = row.progressUpdatedAt ?: 0L,
+                        isFavorite = row.isFavorite != 0L,
+                        bangumiSubjectId = row.bangumiSubjectId?.toInt(),
+                        chapterCount = row.chapterCount.toInt(),
+                    )
+                }
+            }
+            .stateIn(scope, SharingStarted.Eagerly, emptyList())
+
+    /** 独立「收藏」视图列表（严格按 isFavorite = 1 过滤，与 inLibrary 双向解耦）。 */
+    val favoriteItems: StateFlow<List<ShelfItem>> =
+        combine(
+            queries.selectFavoritesWithProgress()
+                .asFlow()
+                .mapToList(Dispatchers.IO),
+            pinnedIds
+        ) { rows, pinned -> rows to pinned }
+            .map { (rows, pinned) ->
+                sortByPinned(rows, pinned) { it.id }.mapNotNull { row ->
+                    val src = runCatching { SourceType.valueOf(row.source) }.getOrNull() ?: return@mapNotNull null
+                    val total = row.progressTotalPages ?: 0L
+                    val page = row.progressPage ?: 0L
+                    ShelfItem(
+                        entry = MangaEntry(
+                            id = row.id,
+                            title = row.title,
+                            source = src,
+                            sourceMangaId = row.sourceMangaId,
+                            coverUrl = row.coverUrl,
+                            author = row.author,
+                        ),
+                        unreadCount = row.unreadCount,
+                        coverColorArgb = row.coverColorHex?.toLongOrNull(16) ?: DEFAULT_COVER_COLOR,
+                        pinned = pinned.contains(row.id),
+                        chapterIndex = row.progressChapterIndex?.toInt(),
+                        chapterName = row.progressChapterName,
+                        percent = if (total > 0L) ((page + 1) * 100 / total).toInt().coerceIn(0, 100) else 0,
+                        lastReadAt = row.progressUpdatedAt ?: 0L,
+                        isFavorite = true,
+                        bangumiSubjectId = row.bangumiSubjectId?.toInt(),
+                        chapterCount = row.chapterCount.toInt(),
                     )
                 }
             }
@@ -334,6 +383,116 @@ class LibraryRepository(private val db: GamangaDatabase) {
             }
             .stateIn(scope, SharingStarted.Eagerly, emptyMap())
 
+    /** 统一纯粹标签列表（v15），按用户自定义拖拽顺序排列。 */
+    val tags: StateFlow<List<MangaTag>> =
+        combine(
+            queries.selectAllTags().asFlow().mapToList(Dispatchers.IO),
+            queries.selectPref(PREF_TAG_ORDER).asFlow().mapToOneOrNull(Dispatchers.IO),
+        ) { rows, orderRaw ->
+            val mapped = rows.map { row ->
+                MangaTag(
+                    id = row.id,
+                    name = row.name,
+                    normalizedName = row.normalizedName,
+                    createdAt = row.createdAt,
+                )
+            }
+            val orderIndex = orderRaw.orEmpty()
+                .split(',')
+                .filter { it.isNotBlank() }
+                .withIndex()
+                .associate { (idx, id) -> id to idx }
+            if (orderIndex.isEmpty()) {
+                mapped
+            } else {
+                mapped.sortedWith(
+                    compareBy<MangaTag> { orderIndex[it.id] ?: Int.MAX_VALUE }
+                        .thenBy { it.createdAt },
+                )
+            }
+        }
+            .stateIn(scope, SharingStarted.Eagerly, emptyList())
+
+    /** 漫画与标签的多对多映射（mangaId -> 标签 id 集合）。 */
+    val mangaTagMap: StateFlow<Map<String, Set<String>>> =
+        queries.selectAllMangaTags()
+            .asFlow()
+            .mapToList(Dispatchers.IO)
+            .map { rows ->
+                val map = LinkedHashMap<String, MutableSet<String>>()
+                rows.forEach { row ->
+                    map.getOrPut(row.mangaId) { linkedSetOf() }.add(row.tagId)
+                }
+                map.mapValues { it.value.toSet() }
+            }
+            .stateIn(scope, SharingStarted.Eagerly, emptyMap())
+
+    /** 动态智能合集列表（仅存规则 JSON，不存书本 ID）。 */
+    val smartCollections: StateFlow<List<SmartCollection>> =
+        queries.selectAllSmartCollections()
+            .asFlow()
+            .mapToList(Dispatchers.IO)
+            .map { rows ->
+                rows.map { row ->
+                    SmartCollection(
+                        id = row.id,
+                        name = row.name,
+                        ruleJson = row.ruleJson,
+                        pinToBar = row.pinToBar != 0L,
+                        sortOrder = row.sortOrder.toInt(),
+                        updatedAt = row.updatedAt,
+                    )
+                }
+            }
+            .stateIn(scope, SharingStarted.Eagerly, emptyList())
+
+    init {
+        ensureDefaultSmartCollectionsSeeded()
+        sanitizeLegacyPersistedCoverUrls()
+        sanitizeLegacyUpdateFeedPref()
+    }
+
+    /**
+     * 清理历史持久化在 manga.coverUrl 中的敏感查询参数（如 apiKey/token），
+     * 仅在检测到变更时更新对应行并保留原 inLibrary 标志。
+     */
+    internal fun sanitizeLegacyPersistedCoverUrls(): Int {
+        val dirty = queries.selectAllManga().executeAsList().mapNotNull { row ->
+            val raw = row.coverUrl ?: return@mapNotNull null
+            val clean = Http.stripSensitiveQueryParams(raw)
+            if (clean == raw) null else row to clean
+        }
+        if (dirty.isEmpty()) return 0
+        db.transaction {
+            dirty.forEach { (row, clean) ->
+                queries.updateMangaMetaKeepLibrary(
+                    title = row.title,
+                    source = row.source,
+                    sourceMangaId = row.sourceMangaId,
+                    coverUrl = clean,
+                    coverColorHex = row.coverColorHex,
+                    author = row.author,
+                    id = row.id,
+                )
+            }
+        }
+        return dirty.size
+    }
+
+    /**
+     * 清理历史持久化在更新流偏好中的敏感查询参数，仅在清理前后内容发生变化时写回。
+     */
+    internal fun sanitizeLegacyUpdateFeedPref(): Boolean {
+        val raw = getPref(PREF_UPDATE_FEED) ?: return false
+        if (raw.isBlank()) return false
+        val decoded = decodeUpdateFeedJson(raw)
+        if (decoded.isEmpty()) return false
+        val cleaned = encodeUpdateFeedJson(decoded)
+        if (cleaned == raw) return false
+        setPref(PREF_UPDATE_FEED, cleaned)
+        return true
+    }
+
     private val _updateFeed = MutableStateFlow(decodeUpdateFeedJson(getPref(PREF_UPDATE_FEED)))
     val updateFeed: StateFlow<List<UpdateFeedEntry>> = _updateFeed
 
@@ -404,13 +563,14 @@ class LibraryRepository(private val db: GamangaDatabase) {
         author: String?,
         addedAt: Long,
     ) {
+        val cleanCoverUrl = coverUrl?.let(Http::stripSensitiveQueryParams)
         db.transaction {
             queries.insertManga(
                 id = id,
                 title = title,
                 source = source,
                 sourceMangaId = sourceMangaId,
-                coverUrl = coverUrl,
+                coverUrl = cleanCoverUrl,
                 coverColorHex = coverColorHex,
                 author = author,
                 addedAt = addedAt
@@ -419,7 +579,7 @@ class LibraryRepository(private val db: GamangaDatabase) {
                 title = title,
                 source = source,
                 sourceMangaId = sourceMangaId,
-                coverUrl = coverUrl,
+                coverUrl = cleanCoverUrl,
                 coverColorHex = coverColorHex,
                 author = author,
                 addedAt = addedAt,
@@ -583,7 +743,8 @@ class LibraryRepository(private val db: GamangaDatabase) {
      */
     fun backfillCover(type: SourceType, sourceMangaId: String, coverUrl: String?) {
         if (coverUrl.isNullOrBlank()) return
-        queries.backfillCover(coverUrl, "${type.name.lowercase()}:$sourceMangaId")
+        val cleanCoverUrl = Http.stripSensitiveQueryParams(coverUrl)
+        queries.backfillCover(cleanCoverUrl, "${type.name.lowercase()}:$sourceMangaId")
     }
 
     /**
@@ -608,6 +769,7 @@ class LibraryRepository(private val db: GamangaDatabase) {
         //
         // 进一步改成「先补不存在的行、再原地刷新元信息」：
         // 状态列不再参与写回，所以**不存在「读快照 → 写回」把刚标的已读冲掉**的竞态。
+        val cleanCoverUrl = manga.coverUrl?.let(Http::stripSensitiveQueryParams)
         db.transaction {
             // 入架两步走（INSERT OR IGNORE + UPDATE），**不能**用 INSERT OR REPLACE：
             // 后者的 DELETE 会顺着 ON DELETE CASCADE 把进度/已读/下载记录全删掉。
@@ -616,7 +778,7 @@ class LibraryRepository(private val db: GamangaDatabase) {
                 title = manga.title,
                 source = type.name,
                 sourceMangaId = manga.sourceId,
-                coverUrl = manga.coverUrl,
+                coverUrl = cleanCoverUrl,
                 coverColorHex = String.format("FF%06X", (manga.title.hashCode() and 0x5F5F5F) or 0x909090),
                 author = manga.author,
                 addedAt = addedAt
@@ -625,7 +787,7 @@ class LibraryRepository(private val db: GamangaDatabase) {
                 title = manga.title,
                 source = type.name,
                 sourceMangaId = manga.sourceId,
-                coverUrl = manga.coverUrl,
+                coverUrl = cleanCoverUrl,
                 coverColorHex = String.format("FF%06X", (manga.title.hashCode() and 0x5F5F5F) or 0x909090),
                 author = manga.author,
                 addedAt = addedAt,
@@ -1381,6 +1543,9 @@ class LibraryRepository(private val db: GamangaDatabase) {
             queries.clearLibraryFlags()
             queries.clearAllMangaCategories()
             queries.clearAllCategories()
+            queries.clearAllMangaTags()
+            queries.clearAllTags()
+            queries.clearAllSmartCollections()
             queries.clearContentPrefs()
             queries.clearAllMangaReaderPrefs()
             queries.clearAllMangaMetaOverrides()
@@ -1390,6 +1555,7 @@ class LibraryRepository(private val db: GamangaDatabase) {
         pinnedIds.value = emptyList()
         _updateFeed.value = emptyList()
         _progressVersion.value += 1
+        ensureDefaultSmartCollectionsSeeded()
         return ClearResult(keptForDownloads = keepIds.size, removedBooks = removed)
     }
 
@@ -1438,6 +1604,253 @@ class LibraryRepository(private val db: GamangaDatabase) {
                 queries.insertMangaCategory(mangaId = mangaId, categoryId = categoryId)
             }
         }
+        markSyncDataDirty()
+    }
+
+    // ---- 收藏、统一纯粹标签与智能合集（Schema v15） ----
+
+    fun isFavorite(mangaId: String): Boolean =
+        queries.selectMangaById(mangaId).executeAsOneOrNull()?.isFavorite == 1L
+
+    fun setFavorite(mangaId: String, favorite: Boolean) {
+        queries.setFavoriteFlag(if (favorite) 1L else 0L, mangaId)
+        markSyncDataDirty()
+    }
+
+    /** 单事务批量更新收藏状态，避免多选大列表逐条落盘卡顿。 */
+    fun setFavoriteMany(mangaIds: Collection<String>, favorite: Boolean) {
+        if (mangaIds.isEmpty()) return
+        val flag = if (favorite) 1L else 0L
+        db.transaction {
+            mangaIds.distinct().forEach { id ->
+                queries.setFavoriteFlag(flag, id)
+            }
+        }
+        markSyncDataDirty()
+    }
+
+    fun toggleFavorite(mangaId: String): Boolean {
+        val next = !isFavorite(mangaId)
+        setFavorite(mangaId, next)
+        return next
+    }
+
+    /** 确保作品存在至少一行 manga 记录（未入书架时写幽灵行 `inLibrary = 0`），用于挂载标签或 Bangumi ID。 */
+    fun ensureGhostMangaRow(
+        type: SourceType,
+        manga: app.gamanga.desktop.source.SourceManga,
+    ): String {
+        val mangaId = "${type.name.lowercase()}:${manga.sourceId}"
+        queries.insertGhostManga(
+            id = mangaId,
+            title = manga.title,
+            source = type.name,
+            sourceMangaId = manga.sourceId,
+            coverUrl = manga.coverUrl,
+            coverColorHex = String.format("FF%06X", (manga.title.hashCode() and 0x5F5F5F) or 0x909090),
+            author = manga.author,
+        )
+        return mangaId
+    }
+
+    /** 为未入书架的作品写入幽灵行（`inLibrary = 0`）并切换收藏星标。 */
+    fun setFavoriteForSourceManga(
+        type: SourceType,
+        manga: app.gamanga.desktop.source.SourceManga,
+        favorite: Boolean,
+    ): Boolean {
+        val mangaId = "${type.name.lowercase()}:${manga.sourceId}"
+        db.transaction {
+            if (favorite) ensureGhostMangaRow(type, manga)
+            queries.setFavoriteFlag(if (favorite) 1L else 0L, mangaId)
+        }
+        markSyncDataDirty()
+        return favorite
+    }
+
+    fun bangumiSubjectIdOf(mangaId: String): Int? =
+        queries.selectMangaById(mangaId).executeAsOneOrNull()?.bangumiSubjectId?.toInt()
+
+    fun setBangumiSubjectId(mangaId: String, subjectId: Int?) {
+        queries.setBangumiSubjectId(subjectId?.toLong(), mangaId)
+        markSyncDataDirty()
+    }
+
+    fun createOrGetTag(rawName: String): Result<MangaTag> = runCatching {
+        val name = cleanTagName(rawName) ?: error("标签名称不能为空")
+        val normalized = normalizeTagKey(name)
+        val existing = queries.selectTagByNormalizedName(normalized).executeAsOneOrNull()
+        if (existing != null) {
+            return@runCatching MangaTag(existing.id, existing.name, existing.normalizedName, existing.createdAt)
+        }
+        val id = java.util.UUID.randomUUID().toString()
+        val now = System.currentTimeMillis()
+        queries.insertTagOrIgnore(id, name, normalized, now)
+        val persisted = queries.selectTagByNormalizedName(normalized).executeAsOneOrNull()
+        markSyncDataDirty()
+        if (persisted != null) {
+            MangaTag(persisted.id, persisted.name, persisted.normalizedName, persisted.createdAt)
+        } else {
+            MangaTag(id, name, normalized, now)
+        }
+    }
+
+    fun reorderTags(orderedIds: List<String>) {
+        queries.upsertPref(PREF_TAG_ORDER, orderedIds.distinct().joinToString(","))
+        markSyncDataDirty()
+    }
+
+    fun deleteTag(id: String) {
+        db.transaction {
+            queries.deleteMangaTagByTag(id)
+            queries.deleteTag(id)
+            val existingOrder = queries.selectPref(PREF_TAG_ORDER).executeAsOneOrNull()
+            if (!existingOrder.isNullOrBlank()) {
+                val updatedOrder = existingOrder
+                    .split(',')
+                    .filter { it.isNotBlank() && it != id }
+                    .joinToString(",")
+                queries.upsertPref(PREF_TAG_ORDER, updatedOrder)
+            }
+            val now = System.currentTimeMillis()
+            queries.selectAllSmartCollections().executeAsList().forEach { sc ->
+                val rule = SmartCollectionRule.decode(sc.ruleJson)
+                if (id in rule.includeAllTagIds || id in rule.includeAnyTagIds || id in rule.excludeTagIds) {
+                    val cleaned = rule.copy(
+                        includeAllTagIds = rule.includeAllTagIds - id,
+                        includeAnyTagIds = rule.includeAnyTagIds - id,
+                        excludeTagIds = rule.excludeTagIds - id,
+                    )
+                    queries.updateSmartCollection(
+                        name = sc.name,
+                        ruleJson = SmartCollectionRule.encode(cleaned),
+                        pinToBar = sc.pinToBar,
+                        sortOrder = sc.sortOrder,
+                        updatedAt = now,
+                        id = sc.id,
+                    )
+                }
+            }
+        }
+        markSyncDataDirty()
+    }
+
+    fun setMangaTags(mangaId: String, tagIds: Collection<String>) {
+        db.transaction {
+            queries.deleteMangaTagByManga(mangaId)
+            tagIds.distinct().forEach { tagId ->
+                queries.insertMangaTag(mangaId = mangaId, tagId = tagId)
+            }
+        }
+        markSyncDataDirty()
+    }
+
+    fun addMangaTagsByNames(mangaId: String, rawNames: Collection<String>): List<MangaTag> {
+        if (rawNames.isEmpty()) return emptyList()
+        val added = ArrayList<MangaTag>(rawNames.size)
+        db.transaction {
+            for (raw in rawNames) {
+                val name = cleanTagName(raw) ?: continue
+                val normalized = normalizeTagKey(name)
+                val existing = queries.selectTagByNormalizedName(normalized).executeAsOneOrNull()
+                val tag = if (existing != null) {
+                    MangaTag(existing.id, existing.name, existing.normalizedName, existing.createdAt)
+                } else {
+                    val id = java.util.UUID.randomUUID().toString()
+                    val now = System.currentTimeMillis()
+                    queries.insertTagOrIgnore(id, name, normalized, now)
+                    val inserted = queries.selectTagByNormalizedName(normalized).executeAsOneOrNull()
+                    if (inserted != null) {
+                        MangaTag(inserted.id, inserted.name, inserted.normalizedName, inserted.createdAt)
+                    } else {
+                        MangaTag(id, name, normalized, now)
+                    }
+                }
+                queries.insertMangaTag(mangaId = mangaId, tagId = tag.id)
+                added += tag
+            }
+        }
+        if (added.isNotEmpty()) markSyncDataDirty()
+        return added
+    }
+
+    fun ensureDefaultSmartCollectionsSeeded() {
+        if (getPref(PREF_SMART_COLLECTIONS_SEEDED) == "1") return
+        val existing = queries.selectAllSmartCollections().executeAsList()
+        db.transaction {
+            if (existing.isEmpty()) {
+                defaultSmartCollectionPresets().forEach { preset ->
+                    queries.insertSmartCollectionOrIgnore(
+                        id = preset.id,
+                        name = preset.name,
+                        ruleJson = preset.ruleJson,
+                        pinToBar = if (preset.pinToBar) 1L else 0L,
+                        sortOrder = preset.sortOrder.toLong(),
+                        updatedAt = preset.updatedAt,
+                    )
+                }
+            }
+            queries.upsertPref(PREF_SMART_COLLECTIONS_SEEDED, "1")
+        }
+    }
+
+    fun saveSmartCollection(
+        rawName: String,
+        rule: SmartCollectionRule,
+        pinToBar: Boolean = true,
+        existingId: String? = null,
+    ): Result<SmartCollection> = runCatching {
+        val name = cleanTagName(rawName) ?: error("合集名称不能为空")
+        val all = queries.selectAllSmartCollections().executeAsList()
+        require(all.none { it.id != existingId && it.name.equals(name, ignoreCase = true) }) {
+            "智能合集「$name」已存在"
+        }
+        val ruleJson = SmartCollectionRule.encode(rule)
+        val now = System.currentTimeMillis()
+        if (existingId != null) {
+            val prev = all.firstOrNull { it.id == existingId }
+            val sortOrder = prev?.sortOrder ?: ((all.maxOfOrNull { it.sortOrder } ?: -1L) + 1L)
+            queries.updateSmartCollection(
+                name = name,
+                ruleJson = ruleJson,
+                pinToBar = if (pinToBar) 1L else 0L,
+                sortOrder = sortOrder,
+                updatedAt = now,
+                id = existingId,
+            )
+            markSyncDataDirty()
+            SmartCollection(existingId, name, ruleJson, pinToBar, sortOrder.toInt(), now)
+        } else {
+            val id = java.util.UUID.randomUUID().toString()
+            val sortOrder = (all.maxOfOrNull { it.sortOrder } ?: -1L) + 1L
+            queries.insertSmartCollectionOrIgnore(
+                id = id,
+                name = name,
+                ruleJson = ruleJson,
+                pinToBar = if (pinToBar) 1L else 0L,
+                sortOrder = sortOrder,
+                updatedAt = now,
+            )
+            markSyncDataDirty()
+            SmartCollection(id, name, ruleJson, pinToBar, sortOrder.toInt(), now)
+        }
+    }
+
+    fun toggleSmartCollectionPin(id: String) {
+        val existing = queries.selectSmartCollectionById(id).executeAsOneOrNull() ?: return
+        queries.updateSmartCollection(
+            name = existing.name,
+            ruleJson = existing.ruleJson,
+            pinToBar = if (existing.pinToBar == 0L) 1L else 0L,
+            sortOrder = existing.sortOrder,
+            updatedAt = System.currentTimeMillis(),
+            id = existing.id,
+        )
+        markSyncDataDirty()
+    }
+
+    fun deleteSmartCollection(id: String) {
+        queries.deleteSmartCollection(id)
         markSyncDataDirty()
     }
 
@@ -1548,7 +1961,7 @@ class LibraryRepository(private val db: GamangaDatabase) {
             title = title,
             source = source.name,
             sourceMangaId = sourceMangaId,
-            coverUrl = coverUrl,
+            coverUrl = coverUrl?.let(Http::stripSensitiveQueryParams),
             coverColorHex = String.format("FF%06X", DEFAULT_COVER_COLOR and 0xFFFFFFL),
             author = null,
         )

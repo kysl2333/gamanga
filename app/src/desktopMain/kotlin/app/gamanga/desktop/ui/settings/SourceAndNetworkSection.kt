@@ -32,11 +32,18 @@ import androidx.compose.ui.unit.sp
 import app.gamanga.desktop.data.ChapterRefresh
 import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.data.SourceConfig
+import app.gamanga.desktop.core.suspendRunCatching
 import app.gamanga.desktop.data.SourceEndpoint
 import app.gamanga.desktop.data.SourceHealth
 import app.gamanga.desktop.data.SourceStatus
 import app.gamanga.desktop.model.SourceType
+import app.gamanga.desktop.source.AuthHeaderPolicy
 import app.gamanga.desktop.source.Http
+import java.net.URLEncoder
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import app.gamanga.desktop.source.KOMIIC_DEFAULT_ANON_LIMIT
 import app.gamanga.desktop.source.KOMIIC_DEFAULT_LOGIN_LIMIT
 import app.gamanga.desktop.source.KomiicQuotaLevel
@@ -56,6 +63,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** 代理设置草稿快照（使用普通 Map 规避 SnapshotStateMap 未重写 equals 的引用比较陷阱）。 */
 internal data class ProxySnapshot(
@@ -520,22 +528,7 @@ private fun SourceEndpointsCard(onNotice: (String, Boolean) -> Unit) {
                             testResult = null
                             scope.launch {
                                 try {
-                                    val base = SourceConfig.previewBase(type, endpointOf(type).baseUrl)
-                                    val ua = SourceConfig.previewUserAgent(type, endpointOf(type).userAgent)
-                                    val headers = if (ua != null) mapOf("User-Agent" to ua) else emptyMap()
-                                    val msg = try {
-                                        val code = withContext(Dispatchers.IO) { Http.statusOf(base, headers, type) }
-                                        when (code) {
-                                            in 200..399 -> "连通 · HTTP $code · $base"
-                                            in 400..499 -> "地址可达，HTTP $code 拒绝了请求 · $base"
-                                            else -> "站点异常 · HTTP $code · $base"
-                                        }
-                                    } catch (e: CancellationException) {
-                                        throw e
-                                    } catch (e: Exception) {
-                                        "连不上 · ${e.message ?: e::class.simpleName ?: "未知错误"} · $base"
-                                    }
-                                    testResult = type to msg
+                                    testResult = type to probeBuiltInSourceDraft(type, endpointOf(type))
                                 } finally {
                                     if (testing == type) testing = null
                                 }
@@ -657,27 +650,7 @@ private fun SourceEndpointsCard(onNotice: (String, Boolean) -> Unit) {
                             testResult = null
                             scope.launch {
                                 try {
-                                    val draft = endpointOf(type)
-                                    val base = SourceConfig.previewBase(type, draft.baseUrl)
-                                    val headers = buildMap {
-                                        putAll(SourceConfig.previewAuthHeaders(type, draft))
-                                        SourceConfig.previewUserAgent(type, draft.userAgent)?.let { put("User-Agent", it) }
-                                    }
-                                    val targetUrl = if (probePath.isNotEmpty()) "$base$probePath" else base
-                                    val msg = try {
-                                        val code = withContext(Dispatchers.IO) { Http.statusOf(targetUrl, headers, type) }
-                                        when (code) {
-                                            in 200..399 -> "连通 · HTTP $code · $base"
-                                            401, 403 -> "地址可达但鉴权失败（HTTP $code），请检查 API Key 或账号密码"
-                                            in 400..499 -> "地址可达，HTTP $code · $targetUrl"
-                                            else -> "服务异常 · HTTP $code · $targetUrl"
-                                        }
-                                    } catch (e: CancellationException) {
-                                        throw e
-                                    } catch (e: Exception) {
-                                        "连不上 · ${e.message ?: e::class.simpleName ?: "未知错误"} · $base"
-                                    }
-                                    testResult = type to msg
+                                    testResult = type to probeSelfHostedSourceDraft(type, endpointOf(type), probePath)
                                 } finally {
                                     if (testing == type) testing = null
                                 }
@@ -1026,6 +999,120 @@ private fun ProxySettingsCard(
                 ) { MixText("保存", fontSize = 12.5.sp) }
             }
         }
+    }
+}
+
+internal suspend fun probeBuiltInSourceDraft(
+    type: SourceType,
+    draft: SourceEndpoint,
+): String {
+    val base = if (draft.baseUrl.isNotBlank()) {
+        val validated = SourceConfig.validateEndpointUrl(type, draft.baseUrl)
+        if (validated.isFailure) {
+            return "地址格式无效：${validated.exceptionOrNull()?.message ?: "请检查 URL"}"
+        }
+        validated.getOrThrow()
+    } else {
+        SourceConfig.baseUrl(type)
+    }
+    val ua = SourceConfig.previewUserAgent(type, draft.userAgent)
+    val headers = if (ua != null) mapOf("User-Agent" to ua) else emptyMap()
+    return try {
+        val code = withContext(Dispatchers.IO) {
+            Http.statusOf(
+                url = base,
+                headers = headers,
+                sourceType = type,
+                authPolicy = AuthHeaderPolicy.None,
+            )
+        }
+        when (code) {
+            in 200..399 -> "连通 · HTTP $code · $base"
+            in 400..499 -> "地址可达，HTTP $code 拒绝了请求 · $base"
+            else -> "站点异常 · HTTP $code · $base"
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        "连不上 · ${e.message ?: e::class.simpleName ?: "未知错误"} · $base"
+    }
+}
+
+internal suspend fun probeSelfHostedSourceDraft(
+    type: SourceType,
+    draft: SourceEndpoint,
+    probePath: String,
+): String {
+    val validated = SourceConfig.validateEndpointUrl(type, draft.baseUrl)
+    if (validated.isFailure) {
+        return "地址格式无效：${validated.exceptionOrNull()?.message ?: "请检查 URL"}"
+    }
+    val base = validated.getOrThrow()
+    val draftUa = SourceConfig.previewUserAgent(type, draft.userAgent)
+    val headers = buildMap {
+        putAll(SourceConfig.previewAuthHeaders(type, draft))
+        draftUa?.let { put("User-Agent", it) }
+    }
+    val authPolicy = AuthHeaderPolicy.ExplicitOnly(setOf(base))
+    val targetUrl = if (probePath.isNotEmpty()) "$base$probePath" else base
+    return try {
+        var code = withContext(Dispatchers.IO) {
+            Http.statusOf(targetUrl, headers, type, authPolicy = authPolicy)
+        }
+        // CONSTRAINT: 旧版 Kavita 不支持直接用 x-api-key 访问业务接口，草稿测连 401 时仅用当前草稿凭据换取一次短期 JWT 再复测。
+        if (code == 401 && type == SourceType.KAVITA && draft.apiKey.isNotBlank()) {
+            val token = withTimeoutOrNull(15_000L) {
+                suspendRunCatching {
+                    withContext(Dispatchers.IO) {
+                        val encKey = URLEncoder.encode(draft.apiKey.trim(), Charsets.UTF_8)
+                        val authUrl = "$base/api/Plugin/authenticate?apiKey=$encKey&pluginName=Gamanga"
+                        val authHeaders = buildMap {
+                            put("Accept", "application/json")
+                            draftUa?.let { put("User-Agent", it) }
+                        }
+                        val resp = Http.executeRaw(
+                            method = "POST",
+                            url = authUrl,
+                            headers = authHeaders,
+                            body = "",
+                            sourceType = type,
+                            timeoutMillis = 15_000L,
+                            authPolicy = authPolicy,
+                            followRedirects = false,
+                        )
+                        if (resp.status in 200..299) {
+                            runCatching {
+                                Json { ignoreUnknownKeys = true }
+                                    .parseToJsonElement(resp.body.toString(Charsets.UTF_8))
+                                    .jsonObject["token"]?.jsonPrimitive?.contentOrNull?.trim()
+                            }.getOrNull()
+                        } else {
+                            null
+                        }
+                    }
+                }.getOrNull()
+            }
+            if (!token.isNullOrBlank()) {
+                code = withContext(Dispatchers.IO) {
+                    Http.statusOf(
+                        url = targetUrl,
+                        headers = headers + ("Authorization" to "Bearer $token"),
+                        sourceType = type,
+                        authPolicy = authPolicy,
+                    )
+                }
+            }
+        }
+        when (code) {
+            in 200..399 -> "连通 · HTTP $code · $base"
+            401, 403 -> "地址可达但鉴权失败（HTTP $code），请检查 API Key 或账号密码"
+            in 400..499 -> "地址可达，HTTP $code · $targetUrl"
+            else -> "服务异常 · HTTP $code · $targetUrl"
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        "连不上 · ${e.message ?: e::class.simpleName ?: "未知错误"} · $base"
     }
 }
 

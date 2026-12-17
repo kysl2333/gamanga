@@ -352,4 +352,29 @@ class SourceConfigTest {
         assertEquals(legacyKey, SourceConfig.effective(SourceType.KOMGA).apiKey)
         assertEquals(legacyPass, SourceConfig.effective(SourceType.KOMGA).password)
     }
+
+    @Test
+    fun `validateEndpointUrl supports lan http ipv6 and opds query while rejecting invalid urls`() {
+        assertEquals("http://192.168.1.10:25600", SourceConfig.validateEndpointUrl(SourceType.KOMGA, "http://192.168.1.10:25600/").getOrThrow())
+        assertEquals("http://[::1]:8080/komga", SourceConfig.validateEndpointUrl(SourceType.KOMGA, "http://[::1]:8080/komga/").getOrThrow())
+        assertEquals(
+            "https://opds.example.com/feed?token=abc",
+            SourceConfig.validateEndpointUrl(SourceType.OPDS, "https://opds.example.com/feed?token=abc").getOrThrow(),
+        )
+        assertEquals(
+            "https://opds.example.com/feed?path=/books/",
+            SourceConfig.validateEndpointUrl(SourceType.OPDS, "https://opds.example.com/feed?path=/books/").getOrThrow(),
+        )
+
+        assertTrue(SourceConfig.validateEndpointUrl(SourceType.KOMGA, "http://127.0.0.1:25600?extra=1").isFailure)
+        assertTrue(SourceConfig.validateEndpointUrl(SourceType.KOMGA, "http://127.0.0.1:25600?").isFailure)
+        assertTrue(SourceConfig.validateEndpointUrl(SourceType.KOMGA, "http://127.0.0.1:25600#").isFailure)
+        assertTrue(SourceConfig.validateEndpointUrl(SourceType.KAVITA, "http://127.0.0.1:5000?a=1").isFailure)
+        assertTrue(SourceConfig.validateEndpointUrl(SourceType.KOMGA, "http://user:pass@127.0.0.1:25600").isFailure)
+        assertTrue(SourceConfig.validateEndpointUrl(SourceType.OPDS, "https://opds.example.com/feed#frag").isFailure)
+        assertTrue(SourceConfig.validateEndpointUrl(SourceType.OPDS, "ftp://opds.example.com/feed").isFailure)
+        assertTrue(SourceConfig.validateEndpointUrl(SourceType.OPDS, "ftp:8080/feed").isFailure)
+        assertTrue(SourceConfig.validateEndpointUrl(SourceType.OPDS, "javascript:123").isFailure)
+        assertTrue(SourceConfig.validateEndpointUrl(SourceType.KOMGA, "   ").isFailure)
+    }
 }

@@ -1,7 +1,11 @@
 package app.gamanga.desktop.data.backup
 
 import app.gamanga.desktop.core.AppVersion
+import app.gamanga.desktop.data.BrowseHistoryStore
 import app.gamanga.desktop.data.LibraryRepository
+import app.gamanga.desktop.data.decodeUpdateFeedJson
+import app.gamanga.desktop.data.encodeUpdateFeedJson
+import app.gamanga.desktop.source.Http
 import app.gamanga.desktop.source.KomiicQuotaTracker
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -23,6 +27,30 @@ data class BackupMangaRecord(
     val coverColorHex: String?,
     val author: String?,
     val addedAt: Long,
+    val inLibrary: Boolean = true,
+    val isFavorite: Boolean = false,
+    val bangumiSubjectId: Int? = null,
+)
+
+data class BackupTagRecord(
+    val id: String,
+    val name: String,
+    val normalizedName: String,
+    val createdAt: Long,
+)
+
+data class BackupMangaTagRecord(
+    val mangaId: String,
+    val tagId: String,
+)
+
+data class BackupSmartCollectionRecord(
+    val id: String,
+    val name: String,
+    val ruleJson: String,
+    val pinToBar: Boolean,
+    val sortOrder: Long,
+    val updatedAt: Long,
 )
 
 data class BackupChapterRecord(
@@ -86,6 +114,9 @@ data class BackupSnapshot(
     val mangaCategories: List<BackupMangaCategoryRecord> = emptyList(),
     val bookmarks: List<BackupBookmarkRecord> = emptyList(),
     val metaOverrides: List<BackupMangaMetaOverrideRecord> = emptyList(),
+    val tags: List<BackupTagRecord> = emptyList(),
+    val mangaTags: List<BackupMangaTagRecord> = emptyList(),
+    val smartCollections: List<BackupSmartCollectionRecord> = emptyList(),
     val minCompatibleVersion: Long = BackupCompatibility.MIN_COMPATIBLE_FORMAT_VERSION,
     val compatBaseline: String? = BackupCompatibility.COMPAT_BASELINE,
     val sourceAppVersion: String? = AppVersion.VERSION,
@@ -173,6 +204,22 @@ internal fun isDeviceLocalPrefKey(key: String): Boolean {
     return false
 }
 
+internal fun sanitizeBackupPrefValue(key: String, value: String): String {
+    if (key == LibraryRepository.PREF_BROWSE_HISTORY && value.isNotBlank()) {
+        val decoded = BrowseHistoryStore.decode(value)
+        if (decoded.isNotEmpty()) {
+            return BrowseHistoryStore.encode(decoded)
+        }
+    }
+    if (key == LibraryRepository.PREF_UPDATE_FEED && value.isNotBlank()) {
+        val decoded = decodeUpdateFeedJson(value)
+        if (decoded.isNotEmpty()) {
+            return encodeUpdateFeedJson(decoded)
+        }
+    }
+    return value
+}
+
 internal fun isSensitiveOrDeviceLocalPref(key: String, value: String): Boolean {
     if (isDeviceLocalPrefKey(key)) return true
     val trimmed = value.trim()
@@ -227,17 +274,26 @@ internal fun mergeBackupSnapshots(
                     l.addedAt > 0L -> l.addedAt
                     else -> r.addedAt
                 }
+                val mergedInLibrary = l.inLibrary || r.inLibrary
+                val mergedIsFavorite = l.isFavorite || r.isFavorite
+                val mergedBangumiId = l.bangumiSubjectId ?: r.bangumiSubjectId
                 if ((l.coverUrl.isNullOrBlank() && !mergedCoverUrl.isNullOrBlank()) ||
                     (l.coverColorHex.isNullOrBlank() && !mergedCoverColorHex.isNullOrBlank()) ||
                     (l.author.isNullOrBlank() && !mergedAuthor.isNullOrBlank()) ||
-                    mergedAddedAt != l.addedAt
+                    mergedAddedAt != l.addedAt ||
+                    mergedInLibrary != l.inLibrary ||
+                    mergedIsFavorite != l.isFavorite ||
+                    mergedBangumiId != l.bangumiSubjectId
                 ) {
                     updatedLocalMeta = true
                 }
                 if ((r.coverUrl.isNullOrBlank() && !mergedCoverUrl.isNullOrBlank()) ||
                     (r.coverColorHex.isNullOrBlank() && !mergedCoverColorHex.isNullOrBlank()) ||
                     (r.author.isNullOrBlank() && !mergedAuthor.isNullOrBlank()) ||
-                    mergedAddedAt != r.addedAt
+                    mergedAddedAt != r.addedAt ||
+                    mergedInLibrary != r.inLibrary ||
+                    mergedIsFavorite != r.isFavorite ||
+                    mergedBangumiId != r.bangumiSubjectId
                 ) {
                     updatedRemoteMeta = true
                 }
@@ -250,6 +306,9 @@ internal fun mergeBackupSnapshots(
                     coverColorHex = mergedCoverColorHex,
                     author = mergedAuthor,
                     addedAt = mergedAddedAt,
+                    inLibrary = mergedInLibrary,
+                    isFavorite = mergedIsFavorite,
+                    bangumiSubjectId = mergedBangumiId,
                 )
             }
         }
@@ -447,6 +506,95 @@ internal fun mergeBackupSnapshots(
         }
     }
 
+    // 5.6 统一纯粹标签按 normalizedName 去重合并，并重映射 mangaTag
+    val canonicalTagByNorm = linkedMapOf<String, BackupTagRecord>()
+    val tagIdRemap = hashMapOf<String, String>()
+    for (tag in local.tags) {
+        val norm = tag.normalizedName.ifBlank { app.gamanga.desktop.data.normalizeTagKey(tag.name) }
+        val existing = canonicalTagByNorm[norm]
+        if (existing == null) {
+            canonicalTagByNorm[norm] = tag.copy(normalizedName = norm)
+            tagIdRemap[tag.id] = tag.id
+        } else {
+            tagIdRemap[tag.id] = existing.id
+        }
+    }
+    var addedLocalTags = 0
+    var addedRemoteTags = 0
+    for (tag in remote.tags) {
+        val norm = tag.normalizedName.ifBlank { app.gamanga.desktop.data.normalizeTagKey(tag.name) }
+        val existing = canonicalTagByNorm[norm]
+        if (existing == null) {
+            canonicalTagByNorm[norm] = tag.copy(normalizedName = norm)
+            tagIdRemap[tag.id] = tag.id
+            addedLocalTags++
+        } else {
+            tagIdRemap[tag.id] = existing.id
+            if (tag.id != existing.id) addedRemoteTags++
+        }
+    }
+    for (tag in local.tags) {
+        val norm = tag.normalizedName.ifBlank { app.gamanga.desktop.data.normalizeTagKey(tag.name) }
+        if (remote.tags.none { it.normalizedName.ifBlank { app.gamanga.desktop.data.normalizeTagKey(it.name) } == norm }) {
+            addedRemoteTags++
+        }
+    }
+    val mergedTags = canonicalTagByNorm.values.sortedWith(compareBy<BackupTagRecord> { it.createdAt }.thenBy { it.name })
+    val localTagLinks = local.mangaTags.map { BackupMangaTagRecord(it.mangaId, tagIdRemap[it.tagId] ?: it.tagId) }.toSet()
+    val remoteTagLinks = remote.mangaTags.map { BackupMangaTagRecord(it.mangaId, tagIdRemap[it.tagId] ?: it.tagId) }.toSet()
+    val mergedTagLinks = (localTagLinks + remoteTagLinks).toList()
+
+    // 5.7 智能合集按 id 做 LWW（updatedAt 较新者胜），重映射规则中的分类/标签 ID 并按规范名称去重防止 UNIQUE 冲突
+    fun remapSc(sc: BackupSmartCollectionRecord): BackupSmartCollectionRecord {
+        val remappedRule = app.gamanga.desktop.data.SmartCollectionRule.remapRuleJson(
+            raw = sc.ruleJson,
+            categoryIdRemap = idRemap,
+            tagIdRemap = tagIdRemap,
+        )
+        return if (remappedRule == sc.ruleJson) sc else sc.copy(ruleJson = remappedRule)
+    }
+    val localScMap = local.smartCollections.associateBy { it.id }
+    val remoteScMap = remote.smartCollections.associateBy { it.id }
+    val allScIds = (localScMap.keys + remoteScMap.keys)
+    val mergedByName = linkedMapOf<String, BackupSmartCollectionRecord>()
+    var updatedLocalSc = 0
+    var updatedRemoteSc = 0
+    for (scId in allScIds) {
+        val l = localScMap[scId]?.let(::remapSc)
+        val r = remoteScMap[scId]?.let(::remapSc)
+        val winner = when {
+            l != null && r == null -> {
+                updatedRemoteSc++
+                l
+            }
+            l == null && r != null -> {
+                updatedLocalSc++
+                r
+            }
+            l != null && r != null -> {
+                if (r.updatedAt > l.updatedAt) {
+                    updatedLocalSc++
+                    r
+                } else {
+                    if (l.updatedAt > r.updatedAt) updatedRemoteSc++
+                    l
+                }
+            }
+            else -> continue
+        }
+        val normName = winner.name.trim()
+        if (normName.isEmpty()) continue
+        val prev = mergedByName[normName]
+        if (prev == null || winner.updatedAt > prev.updatedAt) {
+            if (prev != null) {
+                updatedLocalSc++
+                updatedRemoteSc++
+            }
+            mergedByName[normName] = winner.copy(name = normName)
+        }
+    }
+    val mergedSmartCollections = mergedByName.values.toList()
+
     // 6. 跨设备安全偏好合并（本地已有优先于空白，云端补充本地缺失的安全项）
     val mergedPrefs = linkedMapOf<String, String>()
     remote.prefs.forEach { (k, v) ->
@@ -464,6 +612,9 @@ internal fun mergeBackupSnapshots(
         (remoteCatLinks - localCatLinks).isNotEmpty() ||
         addedLocalBookmarks > 0 ||
         updatedLocalOverrides > 0 ||
+        addedLocalTags > 0 ||
+        (remoteTagLinks - localTagLinks).isNotEmpty() ||
+        updatedLocalSc > 0 ||
         remote.prefs.any { (k, v) -> !isSensitiveOrDeviceLocalPref(k, v) && !local.prefs.containsKey(k) }
 
     val needsRemotePush = addedRemoteManga > 0 ||
@@ -474,6 +625,9 @@ internal fun mergeBackupSnapshots(
         (localCatLinks - remoteCatLinks).isNotEmpty() ||
         addedRemoteBookmarks > 0 ||
         updatedRemoteOverrides > 0 ||
+        addedRemoteTags > 0 ||
+        (localTagLinks - remoteTagLinks).isNotEmpty() ||
+        updatedRemoteSc > 0 ||
         local.prefs.any { (k, v) -> !isSensitiveOrDeviceLocalPref(k, v) && remote.prefs[k] != v }
 
     val mergedVersion = maxOf(local.version, remote.version)
@@ -504,6 +658,9 @@ internal fun mergeBackupSnapshots(
             mangaCategories = mergedCatLinks,
             bookmarks = mergedBookmarks,
             metaOverrides = mergedOverrides,
+            tags = mergedTags,
+            mangaTags = mergedTagLinks,
+            smartCollections = mergedSmartCollections.sortedWith(compareBy<BackupSmartCollectionRecord> { it.sortOrder }.thenByDescending { it.updatedAt }),
             minCompatibleVersion = mergedMinCompat,
             compatBaseline = mergedCompatBaseline,
             sourceAppVersion = mergedSourceAppVersion,
@@ -541,6 +698,9 @@ private val RESERVED_SNAPSHOT_KEYS = setOf(
     "mangaCategories",
     "bookmarks",
     "metaOverrides",
+    "tags",
+    "mangaTags",
+    "smartCollections",
 )
 
 private val KNOWN_SECTION_KEYS = setOf(
@@ -552,6 +712,9 @@ private val KNOWN_SECTION_KEYS = setOf(
     "mangaCategories",
     "bookmarks",
     "metaOverrides",
+    "tags",
+    "mangaTags",
+    "smartCollections",
 )
 
 internal fun encodeBackupSnapshotJson(snapshot: BackupSnapshot): ByteArray {
@@ -573,10 +736,13 @@ internal fun encodeBackupSnapshotJson(snapshot: BackupSnapshot): ByteArray {
                 put("title", m.title)
                 put("source", m.source)
                 put("sourceMangaId", m.sourceMangaId)
-                put("coverUrl", m.coverUrl)
+                put("coverUrl", m.coverUrl?.let(Http::stripSensitiveQueryParams))
                 put("coverColorHex", m.coverColorHex)
                 put("author", m.author)
                 put("addedAt", m.addedAt)
+                if (!m.inLibrary) put("inLibrary", false)
+                if (m.isFavorite) put("isFavorite", true)
+                m.bangumiSubjectId?.let { put("bangumiSubjectId", it) }
             })
         }
         putJsonArray("chapters") {
@@ -602,7 +768,7 @@ internal fun encodeBackupSnapshotJson(snapshot: BackupSnapshot): ByteArray {
         putJsonArray("prefs") {
             for ((k, v) in snapshot.prefs) add(buildJsonObject {
                 put("key", k)
-                put("value", v)
+                put("value", sanitizeBackupPrefValue(k, v))
             })
         }
         if (snapshot.categories.isNotEmpty()) {
@@ -645,6 +811,36 @@ internal fun encodeBackupSnapshotJson(snapshot: BackupSnapshot): ByteArray {
                     ov.customDescription?.let { put("customDescription", it) }
                     ov.customYear?.let { put("customYear", it) }
                     put("updatedAt", ov.updatedAt)
+                })
+            }
+        }
+        if (snapshot.tags.isNotEmpty()) {
+            putJsonArray("tags") {
+                for (t in snapshot.tags) add(buildJsonObject {
+                    put("id", t.id)
+                    put("name", t.name)
+                    put("normalizedName", t.normalizedName)
+                    put("createdAt", t.createdAt)
+                })
+            }
+        }
+        if (snapshot.mangaTags.isNotEmpty()) {
+            putJsonArray("mangaTags") {
+                for (mt in snapshot.mangaTags) add(buildJsonObject {
+                    put("mangaId", mt.mangaId)
+                    put("tagId", mt.tagId)
+                })
+            }
+        }
+        if (snapshot.smartCollections.isNotEmpty()) {
+            putJsonArray("smartCollections") {
+                for (sc in snapshot.smartCollections) add(buildJsonObject {
+                    put("id", sc.id)
+                    put("name", sc.name)
+                    put("ruleJson", sc.ruleJson)
+                    put("pinToBar", sc.pinToBar)
+                    put("sortOrder", sc.sortOrder)
+                    put("updatedAt", sc.updatedAt)
                 })
             }
         }
@@ -699,10 +895,13 @@ internal fun parseBackupSnapshotJson(jsonText: String): BackupSnapshot {
             title = o.str("title") ?: "(无标题)",
             source = o.str("source") ?: "KOMIIC",
             sourceMangaId = o.str("sourceMangaId") ?: id,
-            coverUrl = o.str("coverUrl"),
+            coverUrl = o.str("coverUrl")?.let(Http::stripSensitiveQueryParams),
             coverColorHex = o.str("coverColorHex"),
             author = o.str("author"),
             addedAt = o.long("addedAt") ?: 0L,
+            inLibrary = o.bool("inLibrary") ?: true,
+            isFavorite = o.bool("isFavorite") == true,
+            bangumiSubjectId = o.long("bangumiSubjectId")?.toInt(),
         )
     }
     val chapters = root.arr("chapters").mapNotNull { el ->
@@ -735,7 +934,7 @@ internal fun parseBackupSnapshotJson(jsonText: String): BackupSnapshot {
     for (el in root.arr("prefs")) {
         val o = el as? JsonObject ?: continue
         val k = o.str("key") ?: continue
-        prefs[k] = o.str("value") ?: ""
+        prefs[k] = sanitizeBackupPrefValue(k, o.str("value") ?: "")
     }
     val categories = root.arr("categories").mapNotNull { el ->
         val o = el as? JsonObject ?: return@mapNotNull null
@@ -781,6 +980,33 @@ internal fun parseBackupSnapshotJson(jsonText: String): BackupSnapshot {
             updatedAt = o.long("updatedAt") ?: 0L,
         )
     }
+    val tags = root.arr("tags").mapNotNull { el ->
+        val o = el as? JsonObject ?: return@mapNotNull null
+        val id = o.str("id") ?: return@mapNotNull null
+        val name = o.str("name") ?: return@mapNotNull null
+        val norm = o.str("normalizedName") ?: app.gamanga.desktop.data.normalizeTagKey(name)
+        BackupTagRecord(id, name, norm, o.long("createdAt") ?: 0L)
+    }
+    val mangaTags = root.arr("mangaTags").mapNotNull { el ->
+        val o = el as? JsonObject ?: return@mapNotNull null
+        val mangaId = o.str("mangaId") ?: return@mapNotNull null
+        val tagId = o.str("tagId") ?: return@mapNotNull null
+        BackupMangaTagRecord(mangaId, tagId)
+    }
+    val smartCollections = root.arr("smartCollections").mapNotNull { el ->
+        val o = el as? JsonObject ?: return@mapNotNull null
+        val id = o.str("id") ?: return@mapNotNull null
+        val name = o.str("name") ?: return@mapNotNull null
+        val ruleJson = o.str("ruleJson") ?: return@mapNotNull null
+        BackupSmartCollectionRecord(
+            id = id,
+            name = name,
+            ruleJson = ruleJson,
+            pinToBar = o.bool("pinToBar") ?: true,
+            sortOrder = o.long("sortOrder") ?: 0L,
+            updatedAt = o.long("updatedAt") ?: 0L,
+        )
+    }
     return BackupSnapshot(
         format = BackupManager.FORMAT_NAME,
         version = version,
@@ -793,6 +1019,9 @@ internal fun parseBackupSnapshotJson(jsonText: String): BackupSnapshot {
         mangaCategories = mangaCategories,
         bookmarks = bookmarks,
         metaOverrides = metaOverrides,
+        tags = tags,
+        mangaTags = mangaTags,
+        smartCollections = smartCollections,
         minCompatibleVersion = minCompatibleVersion,
         compatBaseline = compatBaseline,
         sourceAppVersion = sourceAppVersion,

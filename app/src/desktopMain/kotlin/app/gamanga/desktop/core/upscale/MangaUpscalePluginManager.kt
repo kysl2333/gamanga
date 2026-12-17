@@ -6,8 +6,8 @@ import app.gamanga.desktop.core.translate.LocalOcrPackId
 import app.gamanga.desktop.core.translate.LocalOcrPluginManager
 import app.gamanga.desktop.core.translate.PackDownloadState
 import app.gamanga.desktop.core.translate.PluginDownloadMirror
+import app.gamanga.desktop.source.AuthHeaderPolicy
 import app.gamanga.desktop.source.Http
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -18,16 +18,8 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
-import java.net.InetSocketAddress
-import java.net.Proxy
-import java.net.ProxySelector
-import java.net.SocketAddress
 import java.net.URI
-import java.net.http.HttpClient
-import java.net.http.HttpRequest
-import java.net.http.HttpResponse
 import java.security.MessageDigest
-import java.time.Duration
 import kotlin.coroutines.coroutineContext
 
 /**
@@ -101,7 +93,6 @@ object MangaUpscalePluginManager {
             it + (modelId to PackDownloadState(running = true, downloadedBytes = 0L, totalBytes = totalApprox, statusText = "准备下载…"))
         }
 
-        val client = buildDownloadClient()
         try {
             var lastErr: Throwable? = null
             var downloadedOk = false
@@ -118,7 +109,6 @@ object MangaUpscalePluginManager {
                 }
                 val attempt = runCatching {
                     downloadSingleFile(
-                        client = client,
                         url = url,
                         target = target,
                         expectedSha256 = artifact.sha256,
@@ -176,7 +166,6 @@ object MangaUpscalePluginManager {
     }
 
     private suspend fun downloadSingleFile(
-        client: HttpClient,
         url: String,
         target: File,
         expectedSha256: String,
@@ -184,44 +173,37 @@ object MangaUpscalePluginManager {
     ) {
         val part = File(target.parentFile, "${target.name}.part")
         if (part.exists()) part.delete()
-        val req = HttpRequest.newBuilder(URI.create(url))
-            .timeout(Duration.ofSeconds(180))
-            .header("User-Agent", "Gamanga-Desktop/1.3")
-            .GET()
-            .build()
-        val resp = client.send(req, HttpResponse.BodyHandlers.ofInputStream())
-        if (resp.statusCode() !in 200..299) {
-            resp.body().close()
-            throw IllegalStateException("HTTP ${resp.statusCode()}")
-        }
-        val contentLength = resp.headers().firstValueAsLong("Content-Length").orElse(-1L)
         var readTotal = 0L
         var lastReportMs = 0L
         try {
-            resp.body().use { input ->
-                val cancelHandle = coroutineContext[kotlinx.coroutines.Job]?.invokeOnCompletion { cause ->
-                    if (cause is CancellationException) runCatching { input.close() }
+            Http.openStream(
+                method = "GET",
+                url = url,
+                headers = mapOf("User-Agent" to "Gamanga-Desktop/1.3"),
+                connectTimeoutMillis = 15_000L,
+                readTimeoutMillis = 180_000L,
+                authPolicy = AuthHeaderPolicy.None,
+            ) { resp ->
+                if (resp.status !in 200..299) {
+                    throw IllegalStateException("HTTP ${resp.status}")
                 }
-                try {
-                    FileOutputStream(part).use { out ->
-                        val buf = ByteArray(64 * 1024)
-                        while (true) {
-                            coroutineContext.ensureActive()
-                            val n = input.read(buf)
-                            if (n < 0) break
-                            out.write(buf, 0, n)
-                            readTotal += n
-                            val now = System.currentTimeMillis()
-                            if (now - lastReportMs >= 120L || (contentLength > 0L && readTotal >= contentLength)) {
-                                lastReportMs = now
-                                onBytes(readTotal, contentLength)
-                            }
+                val contentLength = resp.firstHeader("Content-Length")?.toLongOrNull() ?: -1L
+                FileOutputStream(part).use { out ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        coroutineContext.ensureActive()
+                        val n = resp.body.read(buf)
+                        if (n < 0) break
+                        out.write(buf, 0, n)
+                        readTotal += n
+                        val now = System.currentTimeMillis()
+                        if (now - lastReportMs >= 120L || (contentLength > 0L && readTotal >= contentLength)) {
+                            lastReportMs = now
+                            onBytes(readTotal, contentLength)
                         }
                     }
-                    onBytes(readTotal, contentLength)
-                } finally {
-                    cancelHandle?.dispose()
                 }
+                onBytes(readTotal, contentLength)
             }
             if (part.length() <= 0L) {
                 throw IllegalStateException("下载文件为空")
@@ -257,34 +239,5 @@ object MangaUpscalePluginManager {
             }
         }
         return md.digest().joinToString("") { "%02x".format(it) }
-    }
-
-    private var cachedClientKey: String? = null
-    private var cachedClient: HttpClient? = null
-
-    @Synchronized
-    private fun buildDownloadClient(): HttpClient {
-        val proxy = Http.currentProxy()
-        val key = if (proxy.enabled && !proxy.host.isNullOrBlank() && proxy.port in 1..65535) {
-            "${proxy.protocol.uppercase()}:${proxy.host}:${proxy.port}"
-        } else {
-            "DIRECT"
-        }
-        cachedClient?.takeIf { cachedClientKey == key }?.let { return it }
-        val builder = HttpClient.newBuilder()
-            .connectTimeout(Duration.ofSeconds(15))
-            .followRedirects(HttpClient.Redirect.NORMAL)
-        if (key != "DIRECT") {
-            val type = if (proxy.protocol.equals("SOCKS5", ignoreCase = true)) Proxy.Type.SOCKS else Proxy.Type.HTTP
-            val addr = InetSocketAddress(proxy.host, proxy.port)
-            builder.proxy(object : ProxySelector() {
-                override fun select(uri: URI?): List<Proxy> = listOf(Proxy(type, addr))
-                override fun connectFailed(uri: URI?, sa: SocketAddress?, ioe: java.io.IOException?) = Unit
-            })
-        }
-        return builder.build().also {
-            cachedClientKey = key
-            cachedClient = it
-        }
     }
 }

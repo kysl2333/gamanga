@@ -66,7 +66,6 @@ import app.gamanga.desktop.ui.rowIndexOfChapter
 import app.gamanga.desktop.ui.shell.DockIcons
 import app.gamanga.desktop.ui.shell.MenuItemRow
 import app.gamanga.desktop.ui.shell.MenuSeparator
-import app.gamanga.desktop.ui.shell.TextAction
 import app.gamanga.desktop.ui.shell.WindowMenu
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
@@ -141,7 +140,16 @@ internal fun DetailPanel(
     val localId = "${sourceType.name.lowercase()}:${manga.sourceId}"
 
     val libraryItems by repository.libraryItems.collectAsState()
+    val favoriteItems by repository.favoriteItems.collectAsState()
+    val allTags by repository.tags.collectAsState()
+    val mangaTagMap by repository.mangaTagMap.collectAsState()
     val inShelf = libraryItems.any { it.entry.id == localId }
+    val isFavorite = favoriteItems.any { it.entry.id == localId }
+    val currentTagIds = mangaTagMap[localId].orEmpty()
+    val currentTags = remember(allTags, currentTagIds) {
+        allTags.filter { it.id in currentTagIds }
+    }
+    var tagEditorOpen by remember(localId) { mutableStateOf(false) }
     val progressTick by repository.progressVersion.collectAsState()
     val saved = remember(localId, chapters.size, inShelf, progressTick) {
         repository.progressOf(localId)
@@ -347,6 +355,20 @@ internal fun DetailPanel(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
+                    DetailHeaderIconButton(
+                        icon = if (isFavorite) DockIcons.HeartFilled else DockIcons.Heart,
+                        tooltip = if (isFavorite) "取消收藏" else "收藏作品",
+                        active = isFavorite,
+                        activeTint = app.gamanga.desktop.ui.shell.FavoriteActiveTint,
+                        hoverTint = app.gamanga.desktop.ui.shell.FavoriteActiveTint,
+                        onClick = {
+                            repository.setFavoriteForSourceManga(
+                                type = sourceType,
+                                manga = manga,
+                                favorite = !isFavorite,
+                            )
+                        },
+                    )
                     if (onSearchBangumi != null && manga.title.isNotBlank()) {
                         DetailHeaderIconButton(
                             icon = DockIcons.Bangumi,
@@ -422,16 +444,12 @@ internal fun DetailPanel(
                         style = Tokens.Type.Body.toTextStyle(),
                         color = Tokens.Color.TextSecondary,
                     )
-                    if (manga.tags.isNotEmpty()) {
-                        Spacer(Modifier.height(6.dp))
-                        MixText(
-                            text = manga.tags.take(6).joinToString("  "),
-                            style = Tokens.Type.Body.toTextStyle(),
-                            color = Tokens.Color.TextSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
+                    Spacer(Modifier.height(6.dp))
+                    app.gamanga.desktop.ui.library.DetailTagBar(
+                        tags = currentTags,
+                        bangumiSubjectId = remember(localId, tagEditorOpen) { repository.bangumiSubjectIdOf(localId) },
+                        onEdit = { tagEditorOpen = true },
+                    )
                     manga.description?.takeIf { it.isNotBlank() }?.let {
                         Spacer(Modifier.height(10.dp))
                         MixText(
@@ -545,15 +563,26 @@ internal fun DetailPanel(
                     )
                 }
                 Spacer(Modifier.weight(1f))
-                if (!loading) {
-                    TextAction(text = "刷新", onClick = { state.reload() }, idleColor = Tokens.Color.AccentText)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    if (!loading) {
+                        DetailHeaderIconButton(
+                            icon = DockIcons.Refresh,
+                            tooltip = "刷新章节",
+                            iconSize = 16.dp,
+                            onClick = { state.reload() },
+                        )
+                    }
+                    // CONSTRAINT: 正倒序仅影响显示顺序；传给 ReaderTarget 必须始终是升序 chapters 列表。
+                    DetailHeaderIconButton(
+                        icon = if (chapterDesc) DockIcons.SortDesc else DockIcons.SortAsc,
+                        tooltip = if (chapterDesc) "当前倒序，点击切换正序" else "当前正序，点击切换倒序",
+                        iconSize = 16.dp,
+                        onClick = { state.toggleOrder() },
+                    )
                 }
-                // CONSTRAINT: 正倒序仅影响显示顺序；传给 ReaderTarget 必须始终是升序 chapters 列表。
-                TextAction(
-                    text = if (chapterDesc) "倒序 ↓" else "正序 ↑",
-                    onClick = { state.toggleOrder() },
-                    idleColor = Tokens.Color.AccentText,
-                )
             }
             if (chapterSegments.size > 1) {
                 ChapterSegmentBar(
@@ -708,5 +737,21 @@ internal fun DetailPanel(
                 }
             }
         }
+    }
+    if (tagEditorOpen) {
+        app.gamanga.desktop.ui.library.TagEditorDialog(
+            mangaTitle = manga.title,
+            allTags = allTags,
+            initialTagIds = currentTagIds,
+            initialBangumiId = remember(localId) { repository.bangumiSubjectIdOf(localId) },
+            onDismiss = { tagEditorOpen = false },
+            onSaveTags = { selectedIds, newNames, bangumiId ->
+                repository.ensureGhostMangaRow(sourceType, manga)
+                repository.setMangaTags(localId, selectedIds)
+                if (newNames.isNotEmpty()) repository.addMangaTagsByNames(localId, newNames)
+                if (bangumiId != null) repository.setBangumiSubjectId(localId, bangumiId)
+                tagEditorOpen = false
+            },
+        )
     }
 }

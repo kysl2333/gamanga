@@ -3,8 +3,10 @@ package app.gamanga.desktop.ui.reader
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asSkiaBitmap
 import app.gamanga.desktop.data.PageDiskCache
+import app.gamanga.desktop.source.MediaRoute
 import app.gamanga.desktop.source.PageImage
 import app.gamanga.desktop.source.requestHeaders
+import app.gamanga.desktop.source.routeMediaRef
 import app.gamanga.desktop.ui.ImageCache
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -131,11 +133,12 @@ internal suspend fun saveReaderScreenshot(
     val (bytes, ext) = withContext(Dispatchers.IO) {
         if (pages.size == 1) {
             val page = pages.first()
-            val rawBytes = when {
-                page.url.startsWith("file:") -> runCatching { Files.readAllBytes(Paths.get(URI(page.url))) }.getOrNull()
-                app.gamanga.desktop.source.LocalArchiveImageReader.isLocalArchiveUri(page.url) ->
-                    runCatching { app.gamanga.desktop.source.LocalArchiveImageReader.readBytes(page.url) }.getOrNull()
-                else -> PageDiskCache.get(page.url)
+            val rawBytes = when (val route = routeMediaRef(page.url, page.mediaAccess)) {
+                is MediaRoute.LocalFile -> runCatching { Files.readAllBytes(Paths.get(URI(route.uri))) }.getOrNull()
+                is MediaRoute.LocalArchive ->
+                    runCatching { app.gamanga.desktop.source.LocalArchiveImageReader.readBytes(route.uri) }.getOrNull()
+                is MediaRoute.HttpUrl -> PageDiskCache.get(route.url)
+                is MediaRoute.Rejected -> error("当前页地址不受支持")
             }
             if (rawBytes != null && rawBytes.isNotEmpty()) {
                 val isGrgb = rawBytes.size >= 4 &&
@@ -154,18 +157,18 @@ internal suspend fun saveReaderScreenshot(
                 }
             } else {
                 val headers = page.requestHeaders()
-                val payload = ImageCache.peekTiles(page.url, headers, allowVerticalTiling = allowVerticalTiling)
-                    ?: ImageCache.loadTiles(page.url, headers, foreground = true, allowVerticalTiling = allowVerticalTiling)
+                val payload = ImageCache.peekTiles(page.url, headers, allowVerticalTiling = allowVerticalTiling, mediaAccess = page.mediaAccess)
+                    ?: ImageCache.loadTiles(page.url, headers, foreground = true, allowVerticalTiling = allowVerticalTiling, mediaAccess = page.mediaAccess)
                     ?: error("无法获取当前页图像")
                 composeTilesVertically(payload.tiles) to "png"
             }
         } else {
             val visualOrder = if (rtl) listOf(pages[1], pages[0]) else listOf(pages[0], pages[1])
-            val leftTiles = ImageCache.peekTiles(visualOrder[0].url, visualOrder[0].requestHeaders(), allowVerticalTiling = false)
-                ?: ImageCache.loadTiles(visualOrder[0].url, visualOrder[0].requestHeaders(), foreground = true, allowVerticalTiling = false)
+            val leftTiles = ImageCache.peekTiles(visualOrder[0].url, visualOrder[0].requestHeaders(), allowVerticalTiling = false, mediaAccess = visualOrder[0].mediaAccess)
+                ?: ImageCache.loadTiles(visualOrder[0].url, visualOrder[0].requestHeaders(), foreground = true, allowVerticalTiling = false, mediaAccess = visualOrder[0].mediaAccess)
                 ?: error("无法获取左页图像")
-            val rightTiles = ImageCache.peekTiles(visualOrder[1].url, visualOrder[1].requestHeaders(), allowVerticalTiling = false)
-                ?: ImageCache.loadTiles(visualOrder[1].url, visualOrder[1].requestHeaders(), foreground = true, allowVerticalTiling = false)
+            val rightTiles = ImageCache.peekTiles(visualOrder[1].url, visualOrder[1].requestHeaders(), allowVerticalTiling = false, mediaAccess = visualOrder[1].mediaAccess)
+                ?: ImageCache.loadTiles(visualOrder[1].url, visualOrder[1].requestHeaders(), foreground = true, allowVerticalTiling = false, mediaAccess = visualOrder[1].mediaAccess)
                 ?: error("无法获取右页图像")
             composeSpreadHorizontally(leftTiles.primary, rightTiles.primary) to "png"
         }

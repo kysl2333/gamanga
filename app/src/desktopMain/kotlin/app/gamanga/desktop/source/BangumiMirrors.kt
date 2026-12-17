@@ -19,10 +19,6 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import java.net.URI
-import java.net.http.HttpClient
-import java.net.http.HttpRequest
-import java.net.http.HttpResponse
-import java.time.Duration
 import java.util.prefs.Preferences
 
 /**
@@ -158,8 +154,6 @@ object BangumiMirrors {
             uri.rawQuery == null && uri.rawFragment == null
     }.getOrDefault(false)
 
-    private val client: HttpClient get() = Http.resolveClient(null)
-
     private val json = Json { ignoreUnknownKeys = true }
 
     /** 并发探测整份清单，返回结果与候选一一对应。单条最长 8 秒。 */
@@ -194,15 +188,20 @@ object BangumiMirrors {
     }
 
     private suspend fun fetchDirectory(): List<BangumiMirror> = withTimeoutOrNull(10_000) {
-        val request = HttpRequest.newBuilder(URI.create(DIRECTORY_URL))
-            .timeout(Duration.ofSeconds(9))
-            .header("User-Agent", "${AppVersion.UA_PRODUCT} (personal desktop comic reader)")
-            .header("Accept", "application/json")
-            .GET().build()
-        val response = client.send(request, HttpResponse.BodyHandlers.ofString())
-        if (response.statusCode() !in 200..299) return@withTimeoutOrNull emptyList()
-        if (!response.headers().firstValue("content-type").orElse("").contains("json", true)) return@withTimeoutOrNull emptyList()
-        parseDirectory(response.body())
+        val response = Http.executeRaw(
+            method = "GET",
+            url = DIRECTORY_URL,
+            headers = mapOf(
+                "User-Agent" to "${AppVersion.UA_PRODUCT} (personal desktop comic reader)",
+                "Accept" to "application/json",
+            ),
+            sourceType = null,
+            timeoutMillis = 9_000L,
+            authPolicy = AuthHeaderPolicy.None,
+        )
+        if (response.status !in 200..299) return@withTimeoutOrNull emptyList()
+        if (!response.contentType.contains("json", true)) return@withTimeoutOrNull emptyList()
+        parseDirectory(response.body.toString(Charsets.UTF_8))
     } ?: emptyList()
 
     /**
@@ -290,22 +289,27 @@ object BangumiMirrors {
         val started = System.nanoTime()
         val result = withTimeoutOrNull(10_000) {
             suspendRunCatching {
-                val request = HttpRequest.newBuilder(URI.create(mirror.api.trimEnd('/') + "/v0/subjects/2"))
-                    .timeout(Duration.ofSeconds(8))
-                    .header("User-Agent", "${AppVersion.UA_PRODUCT} (personal desktop comic reader)")
-                    .header("Accept", "application/json")
-                    .GET().build()
-                client.send(request, HttpResponse.BodyHandlers.ofString())
+                Http.executeRaw(
+                    method = "GET",
+                    url = mirror.api.trimEnd('/') + "/v0/subjects/2",
+                    headers = mapOf(
+                        "User-Agent" to "${AppVersion.UA_PRODUCT} (personal desktop comic reader)",
+                        "Accept" to "application/json",
+                    ),
+                    sourceType = null,
+                    timeoutMillis = 8_000L,
+                    authPolicy = AuthHeaderPolicy.None,
+                )
             }.getOrNull()
         }
         val response = result ?: return@withContext MirrorProbe.Down
-        if (response.statusCode() !in 200..299) {
+        if (response.status !in 200..299) {
             // 401/403/429 说明线路本身通（接口要求鉴权或限流），仍算可达。
-            return@withContext if (response.statusCode() in setOf(401, 403, 429)) MirrorProbe.Ok(elapsed(started)) else MirrorProbe.Down
+            return@withContext if (response.status in setOf(401, 403, 429)) MirrorProbe.Ok(elapsed(started)) else MirrorProbe.Down
         }
-        val type = response.headers().firstValue("content-type").orElse("")
+        val type = response.contentType
         if (!type.contains("json", true)) return@withContext MirrorProbe.Blocked
-        val subject = runCatching { json.parseToJsonElement(response.body()).jsonObject }.getOrNull()
+        val subject = runCatching { json.parseToJsonElement(response.body.toString(Charsets.UTF_8)).jsonObject }.getOrNull()
         if (subject?.get("id") == null) return@withContext MirrorProbe.Blocked
         val imageUrl = (subject["images"] as? JsonObject)?.let { images ->
             listOf("small", "common", "grid", "medium", "large")
@@ -327,12 +331,16 @@ object BangumiMirrors {
 
     private suspend fun imageReachable(url: String): Boolean = withTimeoutOrNull(8_000) {
         suspendRunCatching {
-            val request = HttpRequest.newBuilder(URI.create(url))
-                .timeout(Duration.ofSeconds(8))
-                .header("User-Agent", "${AppVersion.UA_PRODUCT} (personal desktop comic reader)")
-                .GET().build()
-            val response = client.send(request, HttpResponse.BodyHandlers.discarding())
-            response.statusCode() in 200..299
+            val response = Http.executeRaw(
+                method = "GET",
+                url = url,
+                headers = mapOf("User-Agent" to "${AppVersion.UA_PRODUCT} (personal desktop comic reader)"),
+                sourceType = null,
+                timeoutMillis = 8_000L,
+                authPolicy = AuthHeaderPolicy.None,
+                discardBody = true,
+            )
+            response.status in 200..299
         }.getOrDefault(false)
     } ?: false
 

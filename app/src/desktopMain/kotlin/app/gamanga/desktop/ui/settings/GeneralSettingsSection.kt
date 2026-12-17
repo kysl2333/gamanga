@@ -155,6 +155,23 @@ internal fun GeneralSettingsSection(
         }
         SettingsDivider()
         SettingsRow(
+            title = "显示收藏夹入口",
+            help = "关闭后隐藏底部 Dock 中书架右侧的爱心「收藏」图标（已收藏的数据仍会保留）。",
+        ) {
+            SettingsSwitch(
+                checked = appMode.showFavorites,
+                onCheckedChange = { checked ->
+                    AppModeStore.update(repository) { it.copy(showFavorites = checked) }
+                    say(
+                        if (checked) "已显示收藏夹入口"
+                        else "已隐藏收藏夹入口",
+                        false,
+                    )
+                },
+            )
+        }
+        SettingsDivider()
+        SettingsRow(
             title = "显示 Bangumi 推荐页",
             help = "关闭后隐藏底部左侧推荐圆钮及详情面板里的 Bangumi 检索按钮，不主动请求番剧推荐数据。",
         ) {

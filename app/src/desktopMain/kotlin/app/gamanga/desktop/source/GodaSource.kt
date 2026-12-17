@@ -58,18 +58,21 @@ class GodaSource(
      * [baseForReferer] 由换域名重试传入——Referer 必须是**当前请求那个站**的，
      * 拿 A 站 Referer 打 B 站会被当外链拒掉。
      */
-    private fun headers(baseForReferer: String = base): Map<String, String> = buildMap {
+    private fun headers(targetBase: String = base, baseForReferer: String = targetBase): Map<String, String> = buildMap {
         put("Referer", "$baseForReferer/")
-        cookies()?.takeIf { it.isNotBlank() }?.let { put("Cookie", it) }
+        // CONSTRAINT: 主站 Cookie 仅允许发送至主站同源，严禁发送给不同源的独立 API 域或备用域。
+        if (isSameOriginUrl(targetBase, base)) {
+            cookies()?.takeIf { it.isNotBlank() }?.let { put("Cookie", it) }
+        }
     }
 
     /** 站点 HTML 页（搜索/详情）——带换域名重试。 */
     private suspend fun getHtml(path: String): String =
-        htmlReader?.invoke(path) ?: fetchTextWithFallback(bases, path, SourceType.GODA, "Goda") { headers(it) }
+        htmlReader?.invoke(path) ?: fetchTextWithFallback(bases, path, SourceType.GODA, "Goda") { headers(targetBase = it, baseForReferer = it) }
 
     /** 站点 JSON 接口——接口域名同样可配、可备用。 */
     private suspend fun getApi(path: String): String =
-        jsonReader?.invoke(path) ?: fetchTextWithFallback(apiRoots, path, SourceType.GODA, "Goda") { headers() }
+        jsonReader?.invoke(path) ?: fetchTextWithFallback(apiRoots, path, SourceType.GODA, "Goda") { headers(targetBase = it, baseForReferer = base) }
 
     override val type: SourceType = SourceType.GODA
     override val displayName: String = "包子漫画"

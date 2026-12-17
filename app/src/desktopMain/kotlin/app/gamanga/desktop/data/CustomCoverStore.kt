@@ -85,6 +85,16 @@ object CustomCoverStore {
     /** 是否有（且文件还在的）自定义封面。文件被手动删掉时当作没有，回落源站封面。 */
     fun has(mangaId: String): Boolean = alive(covers[mangaId])
 
+    /** 判断 `file:` URI 是否位于应用管理的自定义封面目录内。 */
+    internal fun isInsideCustomCoverDir(url: String): Boolean {
+        if (!url.startsWith("file:", ignoreCase = true)) return false
+        return runCatching {
+            val target = java.nio.file.Paths.get(java.net.URI(url)).toAbsolutePath().normalize()
+            val root = dir.toPath().toAbsolutePath().normalize()
+            target.startsWith(root)
+        }.getOrDefault(false)
+    }
+
     /**
      * 自定义封面的 `file:` URI（没有则 null），直接喂给 `RemoteImage`。
      *

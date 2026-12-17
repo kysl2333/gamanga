@@ -4,7 +4,9 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asSkiaBitmap
 import app.gamanga.desktop.core.sanitizeText
 import app.gamanga.desktop.model.CropRect
+import app.gamanga.desktop.source.AuthHeaderPolicy
 import app.gamanga.desktop.source.Http
+import app.gamanga.desktop.source.isSameOriginUrl
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
@@ -12,7 +14,6 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.future.await
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -34,16 +35,8 @@ import java.io.BufferedReader
 import java.io.File
 import java.io.InputStream
 import java.io.InputStreamReader
-import java.net.InetSocketAddress
-import java.net.Proxy
-import java.net.ProxySelector
-import java.net.SocketAddress
 import java.net.URI
-import java.net.http.HttpClient
-import java.net.http.HttpRequest
-import java.net.http.HttpResponse
 import java.net.http.HttpTimeoutException
-import java.time.Duration
 import java.util.Base64
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -119,11 +112,6 @@ data class AiTestResult(
 object AiTranslateClient {
 
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
-
-    // CONSTRAINT: 复用同一代理配置下的 HttpClient 连接池，避免每页新建 SelectorManager 线程与重复 TLS 握手。
-    private val httpClientLock = Any()
-    @Volatile private var cachedProxyKey: String? = null
-    @Volatile private var cachedHttpClient: HttpClient? = null
 
     // CONSTRAINT: B站免费翻译公共接口对单 IP 并发敏感；串行化请求并让前台可见页优先于后台预译，避免并发排队拖慢首屏响应。
     private val freeModeSemaphore = Semaphore(1)
@@ -283,6 +271,24 @@ object AiTranslateClient {
         return "$root/models"
     }
 
+    internal fun outboundAuthPolicy(settings: AiTranslateSettings): AuthHeaderPolicy {
+        val origin = settings.authorizedAuthOrigin.trim()
+        return AuthHeaderPolicy.ExplicitOnly(if (origin.isNotEmpty()) setOf(origin) else emptySet())
+    }
+
+    internal fun buildOutboundHeaders(
+        settings: AiTranslateSettings,
+        targetUrl: String,
+        extraHeaders: Map<String, String> = emptyMap(),
+    ): Map<String, String> = buildMap {
+        putAll(extraHeaders)
+        val authKey = settings.effectiveApiKey
+        val authOrigin = settings.authorizedAuthOrigin.trim()
+        if (authKey.isNotBlank() && authOrigin.isNotBlank() && isSameOriginUrl(targetUrl, authOrigin)) {
+            put("Authorization", "Bearer $authKey")
+        }
+    }
+
     /** 拉取 OpenAI 兼容服务商当前账号可用模型列表（GET /models）。 */
     suspend fun fetchModels(settings: AiTranslateSettings): Result<List<String>> = withContext(Dispatchers.IO) {
         val endpoint = resolveModelsUrl(settings.baseUrl)
@@ -293,24 +299,28 @@ object AiTranslateClient {
         if (settings.provider.requiresApiKey && authKey.isBlank()) {
             return@withContext Result.failure(IllegalArgumentException("请先填写 API Key"))
         }
-        val uri = validateHttpUri(endpoint)
-            ?: return@withContext Result.failure(IllegalArgumentException("API 链接格式无效（仅支持 http/https）：$endpoint"))
+        if (validateHttpUri(endpoint) == null) {
+            return@withContext Result.failure(IllegalArgumentException("API 链接格式无效（仅支持 http/https）：$endpoint"))
+        }
         try {
-            val client = buildHttpClient()
-            val req = HttpRequest.newBuilder(uri)
-                .timeout(Duration.ofSeconds(MODELS_TIMEOUT_SEC))
-                .header("Accept", "application/json")
-                .apply {
-                    if (authKey.isNotBlank()) header("Authorization", "Bearer $authKey")
-                }
-                .GET()
-                .build()
-            val resp = client.sendAsync(req, HttpResponse.BodyHandlers.ofString(Charsets.UTF_8)).await()
-            if (resp.statusCode() !in 200..299) {
-                val errDetail = extractApiError(resp.body())
-                return@withContext Result.failure(IllegalStateException("HTTP ${resp.statusCode()}：$errDetail"))
+            val headers = buildOutboundHeaders(
+                settings = settings,
+                targetUrl = endpoint,
+                extraHeaders = mapOf("Accept" to "application/json"),
+            )
+            val resp = Http.executeRaw(
+                method = "GET",
+                url = endpoint,
+                headers = headers,
+                timeoutMillis = MODELS_TIMEOUT_SEC * 1000L,
+                authPolicy = outboundAuthPolicy(settings),
+            )
+            val bodyText = resp.body.toString(Charsets.UTF_8)
+            if (resp.status !in 200..299) {
+                val errDetail = extractApiError(bodyText)
+                return@withContext Result.failure(IllegalStateException("HTTP ${resp.status}：$errDetail"))
             }
-            val models = parseModelIds(resp.body())
+            val models = parseModelIds(bodyText)
             if (models.isEmpty()) {
                 Result.failure(IllegalStateException("接口未返回可用模型列表，请手动填写模型名称"))
             } else {
@@ -339,40 +349,6 @@ object AiTranslateClient {
         }.distinct().sorted()
     }
 
-    private fun buildHttpClient(): HttpClient {
-        val proxy = Http.currentProxy()
-        val key = if (proxy.enabled && !proxy.host.isNullOrBlank() && proxy.port in 1..65535) {
-            "${proxy.protocol.uppercase()}:${proxy.host}:${proxy.port}"
-        } else {
-            "DIRECT"
-        }
-        val existing = cachedHttpClient
-        if (existing != null && cachedProxyKey == key) return existing
-        return synchronized(httpClientLock) {
-            val recheck = cachedHttpClient
-            if (recheck != null && cachedProxyKey == key) return@synchronized recheck
-            val builder = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(CONNECT_TIMEOUT_SEC))
-                .followRedirects(HttpClient.Redirect.NORMAL)
-            if (key != "DIRECT") {
-                val type = if (proxy.protocol.equals("SOCKS5", ignoreCase = true)) {
-                    Proxy.Type.SOCKS
-                } else {
-                    Proxy.Type.HTTP
-                }
-                val addr = InetSocketAddress(proxy.host, proxy.port)
-                builder.proxy(object : ProxySelector() {
-                    override fun select(uri: URI?): List<Proxy> = listOf(Proxy(type, addr))
-                    override fun connectFailed(uri: URI?, sa: SocketAddress?, ioe: java.io.IOException?) {}
-                })
-            }
-            val created = builder.build()
-            cachedProxyKey = key
-            cachedHttpClient = created
-            created
-        }
-    }
-
     /** 发送极小文本探活请求，同时校验端点可达性、API Key 有效性与模型名称可用性。 */
     suspend fun testConnection(settings: AiTranslateSettings): AiTestResult = withContext(Dispatchers.IO) {
         val started = System.currentTimeMillis()
@@ -387,8 +363,9 @@ object AiTranslateClient {
         if (settings.model.isBlank()) {
             return@withContext AiTestResult(false, "请先填写模型名称", 0L)
         }
-        val uri = validateHttpUri(endpoint)
-            ?: return@withContext AiTestResult(false, "API 链接格式无效（仅支持 http/https）：$endpoint", 0L)
+        if (validateHttpUri(endpoint) == null) {
+            return@withContext AiTestResult(false, "API 链接格式无效（仅支持 http/https）：$endpoint", 0L)
+        }
 
         val payload = buildJsonObject {
             put("model", settings.model.trim())
@@ -403,24 +380,28 @@ object AiTranslateClient {
         }.toString()
 
         try {
-            val client = buildHttpClient()
-            val req = HttpRequest.newBuilder(uri)
-                .timeout(Duration.ofSeconds(TEST_TIMEOUT_SEC))
-                .header("Content-Type", "application/json")
-                .apply {
-                    if (authKey.isNotBlank()) header("Authorization", "Bearer $authKey")
-                }
-                .POST(HttpRequest.BodyPublishers.ofString(payload, Charsets.UTF_8))
-                .build()
-            val resp = client.sendAsync(req, HttpResponse.BodyHandlers.ofString(Charsets.UTF_8)).await()
+            val headers = buildOutboundHeaders(
+                settings = settings,
+                targetUrl = endpoint,
+                extraHeaders = mapOf("Content-Type" to "application/json"),
+            )
+            val resp = Http.executeRaw(
+                method = "POST",
+                url = endpoint,
+                headers = headers,
+                body = payload,
+                timeoutMillis = TEST_TIMEOUT_SEC * 1000L,
+                authPolicy = outboundAuthPolicy(settings),
+            )
+            val bodyText = resp.body.toString(Charsets.UTF_8)
             val elapsed = (System.currentTimeMillis() - started).coerceAtLeast(1L)
-            if (resp.statusCode() in 200..299) {
-                val reply = extractAssistantContent(resp.body()).orEmpty().trim().take(32)
+            if (resp.status in 200..299) {
+                val reply = extractAssistantContent(bodyText).orEmpty().trim().take(32)
                 val suffix = if (reply.isNotEmpty()) " · 返回「$reply」" else ""
                 AiTestResult(true, "连接成功（${elapsed}ms$suffix）", elapsed)
             } else {
-                val errDetail = extractApiError(resp.body())
-                AiTestResult(false, "HTTP ${resp.statusCode()}：$errDetail", elapsed)
+                val errDetail = extractApiError(bodyText)
+                AiTestResult(false, "HTTP ${resp.status}：$errDetail", elapsed)
             }
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
@@ -538,8 +519,9 @@ object AiTranslateClient {
         if (endpoint.isBlank() || (settings.provider.requiresApiKey && authKey.isBlank()) || settings.model.isBlank()) {
             return@withContext Result.failure(IllegalStateException("请先在「设置 → 插件」填写 API 链接、密钥与模型名称"))
         }
-        val uri = validateHttpUri(endpoint)
-            ?: return@withContext Result.failure(IllegalArgumentException("API 链接格式无效（仅支持 http/https）：$endpoint"))
+        if (validateHttpUri(endpoint) == null) {
+            return@withContext Result.failure(IllegalArgumentException("API 链接格式无效（仅支持 http/https）：$endpoint"))
+        }
 
         val base64 = Base64.getEncoder().encodeToString(jpegBytes)
         val dataUrl = "data:image/jpeg;base64,$base64"
@@ -552,7 +534,6 @@ object AiTranslateClient {
         val userPrompt = AiTranslateRules.buildUserInstruction(mode, settings.targetLang)
 
         try {
-            val client = buildHttpClient()
             var includeEffort = !settings.isFreeMode
             var includeEnableThinking = !settings.isFreeMode && supportsEnableThinkingParam(settings.provider)
             var includeMaxTokens = true
@@ -570,127 +551,135 @@ object AiTranslateClient {
                     includeMaxTokens = includeMaxTokens,
                     includeEnableThinking = includeEnableThinking,
                 )
-                val req = HttpRequest.newBuilder(uri)
-                    .timeout(Duration.ofSeconds(REQUEST_TIMEOUT_SEC))
-                    .header("Content-Type", "application/json")
-                    .header("Accept", "text/event-stream")
-                    .apply {
-                        if (settings.provider == AiProviderPreset.BILIBILI_INDEX_TRANSLATE) {
-                            header("User-Agent", "Index-Translate-Client/1.0")
-                        }
-                        if (authKey.isNotBlank()) header("Authorization", "Bearer $authKey")
+                val extraHeaders = buildMap {
+                    put("Content-Type", "application/json")
+                    put("Accept", "text/event-stream")
+                    if (settings.provider == AiProviderPreset.BILIBILI_INDEX_TRANSLATE) {
+                        put("User-Agent", "Index-Translate-Client/1.0")
                     }
-                    .POST(HttpRequest.BodyPublishers.ofString(payload, Charsets.UTF_8))
-                    .build()
-
-                val resp = client.sendAsync(req, HttpResponse.BodyHandlers.ofInputStream()).await()
-                val status = resp.statusCode()
-                if (status !in 200..299) {
-                    val errBody = resp.body().use { it.bufferedReader(Charsets.UTF_8).readText() }
-                    val errLower = errBody.lowercase()
-                    if (status == 400 && attempt < 3) {
-                        val unknownParam = isUnknownParamError(errLower)
-                        val dropEffort = includeEffort && ("reasoning_effort" in errLower || "reasoning" in errLower || unknownParam)
-                        val dropEnableThinking = includeEnableThinking && ("enable_thinking" in errLower || "thinking" in errLower || unknownParam)
-                        val dropMaxTokens = includeMaxTokens && "max_tokens" in errLower
-                        if (dropEffort || dropEnableThinking || dropMaxTokens) {
-                            if (dropEffort) includeEffort = false
-                            if (dropEnableThinking) includeEnableThinking = false
-                            if (dropMaxTokens) includeMaxTokens = false
-                            continue
-                        }
-                    }
-                    val errDetail = extractApiError(errBody)
-                    return@withContext Result.failure(IllegalStateException("HTTP $status：$errDetail"))
                 }
+                val headers = buildOutboundHeaders(settings, endpoint, extraHeaders)
 
-                val contentType = resp.headers().firstValue("Content-Type").orElse("").lowercase()
-                val rawReasoning = StringBuilder()
-                val rawContent = StringBuilder()
-                var finishReason = ""
-                var lastEmitMs = 0L
-
-                withCancellableStream(resp.body()) { touchActivity ->
-                    if (!contentType.contains("event-stream") && contentType.contains("json")) {
-                        // 某些代理忽略 stream=true 直接返回整包 JSON
-                        val fullBody = BufferedReader(InputStreamReader(resp.body(), Charsets.UTF_8)).readText()
-                        touchActivity()
-                        val parts = extractAssistantResponse(fullBody)
-                        rawReasoning.append(parts.reasoning)
-                        rawContent.append(parts.content)
-                        finishReason = parts.finishReason
-                        val (inlineT, cleanC) = splitThinkTags(rawContent.toString())
-                        val mergedThink = listOf(rawReasoning.toString().trim(), inlineT).filter { it.isNotEmpty() }.joinToString("\n\n")
-                        onProgress(mergedThink, cleanC)
-                    } else {
-                        val reader = BufferedReader(InputStreamReader(resp.body(), Charsets.UTF_8))
-                        val nonSseBuf = StringBuilder()
-                        var sawSseLine = false
-                        while (true) {
-                            currentCoroutineContext().ensureActive()
-                            val line = reader.readLine() ?: break
-                            touchActivity()
-                            val trimmed = line.trim()
-                            if (trimmed.isEmpty()) continue
-                            if (trimmed.startsWith("data:")) {
-                                sawSseLine = true
-                                val data = trimmed.removePrefix("data:").trim()
-                                if (data == "[DONE]") break
-                                val delta = parseSseDelta(data) ?: continue
-                                if (delta.reasoning.isNotEmpty()) rawReasoning.append(delta.reasoning)
-                                if (delta.content.isNotEmpty()) rawContent.append(delta.content)
-                                if (delta.finishReason.isNotEmpty()) finishReason = delta.finishReason
-                                val loopAt = detectRepetitionLoop(rawContent)
-                                if (loopAt != null) {
-                                    rawContent.setLength(loopAt)
-                                    finishReason = "repetition_abort"
-                                    break
-                                }
-                                val thinkLoopAt = detectRepetitionLoop(rawReasoning)
-                                if (thinkLoopAt != null) {
-                                    rawReasoning.setLength(thinkLoopAt)
-                                    finishReason = "repetition_abort"
-                                    break
-                                }
-                                val now = System.currentTimeMillis()
-                                if (now - lastEmitMs >= SSE_PROGRESS_INTERVAL_MS) {
-                                    lastEmitMs = now
-                                    val (inlineT, cleanC) = splitThinkTags(rawContent.toString())
-                                    val mergedThink = listOf(rawReasoning.toString().trim(), inlineT)
-                                        .filter { it.isNotEmpty() }
-                                        .joinToString("\n\n")
-                                    onProgress(clipStreamPreview(mergedThink), clipStreamPreview(cleanC))
-                                }
-                            } else if (!sawSseLine) {
-                                nonSseBuf.append(line).append('\n')
+                val attemptResult: Result<AiTranslateResult>? = Http.openStream(
+                    method = "POST",
+                    url = endpoint,
+                    headers = headers,
+                    body = payload,
+                    connectTimeoutMillis = CONNECT_TIMEOUT_SEC * 1000L,
+                    readTimeoutMillis = REQUEST_TIMEOUT_SEC * 1000L,
+                    authPolicy = outboundAuthPolicy(settings),
+                ) { resp ->
+                    val status = resp.status
+                    if (status !in 200..299) {
+                        val errBody = resp.body.bufferedReader(Charsets.UTF_8).readText()
+                        val errLower = errBody.lowercase()
+                        if (status == 400 && attempt < 3) {
+                            val unknownParam = isUnknownParamError(errLower)
+                            val dropEffort = includeEffort && ("reasoning_effort" in errLower || "reasoning" in errLower || unknownParam)
+                            val dropEnableThinking = includeEnableThinking && ("enable_thinking" in errLower || "thinking" in errLower || unknownParam)
+                            val dropMaxTokens = includeMaxTokens && "max_tokens" in errLower
+                            if (dropEffort || dropEnableThinking || dropMaxTokens) {
+                                if (dropEffort) includeEffort = false
+                                if (dropEnableThinking) includeEnableThinking = false
+                                if (dropMaxTokens) includeMaxTokens = false
+                                return@openStream null
                             }
                         }
-                        if (!sawSseLine && nonSseBuf.isNotEmpty()) {
-                            val parts = extractAssistantResponse(nonSseBuf.toString())
+                        val errDetail = extractApiError(errBody)
+                        return@openStream Result.failure(IllegalStateException("HTTP $status：$errDetail"))
+                    }
+
+                    val contentType = resp.firstHeader("Content-Type").orEmpty().lowercase()
+                    val rawReasoning = StringBuilder()
+                    val rawContent = StringBuilder()
+                    var finishReason = ""
+                    var lastEmitMs = 0L
+
+                    withCancellableStream(resp.body) { touchActivity ->
+                        if (!contentType.contains("event-stream") && contentType.contains("json")) {
+                            // 某些代理忽略 stream=true 直接返回整包 JSON
+                            val fullBody = BufferedReader(InputStreamReader(resp.body, Charsets.UTF_8)).readText()
+                            touchActivity()
+                            val parts = extractAssistantResponse(fullBody)
                             rawReasoning.append(parts.reasoning)
                             rawContent.append(parts.content)
                             finishReason = parts.finishReason
+                            val (inlineT, cleanC) = splitThinkTags(rawContent.toString())
+                            val mergedThink = listOf(rawReasoning.toString().trim(), inlineT).filter { it.isNotEmpty() }.joinToString("\n\n")
+                            onProgress(mergedThink, cleanC)
+                        } else {
+                            val reader = BufferedReader(InputStreamReader(resp.body, Charsets.UTF_8))
+                            val nonSseBuf = StringBuilder()
+                            var sawSseLine = false
+                            while (true) {
+                                currentCoroutineContext().ensureActive()
+                                val line = reader.readLine() ?: break
+                                touchActivity()
+                                val trimmed = line.trim()
+                                if (trimmed.isEmpty()) continue
+                                if (trimmed.startsWith("data:")) {
+                                    sawSseLine = true
+                                    val data = trimmed.removePrefix("data:").trim()
+                                    if (data == "[DONE]") break
+                                    val delta = parseSseDelta(data) ?: continue
+                                    if (delta.reasoning.isNotEmpty()) rawReasoning.append(delta.reasoning)
+                                    if (delta.content.isNotEmpty()) rawContent.append(delta.content)
+                                    if (delta.finishReason.isNotEmpty()) finishReason = delta.finishReason
+                                    val loopAt = detectRepetitionLoop(rawContent)
+                                    if (loopAt != null) {
+                                        rawContent.setLength(loopAt)
+                                        finishReason = "repetition_abort"
+                                        break
+                                    }
+                                    val thinkLoopAt = detectRepetitionLoop(rawReasoning)
+                                    if (thinkLoopAt != null) {
+                                        rawReasoning.setLength(thinkLoopAt)
+                                        finishReason = "repetition_abort"
+                                        break
+                                    }
+                                    val now = System.currentTimeMillis()
+                                    if (now - lastEmitMs >= SSE_PROGRESS_INTERVAL_MS) {
+                                        lastEmitMs = now
+                                        val (inlineT, cleanC) = splitThinkTags(rawContent.toString())
+                                        val mergedThink = listOf(rawReasoning.toString().trim(), inlineT)
+                                            .filter { it.isNotEmpty() }
+                                            .joinToString("\n\n")
+                                        onProgress(clipStreamPreview(mergedThink), clipStreamPreview(cleanC))
+                                    }
+                                } else if (!sawSseLine) {
+                                    nonSseBuf.append(line).append('\n')
+                                }
+                            }
+                            if (!sawSseLine && nonSseBuf.isNotEmpty()) {
+                                val parts = extractAssistantResponse(nonSseBuf.toString())
+                                rawReasoning.append(parts.reasoning)
+                                rawContent.append(parts.content)
+                                finishReason = parts.finishReason
+                            }
                         }
                     }
-                }
 
-                val elapsed = (System.currentTimeMillis() - started).coerceAtLeast(1L)
-                val (inlineThink, cleanContent) = splitThinkTags(rawContent.toString())
-                val combinedThinking = listOf(rawReasoning.toString().trim(), inlineThink)
-                    .filter { it.isNotEmpty() }
-                    .joinToString("\n\n")
-                onProgress(combinedThinking, cleanContent)
-                val items = parseTranslationItems(cleanContent, cropRect)
-                return@withContext Result.success(
-                    AiTranslateResult(
-                        items = items,
-                        rawText = if (cleanContent.isNotBlank()) cleanContent else if (combinedThinking.isNotEmpty()) "" else rawContent.toString(),
-                        thinking = combinedThinking,
-                        finishReason = finishReason,
-                        elapsedMs = elapsed,
-                        model = settings.model.trim(),
+                    val elapsed = (System.currentTimeMillis() - started).coerceAtLeast(1L)
+                    val (inlineThink, cleanContent) = splitThinkTags(rawContent.toString())
+                    val combinedThinking = listOf(rawReasoning.toString().trim(), inlineThink)
+                        .filter { it.isNotEmpty() }
+                        .joinToString("\n\n")
+                    onProgress(combinedThinking, cleanContent)
+                    val items = parseTranslationItems(cleanContent, cropRect)
+                    Result.success(
+                        AiTranslateResult(
+                            items = items,
+                            rawText = if (cleanContent.isNotBlank()) cleanContent else if (combinedThinking.isNotEmpty()) "" else rawContent.toString(),
+                            thinking = combinedThinking,
+                            finishReason = finishReason,
+                            elapsedMs = elapsed,
+                            model = settings.model.trim(),
+                        )
                     )
-                )
+                }
+                if (attemptResult != null) {
+                    return@withContext attemptResult
+                }
             }
             Result.failure(IllegalStateException("翻译请求重试后仍未成功"))
         } catch (e: kotlinx.coroutines.CancellationException) {
@@ -811,8 +800,9 @@ object AiTranslateClient {
         if (endpoint.isBlank() || (settings.provider.requiresApiKey && authKey.isBlank()) || settings.model.isBlank()) {
             return@withContext Result.failure(IllegalStateException("请先在「设置 → 插件」填写 API 链接、密钥与模型名称"))
         }
-        val uri = validateHttpUri(endpoint)
-            ?: return@withContext Result.failure(IllegalArgumentException("API 链接格式无效（仅支持 http/https）：$endpoint"))
+        if (validateHttpUri(endpoint) == null) {
+            return@withContext Result.failure(IllegalArgumentException("API 链接格式无效（仅支持 http/https）：$endpoint"))
+        }
 
         val orderHint = if (readingOrderRtl) "从右到左、从上到下" else "从左到右、从上到下"
         val glossary = settings.customRules.trim().takeIf { it.isNotEmpty() }?.let { "\n额外术语/风格约束：$it" }.orEmpty()
@@ -891,7 +881,6 @@ object AiTranslateClient {
         }
 
         try {
-            val client = buildHttpClient()
             var includeMaxTokens = true
             var includeEffort = !settings.isFreeMode
             var includeEnableThinking = !settings.isFreeMode && supportsEnableThinkingParam(settings.provider)
@@ -901,138 +890,146 @@ object AiTranslateClient {
             while (attempt < 3) {
                 attempt++
                 val requestBody = buildOcrRequestBody(temperature, includeMaxTokens, includeEffort, includeEnableThinking)
-                val req = HttpRequest.newBuilder(uri)
-                    .timeout(Duration.ofSeconds(REQUEST_TIMEOUT_SEC))
-                    .header("Content-Type", "application/json")
-                    .header("Accept", "text/event-stream")
-                    .apply {
-                        if (isBilibiliIndex) header("User-Agent", "Index-Translate-Client/1.0")
-                        if (authKey.isNotBlank()) header("Authorization", "Bearer $authKey")
-                    }
-                    .POST(HttpRequest.BodyPublishers.ofString(requestBody, Charsets.UTF_8))
-                    .build()
-
-                val resp = client.sendAsync(req, HttpResponse.BodyHandlers.ofInputStream()).await()
-                val status = resp.statusCode()
-                if (status !in 200..299) {
-                    val errBody = resp.body().use { it.bufferedReader(Charsets.UTF_8).readText() }
-                    val errLower = errBody.lowercase()
-                    if (status == 400 && attempt < 3) {
-                        val unknownParam = isUnknownParamError(errLower)
-                        val dropEffort = includeEffort && ("reasoning_effort" in errLower || "reasoning" in errLower || unknownParam)
-                        val dropEnableThinking = includeEnableThinking && ("enable_thinking" in errLower || "thinking" in errLower || unknownParam)
-                        val dropMaxTokens = includeMaxTokens && "max_tokens" in errLower
-                        if (dropEffort || dropEnableThinking || dropMaxTokens) {
-                            if (dropEffort) includeEffort = false
-                            if (dropEnableThinking) includeEnableThinking = false
-                            if (dropMaxTokens) includeMaxTokens = false
-                            continue
-                        }
-                    }
-                    return@withContext Result.failure(IllegalStateException("HTTP $status：${extractApiError(errBody)}"))
+                val extraHeaders = buildMap {
+                    put("Content-Type", "application/json")
+                    put("Accept", "text/event-stream")
+                    if (isBilibiliIndex) put("User-Agent", "Index-Translate-Client/1.0")
                 }
+                val headers = buildOutboundHeaders(settings, endpoint, extraHeaders)
 
-                val contentType = resp.headers().firstValue("Content-Type").orElse("").lowercase()
-                val rawReasoning = StringBuilder()
-                val rawContent = StringBuilder()
-                var finishReason = ""
-                var lastEmitMs = 0L
-
-                withCancellableStream(resp.body()) { touchActivity ->
-                    if (!contentType.contains("event-stream") && contentType.contains("json")) {
-                        val fullBody = BufferedReader(InputStreamReader(resp.body(), Charsets.UTF_8)).readText()
-                        touchActivity()
-                        val parts = extractAssistantResponse(fullBody)
-                        rawReasoning.append(parts.reasoning)
-                        rawContent.append(parts.content)
-                        finishReason = parts.finishReason
-                        detectRepetitionLoop(rawContent)?.let { loopAt ->
-                            rawContent.setLength(loopAt)
-                            finishReason = "repetition_abort"
-                        }
-                        val (inlineT, cleanC) = splitThinkTags(rawContent.toString())
-                        val mergedThink = listOf(rawReasoning.toString().trim(), inlineT).filter { it.isNotEmpty() }.joinToString("\n\n")
-                        onProgress(clipStreamPreview(mergedThink), clipStreamPreview(cleanC))
-                    } else {
-                        val reader = BufferedReader(InputStreamReader(resp.body(), Charsets.UTF_8))
-                        val nonSseBuf = StringBuilder()
-                        var sawSseLine = false
-                        while (true) {
-                            currentCoroutineContext().ensureActive()
-                            val line = reader.readLine() ?: break
-                            touchActivity()
-                            val trimmed = line.trim()
-                            if (trimmed.isEmpty()) continue
-                            if (trimmed.startsWith("data:")) {
-                                sawSseLine = true
-                                val data = trimmed.removePrefix("data:").trim()
-                                if (data == "[DONE]") break
-                                val delta = parseSseDelta(data) ?: continue
-                                if (delta.reasoning.isNotEmpty()) rawReasoning.append(delta.reasoning)
-                                if (delta.content.isNotEmpty()) rawContent.append(delta.content)
-                                if (delta.finishReason.isNotEmpty()) finishReason = delta.finishReason
-                                val loopAt = detectRepetitionLoop(rawContent)
-                                if (loopAt != null) {
-                                    // CONSTRAINT: 模型陷入周期性重复输出（如 〜る〜る...）时立即切断 SSE，防止无休止拉流卡死。
-                                    rawContent.setLength(loopAt)
-                                    finishReason = "repetition_abort"
-                                    break
-                                }
-                                val thinkLoopAt = detectRepetitionLoop(rawReasoning)
-                                if (thinkLoopAt != null) {
-                                    rawReasoning.setLength(thinkLoopAt)
-                                    finishReason = "repetition_abort"
-                                    break
-                                }
-                                val now = System.currentTimeMillis()
-                                if (now - lastEmitMs >= SSE_PROGRESS_INTERVAL_MS) {
-                                    lastEmitMs = now
-                                    val (inlineT, cleanC) = splitThinkTags(rawContent.toString())
-                                    val mergedThink = listOf(rawReasoning.toString().trim(), inlineT)
-                                        .filter { it.isNotEmpty() }
-                                        .joinToString("\n\n")
-                                    onProgress(clipStreamPreview(mergedThink), clipStreamPreview(cleanC))
-                                }
-                            } else if (!sawSseLine) {
-                                nonSseBuf.append(line).append('\n')
+                val attemptResult: Result<AiTranslateResult>? = Http.openStream(
+                    method = "POST",
+                    url = endpoint,
+                    headers = headers,
+                    body = requestBody,
+                    connectTimeoutMillis = CONNECT_TIMEOUT_SEC * 1000L,
+                    readTimeoutMillis = REQUEST_TIMEOUT_SEC * 1000L,
+                    authPolicy = outboundAuthPolicy(settings),
+                ) { resp ->
+                    val status = resp.status
+                    if (status !in 200..299) {
+                        val errBody = resp.body.bufferedReader(Charsets.UTF_8).readText()
+                        val errLower = errBody.lowercase()
+                        if (status == 400 && attempt < 3) {
+                            val unknownParam = isUnknownParamError(errLower)
+                            val dropEffort = includeEffort && ("reasoning_effort" in errLower || "reasoning" in errLower || unknownParam)
+                            val dropEnableThinking = includeEnableThinking && ("enable_thinking" in errLower || "thinking" in errLower || unknownParam)
+                            val dropMaxTokens = includeMaxTokens && "max_tokens" in errLower
+                            if (dropEffort || dropEnableThinking || dropMaxTokens) {
+                                if (dropEffort) includeEffort = false
+                                if (dropEnableThinking) includeEnableThinking = false
+                                if (dropMaxTokens) includeMaxTokens = false
+                                return@openStream null
                             }
                         }
-                        if (!sawSseLine && nonSseBuf.isNotEmpty()) {
-                            val parts = extractAssistantResponse(nonSseBuf.toString())
+                        return@openStream Result.failure(IllegalStateException("HTTP $status：${extractApiError(errBody)}"))
+                    }
+
+                    val contentType = resp.firstHeader("Content-Type").orEmpty().lowercase()
+                    val rawReasoning = StringBuilder()
+                    val rawContent = StringBuilder()
+                    var finishReason = ""
+                    var lastEmitMs = 0L
+
+                    withCancellableStream(resp.body) { touchActivity ->
+                        if (!contentType.contains("event-stream") && contentType.contains("json")) {
+                            val fullBody = BufferedReader(InputStreamReader(resp.body, Charsets.UTF_8)).readText()
+                            touchActivity()
+                            val parts = extractAssistantResponse(fullBody)
                             rawReasoning.append(parts.reasoning)
                             rawContent.append(parts.content)
                             finishReason = parts.finishReason
+                            detectRepetitionLoop(rawContent)?.let { loopAt ->
+                                rawContent.setLength(loopAt)
+                                finishReason = "repetition_abort"
+                            }
+                            val (inlineT, cleanC) = splitThinkTags(rawContent.toString())
+                            val mergedThink = listOf(rawReasoning.toString().trim(), inlineT).filter { it.isNotEmpty() }.joinToString("\n\n")
+                            onProgress(clipStreamPreview(mergedThink), clipStreamPreview(cleanC))
+                        } else {
+                            val reader = BufferedReader(InputStreamReader(resp.body, Charsets.UTF_8))
+                            val nonSseBuf = StringBuilder()
+                            var sawSseLine = false
+                            while (true) {
+                                currentCoroutineContext().ensureActive()
+                                val line = reader.readLine() ?: break
+                                touchActivity()
+                                val trimmed = line.trim()
+                                if (trimmed.isEmpty()) continue
+                                if (trimmed.startsWith("data:")) {
+                                    sawSseLine = true
+                                    val data = trimmed.removePrefix("data:").trim()
+                                    if (data == "[DONE]") break
+                                    val delta = parseSseDelta(data) ?: continue
+                                    if (delta.reasoning.isNotEmpty()) rawReasoning.append(delta.reasoning)
+                                    if (delta.content.isNotEmpty()) rawContent.append(delta.content)
+                                    if (delta.finishReason.isNotEmpty()) finishReason = delta.finishReason
+                                    val loopAt = detectRepetitionLoop(rawContent)
+                                    if (loopAt != null) {
+                                        // CONSTRAINT: 模型陷入周期性重复输出（如 〜る〜る...）时立即切断 SSE，防止无休止拉流卡死。
+                                        rawContent.setLength(loopAt)
+                                        finishReason = "repetition_abort"
+                                        break
+                                    }
+                                    val thinkLoopAt = detectRepetitionLoop(rawReasoning)
+                                    if (thinkLoopAt != null) {
+                                        rawReasoning.setLength(thinkLoopAt)
+                                        finishReason = "repetition_abort"
+                                        break
+                                    }
+                                    val now = System.currentTimeMillis()
+                                    if (now - lastEmitMs >= SSE_PROGRESS_INTERVAL_MS) {
+                                        lastEmitMs = now
+                                        val (inlineT, cleanC) = splitThinkTags(rawContent.toString())
+                                        val mergedThink = listOf(rawReasoning.toString().trim(), inlineT)
+                                            .filter { it.isNotEmpty() }
+                                            .joinToString("\n\n")
+                                        onProgress(clipStreamPreview(mergedThink), clipStreamPreview(cleanC))
+                                    }
+                                } else if (!sawSseLine) {
+                                    nonSseBuf.append(line).append('\n')
+                                }
+                            }
+                            if (!sawSseLine && nonSseBuf.isNotEmpty()) {
+                                val parts = extractAssistantResponse(nonSseBuf.toString())
+                                rawReasoning.append(parts.reasoning)
+                                rawContent.append(parts.content)
+                                finishReason = parts.finishReason
+                            }
                         }
                     }
-                }
 
-                val (inlineThink, cleanContent) = splitThinkTags(rawContent.toString())
-                val combinedThinking = listOf(rawReasoning.toString().trim(), inlineThink)
-                    .filter { it.isNotEmpty() }
-                    .joinToString("\n\n")
-                val hasStructured = parseFlatNumberedJsonMap(cleanContent).isNotEmpty() ||
-                    parseTranslationItems(cleanContent, preserveExplicitIndex = true).isNotEmpty()
-                if (finishReason == "repetition_abort" && !hasStructured && !repetitionRetried && attempt < 3) {
-                    // CONSTRAINT: 触发重复循环熔断且未截得有效 JSON 时，关闭思考参数并提高采样温度重试一次跳出贪心死循环。
-                    repetitionRetried = true
-                    includeEffort = false
-                    includeEnableThinking = false
-                    temperature = 0.55
-                    continue
+                    val (inlineThink, cleanContent) = splitThinkTags(rawContent.toString())
+                    val combinedThinking = listOf(rawReasoning.toString().trim(), inlineThink)
+                        .filter { it.isNotEmpty() }
+                        .joinToString("\n\n")
+                    val hasStructured = parseFlatNumberedJsonMap(cleanContent).isNotEmpty() ||
+                        parseTranslationItems(cleanContent, preserveExplicitIndex = true).isNotEmpty()
+                    if (finishReason == "repetition_abort" && !hasStructured && !repetitionRetried && attempt < 3) {
+                        // CONSTRAINT: 触发重复循环熔断且未截得有效 JSON 时，关闭思考参数并提高采样温度重试一次跳出贪心死循环。
+                        repetitionRetried = true
+                        includeEffort = false
+                        includeEnableThinking = false
+                        temperature = 0.55
+                        return@openStream null
+                    }
+                    onProgress(combinedThinking, clipStreamPreview(cleanContent))
+                    val mergedItems = mergeOcrTranslations(regions, cleanContent)
+                    val elapsed = (System.currentTimeMillis() - started + ocrElapsedMs).coerceAtLeast(1L)
+                    Result.success(
+                        AiTranslateResult(
+                            items = mergedItems,
+                            rawText = if (cleanContent.isNotBlank()) cleanContent else if (combinedThinking.isNotEmpty()) "" else rawContent.toString(),
+                            thinking = combinedThinking,
+                            finishReason = finishReason,
+                            elapsedMs = elapsed,
+                            model = "${settings.model.trim()} + OCR($providerLabel)",
+                        ),
+                    )
                 }
-                onProgress(combinedThinking, clipStreamPreview(cleanContent))
-                val mergedItems = mergeOcrTranslations(regions, cleanContent)
-                val elapsed = (System.currentTimeMillis() - started + ocrElapsedMs).coerceAtLeast(1L)
-                return@withContext Result.success(
-                    AiTranslateResult(
-                        items = mergedItems,
-                        rawText = if (cleanContent.isNotBlank()) cleanContent else if (combinedThinking.isNotEmpty()) "" else rawContent.toString(),
-                        thinking = combinedThinking,
-                        finishReason = finishReason,
-                        elapsedMs = elapsed,
-                        model = "${settings.model.trim()} + OCR($providerLabel)",
-                    ),
-                )
+                if (attemptResult != null) {
+                    return@withContext attemptResult
+                }
             }
             Result.failure(IllegalStateException("本地 OCR 协同翻译重试后仍未成功"))
         } catch (e: kotlinx.coroutines.CancellationException) {

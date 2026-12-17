@@ -62,9 +62,13 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.gamanga.desktop.core.AppLog
+import app.gamanga.desktop.core.resolveEventWindow
 import app.gamanga.desktop.core.suspendRunCatching
 import app.gamanga.desktop.core.webview.CefRuntime
 import app.gamanga.desktop.core.webview.JcefWebViewHost
+import app.gamanga.desktop.model.ShortcutAction
+import app.gamanga.desktop.model.ShortcutStore
+import app.gamanga.desktop.ui.shell.LocalComposeWindow
 import app.gamanga.desktop.ui.theme.Tokens
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -75,10 +79,15 @@ import kotlinx.coroutines.withContext
 import java.awt.Canvas
 import java.awt.KeyEventDispatcher
 import java.awt.KeyboardFocusManager
+import java.awt.Window
+import java.awt.event.ComponentAdapter
+import java.awt.event.ComponentEvent
 import java.awt.event.InputEvent
 import java.awt.event.KeyEvent
 import java.awt.event.MouseEvent
 import java.awt.event.MouseWheelEvent
+import java.awt.event.WindowAdapter
+import java.awt.event.WindowEvent
 import kotlin.math.roundToInt
 
 /**
@@ -277,14 +286,26 @@ private fun BrowserBody(
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val focusRequester = remember { FocusRequester() }
+    val hostWindow = LocalComposeWindow.current
 
     /**
-     * 键盘归属：true = 按键发给页面，false = 留给地址栏等 Compose 输入控件。
-     * 打开即认为页面持有键盘；点页面置 true，地址栏获得焦点置 false。
+     * 键盘归属：true = 按键发给页面，false = 留给地址栏等 Compose 输入控件或失焦让路。
      */
-    var pageHasKeys by remember { mutableStateOf(true) }
+    var pageHasKeys by remember { mutableStateOf(false) }
+    var addressBarFocused by remember { mutableStateOf(false) }
     /** 关闭流程只跑一次（防连点重复导出 cookie）。 */
     var closing by remember { mutableStateOf(false) }
+
+    val keyRouter = remember(host, hostWindow) {
+        BrowserKeyRouter(
+            hostWindow = hostWindow,
+            resolveWindow = { e -> resolveEventWindow(e) },
+            isHostWindowActive = {
+                hostWindow != null && hostWindow.isVisible && (hostWindow.isActive || hostWindow.isFocused)
+            },
+            onForwardKey = { e -> host.sendKeyEvent(e) },
+        )
+    }
 
     DisposableEffect(host) {
         onDispose { host.close() }
@@ -297,46 +318,46 @@ private fun BrowserBody(
 
     // 地址栏跟随真实导航：页面内点链接、被广告跳转时地址栏原来一直是旧值
     // （用户报「包子漫画网页返回错误」时，地址栏还显示着 baozimh 的地址，误导排查）。
-    // 只在页面持有键盘（地址栏没焦点）时同步，避免打字被覆盖。
-    LaunchedEffect(uiState.url, pageHasKeys) {
+    // 只在地址栏未聚焦时同步，避免打字被覆盖。
+    LaunchedEffect(uiState.url, addressBarFocused) {
         val u = uiState.url
-        if (pageHasKeys && u.isNotBlank() && u != "about:blank") address = u
+        if (!addressBarFocused && u.isNotBlank() && u != "about:blank") address = u
     }
 
     /**
-     * 键盘转发走 AWT 的全局 [KeyEventDispatcher]，不用 Compose 的 onPreviewKeyEvent。
-     *
-     * 踩过的坑（连修两次）：Compose 的按键分发依赖「Compose 焦点正好落在那个 Box 上」，
-     * 而 CEF 的焦点体系跟 Compose 焦点毫无关系——点地址栏、切窗口、任何一次焦点迁移
-     * 都会让 Box 失焦，页面就彻底收不到按键；而且 Compose **从不派发 KEY_TYPED**，
-     * 而 Chromium 正是靠 KEY_TYPED 往输入框插字符（只补发 KEY_PRESSED 时能滚能点但打不了字）。
-     *
-     * KeyEventDispatcher 在事件真正派发**之前**拿到 OS 原生事件，KEY_PRESSED /
-     * KEY_RELEASED / KEY_TYPED 三种齐全，且不依赖任何焦点状态。我们只在
-     * "最后一次交互在页面里"时整包转发并吞掉事件，地址栏一获得焦点就自动让路。
+     * 键盘转发走 AWT 的全局 [KeyEventDispatcher]，但严格按宿主窗口身份与真实画布焦点收口：
+     * - 仅当事件属于当前宿主窗口且窗口处于可见激活态、画布持有焦点且地址栏未聚焦时才转发；
+     * - 快捷键录制、老板键与输入法组合键（VK_PROCESSKEY）始终让路；
+     * - 宿主窗口失焦、隐藏或覆盖层销毁时立即释放键盘归属。
      */
-    DisposableEffect(host) {
+    DisposableEffect(host, hostWindow, keyRouter) {
         val kfm = KeyboardFocusManager.getCurrentKeyboardFocusManager()
-        val dispatcher = KeyEventDispatcher { e ->
-            val isKey = e.id == KeyEvent.KEY_PRESSED || e.id == KeyEvent.KEY_RELEASED ||
-                e.id == KeyEvent.KEY_TYPED
-            if (!isKey || !pageHasKeys) return@KeyEventDispatcher false
-            // **文本只走 KEY_TYPED**（它带最终字符）。KEY_PRESSED/RELEASED 只转发非可打印键：
-            //  - 同一个字符发两遍会让输入内容重复（登录密码因此永远不对）；
-            //  - 小键盘的 VK_NUMPADn 经 Chromium 映射后是别的字符（"小键盘输入全乱"），
-            //    而它的 KEY_TYPED 字符是准的，交给 KEY_TYPED 就够了。
-            if (e.id != KeyEvent.KEY_TYPED) {
-                val printable = e.keyChar != KeyEvent.CHAR_UNDEFINED &&
-                    !Character.isISOControl(e.keyChar)
-                val withCommandKey = e.modifiersEx and
-                    (InputEvent.CTRL_DOWN_MASK or InputEvent.ALT_DOWN_MASK or InputEvent.META_DOWN_MASK) != 0
-                if (printable && !withCommandKey) return@KeyEventDispatcher false
+        val dispatcher = KeyEventDispatcher { e -> keyRouter.dispatch(e) }
+        val windowFocusListener = object : WindowAdapter() {
+            override fun windowLostFocus(e: WindowEvent) {
+                keyRouter.onHostWindowDeactivated()
+                pageHasKeys = false
+                host.setFocus(false)
             }
-            host.sendKeyEvent(e)
-            true // 吞掉，否则 Compose 侧还会再处理一遍（比如空格触发按钮）
         }
+        val componentListener = object : ComponentAdapter() {
+            override fun componentHidden(e: ComponentEvent) {
+                keyRouter.onHostWindowDeactivated()
+                pageHasKeys = false
+                host.setFocus(false)
+            }
+        }
+        hostWindow?.addWindowFocusListener(windowFocusListener)
+        hostWindow?.addComponentListener(componentListener)
         kfm.addKeyEventDispatcher(dispatcher)
-        onDispose { kfm.removeKeyEventDispatcher(dispatcher) }
+        onDispose {
+            keyRouter.onDispose()
+            pageHasKeys = false
+            host.setFocus(false)
+            kfm.removeKeyEventDispatcher(dispatcher)
+            hostWindow?.removeWindowFocusListener(windowFocusListener)
+            hostWindow?.removeComponentListener(componentListener)
+        }
     }
 
     Column(Modifier.fillMaxSize()) {
@@ -370,7 +391,14 @@ private fun BrowserBody(
                     .weight(1f)
                     .height(52.dp)
                     // 地址栏一拿到焦点就把键盘让回去，否则打字会同时进页面和输入框
-                    .onFocusChanged { if (it.isFocused) pageHasKeys = false },
+                    .onFocusChanged { state ->
+                        addressBarFocused = state.isFocused
+                        keyRouter.onAddressBarFocusChanged(state.isFocused)
+                        if (state.isFocused) {
+                            pageHasKeys = false
+                            host.setFocus(false)
+                        }
+                    },
                 textStyle = androidx.compose.ui.text.TextStyle(fontSize = 14.sp),
                 placeholder = { Text("输入网址", fontSize = 13.sp) },
                 colors = OutlinedTextFieldDefaults.colors(
@@ -475,10 +503,16 @@ private fun BrowserBody(
                 .onSizeChanged { size: IntSize -> host.resize(size.width, size.height) }
                 .focusRequester(focusRequester)
                 // onFocusChanged 必须排在 focusable() **之前**才能观察到该焦点目标的状态
-                .onFocusChanged { state -> host.setFocus(state.isFocused) }
+                .onFocusChanged { state ->
+                    keyRouter.onCanvasFocusChanged(state.isFocused)
+                    pageHasKeys = keyRouter.pageHasKeys
+                    host.setFocus(state.isFocused)
+                }
                 .focusable()
         ) {
             BrowserCanvas(host, focusRequester, onPagePress = {
+                addressBarFocused = false
+                keyRouter.onPagePress()
                 pageHasKeys = true
                 host.setFocus(true)
             })
@@ -621,6 +655,107 @@ private fun modifiersOf(m: androidx.compose.ui.input.pointer.PointerKeyboardModi
     if (m.isAltPressed) mask = mask or InputEvent.ALT_DOWN_MASK
     if (m.isMetaPressed) mask = mask or InputEvent.META_DOWN_MASK
     return mask
+}
+
+/**
+ * 内嵌浏览器 AWT 按键路由器：严格按宿主窗口身份、真实画布焦点、全局快捷键与输入法优先级判定是否转发给 CEF。
+ */
+internal class BrowserKeyRouter(
+    private val hostWindow: Window?,
+    private val resolveWindow: (KeyEvent) -> Window?,
+    private val isHostWindowActive: () -> Boolean,
+    private val isShortcutCaptureActive: () -> Boolean = { ShortcutStore.captureCallback != null },
+    private val isBossKeyEvent: (KeyEvent) -> Boolean = {
+        it.id == KeyEvent.KEY_PRESSED && ShortcutStore.matchAwt(it) == ShortcutAction.BOSS_KEY
+    },
+    private val onForwardKey: (KeyEvent) -> Unit,
+) {
+    @Volatile
+    var overlayActive: Boolean = true
+        private set
+
+    @Volatile
+    var pageHasKeys: Boolean = false
+        private set
+
+    @Volatile
+    var canvasHasFocus: Boolean = false
+        private set
+
+    @Volatile
+    var addressBarFocused: Boolean = false
+        private set
+
+    fun resetOwnership() {
+        pageHasKeys = false
+        canvasHasFocus = false
+    }
+
+    fun onAddressBarFocusChanged(focused: Boolean) {
+        addressBarFocused = focused
+        if (focused) {
+            pageHasKeys = false
+        }
+    }
+
+    fun onCanvasFocusChanged(focused: Boolean) {
+        canvasHasFocus = focused
+        if (!focused) {
+            pageHasKeys = false
+        } else if (!addressBarFocused) {
+            pageHasKeys = true
+        }
+    }
+
+    fun onPagePress() {
+        addressBarFocused = false
+        canvasHasFocus = true
+        pageHasKeys = true
+    }
+
+    fun onHostWindowDeactivated() {
+        resetOwnership()
+    }
+
+    fun onDispose() {
+        overlayActive = false
+        resetOwnership()
+    }
+
+    fun dispatch(e: KeyEvent): Boolean {
+        val isKey = e.id == KeyEvent.KEY_PRESSED ||
+            e.id == KeyEvent.KEY_RELEASED ||
+            e.id == KeyEvent.KEY_TYPED
+        if (!isKey) return false
+        if (!overlayActive || !pageHasKeys || !canvasHasFocus || addressBarFocused) return false
+
+        // 快捷键录制与老板键始终优先于浏览器画布转发。
+        if (isShortcutCaptureActive() || isBossKeyEvent(e)) return false
+
+        // CONSTRAINT: 严格校验事件所属窗口与宿主窗口同一性，防止多窗口场景下全局 KeyEventDispatcher 窃取其他窗口按键。
+        val host = hostWindow ?: return false
+        val eventWindow = resolveWindow(e) ?: return false
+        if (eventWindow !== host || !isHostWindowActive()) return false
+
+        // 输入法组合键（VK_PROCESSKEY = 229）必须放行，避免打断中文输入法候选。
+        if (e.id != KeyEvent.KEY_TYPED && e.keyCode == VK_PROCESSKEY) return false
+
+        // 文本只走 KEY_TYPED（带最终字符），KEY_PRESSED/RELEASED 仅转发非可打印控制键或带命令修饰键的组合。
+        if (e.id != KeyEvent.KEY_TYPED) {
+            val printable = e.keyChar != KeyEvent.CHAR_UNDEFINED &&
+                !Character.isISOControl(e.keyChar)
+            val withCommandKey = e.modifiersEx and
+                (InputEvent.CTRL_DOWN_MASK or InputEvent.ALT_DOWN_MASK or InputEvent.META_DOWN_MASK) != 0
+            if (printable && !withCommandKey) return false
+        }
+
+        onForwardKey(e)
+        return true
+    }
+
+    companion object {
+        internal const val VK_PROCESSKEY = 229
+    }
 }
 
 /** 仅允许标准 http/https URL 交由系统浏览器打开，阻断 file://、UNC 与自定义危险协议。 */

@@ -124,7 +124,7 @@ internal fun TopUpdateFeedButton(
             contentAlignment = Alignment.Center,
         ) {
             Icon(
-                imageVector = DockIcons.History,
+                imageVector = DockIcons.Bell,
                 contentDescription = "更新流",
                 tint = iconTint,
                 modifier = Modifier.size(16.dp),

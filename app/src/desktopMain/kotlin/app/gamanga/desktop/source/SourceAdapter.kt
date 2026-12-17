@@ -55,6 +55,56 @@ data class SourceDetails(
  * 浏览器里能看图是因为浏览器自动带了 Referer。加载/下载图片一律用
  * [requestHeaders] 取头，不要各处自己拼。
  */
+/**
+ * 媒体引用访问权限：将“远端 HTTP(S) 媒体”与“受信本地入口构造的文件/归档媒体”在类型层隔离。
+ */
+enum class MediaAccess {
+    /** 仅允许 HTTP/HTTPS 远端网络请求，严禁落入本地文件或归档读取。 */
+    REMOTE_HTTP_ONLY,
+    /** 由受信本地入口显式构造（本地书库、离线下载页、自定义封面或封面磁盘缓存），允许本地文件/归档读取。 */
+    TRUSTED_LOCAL,
+}
+
+/** 媒体引用路由结果（纯函数输出，加载器与封面缓存严格按类型分派）。 */
+sealed class MediaRoute {
+    data class HttpUrl(val url: String) : MediaRoute()
+    data class LocalFile(val uri: String) : MediaRoute()
+    data class LocalArchive(val uri: String) : MediaRoute()
+    data class Rejected(val reason: String) : MediaRoute()
+}
+
+/** 严格判定地址是否为显式 `http://` 或 `https://` URL（拒绝空白、非 HTTP 协议与缺失主机名）。 */
+fun isHttpOrHttpsUrl(url: String?): Boolean {
+    val raw = url?.trim().orEmpty()
+    if (raw.isEmpty()) return false
+    val uri = runCatching { java.net.URI(raw) }.getOrNull() ?: return false
+    val scheme = uri.scheme?.lowercase() ?: return false
+    return (scheme == "http" || scheme == "https") && !uri.rawAuthority.isNullOrBlank()
+}
+
+/**
+ * 按显式 [MediaAccess] 路由媒体引用：
+ * - [MediaAccess.REMOTE_HTTP_ONLY] 仅放行 `http`/`https`，任何 `file:` 或本地归档 URI 一律拒绝；
+ * - [MediaAccess.TRUSTED_LOCAL] 放行 `file:`、本地归档 URI 与 `http`/`https`。
+ */
+fun routeMediaRef(url: String?, access: MediaAccess): MediaRoute {
+    val raw = url?.trim().orEmpty()
+    if (raw.isEmpty()) return MediaRoute.Rejected("blank")
+    if (access == MediaAccess.REMOTE_HTTP_ONLY) {
+        return if (isHttpOrHttpsUrl(raw)) {
+            MediaRoute.HttpUrl(raw)
+        } else {
+            MediaRoute.Rejected("non-http scheme for remote media")
+        }
+    }
+    return when {
+        raw.startsWith("file:", ignoreCase = true) -> MediaRoute.LocalFile(raw)
+        LocalArchiveImageReader.isLocalArchiveUri(raw) -> MediaRoute.LocalArchive(raw)
+        isHttpOrHttpsUrl(raw) -> MediaRoute.HttpUrl(raw)
+        else -> MediaRoute.Rejected("unsupported scheme")
+    }
+}
+
 data class PageImage(
     val url: String,
     val ticket: String? = null,
@@ -62,6 +112,7 @@ data class PageImage(
     val height: Int = 0,
     val referer: String? = null,
     val headers: Map<String, String> = emptyMap(),
+    val mediaAccess: MediaAccess = MediaAccess.REMOTE_HTTP_ONLY,
 )
 
 /** 自建书库远端分区/子库描述（如 Komga / Kavita Library）。 */

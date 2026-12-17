@@ -178,4 +178,126 @@ class CefDirPolicyTest {
         assertFalse(runtime.exists())
         assertFalse(cache.exists())
     }
+
+    @Test
+    fun `unmanaged custom dir containing libcef dll and user files is NOT owned and stays untouched`() = withTempDir { root ->
+        val mixedCustom = createFakeBundle(File(root, "custom-mixed"))
+        val userNote = File(mixedCustom, "my-notes.txt").apply { writeText("keep-me") }
+        val cache = File(root, "cef-cache").apply { mkdirs(); File(this, "c.bin").writeBytes(ByteArray(128)) }
+
+        val owned = CefRuntime.isOwnedRuntimeDir(mixedCustom, managedDefaultRoots = listOf(File(root, "default/cef-root")))
+        assertFalse(owned, "仅包含 libcef.dll 但无归属标记/清单的自定义目录不得判为受控")
+
+        val res = CefRuntime.removeRuntimeDirs(mixedCustom, cache, runtimeOwned = owned, cacheOwned = true)
+        assertTrue(res.runtimeSkipped)
+        assertFalse(res.fullyRemoved)
+        assertTrue(userNote.isFile && userNote.readText() == "keep-me")
+        assertTrue(File(mixedCustom, "libcef.dll").isFile)
+
+        val (feedback, isErr) = CefRuntime.formatRemoveFeedback(res) { "${it}B" }
+        assertTrue(isErr)
+        assertTrue(feedback.contains("跳过"))
+    }
+
+    @Test
+    fun `manifest-tracked custom dir deletes only installed files and preserves foreign files`() = withTempDir { root ->
+        val mixedCustom = createFakeBundle(File(root, "custom-manifest"))
+        CefRuntime.writeRuntimeOwnership(mixedCustom)
+        val foreign = File(mixedCustom, "user-extra.txt").apply { writeText("foreign-data") }
+        val cache = File(root, "cef-cache").apply { mkdirs(); File(this, "c.bin").writeBytes(ByteArray(100)) }
+
+        assertTrue(CefRuntime.isOwnedRuntimeDir(mixedCustom, managedDefaultRoots = emptyList()))
+        val res = CefRuntime.removeRuntimeDirs(mixedCustom, cache, runtimeOwned = true, cacheOwned = true)
+        assertFalse(res.runtimeSkipped)
+        assertTrue(res.fullyRemoved)
+        assertEquals(0L, res.remainingBytes)
+        assertFalse(File(mixedCustom, "libcef.dll").exists())
+        assertFalse(File(mixedCustom, "icudtl.dat").exists())
+        assertTrue(foreign.isFile && foreign.readText() == "foreign-data", "清单外的用户文件必须保留")
+    }
+
+    @Test
+    fun `unowned cache dir is skipped and reported as error`() = withTempDir { root ->
+        val runtime = createFakeBundle(File(root, "cef-root"))
+        val unmanagedCache = File(root, "not-cef-cache").apply {
+            mkdirs()
+            File(this, "keep.dat").writeText("important")
+        }
+
+        assertFalse(CefRuntime.isOwnedCacheDir(unmanagedCache, managedCacheRoots = listOf(File(root, "default-cache"))))
+        val res = CefRuntime.removeRuntimeDirs(runtime, unmanagedCache, runtimeOwned = true, cacheOwned = false)
+        assertTrue(res.cacheSkipped)
+        assertFalse(res.fullyRemoved)
+        assertTrue(File(unmanagedCache, "keep.dat").isFile)
+
+        val (feedback, isErr) = CefRuntime.formatRemoveFeedback(res) { "${it}B" }
+        assertTrue(isErr)
+        assertTrue(feedback.contains("缓存"))
+    }
+
+    @Test
+    fun `nested Windows junction inside managed runtime dir does not delete external target`() = withTempDir { root ->
+        if (!System.getProperty("os.name").lowercase().contains("win")) return@withTempDir
+
+        val external = File(root, "external-user-dir").apply { mkdirs() }
+        val externalFile = File(external, "precious.txt").apply { writeText("must-survive") }
+        val runtime = createFakeBundle(File(root, "cef-root"))
+        val nestedJunction = File(runtime, "linked-user-data")
+        val cache = File(root, "cef-cache").apply { mkdirs() }
+
+        val proc = ProcessBuilder(
+            "cmd", "/c", "mklink", "/J", nestedJunction.absolutePath, external.absolutePath,
+        ).redirectErrorStream(true).start()
+        assertEquals(0, proc.waitFor(), "创建嵌套目录联结失败")
+
+        try {
+            val res = CefRuntime.removeRuntimeDirs(runtime, cache, runtimeOwned = true, cacheOwned = true)
+            assertFalse(res.fullyRemoved, "含未删除嵌套联结时不得误报完全移除")
+            assertTrue(externalFile.isFile && externalFile.readText() == "must-survive", "嵌套联结指向的外部文件必须完好")
+            assertFalse(File(runtime, "libcef.dll").exists(), "普通受控文件仍应正常清理")
+        } finally {
+            Files.deleteIfExists(nestedJunction.toPath())
+        }
+    }
+
+    @Test
+    fun `removeRuntimeFor enforces cache ownership against fixed managed cache roots`() = withTempDir { root ->
+        val runtime = createFakeBundle(File(root, "cef-root"))
+        CefRuntime.writeRuntimeOwnership(runtime, overwriteManifest = true)
+        val unmanagedCache = File(root, "custom-cache").apply {
+            mkdirs()
+            File(this, "user.dat").writeText("keep-cache")
+        }
+        val fixedDefaultCache = File(root, "default/cef-cache")
+
+        val res = CefRuntime.removeRuntimeFor(
+            runtimeDir = runtime,
+            cache = unmanagedCache,
+            managedDefaultRoots = listOf(runtime),
+            managedCacheRoots = listOf(fixedDefaultCache),
+        )
+        assertFalse(res.runtimeSkipped)
+        assertTrue(res.cacheSkipped, "不在默认白名单且无缓存标记的目录必须跳过")
+        assertFalse(res.fullyRemoved)
+        assertTrue(File(unmanagedCache, "user.dat").isFile)
+    }
+
+    @Test
+    fun `manifest refresh tracks newly added runtime files and drift blocks false fullyRemoved`() = withTempDir { root ->
+        val runtime = createFakeBundle(File(root, "custom-cef"))
+        val cache = File(root, "cef-cache").apply { mkdirs() }
+        CefRuntime.writeRuntimeOwnership(runtime, overwriteManifest = true)
+
+        // 模拟升级后写入新文件但未刷新清单：卸载时应检测到残留原生库而不得误报完全移除
+        val driftedSub = File(runtime, "v2").apply { mkdirs() }
+        File(driftedSub, "libcef.dll").writeBytes(ByteArray(256))
+        val driftRes = CefRuntime.removeRuntimeDirs(runtime, cache, runtimeOwned = true, cacheOwned = true)
+        assertFalse(driftRes.fullyRemoved, "清单外仍有原生库残留时不得误报 fullyRemoved")
+
+        // 刷新清单后再次卸载应全部清理
+        CefRuntime.writeRuntimeOwnership(runtime, overwriteManifest = true)
+        val cleanRes = CefRuntime.removeRuntimeDirs(runtime, cache, runtimeOwned = true, cacheOwned = true)
+        assertTrue(cleanRes.fullyRemoved)
+        assertFalse(File(driftedSub, "libcef.dll").exists())
+    }
 }

@@ -164,7 +164,7 @@ private fun CompactReaderPrefetch(
                         val page = list[i]
                         val headers = page.requestHeaders()
                         val isVisibleNow = i in visibleSet
-                        if (!ImageCache.hasTiles(page.url, headers, maxSide = maxDecodeSide, maxPixels = maxDecodePixels, allowVerticalTiling = mode == ReaderMode.VERTICAL)) {
+                        if (!ImageCache.hasTiles(page.url, headers, maxSide = maxDecodeSide, maxPixels = maxDecodePixels, allowVerticalTiling = mode == ReaderMode.VERTICAL, mediaAccess = page.mediaAccess)) {
                             delay(VISIBLE_IMAGE_SETTLE_MILLIS)
                         }
                         // CONSTRAINT: 防抖结束后二次校验当前窗口，避免翻页瞬间旧页协程抢在 snapshotFlow 取消前重复发请求。
@@ -180,6 +180,7 @@ private fun CompactReaderPrefetch(
                             maxSide = maxDecodeSide,
                             maxPixels = maxDecodePixels,
                             allowVerticalTiling = mode == ReaderMode.VERTICAL,
+                            mediaAccess = page.mediaAccess,
                         )
                     }
                 }
@@ -320,6 +321,7 @@ internal fun ReaderPrefetch(
                         maxSide = maxDecodeSide,
                         maxPixels = maxDecodePixels,
                         allowVerticalTiling = allowTiling,
+                        mediaAccess = page.mediaAccess,
                     )
                     if (cached != null) {
                         if (cached.totalWidth > 0 && cached.totalHeight > 0) {
@@ -332,6 +334,7 @@ internal fun ReaderPrefetch(
                             headers,
                             maxSide = maxDecodeSide,
                             maxPixels = maxDecodePixels,
+                            mediaAccess = page.mediaAccess,
                         )
                     ) {
                         return@forEach
@@ -351,6 +354,7 @@ internal fun ReaderPrefetch(
                                 maxSide = maxDecodeSide,
                                 maxPixels = maxDecodePixels,
                                 allowVerticalTiling = allowTiling,
+                                mediaAccess = page.mediaAccess,
                             )
                             val payload = existing ?: ImageCache.loadTiles(
                                 page.url,
@@ -358,6 +362,7 @@ internal fun ReaderPrefetch(
                                 maxSide = maxDecodeSide,
                                 maxPixels = maxDecodePixels,
                                 allowVerticalTiling = allowTiling,
+                                mediaAccess = page.mediaAccess,
                             )
                             if (payload != null && payload.totalWidth > 0 && payload.totalHeight > 0) {
                                 onPageRatioKnown?.invoke(i, payload.totalWidth.toFloat() / payload.totalHeight)

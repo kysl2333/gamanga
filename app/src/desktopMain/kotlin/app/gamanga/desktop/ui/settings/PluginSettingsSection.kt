@@ -667,12 +667,8 @@ internal fun PluginSettingsSection(
                                 try {
                                     val result = withContext(Dispatchers.IO) { CefRuntime.removeRuntime() }
                                     loadCef()
-                                    val msg = if (result.remainingBytes > 0L) {
-                                        "已释放 ${DownloadManager.formatBytes(result.freedBytes)}，部分文件正被占用，请重启后再试。"
-                                    } else {
-                                        "已移除浏览器内核与缓存（释放 ${DownloadManager.formatBytes(result.freedBytes)}）。"
-                                    }
-                                    say(msg, result.remainingBytes > 0L)
+                                    val (msg, isErr) = CefRuntime.formatRemoveFeedback(result, DownloadManager::formatBytes)
+                                    say(msg, isErr)
                                 } finally {
                                     cefBusy = false
                                 }

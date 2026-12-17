@@ -430,6 +430,12 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
                                 onPreviewImage = { url, title -> recommendPreview = url to title },
                             )
                             NavItem.LIBRARY -> Unit
+                            NavItem.FAVORITES -> app.gamanga.desktop.ui.library.FavoritesScreen(
+                                repository = repository,
+                                downloadManager = AppGraph.downloadManager,
+                                onRead = openReader,
+                                onOpenBrowser = { url, domain -> browserTarget = url to domain },
+                            )
                             NavItem.LOCAL_LIBRARY -> LocalLibraryScreen(
                                 repository = repository,
                                 downloadManager = AppGraph.downloadManager,

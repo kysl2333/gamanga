@@ -75,6 +75,24 @@ data class MangaCategory(
     val createdAt: Long = 0L,
 )
 
+/** 统一纯粹标签（v15 tag 表，手动 / Bangumi 导入 / AI 补全共用）。 */
+data class MangaTag(
+    val id: String,
+    val name: String,
+    val normalizedName: String,
+    val createdAt: Long = 0L,
+)
+
+/** 动态智能合集（v15 smartCollection 表，只存规则 JSON，不存书本 ID）。 */
+data class SmartCollection(
+    val id: String,
+    val name: String,
+    val ruleJson: String,
+    val pinToBar: Boolean = true,
+    val sortOrder: Int = 0,
+    val updatedAt: Long = 0L,
+)
+
 /** 独立「更新流」时间线条目。 */
 data class UpdateFeedEntry(
     val mangaId: String,

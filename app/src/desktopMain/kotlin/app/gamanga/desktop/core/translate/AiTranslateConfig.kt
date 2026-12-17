@@ -170,9 +170,18 @@ data class AiTranslateSettings(
     val isFreeMode: Boolean
         get() = !provider.requiresApiKey
 
-    /** 实际发送给接口的 Bearer Token（免 Key 预设在用户留空时自动填入默认占位密钥）。 */
+    /**
+     * 实际发送给接口的 Bearer Token。
+     *
+     * CONSTRAINT: 免费模式与自定义 API 凭据严格隔离——免 Key 预设固定使用内置占位凭据，
+     * 绝不读取用户保存的自定义付费 API Key，避免切换免费模式时跨服务泄露凭据。
+     */
     val effectiveApiKey: String
-        get() = apiKey.trim().ifEmpty { provider.defaultApiKey }
+        get() = if (!provider.requiresApiKey) provider.defaultApiKey else apiKey.trim()
+
+    /** 允许附带当前认证凭据的目标来源（免费模式强制锁定官方内置端点）。 */
+    val authorizedAuthOrigin: String
+        get() = if (!provider.requiresApiKey) provider.baseUrl else baseUrl.trim()
 
     val isReady: Boolean
         get() = baseUrl.isNotBlank() &&

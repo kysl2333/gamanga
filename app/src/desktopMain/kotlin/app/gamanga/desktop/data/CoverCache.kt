@@ -6,8 +6,11 @@ import app.gamanga.desktop.model.SourceType
 import app.gamanga.desktop.model.decodeTargetSize
 import app.gamanga.desktop.source.Http
 import app.gamanga.desktop.source.LocalArchiveImageReader
+import app.gamanga.desktop.source.MediaAccess
+import app.gamanga.desktop.source.MediaRoute
 import app.gamanga.desktop.source.NativeArchiveBridge
 import app.gamanga.desktop.source.fetchKomgaFallbackCoverBytes
+import app.gamanga.desktop.source.routeMediaRef
 import app.gamanga.desktop.ui.ImageCache
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -69,6 +72,24 @@ object CoverCache {
         }.getOrDefault(false)
     }
 
+    /** 判断封面 URI 是否属于应用受信任的本地封面缓存或自定义封面目录。 */
+    internal fun isTrustedLocalCoverUri(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        return isInsideCacheDir(url) || CustomCoverStore.isInsideCustomCoverDir(url)
+    }
+
+    /**
+     * 按来源与路径归属显式推导封面媒体访问级别：
+     * 仅 `SourceType.LOCAL` 或位于应用受管封面目录内的 URI 授予 `TRUSTED_LOCAL`，
+     * 其余一律限制为 `REMOTE_HTTP_ONLY`。
+     */
+    fun mediaAccessFor(url: String?, sourceType: SourceType? = null): MediaAccess =
+        if (sourceType == SourceType.LOCAL || isTrustedLocalCoverUri(url)) {
+            MediaAccess.TRUSTED_LOCAL
+        } else {
+            MediaAccess.REMOTE_HTTP_ONLY
+        }
+
     private val cacheScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val inFlight = ConcurrentHashMap<String, Deferred<String?>>()
     private val verifiedLocalUriCache = ConcurrentHashMap<String, String>()
@@ -119,6 +140,10 @@ object CoverCache {
     suspend fun resolve(url: String?, sourceType: SourceType? = null): String? = withContext(Dispatchers.IO) {
         if (url.isNullOrBlank()) return@withContext url
         if (isInsideCacheDir(url)) return@withContext url
+        val access = mediaAccessFor(url, sourceType)
+        val route = routeMediaRef(url, access)
+        // CONSTRAINT: 非法或未授权的本地协议（如远端源返回的 file:/cbz:）必须直接拦截返回 null，绝不回落原始地址。
+        if (route is MediaRoute.Rejected) return@withContext null
         val existing = fileFor(url, createDir = true)
         if (existing.isFile && existing.length() > 0) {
             if (hasValidImageHeader(existing)) {
@@ -131,16 +156,16 @@ object CoverCache {
             runCatching { existing.delete() }
         }
 
-        val flightKey = memoryKey(url)
+        val flightKey = "${memoryKey(url)}|${access.name}"
         var created: Deferred<String?>? = null
         val active = inFlight.computeIfAbsent(flightKey) {
             cacheScope.async(start = CoroutineStart.LAZY) {
                 try {
-                    resolveAndCacheUncached(url, sourceType)
+                    resolveAndCacheUncached(url, sourceType, access)
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (t: Throwable) {
-                    AppLog.w("Cover", "cache failed url=${url.take(80)}", t)
+                    AppLog.w("Cover", "cache failed url=${Http.sanitizeUrlForLog(url).take(80)}", t)
                     null
                 }
             }.also { job ->
@@ -154,41 +179,34 @@ object CoverCache {
         active.await() ?: url
     }
 
-    private suspend fun resolveAndCacheUncached(url: String, sourceType: SourceType?): String? {
+    private suspend fun resolveAndCacheUncached(
+        url: String,
+        sourceType: SourceType?,
+        access: MediaAccess,
+    ): String? {
         val gen = cacheGeneration.get()
-        val rawBytes: ByteArray? = when {
-            url.startsWith("file:", ignoreCase = true) -> {
-                // CONSTRAINT: 仅 LOCAL 源（或历史无源标且指向已知缓存/本地图时需谨慎：此处拒绝明确非本地源读取本机任意路径）。
-                if (sourceType != null && sourceType != SourceType.LOCAL) {
-                    null
+        val rawBytes: ByteArray? = when (val route = routeMediaRef(url, access)) {
+            is MediaRoute.LocalFile -> runCatching {
+                val path = Paths.get(URI(route.uri))
+                if (Files.isRegularFile(path) && Files.size(path) in 1..MAX_LOCAL_COVER_BYTES) {
+                    Files.readAllBytes(path)
                 } else {
-                    runCatching {
-                        val path = Paths.get(URI(url))
-                        if (Files.isRegularFile(path) && Files.size(path) in 1..MAX_LOCAL_COVER_BYTES) {
-                            Files.readAllBytes(path)
-                        } else {
-                            null
-                        }
-                    }.getOrNull()
-                }
-            }
-
-            LocalArchiveImageReader.isLocalArchiveUri(url) -> {
-                if (sourceType != null && sourceType != SourceType.LOCAL) {
                     null
-                } else {
-                    runCatching { LocalArchiveImageReader.readBytes(url) }.getOrNull()
                 }
-            }
+            }.getOrNull()
 
-            else -> {
+            is MediaRoute.LocalArchive -> runCatching {
+                LocalArchiveImageReader.readBytes(route.uri)
+            }.getOrNull()
+
+            is MediaRoute.HttpUrl -> {
                 val headers = if (sourceType == SourceType.COPYMANGA) {
                     mapOf("Referer" to "${SourceConfig.baseUrl(SourceType.COPYMANGA).trimEnd('/')}/")
                 } else {
                     emptyMap()
                 }
                 val primaryBytes = try {
-                    Http.getImageBytes(url, headers, sourceType = sourceType, isCover = true)
+                    Http.getImageBytes(route.url, headers, sourceType = sourceType, isCover = true)
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (_: Throwable) {
@@ -197,10 +215,12 @@ object CoverCache {
                 when {
                     primaryBytes != null && primaryBytes.isNotEmpty() && isDecodableImage(primaryBytes) -> primaryBytes
                     sourceType == SourceType.KOMGA ->
-                        fetchKomgaFallbackCoverBytes(url, headers)
+                        fetchKomgaFallbackCoverBytes(route.url, headers)
                     else -> null
                 }
             }
+
+            is MediaRoute.Rejected -> return null
         }
         if (rawBytes == null || rawBytes.isEmpty()) return null
         val bytesToStore = compactCoverBytes(rawBytes) ?: return null

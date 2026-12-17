@@ -45,6 +45,7 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import app.gamanga.desktop.data.CoverCache
 import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.data.MigrateCandidate
 import app.gamanga.desktop.data.MigrationPlan
@@ -543,6 +544,7 @@ private fun CandidateRow(
                 .size(40.dp, 54.dp)
                 .clip(RoundedCornerShape(Tokens.Radius.Control)),
             maxDecodeSide = ImageCache.COVER_MAX_SIDE,
+            mediaAccess = CoverCache.mediaAccessFor(candidate.manga.coverUrl, candidate.source),
         )
         // 标题 / 副标题的行距用 Xs，替掉原来的 2dp 碎值
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(Tokens.Space.Xs)) {

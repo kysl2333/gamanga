@@ -29,8 +29,10 @@ class HttpProxyTest {
 
     @org.junit.After
     fun teardown() {
+        Http.configureSourceProxies(emptyMap())
         Http.configureProxy(false, null, 0, "HTTP")
         Http.proxyPolicy = { true }
+        app.gamanga.desktop.data.SourceConfig.reset()
         AppLog.dirOverride = null
         logDir.toFile().deleteRecursively()
     }
@@ -231,6 +233,303 @@ class HttpProxyTest {
             assertEquals(1, rateLimitHits.get(), "429 绝不应自动重试")
         } finally {
             server.stop(0)
+        }
+    }
+
+    @Test
+    fun `resolveRoute distinguishes direct http and socks5 and resolveClient rejects socks5`() {
+        val directRoute = Http.resolveRoute(app.gamanga.desktop.model.SourceType.GODA, "https://example.com")
+        assertTrue(directRoute is ResolvedRoute.Direct)
+
+        Http.configureProxy(true, "127.0.0.1", 7890, "HTTP")
+        val httpRoute = Http.resolveRoute(app.gamanga.desktop.model.SourceType.GODA, "https://example.com")
+        assertTrue(httpRoute is ResolvedRoute.HttpProxy)
+        assertTrue(httpRoute.generation > directRoute.generation)
+
+        Http.configureProxy(true, "127.0.0.1", 7891, "SOCKS5")
+        val socksRoute = Http.resolveRoute(app.gamanga.desktop.model.SourceType.GODA, "https://example.com")
+        assertTrue(socksRoute is ResolvedRoute.Socks5Proxy)
+        assertTrue(socksRoute.generation > httpRoute.generation)
+
+        kotlin.test.assertFailsWith<IllegalStateException> {
+            Http.resolveClient(app.gamanga.desktop.model.SourceType.GODA, "https://example.com")
+        }
+    }
+
+    @Test
+    fun `unreachable socks5 proxy fails without silent direct fallback across raw stream and bangumi`() = kotlinx.coroutines.runBlocking {
+        val hits = java.util.concurrent.atomic.AtomicInteger(0)
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { exchange ->
+            hits.incrementAndGet()
+            val payload = """{"id":1,"name":"demo"}""".toByteArray(Charsets.UTF_8)
+            exchange.responseHeaders.add("Content-Type", "application/json")
+            exchange.sendResponseHeaders(200, payload.size.toLong())
+            exchange.responseBody.use { it.write(payload) }
+            exchange.close()
+        }
+        server.start()
+        val deadPort = java.net.ServerSocket(0).use { it.localPort }
+        val prevBangumiBase = BangumiClient.apiBase
+        try {
+            Http.configureProxy(true, "127.0.0.1", deadPort, "SOCKS5")
+            val base = "http://127.0.0.1:${server.address.port}"
+
+            kotlin.test.assertFailsWith<java.io.IOException> {
+                Http.executeRaw(method = "GET", url = "$base/ping", timeoutMillis = 2_000L, authPolicy = AuthHeaderPolicy.None)
+            }
+            kotlin.test.assertFailsWith<java.io.IOException> {
+                Http.openStream(method = "GET", url = "$base/stream", connectTimeoutMillis = 2_000L, readTimeoutMillis = 2_000L, authPolicy = AuthHeaderPolicy.None) {
+                    it.body.readBytes()
+                }
+            }
+            BangumiClient.setApiBase(base)
+            kotlin.test.assertFailsWith<BangumiClient.NetworkException> {
+                BangumiClient.detail(1)
+            }
+            assertEquals(0, hits.get(), "SOCKS5 不可达时必须失败，严禁静默直连目标服务器")
+        } finally {
+            BangumiClient.setApiBase(prevBangumiBase)
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun `managed http client defers shutdown until in-flight requests release`() {
+        val client = java.net.http.HttpClient.newBuilder().build()
+        val managed = ManagedHttpClient(client, closeable = true)
+        assertTrue(managed.tryAcquire())
+        assertTrue(managed.tryAcquire())
+        managed.retire()
+        assertTrue(!managed.tryAcquire(), "已退休实例不应接受新请求")
+        assertTrue(!managed.isShutdown(), "仍有 2 个在途请求时不得提前关闭")
+        managed.release()
+        assertTrue(!managed.isShutdown(), "仍有 1 个在途请求时不得提前关闭")
+        managed.release()
+        assertTrue(managed.isShutdown(), "最后一个在途请求释放后应触发关闭")
+    }
+
+    @Test
+    fun `explicit auth policy skips runtime backfill and redirect strips sensitive headers and blocks downgrade`() = kotlinx.coroutines.runBlocking {
+        val savedKey = listOf("fixture", "komga", "saved", "k1").joinToString("-")
+        val capturedKeys = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/api/v1/libraries") { exchange ->
+            capturedKeys.add(exchange.requestHeaders.getFirst("X-API-Key").orEmpty())
+            exchange.sendResponseHeaders(200, -1)
+            exchange.close()
+        }
+        server.start()
+        try {
+            val base = "http://127.0.0.1:${server.address.port}"
+            val tmpDir = Files.createTempDirectory("http-auth-policy").toFile()
+            try {
+                val cfgFile = java.io.File(tmpDir, "sources.json")
+                app.gamanga.desktop.data.SourceConfig.save(
+                    mapOf(
+                        app.gamanga.desktop.model.SourceType.KOMGA to app.gamanga.desktop.data.SourceEndpoint(
+                            baseUrl = base,
+                            apiKey = savedKey,
+                        )
+                    ),
+                    to = cfgFile,
+                )
+                val code = Http.statusOf(
+                    url = "$base/api/v1/libraries",
+                    headers = emptyMap(),
+                    sourceType = app.gamanga.desktop.model.SourceType.KOMGA,
+                    authPolicy = AuthHeaderPolicy.ExplicitOnly(setOf(base)),
+                )
+                assertEquals(200, code)
+                assertEquals(listOf(""), capturedKeys, "ExplicitOnly 策略不得回填运行期保存的 Komga API Key")
+            } finally {
+                tmpDir.deleteRecursively()
+            }
+        } finally {
+            server.stop(0)
+        }
+
+        val initialHeaders = mapOf(
+            "Authorization" to "Bearer tok",
+            "X-API-Key" to "key-1",
+            "Cookie" to "sid=1",
+            "Proxy-Authorization" to "Basic x",
+            "Accept" to "application/json",
+        )
+        val crossOrigin = Http.resolveRedirectStep(
+            currentUrl = "https://primary.example/api/v1",
+            currentMethod = "GET",
+            currentBody = null,
+            currentHeaders = initialHeaders,
+            status = 302,
+            locationHeader = "https://cdn.other.example/file",
+            allowedAuthOrigins = setOf("https://primary.example"),
+        )
+        assertNotNull(crossOrigin)
+        assertEquals("https://cdn.other.example/file", crossOrigin.nextUrl)
+        assertNull(crossOrigin.nextHeaders["Authorization"])
+        assertNull(crossOrigin.nextHeaders["X-API-Key"])
+        assertNull(crossOrigin.nextHeaders["Cookie"])
+        assertNull(crossOrigin.nextHeaders["Proxy-Authorization"])
+        assertEquals("application/json", crossOrigin.nextHeaders["Accept"])
+
+        val downgrade = Http.resolveRedirectStep(
+            currentUrl = "https://primary.example/api/v1",
+            currentMethod = "GET",
+            currentBody = null,
+            currentHeaders = initialHeaders,
+            status = 302,
+            locationHeader = "http://primary.example/api/v1",
+            allowedAuthOrigins = setOf("https://primary.example"),
+        )
+        assertNull(downgrade, "禁止从 https 降级重定向到 http")
+    }
+
+    @Test
+    fun `openStream reads sse chunks cleanly`() = kotlinx.coroutines.runBlocking {
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/sse") { exchange ->
+            val sse = "data: {\"a\":1}\n\ndata: [DONE]\n\n".toByteArray(Charsets.UTF_8)
+            exchange.responseHeaders.add("Content-Type", "text/event-stream")
+            exchange.sendResponseHeaders(200, sse.size.toLong())
+            exchange.responseBody.use { it.write(sse) }
+            exchange.close()
+        }
+        server.start()
+        try {
+            val base = "http://127.0.0.1:${server.address.port}"
+            val lines = Http.openStream(
+                method = "GET",
+                url = "$base/sse",
+                authPolicy = AuthHeaderPolicy.None,
+            ) { resp ->
+                assertEquals(200, resp.status)
+                resp.body.bufferedReader(Charsets.UTF_8).readLines().filter { it.isNotBlank() }
+            }
+            assertEquals(listOf("data: {\"a\":1}", "data: [DONE]"), lines)
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun `openStream cancellation interrupts stalled body read promptly`() = kotlinx.coroutines.runBlocking {
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        val executor = java.util.concurrent.Executors.newCachedThreadPool()
+        server.executor = executor
+        val reading = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        server.createContext("/stall") { exchange ->
+            exchange.responseHeaders.add("Content-Type", "application/octet-stream")
+            exchange.sendResponseHeaders(200, 0)
+            exchange.responseBody.write(byteArrayOf(1, 2, 3))
+            exchange.responseBody.flush()
+            reading.countDown()
+            release.await(5, java.util.concurrent.TimeUnit.SECONDS)
+            runCatching { exchange.responseBody.close() }
+            exchange.close()
+        }
+        server.start()
+        try {
+            val base = "http://127.0.0.1:${server.address.port}"
+            val job = launch(kotlinx.coroutines.Dispatchers.IO) {
+                Http.openStream(method = "GET", url = "$base/stall", authPolicy = AuthHeaderPolicy.None) { resp ->
+                    val buf = ByteArray(1024)
+                    while (resp.body.read(buf) >= 0) {
+                        // 等待阻塞读
+                    }
+                }
+            }
+            assertTrue(reading.await(3, java.util.concurrent.TimeUnit.SECONDS))
+            val start = System.nanoTime()
+            job.cancel()
+            kotlinx.coroutines.withTimeout(1500) { job.join() }
+            val elapsedMs = (System.nanoTime() - start) / 1_000_000
+            assertTrue(elapsedMs < 1500, "取消流式读取应立即唤醒阻塞线程，实际 ${elapsedMs}ms")
+        } finally {
+            release.countDown()
+            server.stop(0)
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun `executeRaw strips api key and cookie on real cross-origin redirect and kavita draft probe exchanges jwt`() = kotlinx.coroutines.runBlocking {
+        val primary = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        val target = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        val targetHeaders = java.util.concurrent.CopyOnWriteArrayList<Pair<String, String>>()
+        target.createContext("/dest") { exchange ->
+            targetHeaders.add(
+                exchange.requestHeaders.getFirst("X-API-Key").orEmpty() to
+                    exchange.requestHeaders.getFirst("Cookie").orEmpty()
+            )
+            exchange.sendResponseHeaders(200, -1)
+            exchange.close()
+        }
+        target.start()
+
+        val draftKey = listOf("fixture", "kavita", "draft", "k9").joinToString("-")
+        val authUserAgents = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val targetPort = target.address.port
+        primary.createContext("/jump") { exchange ->
+            exchange.responseHeaders.add("Location", "http://127.0.0.1:$targetPort/dest")
+            exchange.sendResponseHeaders(302, -1)
+            exchange.close()
+        }
+        primary.createContext("/api/Search/search") { exchange ->
+            val auth = exchange.requestHeaders.getFirst("Authorization").orEmpty()
+            if (auth == "Bearer jwt-draft-ok") {
+                exchange.sendResponseHeaders(200, -1)
+            } else {
+                exchange.sendResponseHeaders(401, -1)
+            }
+            exchange.close()
+        }
+        primary.createContext("/api/Plugin/authenticate") { exchange ->
+            authUserAgents.add(exchange.requestHeaders.getFirst("User-Agent").orEmpty())
+            val query = exchange.requestURI.rawQuery.orEmpty()
+            if (query.contains("apiKey=$draftKey")) {
+                val body = """{"token":"jwt-draft-ok"}""".toByteArray(Charsets.UTF_8)
+                exchange.responseHeaders.add("Content-Type", "application/json")
+                exchange.sendResponseHeaders(200, body.size.toLong())
+                exchange.responseBody.use { it.write(body) }
+            } else {
+                exchange.sendResponseHeaders(401, -1)
+            }
+            exchange.close()
+        }
+        primary.start()
+        try {
+            val base = "http://127.0.0.1:${primary.address.port}"
+            val resp = Http.executeRaw(
+                method = "GET",
+                url = "$base/jump",
+                headers = mapOf("X-API-Key" to "secret-1", "Cookie" to "sid=1"),
+                authPolicy = AuthHeaderPolicy.ExplicitOnly(setOf(base)),
+            )
+            assertEquals(200, resp.status)
+            assertEquals(listOf("" to ""), targetHeaders, "真实跨源重定向不得透传 X-API-Key 或 Cookie")
+
+            val okMsg = app.gamanga.desktop.ui.settings.probeSelfHostedSourceDraft(
+                type = app.gamanga.desktop.model.SourceType.KAVITA,
+                draft = app.gamanga.desktop.data.SourceEndpoint(
+                    baseUrl = base,
+                    apiKey = draftKey,
+                    userAgent = "DraftProbeUA/1.0",
+                ),
+                probePath = "/api/Search/search?queryString=a",
+            )
+            assertTrue(okMsg.startsWith("连通"), "Kavita 旧版 401 换取草稿 JWT 后应连通，实际: $okMsg")
+            assertEquals(listOf("DraftProbeUA/1.0"), authUserAgents, "换取 JWT 应透传草稿 UA")
+
+            val invalidBuiltIn = app.gamanga.desktop.ui.settings.probeBuiltInSourceDraft(
+                type = app.gamanga.desktop.model.SourceType.GODA,
+                draft = app.gamanga.desktop.data.SourceEndpoint(baseUrl = "ftp://bad.example"),
+            )
+            assertTrue(invalidBuiltIn.startsWith("地址格式无效"), "内置源测连应先校验草稿 URL，实际: $invalidBuiltIn")
+        } finally {
+            primary.stop(0)
+            target.stop(0)
         }
     }
 }

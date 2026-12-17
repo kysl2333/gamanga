@@ -358,6 +358,57 @@ internal object DockIcons {
         "M9.2 13h3.6a1.7 1.7 0 0 1 0 3.4H9.2",
     )
 
+    val Heart: ImageVector = strokeIcon(
+        "Heart",
+        "M12 20.3s-6.8-4.3-8.8-8.3C1.7 8.9 3.6 5.5 7 5.5c2 0 3.4 1 5 2.8 1.6-1.8 3-2.8 5-2.8 3.4 0 5.3 3.4 3.8 6.5-2 4-8.8 8.3-8.8 8.3z",
+    )
+
+    /** 实心爱心（已收藏态）。 */
+    val HeartFilled: ImageVector = fillIcon(
+        "HeartFilled",
+        "M12 20.3s-6.8-4.3-8.8-8.3C1.7 8.9 3.6 5.5 7 5.5c2 0 3.4 1 5 2.8 1.6-1.8 3-2.8 5-2.8 3.4 0 5.3 3.4 3.8 6.5-2 4-8.8 8.3-8.8 8.3z",
+    )
+
+    /** 更新流：通知铃铛，区别于历史时钟图标。 */
+    val Bell: ImageVector = strokeIcon(
+        "Bell",
+        "M6 9.5a6 6 0 0 1 12 0c0 4 1.5 5.6 2 6.2H4c.5-.6 2-2.2 2-6.2z",
+        "M9.8 19a2.4 2.4 0 0 0 4.4 0",
+    )
+
+    /** 正序排列：升序三条线 + 向上箭头。 */
+    val SortAsc: ImageVector = strokeIcon(
+        "SortAsc",
+        "M4 7h8",
+        "M4 12h6",
+        "M4 17h4",
+        "M17 18V6",
+        "M13.5 9.5L17 6l3.5 3.5",
+    )
+
+    /** 倒序排列：降序三条线 + 向下箭头。 */
+    val SortDesc: ImageVector = strokeIcon(
+        "SortDesc",
+        "M4 7h8",
+        "M4 12h6",
+        "M4 17h4",
+        "M17 6v12",
+        "M13.5 14.5L17 18l3.5-3.5",
+    )
+
+    /** 继续阅读 / 开始阅读：翻开的书本。 */
+    val BookOpen: ImageVector = strokeIcon(
+        "BookOpen",
+        "M2.5 6.5A2.5 2.5 0 0 1 5 4h4.5A2.5 2.5 0 0 1 12 6.5V19a2 2 0 0 0-2-2H4.5a2 2 0 0 1-2-2z",
+        "M21.5 6.5A2.5 2.5 0 0 0 19 4h-4.5A2.5 2.5 0 0 0 12 6.5V19a2 2 0 0 1 2-2h5.5a2 2 0 0 0 2-2z",
+    )
+
+    val Tag: ImageVector = strokeIcon(
+        "Tag",
+        "M12.59 2.59A2 2 0 0 0 11.17 2H4a2 2 0 0 0-2 2v7.17a2 2 0 0 0 .59 1.42l8.7 8.7a2.43 2.43 0 0 0 3.42 0l6.58-6.58a2.43 2.43 0 0 0 0-3.42z",
+        "M7.5 7.5h.01",
+    )
+
     /**
      * 把若干段 SVG path 合成一个描边 [ImageVector]（24×24 视口）。
      *
@@ -384,6 +435,27 @@ internal object DockIcons {
         }
         return builder.build()
     }
+
+    private fun fillIcon(name: String, vararg pathData: String): ImageVector {
+        val builder = ImageVector.Builder(
+            name = name,
+            defaultWidth = 24.dp,
+            defaultHeight = 24.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f,
+        )
+        pathData.forEach { d ->
+            builder.addPath(
+                pathData = PathParser().parsePathString(d).toNodes(),
+                fill = SolidColor(Color.Black),
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 1.2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            )
+        }
+        return builder.build()
+    }
 }
 
 /** [NavItem] → 对应图标。集中在这里，加导航项时编译器会提醒补映射。 */
@@ -391,6 +463,7 @@ internal val NavItem.icon: ImageVector
     get() = when (this) {
         NavItem.RECOMMEND -> DockIcons.Sparkle
         NavItem.LIBRARY -> DockIcons.Shelf
+        NavItem.FAVORITES -> DockIcons.Heart
         NavItem.LOCAL_LIBRARY -> DockIcons.Folder
         NavItem.BROWSE -> DockIcons.Browse
         NavItem.HISTORY -> DockIcons.History

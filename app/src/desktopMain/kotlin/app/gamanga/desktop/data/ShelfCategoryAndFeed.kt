@@ -2,6 +2,7 @@ package app.gamanga.desktop.data
 
 import app.gamanga.desktop.model.SourceType
 import app.gamanga.desktop.model.UpdateFeedEntry
+import app.gamanga.desktop.source.Http
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -154,7 +155,10 @@ internal fun encodeUpdateFeedJson(entries: List<UpdateFeedEntry>): String =
                     put("title", JsonPrimitive(entry.title))
                     put("source", JsonPrimitive(entry.source.name))
                     put("sourceMangaId", JsonPrimitive(entry.sourceMangaId))
-                    entry.coverUrl?.let { put("coverUrl", JsonPrimitive(it)) }
+                    entry.coverUrl
+                        ?.let(Http::stripSensitiveQueryParams)
+                        ?.takeIf { it.isNotBlank() }
+                        ?.let { put("coverUrl", JsonPrimitive(it)) }
                     entry.author?.let { put("author", JsonPrimitive(it)) }
                     put("addedCount", JsonPrimitive(entry.addedCount))
                     entry.latestChapterName?.let { put("latestChapterName", JsonPrimitive(it)) }
@@ -183,7 +187,9 @@ internal fun decodeUpdateFeedJson(raw: String?): List<UpdateFeedEntry> {
                 title = title,
                 source = source,
                 sourceMangaId = sourceMangaId,
-                coverUrl = obj["coverUrl"]?.jsonPrimitive?.contentOrNull,
+                coverUrl = obj["coverUrl"]?.jsonPrimitive?.contentOrNull
+                    ?.let(Http::stripSensitiveQueryParams)
+                    ?.takeIf { it.isNotBlank() },
                 author = obj["author"]?.jsonPrimitive?.contentOrNull,
                 addedCount = addedCount,
                 latestChapterName = obj["latestChapterName"]?.jsonPrimitive?.contentOrNull,

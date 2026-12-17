@@ -2621,7 +2621,9 @@ private fun LocalLibraryCard(
             LaunchedEffect(remoteCover, entry.source) {
                 if (remoteCover != null) coverUri = CoverCache.resolve(remoteCover, entry.source)
             }
-            val cover = customCover ?: coverUri ?: remoteCover
+            val cover = customCover ?: coverUri ?: remoteCover?.takeIf {
+                entry.source == SourceType.LOCAL || app.gamanga.desktop.source.isHttpOrHttpsUrl(it)
+            }
             if (cover != null) {
                 RemoteImage(
                     url = cover,
@@ -2630,6 +2632,7 @@ private fun LocalLibraryCard(
                     contentScale = ContentScale.Crop,
                     maxDecodeSide = ImageCache.COVER_MAX_SIDE,
                     reloadKey = refreshSeed,
+                    mediaAccess = CoverCache.mediaAccessFor(cover, entry.source),
                     onLoadSuccess = {
                         coverLoaded = true
                         if (!existsOnDisk) coverLoadedTick++
@@ -3764,7 +3767,9 @@ private fun RemoteLibraryCard(
                     coverUri = CoverCache.resolve(remoteCover, source)
                 }
             }
-            val cover = customCover ?: coverUri ?: remoteCover
+            val cover = customCover ?: coverUri ?: remoteCover?.takeIf {
+                source == SourceType.LOCAL || app.gamanga.desktop.source.isHttpOrHttpsUrl(it)
+            }
             if (cover != null) {
                 RemoteImage(
                     url = cover,
@@ -3772,6 +3777,7 @@ private fun RemoteLibraryCard(
                     modifier = Modifier.fillMaxSize(),
                     contentScale = ContentScale.Crop,
                     maxDecodeSide = ImageCache.COVER_MAX_SIDE,
+                    mediaAccess = CoverCache.mediaAccessFor(cover, source),
                 )
             }
             if (inShelf) {

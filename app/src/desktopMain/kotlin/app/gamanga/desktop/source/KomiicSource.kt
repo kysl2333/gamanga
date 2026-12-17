@@ -152,7 +152,10 @@ class KomiicSource(
             buildMap {
                 put("Origin", site)
                 put("Referer", "$site/")
-                cookies()?.takeIf { it.isNotBlank() }?.let { put("Cookie", it) }
+                // CONSTRAINT: 浏览器会话 Cookie 仅绑定主站同源，严禁在回退到不同源备用域时跨源发送。
+                if (isSameOriginUrl(site, base)) {
+                    cookies()?.takeIf { it.isNotBlank() }?.let { put("Cookie", it) }
+                }
             }
         }
         val root = Json.parseToJsonElement(

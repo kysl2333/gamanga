@@ -175,6 +175,7 @@ internal fun ReaderBar(
      * 比再加一颗图标按钮更符合直觉（用户认的是「封面」这个物件）。
      */
     coverUrl: String? = null,
+    coverMediaAccess: app.gamanga.desktop.source.MediaAccess = app.gamanga.desktop.data.CoverCache.mediaAccessFor(coverUrl),
     onOpenDetail: () -> Unit = {},
     pageRangeLabel: String? = null,
     chromeVisible: Boolean = true,
@@ -221,6 +222,7 @@ internal fun ReaderBar(
                 modifier = Modifier.fillMaxSize(),
                 contentScale = ContentScale.Crop,
                 maxDecodeSide = ImageCache.COVER_MAX_SIDE,
+                mediaAccess = coverMediaAccess,
             )
         }
         Column(Modifier.widthIn(min = 200.dp, max = 340.dp)) {
@@ -878,6 +880,7 @@ internal fun ReaderSeekBar(
                     maxSide = READER_DISPLAY_MAX_SIDE,
                     maxPixels = READER_DISPLAY_MAX_PIXELS,
                     allowVerticalTiling = true,
+                    mediaAccess = hoveredPreviewPage.mediaAccess,
                 )?.primary
             } else {
                 ImageCache.peek(
@@ -885,6 +888,7 @@ internal fun ReaderSeekBar(
                     headers,
                     maxSide = READER_DISPLAY_MAX_SIDE,
                     maxPixels = READER_DISPLAY_MAX_PIXELS,
+                    mediaAccess = hoveredPreviewPage.mediaAccess,
                 )
             }
             fullBmp ?: ImageCache.peekSeekThumb(hoveredPreviewPage.url)
@@ -893,14 +897,15 @@ internal fun ReaderSeekBar(
         null
     }
 
-    LaunchedEffect(showThumbnail, hoveredPreviewPage?.url, syncHoverBmp) {
+    LaunchedEffect(showThumbnail, hoveredPreviewPage?.url, hoveredPreviewPage?.mediaAccess, syncHoverBmp) {
         val targetUrl = hoveredPreviewPage?.url
-        if (!showThumbnail || targetUrl == null || syncHoverBmp != null || !ImageCache.isLocalSeekThumbSupported(targetUrl)) {
+        val targetAccess = hoveredPreviewPage?.mediaAccess ?: app.gamanga.desktop.source.MediaAccess.REMOTE_HTTP_ONLY
+        if (!showThumbnail || targetUrl == null || syncHoverBmp != null || !ImageCache.isLocalSeekThumbSupported(targetUrl, targetAccess)) {
             return@LaunchedEffect
         }
         if (asyncThumb?.first == targetUrl) return@LaunchedEffect
         delay(55L)
-        val loaded = ImageCache.loadLocalSeekThumb(targetUrl)
+        val loaded = ImageCache.loadLocalSeekThumb(targetUrl, targetAccess)
         if (loaded != null) {
             asyncThumb = targetUrl to loaded
         }

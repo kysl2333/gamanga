@@ -62,6 +62,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.gamanga.desktop.data.CoverCache
 import app.gamanga.desktop.model.SourceType
 import app.gamanga.desktop.ui.ImageCache
 import app.gamanga.desktop.ui.SmoothLoadingArc
@@ -215,19 +216,23 @@ fun DetailCoverPreview(
     onDismiss: () -> Unit,
 ) {
     val loadUrl = remember(request) { request.displayUrl.ifBlank { request.rawCoverUrl } }
-    var image by remember(loadUrl) {
+    val mediaAccess = remember(loadUrl, request.sourceType) {
+        CoverCache.mediaAccessFor(loadUrl, request.sourceType)
+    }
+    var image by remember(loadUrl, mediaAccess) {
         mutableStateOf(
-            ImageCache.peek(loadUrl)
-                ?: ImageCache.peek(loadUrl, maxSide = ImageCache.COVER_MAX_SIDE)
+            ImageCache.peek(loadUrl, mediaAccess = mediaAccess)
+                ?: ImageCache.peek(loadUrl, maxSide = ImageCache.COVER_MAX_SIDE, mediaAccess = mediaAccess)
         )
     }
-    var loading by remember(loadUrl) { mutableStateOf(true) }
-    LaunchedEffect(loadUrl) {
+    var loading by remember(loadUrl, mediaAccess) { mutableStateOf(true) }
+    LaunchedEffect(loadUrl, mediaAccess) {
         loading = true
         ImageCache.load(
             url = loadUrl,
             foreground = true,
             retryFailed = true,
+            mediaAccess = mediaAccess,
         )?.let { image = it }
         loading = false
     }

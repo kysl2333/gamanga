@@ -13,6 +13,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.IOException
+import java.io.InputStream
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.ProxySelector
@@ -24,6 +25,9 @@ import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.time.Duration
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /** 单个漫画源的代理工作模式。 */
 enum class SourceProxyMode {
@@ -53,6 +57,116 @@ data class ProxyEndpoint(
     val host: String,
     val port: Int,
     val protocol: String,
+)
+
+/** 单次请求的显式路由决策与配置代际快照。 */
+internal sealed interface ResolvedRoute {
+    val generation: Long
+
+    data class Direct(override val generation: Long) : ResolvedRoute
+    data class HttpProxy(val endpoint: ProxyEndpoint, override val generation: Long) : ResolvedRoute
+    data class Socks5Proxy(val endpoint: ProxyEndpoint, override val generation: Long) : ResolvedRoute
+}
+
+/** 出站认证头裁剪与运行时回填策略。 */
+sealed interface AuthHeaderPolicy {
+    /** 按运行期源配置自动补全认证头，并对所有敏感头强制校验目的地归属。 */
+    data object RuntimeDefault : AuthHeaderPolicy
+
+    /** 仅使用调用方显式传入的请求头，禁止回填运行期源凭据；敏感头仍受 allowedOrigins 约束。 */
+    data class ExplicitOnly(val allowedOrigins: Set<String> = emptySet()) : AuthHeaderPolicy
+
+    /** 禁止任何运行期凭据回填，并剥离所有敏感认证头。 */
+    data object None : AuthHeaderPolicy
+}
+
+/** 通用底层 HTTP 响应。 */
+internal data class RawHttpResponse(
+    val status: Int,
+    val body: ByteArray,
+    val headers: Map<String, List<String>> = emptyMap(),
+) {
+    fun firstHeader(name: String): String? =
+        headers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }
+            ?.value
+            ?.firstOrNull()
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+
+    val etag: String? get() = firstHeader("ETag")
+    val contentType: String get() = firstHeader("Content-Type").orEmpty()
+    val acceptRanges: String get() = firstHeader("Accept-Ranges").orEmpty()
+    val contentLength: Long get() = firstHeader("Content-Length")?.toLongOrNull() ?: -1L
+}
+
+/** 通用流式 HTTP 响应（调用方在回调内消费 [body]，返回后自动关闭连接）。 */
+internal class StreamHttpResponse(
+    val status: Int,
+    val headers: Map<String, List<String>>,
+    val body: InputStream,
+) {
+    fun firstHeader(name: String): String? =
+        headers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }
+            ?.value
+            ?.firstOrNull()
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+
+    val contentType: String get() = firstHeader("Content-Type").orEmpty()
+    val contentLength: Long get() = firstHeader("Content-Length")?.toLongOrNull() ?: -1L
+}
+
+/** 引用计数托管的 HttpClient：配置切换退役时仅标记退役，待在途请求排空后再关闭连接池。 */
+internal class ManagedHttpClient(
+    val client: HttpClient,
+    private val closeable: Boolean = true,
+) {
+    private val inFlight = AtomicInteger(0)
+    private val retired = AtomicBoolean(false)
+    private val shutdownDone = AtomicBoolean(false)
+
+    fun tryAcquire(): Boolean {
+        while (true) {
+            if (retired.get()) return false
+            val cur = inFlight.get()
+            if (inFlight.compareAndSet(cur, cur + 1)) {
+                if (retired.get()) {
+                    release()
+                    return false
+                }
+                return true
+            }
+        }
+    }
+
+    fun release() {
+        val left = inFlight.decrementAndGet()
+        if (left == 0 && retired.get()) {
+            shutdownOnce()
+        }
+    }
+
+    fun retire() {
+        retired.set(true)
+        if (inFlight.get() == 0) {
+            shutdownOnce()
+        }
+    }
+
+    fun isShutdown(): Boolean = shutdownDone.get()
+
+    private fun shutdownOnce() {
+        if (closeable && shutdownDone.compareAndSet(false, true)) {
+            runCatching { client.shutdown() }
+        }
+    }
+}
+
+internal data class RedirectDecision(
+    val nextUrl: String,
+    val nextMethod: String,
+    val nextBody: String?,
+    val nextHeaders: Map<String, String>,
 )
 
 /**
@@ -88,12 +202,26 @@ object Http {
     @Volatile
     private var sourceProxyOverrides: Map<SourceType, SourceProxyConfig> = emptyMap()
 
-    private val proxyClients = ConcurrentHashMap<ProxyEndpoint, HttpClient>()
+    private val configGeneration = AtomicLong(0L)
 
+    private val proxyClients = ConcurrentHashMap<ProxyEndpoint, ManagedHttpClient>()
+
+    // CONSTRAINT: 统一禁用 JDK 自动跟随重定向，由手动逐跳逻辑对 HTTP/SOCKS 两路同步执行同源与敏感头裁决。
     private val directClient: HttpClient = HttpClient.newBuilder()
         .connectTimeout(Duration.ofSeconds(15))
-        .followRedirects(HttpClient.Redirect.NORMAL)
+        .followRedirects(HttpClient.Redirect.NEVER)
         .build()
+
+    private val directManagedClient = ManagedHttpClient(directClient, closeable = false)
+
+    private const val MAX_REDIRECTS = 5
+
+    internal val SENSITIVE_AUTH_HEADERS: Set<String> = setOf(
+        "authorization",
+        "x-api-key",
+        "cookie",
+        "proxy-authorization",
+    )
 
     /** 代理端口 TCP 连通性检查的超时（够本地代理软件响应，又不至于让用户干等）。 */
     private const val PROXY_TCP_TIMEOUT_MS = 3_000
@@ -117,6 +245,7 @@ object Http {
             val cfg = overrides[type]
             cfg == null || cfg.mode != SourceProxyMode.DIRECT
         }
+        configGeneration.incrementAndGet()
         pruneStaleProxyClients()
     }
 
@@ -126,6 +255,7 @@ object Http {
         val cleanHost = host?.trim()?.ifBlank { null }
         val active = enabled && cleanHost != null && port in 1..65535
         globalProxy = ProxyConfig(active, cleanHost, port, normalized)
+        configGeneration.incrementAndGet()
         pruneStaleProxyClients()
         AppLog.i(
             "Proxy",
@@ -136,112 +266,471 @@ object Http {
     private fun pruneStaleProxyClients() {
         val activeEndpoints = buildSet {
             val g = globalProxy
-            if (g.enabled && !g.host.isNullOrBlank() && g.port in 1..65535) {
-                add(ProxyEndpoint(g.host, g.port, g.protocol))
+            if (g.enabled && !g.host.isNullOrBlank() && g.port in 1..65535 && g.protocol == "HTTP") {
+                add(ProxyEndpoint(g.host, g.port, "HTTP"))
             }
             sourceProxyOverrides.values.forEach { cfg ->
                 if (cfg.isCustomValid) {
-                    add(ProxyEndpoint(cfg.host!!.trim(), cfg.port, normalizeProtocol(cfg.protocol)))
+                    val proto = normalizeProtocol(cfg.protocol)
+                    if (proto == "HTTP") {
+                        add(ProxyEndpoint(cfg.host!!.trim(), cfg.port, "HTTP"))
+                    }
                 }
             }
         }
         proxyClients.keys.toList().forEach { ep ->
             if (ep !in activeEndpoints) {
-                proxyClients.remove(ep)?.let { old -> runCatching { old.shutdown() } }
+                proxyClients.remove(ep)?.retire()
             }
         }
     }
 
-    /** 按协议造 ProxySelector：HTTP 用 JDK 内置；SOCKS5 自定义（HttpClient 认 SOCKS 类型的 selector）。 */
-    private fun proxySelectorFor(host: String, port: Int, protocol: String): ProxySelector =
-        when (protocol.uppercase()) {
-            "SOCKS5", "SOCKS" -> object : ProxySelector() {
-                private val socks = Proxy(Proxy.Type.SOCKS, InetSocketAddress(host, port))
-                override fun select(uri: URI?): List<Proxy> = listOf(socks)
-                override fun connectFailed(uri: URI?, sa: SocketAddress?, e: IOException?) {}
+    /** 仅构造 HTTP 代理的 ProxySelector；JDK HttpClient 不支持 SOCKS，严禁传入 SOCKS。 */
+    private fun proxySelectorForHttp(host: String, port: Int): ProxySelector =
+        ProxySelector.of(InetSocketAddress(host, port))
+
+    private fun acquireManagedClient(route: ResolvedRoute): ManagedHttpClient {
+        return when (route) {
+            is ResolvedRoute.Direct -> {
+                directManagedClient.tryAcquire()
+                directManagedClient
             }
-            else -> ProxySelector.of(InetSocketAddress(host, port))
+            is ResolvedRoute.HttpProxy -> {
+                require(route.endpoint.protocol == "HTTP") { "HTTP client pool only accepts HTTP proxy" }
+                while (true) {
+                    val managed = proxyClients.computeIfAbsent(route.endpoint) { ep ->
+                        ManagedHttpClient(
+                            HttpClient.newBuilder()
+                                .connectTimeout(Duration.ofSeconds(15))
+                                .followRedirects(HttpClient.Redirect.NEVER)
+                                .proxy(proxySelectorForHttp(ep.host, ep.port))
+                                .build()
+                        )
+                    }
+                    if (managed.tryAcquire()) {
+                        if (route.generation != configGeneration.get()) {
+                            if (proxyClients.remove(route.endpoint, managed)) {
+                                managed.retire()
+                            }
+                        }
+                        return managed
+                    }
+                    proxyClients.remove(route.endpoint, managed)
+                }
+                @Suppress("UNREACHABLE_CODE")
+                throw IllegalStateException("Unreachable")
+            }
+            is ResolvedRoute.Socks5Proxy -> {
+                throw IllegalStateException("SOCKS5 代理禁止走 JDK HttpClient，请走显式 SOCKS5 通道")
+            }
         }
+    }
 
-    private fun clientForEndpoint(endpoint: ProxyEndpoint): HttpClient =
-        proxyClients.computeIfAbsent(endpoint) { ep ->
-            HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(15))
-                .followRedirects(HttpClient.Redirect.NORMAL)
-                .proxy(proxySelectorFor(ep.host, ep.port, ep.protocol))
-                .build()
-        }
-
-    /** 解析当前请求应使用的代理端点（自建局域网源自动绕过全局代理直连）。 */
-    private fun resolveEffectiveProxyEndpoint(type: SourceType?, url: String? = null): ProxyEndpoint? {
-        val cfg = type?.let { sourceProxyOverrides[it] }
+    /** 单次请求解析唯一路由与配置代际快照（自建局域网源跟随全局时自动直连）。 */
+    internal fun resolveRoute(type: SourceType?, url: String? = null): ResolvedRoute {
+        val gen = configGeneration.get()
+        val overrides = sourceProxyOverrides
+        val global = globalProxy
+        val legacyPolicy = proxyPolicy
+        val cfg = type?.let { overrides[it] }
         val isSelfHosted = type in setOf(SourceType.KOMGA, SourceType.KAVITA, SourceType.OPDS)
         if (isSelfHosted &&
             (cfg == null || cfg.mode == SourceProxyMode.FOLLOW_GLOBAL) &&
             url != null &&
             isPrivateOrLocalHost(url)
         ) {
+            return ResolvedRoute.Direct(gen)
+        }
+        val endpoint = resolveSourceProxy(
+            type = type,
+            global = global,
+            overrides = overrides,
+            legacyFollowGlobal = legacyPolicy,
+        ) ?: return ResolvedRoute.Direct(gen)
+        return if (endpoint.protocol == "SOCKS5") {
+            ResolvedRoute.Socks5Proxy(endpoint, gen)
+        } else {
+            ResolvedRoute.HttpProxy(endpoint, gen)
+        }
+    }
+
+    /** 仅用于 HTTP 代理或直连场景；遇到 SOCKS5 明确拒绝以防止 JDK HttpClient 静默直连。 */
+    internal fun resolveClient(type: SourceType?, url: String? = null): HttpClient {
+        return when (val route = resolveRoute(type, url)) {
+            is ResolvedRoute.Direct -> directClient
+            is ResolvedRoute.HttpProxy -> {
+                proxyClients.computeIfAbsent(route.endpoint) { ep ->
+                    ManagedHttpClient(
+                        HttpClient.newBuilder()
+                            .connectTimeout(Duration.ofSeconds(15))
+                            .followRedirects(HttpClient.Redirect.NEVER)
+                            .proxy(proxySelectorForHttp(ep.host, ep.port))
+                            .build()
+                    )
+                }.client
+            }
+            is ResolvedRoute.Socks5Proxy -> {
+                throw IllegalStateException("SOCKS5 代理禁止使用 JDK HttpClient，请改用 Http.executeRaw / Http.openStream")
+            }
+        }
+    }
+
+    internal fun isSensitiveAuthHeader(name: String): Boolean =
+        name.trim().lowercase() in SENSITIVE_AUTH_HEADERS
+
+    internal fun isOriginAllowed(url: String, allowedOrigins: Set<String>): Boolean =
+        allowedOrigins.any { origin -> origin.isNotBlank() && isSameOriginUrl(url, origin) }
+
+    internal fun authorizedOriginsFor(
+        url: String,
+        type: SourceType?,
+        authPolicy: AuthHeaderPolicy,
+    ): Set<String> = when (authPolicy) {
+        AuthHeaderPolicy.None -> emptySet()
+        is AuthHeaderPolicy.ExplicitOnly -> authPolicy.allowedOrigins.filter { it.isNotBlank() }.toSet()
+        AuthHeaderPolicy.RuntimeDefault -> when {
+            type != null -> SourceConfig.baseUrl(type).takeIf { it.isNotBlank() }?.let(::setOf) ?: emptySet()
+            else -> setOf(url)
+        }
+    }
+
+    internal fun resolveRedirectStep(
+        currentUrl: String,
+        currentMethod: String,
+        currentBody: String?,
+        currentHeaders: Map<String, String>,
+        status: Int,
+        locationHeader: String?,
+        allowedAuthOrigins: Set<String>,
+    ): RedirectDecision? {
+        if (status !in setOf(301, 302, 303, 307, 308)) return null
+        val loc = locationHeader?.trim().orEmpty()
+        if (loc.isEmpty()) return null
+        val curUri = runCatching { URI.create(currentUrl) }.getOrNull() ?: return null
+        val nextUri = runCatching { curUri.resolve(loc) }.getOrNull() ?: return null
+        val curScheme = curUri.scheme?.lowercase()
+        val nextScheme = nextUri.scheme?.lowercase()
+        // CONSTRAINT: 仅允许 http/https 且拒绝 https -> http 降级重定向。
+        if ((nextScheme != "http" && nextScheme != "https") ||
+            (curScheme == "https" && nextScheme == "http")
+        ) {
             return null
         }
-        return resolveSourceProxy(
-            type = type,
-            global = currentProxy(),
-            overrides = sourceProxyOverrides,
-            legacyFollowGlobal = proxyPolicy,
+        val keepAuth = isSameOriginUrl(currentUrl, nextUri.toString()) && isOriginAllowed(nextUri.toString(), allowedAuthOrigins)
+        val nextUrl = if (keepAuth) nextUri.toString() else stripSensitiveQueryParams(nextUri.toString())
+        var nextMethod = currentMethod
+        var nextBody = currentBody
+        if (status == 303 || (status in setOf(301, 302) && currentMethod.equals("POST", ignoreCase = true))) {
+            nextMethod = "GET"
+            nextBody = null
+        }
+        val nextHeaders = currentHeaders.filterKeys { k ->
+            if (!keepAuth && isSensitiveAuthHeader(k)) return@filterKeys false
+            if (nextBody == null && currentBody != null && k.equals("Content-Type", ignoreCase = true)) {
+                return@filterKeys false
+            }
+            true
+        }
+        return RedirectDecision(
+            nextUrl = nextUrl,
+            nextMethod = nextMethod,
+            nextBody = nextBody,
+            nextHeaders = nextHeaders,
         )
     }
 
-    /** 按源选 client：仅用于 HTTP 代理或直连；SOCKS5 由 [sendViaSocks5] 接管以避免 JDK HttpClient 静默直连。 */
-    internal fun resolveClient(type: SourceType?, url: String? = null): HttpClient {
-        val endpoint = resolveEffectiveProxyEndpoint(type, url)
-        return endpoint?.let(::clientForEndpoint) ?: directClient
+    private fun extractHeaderMap(conn: java.net.HttpURLConnection): Map<String, List<String>> = buildMap {
+        conn.headerFields?.forEach { (k, v) ->
+            if (!k.isNullOrBlank() && v != null) {
+                put(k, v.filterNotNull())
+            }
+        }
     }
 
-    private fun clientFor(type: SourceType?, url: String? = null): HttpClient = resolveClient(type, url)
-
-    private data class Socks5DetailedResponse(
-        val status: Int,
-        val bytes: ByteArray,
-        val etag: String?,
-    )
-
     /**
-     * 通过原生 HttpURLConnection + Proxy.Type.SOCKS 执行可取消请求。
+     * 统一底层请求入口（直连 / HTTP 代理 / SOCKS5 显式路由 + 统一认证目的地裁剪 + 逐跳重定向守卫）。
      *
      * CONSTRAINT: JDK java.net.http.HttpClient（JDK-8214516）不支持 SOCKS 代理并会静默回退直连，
      * 因此所有 SOCKS5 通道必须走 HttpURLConnection(Proxy.Type.SOCKS)，严禁静默绕过代理。
      */
-    private suspend fun sendViaSocks5(
-        endpoint: ProxyEndpoint,
+    internal suspend fun executeRaw(
+        method: String = "GET",
         url: String,
-        headers: Map<String, String>,
-        body: String?,
-        type: SourceType?,
-        timeoutMillis: Long,
+        headers: Map<String, String> = emptyMap(),
+        body: String? = null,
+        sourceType: SourceType? = null,
+        timeoutMillis: Long = 30_000L,
+        authPolicy: AuthHeaderPolicy = AuthHeaderPolicy.RuntimeDefault,
         discardBody: Boolean = false,
-    ): Pair<Int, ByteArray> {
-        val detailed = sendViaSocks5Detailed(endpoint, url, headers, body, type, timeoutMillis, discardBody)
-        return detailed.status to detailed.bytes
+        followRedirects: Boolean = true,
+    ): RawHttpResponse {
+        val route = resolveRoute(sourceType, url)
+        val allowedOrigins = authorizedOriginsFor(url, sourceType, authPolicy)
+        val mergedHeaders = buildMergedHeaders(url, headers, sourceType, authPolicy)
+        val wireUrl = attachKavitaMediaAuthIfNeeded(url, mergedHeaders, sourceType, allowedOrigins, authPolicy)
+        return when (route) {
+            is ResolvedRoute.Socks5Proxy -> executeViaSocks5(
+                endpoint = route.endpoint,
+                method = method,
+                url = wireUrl,
+                initialHeaders = mergedHeaders,
+                body = body,
+                timeoutMillis = timeoutMillis,
+                allowedAuthOrigins = allowedOrigins,
+                discardBody = discardBody,
+                followRedirects = followRedirects,
+            )
+            is ResolvedRoute.Direct, is ResolvedRoute.HttpProxy -> executeViaHttpClient(
+                route = route,
+                method = method,
+                url = wireUrl,
+                initialHeaders = mergedHeaders,
+                body = body,
+                timeoutMillis = timeoutMillis,
+                allowedAuthOrigins = allowedOrigins,
+                discardBody = discardBody,
+                followRedirects = followRedirects,
+            )
+        }
     }
 
-    private suspend fun sendViaSocks5Detailed(
-        endpoint: ProxyEndpoint,
+    /**
+     * 统一流式请求入口（支持 SSE 与大文件分片/单流下载，覆盖直连 / HTTP 代理 / SOCKS5）。
+     */
+    internal suspend fun <T> openStream(
+        method: String = "GET",
         url: String,
-        headers: Map<String, String>,
+        headers: Map<String, String> = emptyMap(),
+        body: String? = null,
+        sourceType: SourceType? = null,
+        connectTimeoutMillis: Long = 15_000L,
+        readTimeoutMillis: Long = 180_000L,
+        authPolicy: AuthHeaderPolicy = AuthHeaderPolicy.RuntimeDefault,
+        followRedirects: Boolean = true,
+        onResponse: suspend (StreamHttpResponse) -> T,
+    ): T {
+        val route = resolveRoute(sourceType, url)
+        val allowedOrigins = authorizedOriginsFor(url, sourceType, authPolicy)
+        val mergedHeaders = buildMergedHeaders(url, headers, sourceType, authPolicy)
+        return when (route) {
+            is ResolvedRoute.Socks5Proxy -> openStreamViaSocks5(
+                endpoint = route.endpoint,
+                method = method,
+                url = url,
+                initialHeaders = mergedHeaders,
+                body = body,
+                connectTimeoutMillis = connectTimeoutMillis,
+                readTimeoutMillis = readTimeoutMillis,
+                allowedAuthOrigins = allowedOrigins,
+                followRedirects = followRedirects,
+                onResponse = onResponse,
+            )
+            is ResolvedRoute.Direct, is ResolvedRoute.HttpProxy -> openStreamViaHttpClient(
+                route = route,
+                method = method,
+                url = url,
+                initialHeaders = mergedHeaders,
+                body = body,
+                readTimeoutMillis = readTimeoutMillis,
+                allowedAuthOrigins = allowedOrigins,
+                followRedirects = followRedirects,
+                onResponse = onResponse,
+            )
+        }
+    }
+
+    private suspend fun executeViaHttpClient(
+        route: ResolvedRoute,
+        method: String,
+        url: String,
+        initialHeaders: Map<String, String>,
         body: String?,
-        type: SourceType?,
         timeoutMillis: Long,
-        discardBody: Boolean = false,
-    ): Socks5DetailedResponse {
-        val mergedHeaders = buildMergedHeaders(url, headers, type)
+        allowedAuthOrigins: Set<String>,
+        discardBody: Boolean,
+        followRedirects: Boolean,
+    ): RawHttpResponse {
+        val managed = acquireManagedClient(route)
+        try {
+            var currentUrl = url
+            var currentMethod = method
+            var currentBody = body
+            var currentHeaders = initialHeaders
+            var redirects = 0
+            while (true) {
+                val req = buildJdkRequest(currentUrl, currentMethod, currentHeaders, currentBody, Duration.ofMillis(timeoutMillis))
+                val resp = sendAsyncCancellable(managed.client, req, discardBody)
+                val status = resp.status
+                if (followRedirects && redirects < MAX_REDIRECTS) {
+                    val loc = resp.firstHeader("Location")
+                    val next = resolveRedirectStep(
+                        currentUrl = currentUrl,
+                        currentMethod = currentMethod,
+                        currentBody = currentBody,
+                        currentHeaders = currentHeaders,
+                        status = status,
+                        locationHeader = loc,
+                        allowedAuthOrigins = allowedAuthOrigins,
+                    )
+                    if (next != null) {
+                        currentUrl = next.nextUrl
+                        currentMethod = next.nextMethod
+                        currentBody = next.nextBody
+                        currentHeaders = next.nextHeaders
+                        redirects++
+                        continue
+                    }
+                }
+                return resp
+            }
+        } finally {
+            managed.release()
+        }
+    }
+
+    private suspend fun sendAsyncCancellable(
+        client: HttpClient,
+        req: HttpRequest,
+        discardBody: Boolean,
+    ): RawHttpResponse = kotlinx.coroutines.suspendCancellableCoroutine { continuation ->
+        if (discardBody) {
+            val future = client.sendAsync(req, HttpResponse.BodyHandlers.discarding())
+            continuation.invokeOnCancellation { future.cancel(true) }
+            future.whenComplete { response, error ->
+                if (error != null) {
+                    continuation.resumeWith(Result.failure(error.cause ?: error))
+                } else {
+                    continuation.resumeWith(
+                        Result.success(
+                            RawHttpResponse(
+                                status = response.statusCode(),
+                                body = ByteArray(0),
+                                headers = response.headers().map(),
+                            )
+                        )
+                    )
+                }
+            }
+        } else {
+            val future = client.sendAsync(req, HttpResponse.BodyHandlers.ofByteArray())
+            continuation.invokeOnCancellation { future.cancel(true) }
+            future.whenComplete { response, error ->
+                if (error != null) {
+                    continuation.resumeWith(Result.failure(error.cause ?: error))
+                } else {
+                    continuation.resumeWith(
+                        Result.success(
+                            RawHttpResponse(
+                                status = response.statusCode(),
+                                body = response.body() ?: ByteArray(0),
+                                headers = response.headers().map(),
+                            )
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun <T> openStreamViaHttpClient(
+        route: ResolvedRoute,
+        method: String,
+        url: String,
+        initialHeaders: Map<String, String>,
+        body: String?,
+        readTimeoutMillis: Long,
+        allowedAuthOrigins: Set<String>,
+        followRedirects: Boolean,
+        onResponse: suspend (StreamHttpResponse) -> T,
+    ): T {
+        val managed = acquireManagedClient(route)
+        try {
+            var currentUrl = url
+            var currentMethod = method
+            var currentBody = body
+            var currentHeaders = initialHeaders
+            var redirects = 0
+            while (true) {
+                val req = buildJdkRequest(currentUrl, currentMethod, currentHeaders, currentBody, Duration.ofMillis(readTimeoutMillis))
+                val resp = kotlinx.coroutines.suspendCancellableCoroutine<HttpResponse<InputStream>> { continuation ->
+                    val future = managed.client.sendAsync(req, HttpResponse.BodyHandlers.ofInputStream())
+                    continuation.invokeOnCancellation { future.cancel(true) }
+                    future.whenComplete { response, error ->
+                        if (error != null) {
+                            continuation.resumeWith(Result.failure(error.cause ?: error))
+                        } else {
+                            continuation.resumeWith(Result.success(response))
+                        }
+                    }
+                }
+                val status = resp.statusCode()
+                val headerMap = resp.headers().map()
+                if (followRedirects && redirects < MAX_REDIRECTS) {
+                    val loc = resp.headers().firstValue("Location").orElse(null)
+                    val next = resolveRedirectStep(
+                        currentUrl = currentUrl,
+                        currentMethod = currentMethod,
+                        currentBody = currentBody,
+                        currentHeaders = currentHeaders,
+                        status = status,
+                        locationHeader = loc,
+                        allowedAuthOrigins = allowedAuthOrigins,
+                    )
+                    if (next != null) {
+                        runCatching { resp.body().close() }
+                        currentUrl = next.nextUrl
+                        currentMethod = next.nextMethod
+                        currentBody = next.nextBody
+                        currentHeaders = next.nextHeaders
+                        redirects++
+                        continue
+                    }
+                }
+                return resp.body().use { stream ->
+                    coroutineScope {
+                        // CONSTRAINT: 响应头到达后由独立 UNDISPATCHED 协程在 Cancelling 阶段立刻关闭流，唤醒阻塞中的 InputStream.read()。
+                        val cancelCloser = launch(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
+                            try {
+                                awaitCancellation()
+                            } finally {
+                                runCatching { stream.close() }
+                            }
+                        }
+                        try {
+                            onResponse(StreamHttpResponse(status = status, headers = headerMap, body = stream))
+                        } catch (e: Throwable) {
+                            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                            throw e
+                        } finally {
+                            cancelCloser.cancel()
+                        }
+                    }
+                }
+            }
+        } finally {
+            managed.release()
+        }
+    }
+
+    private suspend fun executeViaSocks5(
+        endpoint: ProxyEndpoint,
+        method: String,
+        url: String,
+        initialHeaders: Map<String, String>,
+        body: String?,
+        timeoutMillis: Long,
+        allowedAuthOrigins: Set<String>,
+        discardBody: Boolean,
+        followRedirects: Boolean,
+    ): RawHttpResponse {
         val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress(endpoint.host, endpoint.port))
         return withContext(Dispatchers.IO) {
             var currentUrl = url
-            var currentMethod = if (body == null) "GET" else "POST"
+            var currentMethod = method
             var currentBody = body
-            var currentHeaders = mergedHeaders
+            var currentHeaders = initialHeaders
             val connTimeout = timeoutMillis.coerceAtMost(15_000L).toInt().coerceAtLeast(1_000)
-            val readTimeout = timeoutMillis.toInt().coerceAtLeast(1_000)
+            val readTimeout = timeoutMillis.coerceAtMost(Int.MAX_VALUE.toLong()).toInt().coerceAtLeast(1_000)
             var redirects = 0
             while (true) {
                 val conn = (URI.create(currentUrl).toURL().openConnection(proxy) as java.net.HttpURLConnection)
@@ -265,23 +754,23 @@ object Http {
                             conn.outputStream.use { it.write(payload) }
                         }
                         val status = conn.responseCode
-                        val loc = if (status in setOf(301, 302, 303, 307, 308) && redirects < 5) {
+                        val headerMap = extractHeaderMap(conn)
+                        val loc = if (followRedirects && redirects < MAX_REDIRECTS) {
                             conn.getHeaderField("Location")?.trim().orEmpty()
                         } else {
                             ""
                         }
-                        if (loc.isNotEmpty()) {
-                            Triple(status, ByteArray(0) to null, loc)
+                        if (loc.isNotEmpty() && status in setOf(301, 302, 303, 307, 308)) {
+                            Pair(RawHttpResponse(status, ByteArray(0), headerMap), loc)
                         } else {
-                            val respEtag = conn.getHeaderField("ETag")?.trim()?.takeIf { it.isNotEmpty() }
                             val stream = if (status in 200..299) conn.inputStream else conn.errorStream
-                            val bytes = if (discardBody) {
+                            val bytes = if (discardBody || currentMethod.equals("HEAD", ignoreCase = true)) {
                                 runCatching { stream?.use { it.transferTo(java.io.OutputStream.nullOutputStream()) } }
                                 ByteArray(0)
                             } else {
                                 stream?.use { it.readBytes() } ?: ByteArray(0)
                             }
-                            Triple(status, bytes to respEtag, "")
+                            Pair(RawHttpResponse(status, bytes, headerMap), "")
                         }
                     } catch (e: Throwable) {
                         kotlinx.coroutines.currentCoroutineContext().ensureActive()
@@ -291,39 +780,115 @@ object Http {
                         runCatching { conn.disconnect() }
                     }
                 }
-                val (status, payloadPair, loc) = step
-                val (bytes, respEtag) = payloadPair
+                val (resp, loc) = step
                 if (loc.isNotEmpty()) {
-                    val nextUri = runCatching { URI.create(currentUrl).resolve(loc) }.getOrNull()
-                        ?: return@withContext Socks5DetailedResponse(status, ByteArray(0), respEtag)
-                    val nextUrl = nextUri.toString()
-                    // 遵循 Redirect.NORMAL：仅允许 http/https 且拒绝 https -> http 降级重定向
-                    val curScheme = URI.create(currentUrl).scheme?.lowercase()
-                    val nextScheme = nextUri.scheme?.lowercase()
-                    if ((nextScheme != "http" && nextScheme != "https") ||
-                        (curScheme == "https" && nextScheme == "http")
-                    ) {
-                        return@withContext Socks5DetailedResponse(status, ByteArray(0), respEtag)
+                    val next = resolveRedirectStep(
+                        currentUrl = currentUrl,
+                        currentMethod = currentMethod,
+                        currentBody = currentBody,
+                        currentHeaders = currentHeaders,
+                        status = resp.status,
+                        locationHeader = loc,
+                        allowedAuthOrigins = allowedAuthOrigins,
+                    )
+                    if (next != null) {
+                        currentUrl = next.nextUrl
+                        currentMethod = next.nextMethod
+                        currentBody = next.nextBody
+                        currentHeaders = next.nextHeaders
+                        redirects++
+                        continue
                     }
-                    if (!isSameOriginUrl(currentUrl, nextUrl)) {
-                        currentHeaders = currentHeaders.filterKeys { k ->
-                            !k.equals("Authorization", ignoreCase = true) &&
-                                !k.equals("X-API-Key", ignoreCase = true) &&
-                                !k.equals("Cookie", ignoreCase = true)
-                        }
-                    }
-                    if (status == 303 || (status in setOf(301, 302) && currentMethod == "POST")) {
-                        currentMethod = "GET"
-                        currentBody = null
-                    }
-                    currentUrl = nextUrl
-                    redirects++
-                    continue
                 }
-                return@withContext Socks5DetailedResponse(status, bytes, respEtag)
+                return@withContext resp
             }
             @Suppress("UNREACHABLE_CODE")
-            Socks5DetailedResponse(0, ByteArray(0), null)
+            RawHttpResponse(0, ByteArray(0), emptyMap())
+        }
+    }
+
+    private suspend fun <T> openStreamViaSocks5(
+        endpoint: ProxyEndpoint,
+        method: String,
+        url: String,
+        initialHeaders: Map<String, String>,
+        body: String?,
+        connectTimeoutMillis: Long,
+        readTimeoutMillis: Long,
+        allowedAuthOrigins: Set<String>,
+        followRedirects: Boolean,
+        onResponse: suspend (StreamHttpResponse) -> T,
+    ): T {
+        val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress(endpoint.host, endpoint.port))
+        return withContext(Dispatchers.IO) {
+            var currentUrl = url
+            var currentMethod = method
+            var currentBody = body
+            var currentHeaders = initialHeaders
+            val connTimeout = connectTimeoutMillis.coerceIn(1_000L, 60_000L).toInt()
+            val readTimeout = readTimeoutMillis.coerceIn(1_000L, Int.MAX_VALUE.toLong()).toInt()
+            var redirects = 0
+            while (true) {
+                val conn = (URI.create(currentUrl).toURL().openConnection(proxy) as java.net.HttpURLConnection)
+                val cancelHolder = launch(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
+                    try {
+                        awaitCancellation()
+                    } finally {
+                        runCatching { conn.disconnect() }
+                    }
+                }
+                var redirectedTo: RedirectDecision? = null
+                try {
+                    conn.instanceFollowRedirects = false
+                    conn.connectTimeout = connTimeout
+                    conn.readTimeout = readTimeout
+                    conn.requestMethod = currentMethod
+                    currentHeaders.forEach { (k, v) -> conn.setRequestProperty(k, v) }
+                    if (currentBody != null) {
+                        conn.doOutput = true
+                        val payload = currentBody.toByteArray(Charsets.UTF_8)
+                        conn.outputStream.use { it.write(payload) }
+                    }
+                    val status = conn.responseCode
+                    val headerMap = extractHeaderMap(conn)
+                    if (followRedirects && redirects < MAX_REDIRECTS) {
+                        val loc = conn.getHeaderField("Location")
+                        val next = resolveRedirectStep(
+                            currentUrl = currentUrl,
+                            currentMethod = currentMethod,
+                            currentBody = currentBody,
+                            currentHeaders = currentHeaders,
+                            status = status,
+                            locationHeader = loc,
+                            allowedAuthOrigins = allowedAuthOrigins,
+                        )
+                        if (next != null) {
+                            redirectedTo = next
+                        }
+                    }
+                    if (redirectedTo == null) {
+                        val rawStream = (if (status in 200..299) conn.inputStream else conn.errorStream)
+                            ?: InputStream.nullInputStream()
+                        return@withContext rawStream.use { stream ->
+                            onResponse(StreamHttpResponse(status = status, headers = headerMap, body = stream))
+                        }
+                    }
+                } catch (e: Throwable) {
+                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                    throw e
+                } finally {
+                    cancelHolder.cancel()
+                    runCatching { conn.disconnect() }
+                }
+                val next = redirectedTo
+                currentUrl = next.nextUrl
+                currentMethod = next.nextMethod
+                currentBody = next.nextBody
+                currentHeaders = next.nextHeaders
+                redirects++
+            }
+            @Suppress("UNREACHABLE_CODE")
+            error("unreachable")
         }
     }
 
@@ -411,7 +976,7 @@ object Http {
     private fun probeHttp(host: String, port: Int): String? = try {
         HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(8))
-            .proxy(proxySelectorFor(host, port, "HTTP"))
+            .proxy(proxySelectorForHttp(host, port))
             .build()
             .use { client ->
                 val targets = listOf("https://www.google.com/generate_204", "https://api.bgm.tv/")
@@ -461,41 +1026,23 @@ object Http {
         val merged = if (!etag.isNullOrBlank()) headers + ("If-None-Match" to etag.trim()) else headers
         val resolvedType = sourceType ?: inferSourceType(url, merged)
         RateLimiterRegistry.acquire(resolvedType)
-        val socks = resolveEffectiveProxyEndpoint(resolvedType, url)?.takeIf { it.protocol == "SOCKS5" }
-        if (socks != null) {
-            return withTransferDeadline(timeoutMillis) {
-                val res = sendViaSocks5Detailed(socks, url, merged, null, resolvedType, timeoutMillis)
-                if (res.status == 304) {
-                    return@withTransferDeadline ConditionalTextResponse(304, "", res.etag ?: etag)
-                }
-                val text = res.bytes.decodeToString()
-                if (res.status !in 200..299 || res.status == 210) {
-                    throw HttpException(url, res.status, text.take(300))
-                }
-                ConditionalTextResponse(res.status, text, res.etag)
-            }
-        }
         return withTransferDeadline(timeoutMillis) {
-            kotlinx.coroutines.suspendCancellableCoroutine { continuation ->
-                val request = buildRequest(url, merged, null, resolvedType, Duration.ofMillis(timeoutMillis))
-                val future = clientFor(resolvedType, url).sendAsync(request, HttpResponse.BodyHandlers.ofString(Charsets.UTF_8))
-                continuation.invokeOnCancellation { future.cancel(true) }
-                future.whenComplete { response, error ->
-                    if (error != null) {
-                        continuation.resumeWith(Result.failure(error.cause ?: error))
-                        return@whenComplete
-                    }
-                    val status = response.statusCode()
-                    val respEtag = response.headers().firstValue("ETag").orElse(null)?.trim()?.takeIf { it.isNotEmpty() }
-                    if (status == 304) {
-                        continuation.resumeWith(Result.success(ConditionalTextResponse(304, "", respEtag ?: etag)))
-                    } else if (status !in 200..299 || status == 210) {
-                        continuation.resumeWith(Result.failure(HttpException(url, status, response.body().orEmpty().take(300))))
-                    } else {
-                        continuation.resumeWith(Result.success(ConditionalTextResponse(status, response.body().orEmpty(), respEtag)))
-                    }
-                }
+            val res = executeRaw(
+                method = "GET",
+                url = url,
+                headers = merged,
+                body = null,
+                sourceType = resolvedType,
+                timeoutMillis = timeoutMillis,
+            )
+            if (res.status == 304) {
+                return@withTransferDeadline ConditionalTextResponse(304, "", res.etag ?: etag)
             }
+            val text = res.body.decodeToString()
+            if (res.status !in 200..299 || res.status == 210) {
+                throw HttpException(url, res.status, text.take(300))
+            }
+            ConditionalTextResponse(res.status, text, res.etag)
         }
     }
 
@@ -510,42 +1057,26 @@ object Http {
     internal suspend fun getCopyApiText(url: String, headers: Map<String, String>): String {
         CopyGuard.shared.checkOrThrow()
         RateLimiterRegistry.acquire(SourceType.COPYMANGA)
-        val socks = resolveEffectiveProxyEndpoint(SourceType.COPYMANGA, url)?.takeIf { it.protocol == "SOCKS5" }
-        if (socks != null) {
-            return withTransferDeadline(8_000L) {
-                val (status, bytes) = sendViaSocks5(socks, url, headers, null, SourceType.COPYMANGA, 8_000L)
-                val bodyText = bytes.decodeToString()
-                if (status != 200) {
-                    val snippet = bodyText.take(300)
-                    if (status in setOf(210, 429)) {
-                        classifyCopyRestriction(snippet, status)?.let { (kind, sec) ->
-                            CopyGuard.shared.report(kind, sec)
-                        }
-                    }
-                    throw HttpException("copy-api", status, snippet)
-                }
-                bodyText
-            }
-        }
         return withTransferDeadline(8_000L) {
-            kotlinx.coroutines.suspendCancellableCoroutine { continuation ->
-                val request = buildRequest(url, headers, null, SourceType.COPYMANGA, Duration.ofSeconds(8))
-                val future = clientFor(SourceType.COPYMANGA).sendAsync(request, HttpResponse.BodyHandlers.ofString(Charsets.UTF_8))
-                continuation.invokeOnCancellation { future.cancel(true) }
-                future.whenComplete { response, error ->
-                    if (error != null) continuation.resumeWith(Result.failure(error.cause ?: error))
-                    else if (response.statusCode() != 200) {
-                        val status = response.statusCode()
-                        val snippet = response.body().orEmpty().take(300)
-                        if (status in setOf(210, 429)) {
-                            classifyCopyRestriction(snippet, status)?.let { (kind, sec) ->
-                                CopyGuard.shared.report(kind, sec)
-                            }
-                        }
-                        continuation.resumeWith(Result.failure(HttpException("copy-api", status, snippet)))
-                    } else continuation.resumeWith(Result.success(response.body()))
+            val res = executeRaw(
+                method = "GET",
+                url = url,
+                headers = headers,
+                body = null,
+                sourceType = SourceType.COPYMANGA,
+                timeoutMillis = 8_000L,
+            )
+            val bodyText = res.body.decodeToString()
+            if (res.status != 200) {
+                val snippet = bodyText.take(300)
+                if (res.status in setOf(210, 429)) {
+                    classifyCopyRestriction(snippet, res.status)?.let { (kind, sec) ->
+                        CopyGuard.shared.report(kind, sec)
+                    }
                 }
+                throw HttpException("copy-api", res.status, snippet)
             }
+            bodyText
         }
     }
 
@@ -560,15 +1091,20 @@ object Http {
         headers: Map<String, String> = emptyMap(),
         sourceType: SourceType? = null,
         skipRateLimit: Boolean = true,
+        authPolicy: AuthHeaderPolicy = AuthHeaderPolicy.RuntimeDefault,
     ): Int {
         if (!skipRateLimit) RateLimiterRegistry.acquire(sourceType, applyJitter = false)
-        val socks = resolveEffectiveProxyEndpoint(sourceType, url)?.takeIf { it.protocol == "SOCKS5" }
-        if (socks != null) {
-            return sendViaSocks5(socks, url, headers, null, sourceType, 10_000L, discardBody = true).first
-        }
-        return withContext(Dispatchers.IO) {
-            val request = buildRequest(url, headers, null, sourceType, Duration.ofSeconds(10))
-            clientFor(sourceType, url).send(request, HttpResponse.BodyHandlers.discarding()).statusCode()
+        return withTransferDeadline(10_000L) {
+            executeRaw(
+                method = "GET",
+                url = url,
+                headers = headers,
+                body = null,
+                sourceType = sourceType,
+                timeoutMillis = 10_000L,
+                authPolicy = authPolicy,
+                discardBody = true,
+            ).status
         }
     }
 
@@ -618,26 +1154,19 @@ object Http {
 
     /** 可取消的缩略图请求：离开页面时立即取消传输、释放推荐队列许可。 */
     internal suspend fun getThumbnailBytes(url: String, timeoutSeconds: Long = 12): ByteArray {
-        val socks = resolveEffectiveProxyEndpoint(null, url)?.takeIf { it.protocol == "SOCKS5" }
-        if (socks != null) {
-            return withTransferDeadline(timeoutSeconds * 1000) {
-                val (status, bytes) = sendViaSocks5(socks, url, emptyMap(), null, null, timeoutSeconds * 1000)
-                if (status !in 200..299) throw HttpException(url, status, "thumbnail")
-                bytes
-            }
-        }
-        return withTransferDeadline(timeoutSeconds * 1000) {
-            kotlinx.coroutines.suspendCancellableCoroutine { continuation ->
-                val request = buildRequest(url, emptyMap(), null, null, Duration.ofSeconds(timeoutSeconds))
-                val future = clientFor(null).sendAsync(request, HttpResponse.BodyHandlers.ofByteArray())
-                continuation.invokeOnCancellation { future.cancel(true) }
-                future.whenComplete { response, error ->
-                    if (error != null) continuation.resumeWith(Result.failure(error.cause ?: error))
-                    else if (response.statusCode() !in 200..299)
-                        continuation.resumeWith(Result.failure(HttpException(url, response.statusCode(), "thumbnail")))
-                    else continuation.resumeWith(Result.success(response.body()))
-                }
-            }
+        val timeoutMillis = timeoutSeconds * 1000
+        return withTransferDeadline(timeoutMillis) {
+            val res = executeRaw(
+                method = "GET",
+                url = url,
+                headers = emptyMap(),
+                body = null,
+                sourceType = null,
+                timeoutMillis = timeoutMillis,
+                authPolicy = AuthHeaderPolicy.None,
+            )
+            if (res.status !in 200..299) throw HttpException(url, res.status, "thumbnail")
+            res.body
         }
     }
 
@@ -669,40 +1198,52 @@ object Http {
     private fun userAgentFor(type: SourceType?): String =
         type?.let { SourceConfig.userAgent(it) } ?: UA
 
-    private fun buildMergedHeaders(
+    internal fun buildMergedHeaders(
         url: String,
         headers: Map<String, String>,
         type: SourceType?,
+        authPolicy: AuthHeaderPolicy = AuthHeaderPolicy.RuntimeDefault,
     ): Map<String, String> = buildMap {
+        val allowedOrigins = authorizedOriginsFor(url, type, authPolicy)
+        val allowAuth = isOriginAllowed(url, allowedOrigins)
         if (headers.keys.none { it.equals("User-Agent", ignoreCase = true) }) {
             put("User-Agent", userAgentFor(type))
         }
-        if (type != null) {
-            val isSelfHosted = type == SourceType.KOMGA || type == SourceType.KAVITA || type == SourceType.OPDS
-            val allowAuth = !isSelfHosted || isSameOriginUrl(url, SourceConfig.baseUrl(type))
-            if (allowAuth) {
-                SourceConfig.authHeaders(type).forEach { (k, v) -> put(k, v) }
-            }
+        if (authPolicy == AuthHeaderPolicy.RuntimeDefault && type != null && allowAuth) {
+            SourceConfig.authHeaders(type).forEach { (k, v) -> put(k, v) }
         }
         headers.forEach { (k, v) ->
+            if (isSensitiveAuthHeader(k) && !allowAuth) {
+                return@forEach
+            }
             keys.firstOrNull { it.equals(k, ignoreCase = true) }?.let { remove(it) }
             put(k, v)
         }
     }
 
-    /** 组装请求（`request` 与 `statusOf` 共用，避免两处 UA/头逻辑漂移）。 */
-    private fun buildRequest(
+    private fun buildJdkRequest(
         url: String,
+        method: String,
         headers: Map<String, String>,
         body: String?,
-        type: SourceType?,
         timeout: Duration,
     ): HttpRequest {
         val builder = HttpRequest.newBuilder(URI.create(url)).timeout(timeout)
-        buildMergedHeaders(url, headers, type).forEach { (k, v) -> builder.header(k, v) }
-        if (body == null) builder.GET() else builder.POST(HttpRequest.BodyPublishers.ofString(body))
+        headers.forEach { (k, v) -> builder.header(k, v) }
+        val publisher = if (body == null) {
+            HttpRequest.BodyPublishers.noBody()
+        } else {
+            HttpRequest.BodyPublishers.ofString(body, Charsets.UTF_8)
+        }
+        builder.method(method.uppercase(), publisher)
         return builder.build()
     }
+
+    internal fun stripSensitiveQueryParams(url: String): String =
+        app.gamanga.desktop.source.stripSensitiveQueryParams(url)
+
+    internal fun sanitizeUrlForLog(url: String): String =
+        app.gamanga.desktop.source.sanitizeUrlForLog(url)
 
     private suspend fun request(
         url: String,
@@ -722,43 +1263,25 @@ object Http {
             isImage -> RateLimiterRegistry.acquireImage(resolvedType)
             else -> RateLimiterRegistry.acquire(resolvedType)
         }
-        val socks = resolveEffectiveProxyEndpoint(resolvedType, url)?.takeIf { it.protocol == "SOCKS5" }
-        if (socks != null) {
-            return withTransferDeadline(timeoutMillis) {
-                val (status, respBytes) = sendViaSocks5(socks, url, headers, body, resolvedType, timeoutMillis)
-                if (status !in 200..299 || status == 210) {
-                    val snippet = respBytes.decodeToString().take(300)
-                    if (resolvedType == SourceType.COPYMANGA && status in setOf(210, 429)) {
-                        classifyCopyRestriction(snippet, status)?.let { (kind, sec) ->
-                            CopyGuard.shared.report(kind, sec)
-                        }
-                    }
-                    throw HttpException(url, status, snippet)
-                }
-                respBytes
-            }
-        }
         return withTransferDeadline(timeoutMillis) {
-            kotlinx.coroutines.suspendCancellableCoroutine { continuation ->
-                val request = buildRequest(url, headers, body, resolvedType, Duration.ofMillis(timeoutMillis))
-                val future = clientFor(resolvedType, url).sendAsync(request, HttpResponse.BodyHandlers.ofByteArray())
-                continuation.invokeOnCancellation { future.cancel(true) }
-                future.whenComplete { response, error ->
-                    if (error != null) continuation.resumeWith(Result.failure(error.cause ?: error))
-                    else if (response.statusCode() !in 200..299 || response.statusCode() == 210) {
-                        val status = response.statusCode()
-                        val snippet = response.body().decodeToString().take(300)
-                        if (resolvedType == SourceType.COPYMANGA && status in setOf(210, 429)) {
-                            classifyCopyRestriction(snippet, status)?.let { (kind, sec) ->
-                                CopyGuard.shared.report(kind, sec)
-                            }
-                        }
-                        continuation.resumeWith(Result.failure(
-                            HttpException(url, status, snippet)
-                        ))
-                    } else continuation.resumeWith(Result.success(response.body()))
+            val res = executeRaw(
+                method = if (body == null) "GET" else "POST",
+                url = url,
+                headers = headers,
+                body = body,
+                sourceType = resolvedType,
+                timeoutMillis = timeoutMillis,
+            )
+            if (res.status !in 200..299 || res.status == 210) {
+                val snippet = res.body.decodeToString().take(300)
+                if (resolvedType == SourceType.COPYMANGA && res.status in setOf(210, 429)) {
+                    classifyCopyRestriction(snippet, res.status)?.let { (kind, sec) ->
+                        CopyGuard.shared.report(kind, sec)
+                    }
                 }
+                throw HttpException(url, res.status, snippet)
             }
+            res.body
         }
     }
 }
@@ -850,7 +1373,14 @@ internal fun inferSourceType(url: String, headers: Map<String, String> = emptyMa
                 host.contains("mangafuna") || host.contains("mangafunb") -> return SourceType.COPYMANGA
             host.contains("g-mh") || host.contains("godamh") || host.contains("baozimh") || host.contains("apikk") -> return SourceType.GODA
         }
-        SourceType.entries.filter { it != SourceType.LOCAL }.forEach { t ->
+        val remoteSources = SourceType.entries.filter { it != SourceType.LOCAL }
+        remoteSources.forEach { t ->
+            val knownUrls = SourceConfig.bases(t) + SourceConfig.apiBaseUrls(t)
+            if (knownUrls.any { base -> isSameOriginUrl(raw, base) }) {
+                return t
+            }
+        }
+        remoteSources.forEach { t ->
             val knownHosts = (SourceConfig.bases(t) + SourceConfig.apiBaseUrls(t))
                 .mapNotNull { base -> runCatching { URI(base).host?.lowercase() }.getOrNull() }
             if (knownHosts.any { known -> host == known || host.endsWith(".$known") }) {
@@ -872,5 +1402,99 @@ internal fun isTransientImageFailure(error: Throwable): Boolean = when (error) {
     else -> false
 }
 
-class HttpException(url: String, val status: Int, val snippet: String) :
-    RuntimeException("HTTP $status @ $url: $snippet")
+class HttpException(rawUrl: String, val status: Int, rawSnippet: String) :
+    RuntimeException("HTTP $status @ ${sanitizeUrlForLog(rawUrl)}: ${app.gamanga.desktop.core.sanitizeText(rawSnippet)}") {
+    val url: String = sanitizeUrlForLog(rawUrl)
+    val snippet: String = app.gamanga.desktop.core.sanitizeText(rawSnippet)
+}
+
+private val SENSITIVE_QUERY_PARAM_NAMES = setOf(
+    "apikey",
+    "api_key",
+    "token",
+    "access_token",
+    "auth_key",
+    "authkey",
+    "password",
+    "passwd",
+    "secret",
+)
+
+/**
+ * 剥离 URL 查询串中的敏感认证参数（保留其余查询参数与片段），
+ * 确保持久化记录、备份、断点缓存与跨源重定向不携带明文凭据。
+ */
+internal fun stripSensitiveQueryParams(url: String): String {
+    val qIdx = url.indexOf('?')
+    if (qIdx < 0) return url
+    val hashIdx = url.indexOf('#', startIndex = qIdx + 1)
+    val base = url.substring(0, qIdx)
+    val query = if (hashIdx >= 0) url.substring(qIdx + 1, hashIdx) else url.substring(qIdx + 1)
+    val fragment = if (hashIdx >= 0) url.substring(hashIdx) else ""
+    if (query.isEmpty()) return url
+    var changed = false
+    val kept = query.split('&').filter { pair ->
+        val rawName = pair.substringBefore('=').trim()
+        val decodedName = runCatching { java.net.URLDecoder.decode(rawName, Charsets.UTF_8) }
+            .getOrDefault(rawName)
+            .lowercase()
+        val drop = decodedName in SENSITIVE_QUERY_PARAM_NAMES
+        if (drop) changed = true
+        !drop
+    }
+    if (!changed) return url
+    val rebuiltQuery = kept.joinToString("&")
+    return if (rebuiltQuery.isEmpty()) "$base$fragment" else "$base?$rebuiltQuery$fragment"
+}
+
+/** 脱敏用于异常消息或日志的 URL（去除内联 userinfo 密码与敏感查询参数）。 */
+internal fun sanitizeUrlForLog(url: String): String {
+    val noQuerySecrets = stripSensitiveQueryParams(url)
+    return noQuerySecrets.replace(
+        Regex("""([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]+:[^/\s@]+@)"""),
+        "$1***@",
+    )
+}
+
+internal fun isKavitaMediaUrl(url: String): Boolean {
+    val path = runCatching { URI(url).path }.getOrNull()?.lowercase() ?: return false
+    return path.startsWith("/api/image/") || path.startsWith("/api/reader/image")
+}
+
+/**
+ * 兼容依赖查询参数鉴权的旧版 Kavita 媒体端点：仅在发往受信任同源且目标为 Kavita 媒体路径时，
+ * 在出站前临时附加本机运行时 API Key；不修改任何持久化或缓存键 URL。
+ */
+internal fun attachKavitaMediaAuthIfNeeded(
+    url: String,
+    headers: Map<String, String>,
+    type: SourceType?,
+    allowedOrigins: Set<String>,
+    authPolicy: AuthHeaderPolicy,
+): String {
+    if (type != SourceType.KAVITA || authPolicy == AuthHeaderPolicy.None) return url
+    if (!Http.isOriginAllowed(url, allowedOrigins) || !isKavitaMediaUrl(url)) return url
+    val query = runCatching { URI(url).rawQuery }.getOrNull().orEmpty()
+    val hasApiKey = query.split('&').any { pair ->
+        pair.substringBefore('=').equals("apiKey", ignoreCase = true)
+    }
+    if (hasApiKey) return url
+    val headerKey = headers.entries
+        .firstOrNull { it.key.equals("x-api-key", ignoreCase = true) }
+        ?.value
+        ?.trim()
+        .orEmpty()
+    val runtimeKey = if (authPolicy == AuthHeaderPolicy.RuntimeDefault) {
+        SourceConfig.effective(SourceType.KAVITA).apiKey.trim()
+    } else {
+        ""
+    }
+    val key = headerKey.ifEmpty { runtimeKey }
+    if (key.isEmpty()) return url
+    val encoded = java.net.URLEncoder.encode(key, Charsets.UTF_8)
+    val hashIdx = url.indexOf('#')
+    val beforeHash = if (hashIdx >= 0) url.substring(0, hashIdx) else url
+    val fragment = if (hashIdx >= 0) url.substring(hashIdx) else ""
+    val sep = if ('?' in beforeHash) '&' else '?'
+    return "$beforeHash${sep}apiKey=$encoded$fragment"
+}

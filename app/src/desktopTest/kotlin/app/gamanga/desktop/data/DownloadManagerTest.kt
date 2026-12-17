@@ -1349,4 +1349,362 @@ class DownloadManagerTest {
             parent.toFile().deleteRecursively()
         }
     }
+
+    @Test
+    fun `pause then immediate resume while old run is draining does not drop new run or exceed concurrency`() = runBlocking {
+        importManga()
+        val chapterId = "286"
+        val taskId = "komiic:228#$chapterId"
+        val firstEntered = CompletableDeferred<Unit>()
+        val releaseFirstCleanup = java.util.concurrent.CountDownLatch(1)
+        val runCounter = java.util.concurrent.atomic.AtomicInteger(0)
+        val inFlight = java.util.concurrent.atomic.AtomicInteger(0)
+        val peakInFlight = java.util.concurrent.atomic.AtomicInteger(0)
+
+        val m = DownloadManager(
+            db = db,
+            rootDir = rootDir,
+            libraryRepository = repository,
+            maxParallelChapters = 1,
+            maxParallelPages = 1,
+            pagesOf = { _, _ ->
+                listOf(
+                    PageImage("https://img.example/0.jpg"),
+                    PageImage("https://img.example/1.jpg"),
+                )
+            },
+            fetchPage = { page, _ ->
+                val activeNow = inFlight.incrementAndGet()
+                peakInFlight.accumulateAndGet(activeNow, ::maxOf)
+                try {
+                    val callNo = runCounter.incrementAndGet()
+                    if (callNo == 1) {
+                        firstEntered.complete(Unit)
+                        // 模拟旧请求在阻塞 IO 中晚于 pause+resume 才退出
+                        try {
+                            kotlinx.coroutines.awaitCancellation()
+                        } finally {
+                            releaseFirstCleanup.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                        }
+                    }
+                    "img-${page.url}".toByteArray()
+                } finally {
+                    inFlight.decrementAndGet()
+                }
+            },
+        )
+
+        m.enqueue("komiic:228", listOf(SourceChapter(id = chapterId, name = "286", index = 0)))
+        withTimeout(5_000) { firstEntered.await() }
+
+        // 旧任务仍卡在取消收尾前就立刻暂停并恢复
+        m.pauseTask(taskId)
+        m.resumeTask(taskId)
+        delay(80)
+        // 放行旧任务收尾：旧 finally 绝不能把已重入队的新运行移出队列
+        releaseFirstCleanup.countDown()
+
+        awaitIdle(m)
+        assertEquals(DownloadStatus.COMPLETED, m.tasks.value[taskId]?.status)
+        assertEquals(2, m.localPages(taskId).size)
+        assertEquals(1, peakInFlight.get(), "同章新实例必须等待旧实例退出后启动，实际并发峰值=${peakInFlight.get()}")
+    }
+
+    @Test
+    fun `default download fetchPage uses single-shot image bucket so 502 retries exactly 3 times`() = runBlocking {
+        importManga()
+        val hits502 = java.util.concurrent.atomic.AtomicInteger(0)
+        val hits429 = java.util.concurrent.atomic.AtomicInteger(0)
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/img-502.jpg") { ex ->
+            hits502.incrementAndGet()
+            ex.sendResponseHeaders(502, -1)
+            ex.close()
+        }
+        server.createContext("/img-429.jpg") { ex ->
+            hits429.incrementAndGet()
+            ex.sendResponseHeaders(429, -1)
+            ex.close()
+        }
+        server.start()
+        try {
+            val port = server.address.port
+            val dm = DownloadManager(
+                db = db,
+                rootDir = rootDir,
+                libraryRepository = repository,
+                pagesOf = { _, chId ->
+                    if (chId == "c502") listOf(PageImage("http://127.0.0.1:$port/img-502.jpg"))
+                    else listOf(PageImage("http://127.0.0.1:$port/img-429.jpg"))
+                },
+            )
+            dm.enqueue(
+                "komiic:228",
+                listOf(
+                    SourceChapter(id = "c502", name = "502测试", index = 0),
+                    SourceChapter(id = "c429", name = "429测试", index = 1),
+                ),
+            )
+            awaitIdle(dm)
+            assertEquals(DownloadStatus.FAILED, dm.tasks.value["komiic:228#c502"]?.status)
+            assertEquals(DownloadStatus.FAILED, dm.tasks.value["komiic:228#c429"]?.status)
+            assertEquals(3, hits502.get(), "502 应严格遵守单层 3 次重试预算，而非双重重试放大到 6 次")
+            assertEquals(1, hits429.get(), "429 限流应立即停止，不重试")
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun `relocate persists new root before deleting old data and preserves old root on pref failure`() = runBlocking {
+        importManga()
+        val m = DownloadManager(
+            db = db,
+            rootDir = rootDir,
+            libraryRepository = repository,
+            pagesOf = { _, _ -> listOf(PageImage("https://img.example/0.jpg")) },
+            fetchPage = { _, _ -> "page-bytes".toByteArray() },
+            persistRootPath = { throw java.io.IOException("simulated pref write failure") },
+        )
+        m.enqueue("komiic:228", listOf(SourceChapter(id = "286", name = "286", index = 0)))
+        awaitIdle(m)
+
+        val newRoot = Files.createTempDirectory("gamanga-dl-pref-fail-")
+        try {
+            val err = m.relocate(newRoot)
+            assertNotNull(err, "持久化新路径失败时 relocate 应报错")
+            assertEquals(rootDir.toAbsolutePath().normalize(), m.rootDir().toAbsolutePath().normalize())
+            assertTrue(
+                chapterDirOf("komiic:228", "286").resolve("0000.jpg").toFile().isFile,
+                "持久化失败时旧目录数据必须完整保留",
+            )
+            assertFalse(
+                newRoot.resolve(DownloadManager.sanitizePathSegment("komiic:228")).toFile().exists(),
+                "持久化失败时新目录已发布的副本应回滚清理",
+            )
+        } finally {
+            newRoot.toFile().deleteRecursively()
+        }
+
+        // 正常迁移：服务内先持久化 PREF_DOWNLOAD_ROOT 再清旧根
+        val okRoot = Files.createTempDirectory("gamanga-dl-pref-ok-")
+        try {
+            val mOk = DownloadManager(
+                db = db,
+                rootDir = rootDir,
+                libraryRepository = repository,
+                pagesOf = { _, _ -> listOf(PageImage("https://img.example/0.jpg")) },
+                fetchPage = { _, _ -> "page-bytes".toByteArray() },
+            )
+            assertNull(mOk.relocate(okRoot))
+            assertEquals(
+                okRoot.toAbsolutePath().normalize().toString(),
+                repository.getPref(LibraryRepository.PREF_DOWNLOAD_ROOT),
+                "relocate 必须在服务内部持久化 PREF_DOWNLOAD_ROOT",
+            )
+            assertTrue(okRoot.resolve(DownloadManager.sanitizePathSegment("komiic:228")).toFile().isDirectory)
+            assertFalse(rootDir.resolve(DownloadManager.sanitizePathSegment("komiic:228")).toFile().exists())
+        } finally {
+            okRoot.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `recoverPendingRelocation cleans uncommitted copying artifacts and completes committed old-root cleanup`() = runBlocking {
+        importManga()
+        val seg = DownloadManager.sanitizePathSegment("komiic:228")
+        val initial = manager()
+        initial.enqueue("komiic:228", listOf(SourceChapter(id = "286", name = "286", index = 0)))
+        awaitIdle(initial)
+
+        // 场景 1：COPYING 未提交（当前根仍为 oldRoot）-> 清理 newRoot 的临时目录、已发布目录及标记文件，后续可再次迁移到同一目标
+        val targetUncommitted = Files.createTempDirectory("gamanga-dl-recover-uncommitted-")
+        try {
+            val tempMoveDir = Files.createDirectories(targetUncommitted.resolve(".gamanga-move-crash"))
+            Files.writeString(tempMoveDir.resolve("partial.bin"), "tmp")
+            val publishedDir = Files.createDirectories(targetUncommitted.resolve(seg).resolve("286"))
+            Files.writeString(publishedDir.resolve("0000.jpg"), "stale-copy")
+            Files.writeString(targetUncommitted.resolve(".gamanga-downloads"), "Gamanga downloads cache root\n")
+            Files.writeString(targetUncommitted.resolve(".gamanga-owned-dirs.json"), "[\"$seg\"]")
+
+            val payload = """{"phase":"COPYING","oldRoot":"${rootDir.toAbsolutePath().normalize().toString().replace("\\", "\\\\")}","newRoot":"${targetUncommitted.toAbsolutePath().normalize().toString().replace("\\", "\\\\")}","whitelist":["$seg"]}"""
+            db.mangaQueries.upsertPref("download.relocateState", payload)
+
+            val recovered = manager()
+            assertFalse(Files.exists(tempMoveDir), "未提交恢复必须清理 .gamanga-move-* 临时目录")
+            assertFalse(Files.exists(targetUncommitted.resolve(seg)), "未提交恢复必须清理已发布到新根的白名单目录")
+            assertFalse(Files.exists(targetUncommitted.resolve(".gamanga-downloads")), "无其他归属目录时必须清理新根标记文件")
+            assertFalse(Files.exists(targetUncommitted.resolve(".gamanga-owned-dirs.json")), "无其他归属目录时必须清理新根归属清单")
+            assertEquals("", db.mangaQueries.selectPref("download.relocateState").executeAsOneOrNull().orEmpty())
+            assertTrue(chapterDirOf("komiic:228", "286").resolve("0000.jpg").toFile().isFile, "旧根权威数据必须完好")
+            assertNull(recovered.relocate(targetUncommitted), "清理干净后再次迁移到同一目标目录必须成功")
+            assertTrue(targetUncommitted.resolve(seg).resolve("286").resolve("0000.jpg").toFile().isFile)
+        } finally {
+            targetUncommitted.toFile().deleteRecursively()
+        }
+
+        // 场景 2：COPYING 已提交（当前根已是 newRoot）-> 清理 newRoot 残留临时目录并补清 oldRoot 白名单目录（保留 oldRoot 旁路文件）
+        val oldCommitted = Files.createTempDirectory("gamanga-dl-recover-old-committed-")
+        val newCommitted = Files.createTempDirectory("gamanga-dl-recover-new-committed-")
+        try {
+            Files.writeString(oldCommitted.resolve(".gamanga-downloads"), "Gamanga downloads cache root\n")
+            val oldMangaFile = Files.createDirectories(oldCommitted.resolve(seg).resolve("286")).resolve("0000.jpg")
+            Files.writeString(oldMangaFile, "old-copy")
+            val oldForeignFile = oldCommitted.resolve("keep.txt").also { Files.writeString(it, "keep") }
+
+            Files.writeString(newCommitted.resolve(".gamanga-downloads"), "Gamanga downloads cache root\n")
+            val newStageDir = Files.createDirectories(newCommitted.resolve(".gamanga-move-leftover"))
+            Files.writeString(newStageDir.resolve("tmp.bin"), "tmp")
+            val newMangaFile = Files.createDirectories(newCommitted.resolve(seg).resolve("286")).resolve("0000.jpg")
+            Files.writeString(newMangaFile, "new-copy")
+
+            val payload = """{"phase":"COPYING","oldRoot":"${oldCommitted.toAbsolutePath().normalize().toString().replace("\\", "\\\\")}","newRoot":"${newCommitted.toAbsolutePath().normalize().toString().replace("\\", "\\\\")}","whitelist":["$seg"]}"""
+            db.mangaQueries.upsertPref("download.relocateState", payload)
+
+            DownloadManager(db = db, rootDir = newCommitted, libraryRepository = repository, pagesOf = ::pagesOf, fetchPage = ::fetchPage)
+            assertFalse(Files.exists(newStageDir), "已提交恢复应清理新根残留临时目录")
+            assertTrue(Files.isRegularFile(newMangaFile), "新根漫画文件必须保留")
+            assertFalse(Files.exists(oldCommitted.resolve(seg)), "已提交恢复必须补清旧根白名单目录")
+            assertTrue(Files.isRegularFile(oldForeignFile), "旧根旁路文件必须保留")
+            assertEquals("", db.mangaQueries.selectPref("download.relocateState").executeAsOneOrNull().orEmpty())
+        } finally {
+            oldCommitted.toFile().deleteRecursively()
+            newCommitted.toFile().deleteRecursively()
+        }
+
+        // 场景 3：CLEANING_OLD（当前根已是 newRoot）-> 续清 oldRoot 白名单目录并保留旁路文件
+        val oldCleaning = Files.createTempDirectory("gamanga-dl-recover-old-cleaning-")
+        val newCleaning = Files.createTempDirectory("gamanga-dl-recover-new-cleaning-")
+        try {
+            Files.writeString(oldCleaning.resolve(".gamanga-downloads"), "Gamanga downloads cache root\n")
+            Files.createDirectories(oldCleaning.resolve(seg).resolve("286")).resolve("0000.jpg")
+                .also { Files.writeString(it, "old-copy") }
+            val oldForeign = oldCleaning.resolve("notes.txt").also { Files.writeString(it, "stay") }
+            Files.writeString(newCleaning.resolve(".gamanga-downloads"), "Gamanga downloads cache root\n")
+
+            val payload = """{"phase":"CLEANING_OLD","oldRoot":"${oldCleaning.toAbsolutePath().normalize().toString().replace("\\", "\\\\")}","newRoot":"${newCleaning.toAbsolutePath().normalize().toString().replace("\\", "\\\\")}","whitelist":["$seg"]}"""
+            db.mangaQueries.upsertPref("download.relocateState", payload)
+
+            DownloadManager(db = db, rootDir = newCleaning, libraryRepository = repository, pagesOf = ::pagesOf, fetchPage = ::fetchPage)
+            assertFalse(Files.exists(oldCleaning.resolve(seg)), "CLEANING_OLD 恢复必须续清旧根白名单目录")
+            assertTrue(Files.isRegularFile(oldForeign), "CLEANING_OLD 恢复不得触碰旧根旁路文件")
+            assertEquals("", db.mangaQueries.selectPref("download.relocateState").executeAsOneOrNull().orEmpty())
+        } finally {
+            oldCleaning.toFile().deleteRecursively()
+            newCleaning.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `relocate blocks resumeAll and resumeTask during migration and rolls back empty-cache pref failure cleanly`() = runBlocking {
+        importManga()
+        // 子场景 1：空缓存迁移持久化失败时，返回配置保存失败文案且回滚清理新根标记文件
+        val emptyFailTarget = Files.createTempDirectory("gamanga-dl-empty-pref-fail-")
+        try {
+            val dmEmpty = DownloadManager(
+                db = db,
+                rootDir = rootDir,
+                libraryRepository = repository,
+                pagesOf = ::pagesOf,
+                fetchPage = ::fetchPage,
+                persistRootPath = { throw java.io.IOException("simulated empty pref failure") },
+            )
+            val err = dmEmpty.relocate(emptyFailTarget)
+            assertNotNull(err)
+            assertTrue(err.contains("无法保存新的缓存路径配置"), "空缓存持久化失败应返回配置保存失败文案，实际：$err")
+            assertFalse(Files.exists(emptyFailTarget.resolve(".gamanga-downloads")), "回滚后应清理新建的标记文件")
+            assertFalse(Files.exists(emptyFailTarget.resolve(".gamanga-owned-dirs.json")), "回滚后应清理新建的归属清单")
+        } finally {
+            emptyFailTarget.toFile().deleteRecursively()
+        }
+
+        // 子场景 2：迁移进行期间调用 resumeAll / resumeTask 不得并发启动下载写入旧根
+        val copyEntered = java.util.concurrent.CountDownLatch(1)
+        val releaseCopy = java.util.concurrent.CountDownLatch(1)
+        val fetchDuringRelocate = AtomicInteger(0)
+        val inRelocate = java.util.concurrent.atomic.AtomicBoolean(false)
+        val targetRoot = Files.createTempDirectory("gamanga-dl-relocate-isolate-")
+        try {
+            val dm = DownloadManager(
+                db = db,
+                rootDir = rootDir,
+                libraryRepository = repository,
+                pagesOf = { _, _ -> listOf(PageImage("https://img.example/0.jpg")) },
+                fetchPage = { _, _ ->
+                    if (inRelocate.get()) fetchDuringRelocate.incrementAndGet()
+                    "bytes".toByteArray()
+                },
+                copyDirectory = { src, dst ->
+                    copyEntered.countDown()
+                    releaseCopy.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                    check(app.gamanga.desktop.core.SafeFileOps.copyTreeSafelyNoFollow(src, dst))
+                },
+            )
+            dm.enqueue("komiic:228", listOf(SourceChapter(id = "286", name = "286", index = 0)))
+            awaitIdle(dm)
+
+            // 入队第二个暂停章节，用于测试迁移期间 resumeAll/resumeTask 隔离
+            dm.pauseAll()
+            dm.enqueue("komiic:228", listOf(SourceChapter(id = "287", name = "287", index = 1)))
+            val task2Id = DownloadManager.chapterLocalId("komiic:228", "287")
+
+            inRelocate.set(true)
+            val relocateThread = Thread {
+                assertNull(dm.relocate(targetRoot))
+            }.apply { start() }
+
+            assertTrue(copyEntered.await(5, java.util.concurrent.TimeUnit.SECONDS), "应进入迁移复制阶段")
+            dm.resumeTask(task2Id)
+            dm.resumeAll()
+            delay(150)
+            assertEquals(0, fetchDuringRelocate.get(), "迁移期间调用 resumeTask/resumeAll 不得启动并发下载")
+
+            inRelocate.set(false)
+            releaseCopy.countDown()
+            relocateThread.join(5_000)
+            assertFalse(relocateThread.isAlive, "迁移线程应正常结束")
+
+            // 迁移完成后手动恢复任务应落到新根
+            dm.resumeAll()
+            awaitIdle(dm)
+            assertEquals(DownloadStatus.COMPLETED, dm.tasks.value[task2Id]?.status)
+            assertTrue(
+                targetRoot.resolve(DownloadManager.sanitizePathSegment("komiic:228"))
+                    .resolve("287").resolve("0000.jpg").toFile().isFile,
+                "迁移后恢复的任务必须落盘到新根目录",
+            )
+        } finally {
+            releaseCopy.countDown()
+            targetRoot.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `clearAllCache waits for in-flight download cleanup before deleting root`() = runBlocking {
+        importManga()
+        val entered = CompletableDeferred<Unit>()
+        val cleanupFinished = java.util.concurrent.atomic.AtomicBoolean(false)
+        val dm = DownloadManager(
+            db = db,
+            rootDir = rootDir,
+            libraryRepository = repository,
+            pagesOf = { _, _ -> listOf(PageImage("https://img.example/0.jpg")) },
+            fetchPage = { _, _ ->
+                entered.complete(Unit)
+                try {
+                    kotlinx.coroutines.awaitCancellation()
+                } finally {
+                    Thread.sleep(150)
+                    cleanupFinished.set(true)
+                }
+            },
+        )
+        dm.enqueue("komiic:228", listOf(SourceChapter(id = "286", name = "286", index = 0)))
+        withTimeout(5_000) { entered.await() }
+
+        assertTrue(dm.clearAllCache())
+        assertTrue(cleanupFinished.get(), "clearAllCache 必须等待在途协程退出收尾后再完成清理")
+        assertTrue(dm.tasks.value.isEmpty())
+        assertFalse(Files.exists(rootDir.resolve(DownloadManager.sanitizePathSegment("komiic:228"))))
+    }
 }

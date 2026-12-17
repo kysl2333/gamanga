@@ -20,17 +20,57 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
+/** 换源候选目录完整性状态。 */
+enum class CandidateCatalogStatus {
+    /** 尚未拉取章节列表。 */
+    UNLOADED,
+    /** 包含至少一条真实章节，且不含仅导航入口占位项，可安全提交换源。 */
+    COMPLETE,
+    /** 包含部分真实章节与仅导航入口占位项，目录未取全，禁止直接提交换源。 */
+    PARTIAL,
+    /** 仅含阅读入口占位项，无任何真实章节，禁止提交换源。 */
+    NAVIGATION_ONLY,
+    /** 已拉取但返回空列表，禁止提交换源。 */
+    EMPTY,
+}
+
 /** 一个可迁移的候选（另一个源上的同一本书）。 */
 data class MigrateCandidate(
     val source: SourceType,
     val manga: SourceManga,
-    /** 拉失败时为空列表（UI 标「章节未知」）。 */
+    /** 拉失败或尚未预拉时为空列表（UI 标「章节未知」）。 */
     val chapters: List<SourceChapter>,
     /** 3 完全相同 / 2 包含 / 1 仅作者。 */
     val score: Int,
     /** 「标题完全相同」「标题包含」「仅作者匹配」。 */
     val matchLabel: String,
-)
+    /** 是否已经执行过章节列表拉取。 */
+    val chaptersLoaded: Boolean = chapters.isNotEmpty(),
+    /** 最近一次章节列表拉取失败原因（null 表示未失败）。 */
+    val fetchError: String? = null,
+) {
+    /** 过滤掉仅导航入口后的真实章节列表。 */
+    val realChapters: List<SourceChapter>
+        get() = chapters.filterNot { it.navigationOnly }
+
+    /** 是否包含仅导航入口占位项。 */
+    val hasNavigationOnly: Boolean
+        get() = chapters.any { it.navigationOnly }
+
+    /** 候选目录完整性状态。 */
+    val catalogStatus: CandidateCatalogStatus
+        get() = when {
+            !chaptersLoaded && chapters.isEmpty() -> CandidateCatalogStatus.UNLOADED
+            realChapters.isEmpty() && hasNavigationOnly -> CandidateCatalogStatus.NAVIGATION_ONLY
+            realChapters.isEmpty() -> CandidateCatalogStatus.EMPTY
+            hasNavigationOnly -> CandidateCatalogStatus.PARTIAL
+            else -> CandidateCatalogStatus.COMPLETE
+        }
+
+    /** 仅当目录完整且至少有一条真实章节时允许提交换源。 */
+    val isMigratable: Boolean
+        get() = catalogStatus == CandidateCatalogStatus.COMPLETE
+}
 
 /** 迁移计划（预览用，纯数据，不写库）。 */
 data class MigrationPlan(
@@ -78,7 +118,9 @@ object SourceMigration {
      * 章节数未知（拉取失败）按 0 排——它至少还能被用户选中，只是排在已知话数的后面。
      */
     private val candidateOrder: Comparator<MigrateCandidate> =
-        compareByDescending<MigrateCandidate> { it.score }.thenByDescending { it.chapters.size }
+        compareByDescending<MigrateCandidate> { it.score }
+            .thenByDescending { it.isMigratable }
+            .thenByDescending { it.realChapters.size }
 
     /**
      * 并发搜其他源，等全部回来后排序返回。
@@ -141,13 +183,23 @@ object SourceMigration {
         val oldChapters = repository.chaptersOf(entry.id).sortedBy { it.index }
         val progress = repository.progressOf(entry.id)
         val fromCount = oldChapters.size
-        val toCount = candidate.chapters.size
+        val realChapters = candidate.realChapters.sortedBy { it.index }
+        val toCount = realChapters.size
 
+        when (candidate.catalogStatus) {
+            CandidateCatalogStatus.NAVIGATION_ONLY -> {
+                return MigrationPlan(entry, fromCount, candidate, -1, 0, "新源仅返回阅读入口，没有真实章节目录，无法迁移")
+            }
+            CandidateCatalogStatus.PARTIAL -> {
+                return MigrationPlan(entry, fromCount, candidate, -1, 0, "新源章节目录未取全，无法安全迁移")
+            }
+            CandidateCatalogStatus.UNLOADED, CandidateCatalogStatus.EMPTY -> {
+                return MigrationPlan(entry, fromCount, candidate, -1, 0, "新源章节列表为空，迁移后无法阅读")
+            }
+            CandidateCatalogStatus.COMPLETE -> Unit
+        }
         if (progress == null) {
             return MigrationPlan(entry, fromCount, candidate, -1, 0, "旧书没有阅读进度，迁移后从第一话开始")
-        }
-        if (toCount == 0) {
-            return MigrationPlan(entry, fromCount, candidate, -1, 0, "新源章节列表为空，迁移后从第一话开始")
         }
 
         val oldPos = oldChapters.indexOfFirst { it.id == progress.chapterId }
@@ -157,7 +209,7 @@ object SourceMigration {
         }
 
         val targetIndex = alignIndex(oldPos, fromCount, toCount)
-        val targetChapter = candidate.chapters[targetIndex]
+        val targetChapter = realChapters[targetIndex]
         val page = if (targetChapter.pageCount > 0) {
             progress.page.coerceIn(0, targetChapter.pageCount - 1)
         } else {
@@ -200,15 +252,29 @@ object SourceMigration {
      */
     fun execute(repository: LibraryRepository, plan: MigrationPlan): String {
         val candidate = plan.to
-        // 第 0 步：先挡住「新源没有章节」——此时旧数据还完好，可以安全放弃
-        check(candidate.chapters.isNotEmpty()) { "新源没有返回章节列表，已取消迁移（原书未改动）" }
+        // 第 0 步：事务前校验有效真实章节与目录完整性，避免删除旧书后导入空目录或残缺目录
+        when (candidate.catalogStatus) {
+            CandidateCatalogStatus.NAVIGATION_ONLY ->
+                error("新源仅返回阅读入口，没有真实章节列表，已取消迁移（原书未改动）")
+            CandidateCatalogStatus.PARTIAL ->
+                error("新源章节目录未取全，已取消迁移（原书未改动）")
+            CandidateCatalogStatus.UNLOADED, CandidateCatalogStatus.EMPTY ->
+                error("新源没有返回真实章节列表，已取消迁移（原书未改动）")
+            CandidateCatalogStatus.COMPLETE -> Unit
+        }
+        val realChapters = candidate.realChapters.sortedBy { it.index }
+        check(realChapters.isNotEmpty()) { "新源没有返回真实章节列表，已取消迁移（原书未改动）" }
 
-        return repository.migrateAtomically { executeValidated(repository, plan) }.also { newId ->
+        return repository.migrateAtomically { executeValidated(repository, plan, realChapters) }.also { newId ->
             AppLog.i(TAG, "换源完成：${plan.from.id} → $newId（${candidate.source}）")
         }
     }
 
-    private fun executeValidated(repository: LibraryRepository, plan: MigrationPlan): String {
+    private fun executeValidated(
+        repository: LibraryRepository,
+        plan: MigrationPlan,
+        realChapters: List<SourceChapter>,
+    ): String {
         val candidate = plan.to
         val oldId = plan.from.id
 
@@ -230,24 +296,24 @@ object SourceMigration {
             repository.removeFromLibrary(oldId)
         }
 
-        // 第 3 步：导入新源（新 source + sourceMangaId → 新本地 id）
-        val newId = repository.importFromSource(candidate.source, candidate.manga, candidate.chapters)
+        // 第 3 步：导入新源（使用已校验的同一批真实章节，确保导入与对齐完全一致）
+        val newId = repository.importFromSource(candidate.source, candidate.manga, realChapters)
 
         // 第 4 步：已读 / 点过按对齐关系搬过去。
         // 只在旧状态里为 true / >0 时写——批量写 200 话会产生 200 次状态推送，
         // 没读过的章节本来默认就是 0，不需要写。
-        val toCount = candidate.chapters.size
+        val toCount = realChapters.size
         oldChapters.forEachIndexed { oldPos, old ->
             if (!old.read && old.lastOpenedAt <= 0) return@forEachIndexed
-            val target = candidate.chapters[alignIndex(oldPos, oldChapters.size, toCount)]
+            val target = realChapters[alignIndex(oldPos, oldChapters.size, toCount)]
             val newChapterId = "$newId#${target.id}"
             if (old.read) repository.setChapterRead(newChapterId, true)
             if (old.lastOpenedAt > 0) repository.setChapterOpened(newChapterId)
         }
 
         // 第 5 步：进度。页码取预览算好的值；总页数优先用新章节页数（未知时沿用旧值）
-        if (plan.alignedChapterIndex in candidate.chapters.indices) {
-            val target = candidate.chapters[plan.alignedChapterIndex]
+        if (plan.alignedChapterIndex in realChapters.indices) {
+            val target = realChapters[plan.alignedChapterIndex]
             val totalPages = when {
                 target.pageCount > 0 -> target.pageCount
                 oldProgress != null && oldProgress.totalPages > 0 -> oldProgress.totalPages
@@ -318,27 +384,40 @@ object SourceMigration {
         }
     }
 
-    /** 按需补拉单个候选的章节列表（用于用户点选未预拉章节的候选，例如拷贝源的第 2/3 条候选）。 */
-    suspend fun fetchChaptersForCandidate(candidate: MigrateCandidate): MigrateCandidate =
+    /** 按需补拉单个候选的章节列表（用于用户点选未预拉章节的候选，或强制重试刷新目录）。 */
+    suspend fun fetchChaptersForCandidate(
+        candidate: MigrateCandidate,
+        force: Boolean = false,
+    ): MigrateCandidate =
         withContext(Dispatchers.IO) {
-            if (candidate.chapters.isNotEmpty()) return@withContext candidate
-            val adapter = Sources.of(candidate.source) ?: return@withContext candidate
+            if (!force && candidate.chaptersLoaded) return@withContext candidate
+            val adapter = Sources.of(candidate.source) ?: return@withContext candidate.copy(
+                chaptersLoaded = false,
+                fetchError = "未找到对应漫画源适配器",
+            )
             fetchChaptersForCandidate(adapter, candidate)
         }
 
-    private suspend fun fetchChaptersForCandidate(
+    internal suspend fun fetchChaptersForCandidate(
         adapter: SourceAdapter,
         cand: MigrateCandidate,
     ): MigrateCandidate {
-        val chapters = try {
-            adapter.chapters(cand.manga.sourceId)
+        return try {
+            val chapters = adapter.chapters(cand.manga.sourceId)
+            cand.copy(
+                chapters = chapters.sortedBy { it.index },
+                chaptersLoaded = true,
+                fetchError = null,
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
             AppLog.w(TAG, "拉章节失败 ${adapter.type}/${cand.manga.sourceId}：${e.message}")
-            emptyList()
+            cand.copy(
+                chaptersLoaded = false,
+                fetchError = e.message?.takeIf { it.isNotBlank() } ?: e::class.simpleName ?: "网络异常",
+            )
         }
-        return cand.copy(chapters = chapters.sortedBy { it.index })
     }
 
     /**

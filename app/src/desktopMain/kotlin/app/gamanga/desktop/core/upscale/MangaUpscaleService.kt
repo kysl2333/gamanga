@@ -95,6 +95,7 @@ object MangaUpscaleService {
         val model: UpscaleModelId,
         val job: Deferred<PageBitmapPayload?>,
         val promotedToForeground: AtomicBoolean,
+        val cacheGen: Long,
         var waiters: Int = 0,
     )
     private val inFlight = HashMap<String, Flight>()
@@ -157,55 +158,102 @@ object MangaUpscaleService {
         return tw to th
     }
 
-    private fun cacheKey(
+    private val cacheGeneration = java.util.concurrent.atomic.AtomicLong(0L)
+
+    internal fun currentCacheGeneration(): Long = cacheGeneration.get()
+
+    internal fun registerInFlightForTest(
+        key: String,
+        model: UpscaleModelId,
+        job: Deferred<PageBitmapPayload?>,
+        cacheGen: Long = cacheGeneration.get(),
+    ) {
+        synchronized(inFlight) {
+            inFlight[key] = Flight(
+                model = model,
+                job = job,
+                promotedToForeground = AtomicBoolean(true),
+                cacheGen = cacheGen,
+                waiters = 1,
+            )
+        }
+    }
+
+    internal fun inFlightCountForTest(): Int = synchronized(inFlight) { inFlight.size }
+
+    internal fun cacheKey(
         url: String,
         model: UpscaleModelId,
         allowVerticalTiling: Boolean,
-    ): String = "$url|m=${model.id}|t=${if (allowVerticalTiling) 1 else 0}"
+        headers: Map<String, String> = emptyMap(),
+        generation: Long = app.gamanga.desktop.source.Sources.currentGeneration(),
+    ): String {
+        val id = app.gamanga.desktop.data.PageDiskCache.deriveMediaCacheIdentity(url, headers, generation)
+        return "$url|s=${id.scopeDigest}|m=${model.id}|t=${if (allowVerticalTiling) 1 else 0}"
+    }
 
     internal fun peek(
         url: String?,
         model: UpscaleModelId,
         allowVerticalTiling: Boolean,
+        headers: Map<String, String> = emptyMap(),
     ): PageBitmapPayload? {
         if (url.isNullOrBlank()) return null
-        val key = cacheKey(url, model, allowVerticalTiling)
+        val key = cacheKey(url, model, allowVerticalTiling, headers)
         return synchronized(cacheLock) { cache[key] }
     }
 
-    internal fun statusKey(url: String, model: UpscaleModelId): String = "$url|m=${model.id}"
+    internal fun statusKey(
+        url: String,
+        model: UpscaleModelId,
+        headers: Map<String, String> = emptyMap(),
+        generation: Long = app.gamanga.desktop.source.Sources.currentGeneration(),
+    ): String {
+        val id = app.gamanga.desktop.data.PageDiskCache.deriveMediaCacheIdentity(url, headers, generation)
+        return "$url|s=${id.scopeDigest}|m=${model.id}"
+    }
 
-    private fun clearProcessingStatus(url: String, model: UpscaleModelId) {
-        val k = statusKey(url, model)
-        _pageStatus.update { cur ->
-            if (cur[k] == UpscalePageStatus.Processing) cur - k else cur
+    private fun clearProcessingStatus(statusKey: String) {
+        synchronized(cacheLock) {
+            _pageStatus.update { cur ->
+                if (cur[statusKey] == UpscalePageStatus.Processing) cur - statusKey else cur
+            }
         }
     }
 
-    private fun updateStatus(url: String, model: UpscaleModelId, status: UpscalePageStatus) {
-        val k = statusKey(url, model)
+    internal fun updateStatus(
+        statusKey: String,
+        status: UpscalePageStatus,
+        expectedCacheGen: Long? = null,
+    ): Boolean = synchronized(cacheLock) {
+        if (expectedCacheGen != null && cacheGeneration.get() != expectedCacheGen) {
+            return@synchronized false
+        }
         _pageStatus.update { cur ->
             val trimmed = if (cur.size >= 128) cur.entries.drop(cur.size - 96).associate { it.toPair() } else cur
-            trimmed + (k to status)
+            trimmed + (statusKey to status)
         }
+        true
     }
 
     internal fun isInFlight(
         url: String?,
         model: UpscaleModelId,
         allowVerticalTiling: Boolean,
+        headers: Map<String, String> = emptyMap(),
     ): Boolean {
         if (url.isNullOrBlank()) return false
-        val key = cacheKey(url, model, allowVerticalTiling)
+        val key = cacheKey(url, model, allowVerticalTiling, headers)
         return synchronized(inFlight) { inFlight.containsKey(key) }
     }
 
     internal fun isTerminalSkippedOrFailed(
         url: String?,
         model: UpscaleModelId,
+        headers: Map<String, String> = emptyMap(),
     ): Boolean {
         if (url.isNullOrBlank()) return false
-        val st = _pageStatus.value[statusKey(url, model)]
+        val st = _pageStatus.value[statusKey(url, model, headers)]
         return st is UpscalePageStatus.Failed
     }
 
@@ -220,7 +268,7 @@ object MangaUpscaleService {
      * 避免条漫轻微滚动或翻页时把算到一半的下一页预超分任务误杀重算。
      */
     internal fun updatePrefetchWindow(
-        keepUrls: Set<String>,
+        keepTargets: Set<Pair<String, Map<String, String>>>,
         targets: List<PrefetchTarget>,
         model: UpscaleModelId,
         gpuAcceleration: Boolean,
@@ -232,7 +280,9 @@ object MangaUpscaleService {
             cancelPrefetchJobs()
             return
         }
-        val keepKeys = keepUrls.mapTo(HashSet(keepUrls.size)) { cacheKey(it, model, allowVerticalTiling) }
+        val keepKeys = keepTargets.mapTo(HashSet(keepTargets.size)) { (u, h) ->
+            cacheKey(u, model, allowVerticalTiling, h)
+        }
         val toCancel = ArrayList<Job>()
         synchronized(prefetchLock) {
             val it = prefetchJobs.entries.iterator()
@@ -244,10 +294,10 @@ object MangaUpscaleService {
                 }
             }
             targets.forEach { target ->
-                val jobKey = cacheKey(target.url, model, allowVerticalTiling)
+                val jobKey = cacheKey(target.url, model, allowVerticalTiling, target.headers)
                 if (prefetchJobs.containsKey(jobKey)) return@forEach
-                if (peek(target.url, model, allowVerticalTiling) != null) return@forEach
-                if (isTerminalSkippedOrFailed(target.url, model)) return@forEach
+                if (peek(target.url, model, allowVerticalTiling, target.headers) != null) return@forEach
+                if (isTerminalSkippedOrFailed(target.url, model, target.headers)) return@forEach
                 var jobRef: Job? = null
                 val job = scope.launch {
                     try {
@@ -298,28 +348,39 @@ object MangaUpscaleService {
         }
         toCancel.forEach { it.cancel() }
         if (keepModel == null) {
-            _pageStatus.value = emptyMap()
-            _vramFallbackNotice.value = null
+            synchronized(cacheLock) {
+                _pageStatus.value = emptyMap()
+                _vramFallbackNotice.value = null
+            }
         } else {
             val suffix = "|m=${keepModel.id}"
-            _pageStatus.update { cur -> cur.filterKeys { it.endsWith(suffix) } }
-            if (_vramFallbackNotice.value?.model != keepModel) {
-                _vramFallbackNotice.value = null
+            synchronized(cacheLock) {
+                _pageStatus.update { cur -> cur.filterKeys { it.endsWith(suffix) } }
+                if (_vramFallbackNotice.value?.model != keepModel) {
+                    _vramFallbackNotice.value = null
+                }
             }
         }
     }
 
     fun clearCache() {
-        cancelPrefetchJobs()
-        val hadEntries = synchronized(cacheLock) {
+        val (newGen, hadEntries) = synchronized(cacheLock) {
+            val gen = cacheGeneration.incrementAndGet()
             val nonEmpty = cache.isNotEmpty()
             cache.clear()
             cachedBytes = 0L
             evictedSinceGc = 0L
-            nonEmpty
+            _pageStatus.value = emptyMap()
+            _vramFallbackNotice.value = null
+            gen to nonEmpty
         }
-        _pageStatus.value = emptyMap()
-        _vramFallbackNotice.value = null
+        cancelPrefetchJobs()
+        val toCancel = synchronized(inFlight) {
+            val stale = inFlight.entries.filter { it.value.cacheGen < newGen }
+            stale.forEach { inFlight.remove(it.key) }
+            stale.map { it.value.job }
+        }
+        toCancel.forEach { it.cancel() }
         if (hadEntries) {
             ImageCache.requestNativeReclaim()
         }
@@ -339,10 +400,16 @@ object MangaUpscaleService {
         }
     }
 
-    private fun putCache(key: String, payload: PageBitmapPayload) {
+    internal fun putCacheIfFresh(
+        key: String,
+        payload: PageBitmapPayload,
+        expectedCacheGen: Long,
+    ): Boolean {
         val incoming = payload.totalBytes
-        if (incoming > MAX_CACHE_BYTES) return
+        if (incoming > MAX_CACHE_BYTES) return false
+        var written = false
         val shouldReclaim = synchronized(cacheLock) {
+            if (cacheGeneration.get() != expectedCacheGen) return@synchronized false
             val target = (MAX_CACHE_BYTES - incoming).coerceAtLeast(0L)
             val it = cache.entries.iterator()
             while (cachedBytes > target && it.hasNext()) {
@@ -357,6 +424,7 @@ object MangaUpscaleService {
                 evictedSinceGc += it.totalBytes
             }
             cachedBytes += incoming
+            written = true
             if (evictedSinceGc >= NATIVE_RECLAIM_THRESHOLD) {
                 evictedSinceGc = 0L
                 true
@@ -367,6 +435,7 @@ object MangaUpscaleService {
         if (shouldReclaim) {
             ImageCache.requestNativeReclaim()
         }
+        return written
     }
 
     /**
@@ -385,11 +454,14 @@ object MangaUpscaleService {
         mediaAccess: MediaAccess = MediaAccess.REMOTE_HTTP_ONLY,
     ): PageBitmapPayload? {
         if (!MangaUpscalePluginManager.isModelReady(model)) return null
-        val key = cacheKey(url, model, allowVerticalTiling)
+        val sourceGen = app.gamanga.desktop.source.Sources.currentGeneration()
+        val startCacheGen = cacheGeneration.get()
+        val key = cacheKey(url, model, allowVerticalTiling, headers, sourceGen)
+        val sKey = statusKey(url, model, headers, sourceGen)
         synchronized(cacheLock) { cache[key] }?.let { return it }
 
         val flight = synchronized(inFlight) {
-            val existing = inFlight[key]
+            val existing = inFlight[key]?.takeIf { it.cacheGen == startCacheGen }
             val active = if (existing != null) {
                 if (!isPrefetch) existing.promotedToForeground.set(true)
                 existing
@@ -398,6 +470,7 @@ object MangaUpscaleService {
                 Flight(
                     model = model,
                     promotedToForeground = promoted,
+                    cacheGen = startCacheGen,
                     job = scope.async(start = CoroutineStart.LAZY) {
                         runUpscalePipeline(
                             url = url,
@@ -408,6 +481,8 @@ object MangaUpscaleService {
                             maxSide = maxSide,
                             maxPixels = maxPixels,
                             key = key,
+                            sKey = sKey,
+                            startCacheGen = startCacheGen,
                             isPrefetch = isPrefetch,
                             promotedToForeground = promoted,
                             mediaAccess = mediaAccess,
@@ -519,11 +594,13 @@ object MangaUpscaleService {
         maxSide: Int,
         maxPixels: Long,
         key: String,
+        sKey: String,
+        startCacheGen: Long,
         isPrefetch: Boolean,
         promotedToForeground: AtomicBoolean,
         mediaAccess: MediaAccess,
     ): PageBitmapPayload? = withContext(Dispatchers.IO) {
-        updateStatus(url, model, UpscalePageStatus.Processing)
+        updateStatus(sKey, UpscalePageStatus.Processing, expectedCacheGen = startCacheGen)
         // CONSTRAINT: ABI v2+ 进程内 DLL 走全内存零磁盘通道（Rust 侧直接解码、SIMD 预降采样并直出 RGBA8888），
         // 旧版 ABI v1 DLL 或外部 .exe 回退原有临时文件通道以保持 100% 兼容。
         if (LocalOcrNativeBridge.ensureLoaded() != null && LocalOcrNativeBridge.supportsMemoryApi()) {
@@ -536,6 +613,8 @@ object MangaUpscaleService {
                 maxSide = maxSide,
                 maxPixels = maxPixels,
                 key = key,
+                sKey = sKey,
+                startCacheGen = startCacheGen,
                 isPrefetch = isPrefetch,
                 promotedToForeground = promotedToForeground,
                 mediaAccess = mediaAccess,
@@ -547,7 +626,7 @@ object MangaUpscaleService {
         val ready = when (prepared) {
             is PreparedUpscaleInput.Ready -> prepared
             PreparedUpscaleInput.Unavailable -> {
-                updateStatus(url, model, UpscalePageStatus.Failed)
+                updateStatus(sKey, UpscalePageStatus.Failed, expectedCacheGen = startCacheGen)
                 return@withContext null
             }
         }
@@ -570,11 +649,11 @@ object MangaUpscaleService {
             )
             val report = result.getOrElse { err ->
                 AppLog.w("Upscale", "超分推理失败 model=${model.id}: ${err.message}")
-                updateStatus(url, model, UpscalePageStatus.Failed)
+                updateStatus(sKey, UpscalePageStatus.Failed, expectedCacheGen = startCacheGen)
                 return@withContext null
             }
             if (!outFile.isFile || outFile.length() <= 0L) {
-                updateStatus(url, model, UpscalePageStatus.Failed)
+                updateStatus(sKey, UpscalePageStatus.Failed, expectedCacheGen = startCacheGen)
                 return@withContext null
             }
             val decoded = ImageCache.decodePayloadForUpscaleFile(
@@ -583,7 +662,7 @@ object MangaUpscaleService {
                 maxPixels = maxOf(maxPixels, 16_000_000L),
                 allowVerticalTiling = allowVerticalTiling,
             )
-            putCache(key, decoded)
+            if (!putCacheIfFresh(key, decoded, startCacheGen)) return@withContext null
             val finalStatus = if (downscaledFrom != null) {
                 UpscalePageStatus.AppliedDownscaled(
                     origWidth = downscaledFrom.first,
@@ -594,7 +673,7 @@ object MangaUpscaleService {
             } else {
                 UpscalePageStatus.Applied
             }
-            updateStatus(url, model, finalStatus)
+            updateStatus(sKey, finalStatus, expectedCacheGen = startCacheGen)
             if (report.vramFallback) {
                 reportVramFallback(model, report.availableVramMb)
             } else {
@@ -611,11 +690,11 @@ object MangaUpscaleService {
             )
             decoded
         } catch (e: CancellationException) {
-            clearProcessingStatus(url, model)
+            clearProcessingStatus(sKey)
             throw e
         } catch (t: Throwable) {
             AppLog.w("Upscale", "超分处理异常 model=${model.id}: ${t.message}")
-            updateStatus(url, model, UpscalePageStatus.Failed)
+            updateStatus(sKey, UpscalePageStatus.Failed, expectedCacheGen = startCacheGen)
             null
         } finally {
             runCatching { inFile.delete() }
@@ -632,13 +711,15 @@ object MangaUpscaleService {
         maxSide: Int,
         maxPixels: Long,
         key: String,
+        sKey: String,
+        startCacheGen: Long,
         isPrefetch: Boolean,
         promotedToForeground: AtomicBoolean,
         mediaAccess: MediaAccess,
     ): PageBitmapPayload? {
         val rawBytes = ImageCache.fetchRawBytesForUpscale(url, headers, mediaAccess)
         if (rawBytes == null || rawBytes.isEmpty()) {
-            updateStatus(url, model, UpscalePageStatus.Failed)
+            updateStatus(sKey, UpscalePageStatus.Failed, expectedCacheGen = startCacheGen)
             return null
         }
         val (workerBytes, needsDownscale) = runCatching {
@@ -661,7 +742,7 @@ object MangaUpscaleService {
                 }
             }
         }.getOrNull() ?: run {
-            updateStatus(url, model, UpscalePageStatus.Failed)
+            updateStatus(sKey, UpscalePageStatus.Failed, expectedCacheGen = startCacheGen)
             return null
         }
         return try {
@@ -678,7 +759,7 @@ object MangaUpscaleService {
             )
             val report = result.getOrElse { err ->
                 AppLog.w("Upscale", "超分推理失败 model=${model.id}: ${err.message}")
-                updateStatus(url, model, UpscalePageStatus.Failed)
+                updateStatus(sKey, UpscalePageStatus.Failed, expectedCacheGen = startCacheGen)
                 return null
             }
             val decoded = ImageCache.decodePayloadFromRawRgba(
@@ -689,7 +770,7 @@ object MangaUpscaleService {
                 maxPixels = maxOf(maxPixels, 16_000_000L),
                 allowVerticalTiling = allowVerticalTiling,
             )
-            putCache(key, decoded)
+            if (!putCacheIfFresh(key, decoded, startCacheGen)) return null
             val downscaledFrom = report.downscaledFrom
             val finalStatus = if (downscaledFrom != null) {
                 UpscalePageStatus.AppliedDownscaled(
@@ -701,7 +782,7 @@ object MangaUpscaleService {
             } else {
                 UpscalePageStatus.Applied
             }
-            updateStatus(url, model, finalStatus)
+            updateStatus(sKey, finalStatus, expectedCacheGen = startCacheGen)
             if (report.vramFallback) {
                 reportVramFallback(model, report.availableVramMb)
             } else {
@@ -718,11 +799,11 @@ object MangaUpscaleService {
             )
             decoded
         } catch (e: CancellationException) {
-            clearProcessingStatus(url, model)
+            clearProcessingStatus(sKey)
             throw e
         } catch (t: Throwable) {
             AppLog.w("Upscale", "超分处理异常 model=${model.id}: ${t.message}")
-            updateStatus(url, model, UpscalePageStatus.Failed)
+            updateStatus(sKey, UpscalePageStatus.Failed, expectedCacheGen = startCacheGen)
             null
         }
     }

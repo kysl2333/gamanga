@@ -138,6 +138,7 @@ internal fun PageSpread(
                     p.url,
                     model,
                     allowVerticalTiling = false,
+                    headers = headers,
                 )
             }
             cachedPayload?.takeIf { it.totalWidth > 0 && it.totalHeight > 0 }

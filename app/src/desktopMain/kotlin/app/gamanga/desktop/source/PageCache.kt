@@ -6,6 +6,14 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.security.MessageDigest
+
+/** 计算不含凭据原值的缓存域摘要（16 位十六进制 SHA-256），供页表与媒体缓存隔离不同账号/端点。 */
+internal fun computeScopeFingerprint(vararg parts: String?): String {
+    val payload = parts.joinToString("\u0000") { it.orEmpty() }
+    val digest = MessageDigest.getInstance("SHA-256").digest(payload.toByteArray(Charsets.UTF_8))
+    return digest.take(8).joinToString("") { "%02x".format(it) }
+}
 
 /**
  * 章节图片列表的进程内缓存（LRU）。
@@ -16,31 +24,121 @@ import kotlinx.coroutines.sync.withLock
  * GoDa 那边更贵：每次取图都要拉起隐藏浏览器跑站点自己的解码器。
  *
  * 只缓存**非空**结果：空列表意味着"这次没取到"，缓存它会把一次失败固化成永久失败。
+ * 缓存键绑定配置代际与认证域摘要，并在失效/清空时递增版本号，阻止在途旧请求晚到回填。
  */
 object PageCache {
 
     private const val CAPACITY = 24
+    internal const val DEFAULT_TICKET_TTL_MS = 9L * 60_000L
 
-    private val cache = object : LinkedHashMap<String, List<PageImage>>(CAPACITY, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<PageImage>>) =
+    @Volatile
+    internal var clockMillis: () -> Long = { System.nanoTime() / 1_000_000L }
+
+    internal data class CacheKey(
+        val type: SourceType,
+        val chapterId: String,
+        val generation: Long = 0L,
+        val scopeKey: String = "",
+    )
+
+    internal data class WriteToken(
+        val globalVersion: Long,
+        val chapterVersion: Long,
+    )
+
+    private data class CacheEntry(
+        val pages: List<PageImage>,
+        val expiresAtMs: Long?,
+    )
+
+    private var globalVersion: Long = 0L
+    private val chapterVersions = HashMap<String, Long>()
+
+    private val cache = object : LinkedHashMap<CacheKey, CacheEntry>(CAPACITY, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<CacheKey, CacheEntry>) =
             size > CAPACITY
     }
 
-    fun get(type: SourceType, chapterId: String): List<PageImage>? =
-        synchronized(cache) { cache[key(type, chapterId)] }
+    internal fun captureToken(type: SourceType, chapterId: String): WriteToken = synchronized(cache) {
+        WriteToken(
+            globalVersion = globalVersion,
+            chapterVersion = chapterVersions[chapterTag(type, chapterId)] ?: 0L,
+        )
+    }
 
-    fun put(type: SourceType, chapterId: String, pages: List<PageImage>) {
+    fun get(
+        type: SourceType,
+        chapterId: String,
+        generation: Long = 0L,
+        scopeKey: String = "",
+    ): List<PageImage>? = synchronized(cache) {
+        val k = CacheKey(type, chapterId, generation, scopeKey)
+        val entry = cache[k] ?: return@synchronized null
+        val exp = entry.expiresAtMs
+        if (exp != null && clockMillis() >= exp) {
+            cache.remove(k)
+            return@synchronized null
+        }
+        entry.pages
+    }
+
+    fun put(
+        type: SourceType,
+        chapterId: String,
+        pages: List<PageImage>,
+        generation: Long = 0L,
+        scopeKey: String = "",
+        ttlMs: Long? = null,
+    ) {
         if (pages.isEmpty()) return
-        synchronized(cache) { cache[key(type, chapterId)] = pages }
+        val token = captureToken(type, chapterId)
+        putIfFresh(type, chapterId, pages, token, generation, scopeKey, ttlMs)
+    }
+
+    /** 仅当 [token] 尚未被 [invalidate] 或 [clear] 作废时才写入缓存，防止在途旧请求晚到回填。 */
+    internal fun putIfFresh(
+        type: SourceType,
+        chapterId: String,
+        pages: List<PageImage>,
+        token: WriteToken,
+        generation: Long = 0L,
+        scopeKey: String = "",
+        ttlMs: Long? = null,
+    ): Boolean {
+        if (pages.isEmpty()) return false
+        val effectiveTtl = ttlMs ?: if (pages.any { !it.ticket.isNullOrBlank() }) DEFAULT_TICKET_TTL_MS else null
+        if (effectiveTtl != null && effectiveTtl <= 0L) return false
+        synchronized(cache) {
+            val tag = chapterTag(type, chapterId)
+            val currentChapterVersion = chapterVersions[tag] ?: 0L
+            if (token.globalVersion != globalVersion || token.chapterVersion != currentChapterVersion) {
+                return false
+            }
+            val expiresAt = effectiveTtl?.let { clockMillis() + it }
+            cache[CacheKey(type, chapterId, generation, scopeKey)] = CacheEntry(pages, expiresAt)
+            return true
+        }
     }
 
     fun invalidate(type: SourceType, chapterId: String) {
-        synchronized(cache) { cache.remove(key(type, chapterId)) }
+        synchronized(cache) {
+            val tag = chapterTag(type, chapterId)
+            chapterVersions[tag] = (chapterVersions[tag] ?: 0L) + 1L
+            val it = cache.entries.iterator()
+            while (it.hasNext()) {
+                val k = it.next().key
+                if (k.type == type && k.chapterId == chapterId) it.remove()
+            }
+        }
     }
 
-    fun clear() = synchronized(cache) { cache.clear() }
+    fun clear() = synchronized(cache) {
+        globalVersion++
+        chapterVersions.clear()
+        cache.clear()
+    }
 
-    private fun key(type: SourceType, chapterId: String) = "$type:$chapterId"
+    private fun chapterTag(type: SourceType, chapterId: String) = "$type:$chapterId"
 }
 
 /**
@@ -49,27 +147,45 @@ object PageCache {
  * 用 Kotlin 的接口委托（`by delegate`）只覆写 [pages]，其余能力原样透传——
  * 新增源不用改任何代码就自动获得这两个能力。
  */
-internal class CachedPages(private val delegate: SourceAdapter) : SourceAdapter by delegate {
+internal class CachedPages(
+    private val delegate: SourceAdapter,
+    private val generation: Long = 0L,
+    private val scopeKeyProvider: () -> String = { "" },
+    private val ticketTtlMs: Long? = null,
+) : SourceAdapter by delegate {
 
     private class ChapterGate(val mutex: Mutex = Mutex(), var users: Int = 0)
     private val gates = mutableMapOf<String, ChapterGate>()
 
     override suspend fun pages(chapterId: String): List<PageImage> {
         currentCoroutineContext().ensureActive()
-        PageCache.get(delegate.type, chapterId)?.let { return it }
+        val scopeKey = scopeKeyProvider()
+        PageCache.get(delegate.type, chapterId, generation, scopeKey)?.let { return it }
+        val gateKey = "$generation:$scopeKey:$chapterId"
         val gate = synchronized(gates) {
-            gates.getOrPut(chapterId) { ChapterGate() }.also { it.users++ }
+            gates.getOrPut(gateKey) { ChapterGate() }.also { it.users++ }
         }
         try {
             return gate.mutex.withLock {
                 currentCoroutineContext().ensureActive()
-                PageCache.get(delegate.type, chapterId) ?: retryOnce { delegate.pages(chapterId) }.also {
-                    PageCache.put(delegate.type, chapterId, it)
+                PageCache.get(delegate.type, chapterId, generation, scopeKey)?.let { return@withLock it }
+                // CONSTRAINT: 必须在发起网络请求前捕获写入令牌，确保请求期间若发生 invalidate/clear，旧结果不会回填污染缓存。
+                val token = PageCache.captureToken(delegate.type, chapterId)
+                retryOnce { delegate.pages(chapterId) }.also { fetched ->
+                    PageCache.putIfFresh(
+                        type = delegate.type,
+                        chapterId = chapterId,
+                        pages = fetched,
+                        token = token,
+                        generation = generation,
+                        scopeKey = scopeKey,
+                        ttlMs = ticketTtlMs,
+                    )
                 }
             }
         } finally {
             synchronized(gates) {
-                if (--gate.users == 0) gates.remove(chapterId)
+                if (--gate.users == 0) gates.remove(gateKey)
             }
         }
     }

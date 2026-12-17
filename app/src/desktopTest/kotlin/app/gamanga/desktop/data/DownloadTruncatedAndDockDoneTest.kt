@@ -4,10 +4,13 @@ import app.cash.sqldelight.driver.jdbc.sqlite.JdbcSqliteDriver
 import app.gamanga.desktop.db.GamangaDatabase
 import app.gamanga.desktop.model.SourceType
 import app.gamanga.desktop.source.HttpException
+import app.gamanga.desktop.source.MangabzImageRef
+import app.gamanga.desktop.source.MangabzViewSign
 import app.gamanga.desktop.source.PageCache
 import app.gamanga.desktop.source.PageImage
 import app.gamanga.desktop.source.SourceChapter
 import app.gamanga.desktop.source.SourceManga
+import app.gamanga.desktop.source.collectMangabzPages
 import app.gamanga.desktop.source.isCopyDomPagesTruncated
 import app.gamanga.desktop.source.parseCopymangaPagesDom
 import app.gamanga.desktop.source.parseCopymangaPagesDomResult
@@ -43,17 +46,175 @@ class DownloadTruncatedAndDockDoneTest {
     }
 
     @Test
-    fun `download truncated page guard rejects 4 of 188 and page cache invalidate clears stale entry`() {
+    fun `download truncated page guard rejects any shortage below known count and page cache invalidate clears stale entry`() {
         assertTrue(isSuspiciouslyTruncatedPageList(fetchedCount = 4, knownPageCount = 188))
-        assertFalse(isSuspiciouslyTruncatedPageList(fetchedCount = 180, knownPageCount = 188))
+        assertTrue(isSuspiciouslyTruncatedPageList(fetchedCount = 180, knownPageCount = 188))
+        assertTrue(isCopyDomPagesTruncated(fetchedCount = 180, expectedTotal = 188))
+        assertTrue(isSuspiciouslyTruncatedPageList(fetchedCount = 4, knownPageCount = 5))
+        assertFalse(isSuspiciouslyTruncatedPageList(fetchedCount = 188, knownPageCount = 188))
         assertFalse(isSuspiciouslyTruncatedPageList(fetchedCount = 4, knownPageCount = 0))
-        assertFalse(isSuspiciouslyTruncatedPageList(fetchedCount = 4, knownPageCount = 5))
 
         val chId = "test-comic#test-chapter-invalidate"
         PageCache.put(SourceType.COPYMANGA, chId, listOf(PageImage("https://img.example/1.jpg")))
         assertEquals(1, PageCache.get(SourceType.COPYMANGA, chId)?.size)
         PageCache.invalidate(SourceType.COPYMANGA, chId)
         assertNull(PageCache.get(SourceType.COPYMANGA, chId))
+    }
+
+    @Test
+    fun `mangabz page collector retries missing middle batch and rejects permanent gaps or missing end evidence`() = runBlocking {
+        val sign = MangabzViewSign(cid = "100", mid = "200", dt = "00:00:00", sign = "sig")
+        // 场景 1：中段 batch start=3 首次失败、补查成功，且超界夹取到第 6 页 -> 返回完整 6 页
+        val attempts = mutableMapOf<Int, Int>()
+        val recovered = collectMangabzPages(
+            referer = "https://www.mangabz.com/m100/",
+            loadSign = { sign },
+            loadBatch = { start, _ ->
+                val count = (attempts[start] ?: 0) + 1
+                attempts[start] = count
+                if (start == 3 && count == 1) throw java.io.IOException("transient gap")
+                when {
+                    start <= 6 -> listOfNotNull(
+                        MangabzImageRef(start, "https://img.example/$start.jpg"),
+                        if (start + 1 <= 6) MangabzImageRef(start + 1, "https://img.example/${start + 1}.jpg") else null,
+                    )
+                    else -> listOf(MangabzImageRef(6, "https://img.example/6.jpg"))
+                }
+            },
+        )
+        assertEquals(6, recovered.size)
+        assertEquals((1..6).map { "https://img.example/$it.jpg" }, recovered.map { it.url })
+
+        // 场景 2：中段 batch start=3 永久失败 -> 必须抛错，不能返回缺页列表
+        val gapFailure = runCatching {
+            collectMangabzPages(
+                referer = "https://www.mangabz.com/m100/",
+                loadSign = { sign },
+                loadBatch = { start, _ ->
+                    if (start == 3 || start == 4) throw java.io.IOException("permanent gap")
+                    when {
+                        start <= 6 -> listOfNotNull(
+                            MangabzImageRef(start, "https://img.example/$start.jpg"),
+                            if (start + 1 <= 6) MangabzImageRef(start + 1, "https://img.example/${start + 1}.jpg") else null,
+                        )
+                        else -> listOf(MangabzImageRef(6, "https://img.example/6.jpg"))
+                    }
+                },
+            )
+        }
+        assertTrue(gapFailure.isFailure, "中段永久缺页必须失败而不是返回残缺页表")
+
+        // 场景 3：真实短篇（2 页）服务端夹取到第 2 页 -> 正常通过
+        val shortChapter = collectMangabzPages(
+            referer = "https://www.mangabz.com/m100/",
+            loadSign = { sign },
+            loadBatch = { start, _ ->
+                if (start == 1) listOf(
+                    MangabzImageRef(1, "https://img.example/1.jpg"),
+                    MangabzImageRef(2, "https://img.example/2.jpg"),
+                ) else listOf(MangabzImageRef(2, "https://img.example/2.jpg"))
+            },
+        )
+        assertEquals(2, shortChapter.size)
+
+        // 场景 4：首批拿到 1..12，后续批次全部失败且无末页夹取证据 -> 必须抛错
+        val noEndEvidence = runCatching {
+            collectMangabzPages(
+                referer = "https://www.mangabz.com/m100/",
+                loadSign = { sign },
+                loadBatch = { start, _ ->
+                    if (start <= 11) listOf(
+                        MangabzImageRef(start, "https://img.example/$start.jpg"),
+                        MangabzImageRef(start + 1, "https://img.example/${start + 1}.jpg"),
+                    ) else throw java.io.IOException("round 2 network down")
+                },
+            )
+        }
+        assertTrue(noEndEvidence.isFailure, "未观测到末页证据就网络中断必须失败")
+
+        // 场景 5：中段空批（start=5 首次返回 emptyList，而同轮 start=7/9 有页）-> 绝不误判为末页，补查后返回完整 10 页
+        val midEmptyAttempts = mutableMapOf<Int, Int>()
+        val recoveredMidEmpty = collectMangabzPages(
+            referer = "https://www.mangabz.com/m100/",
+            loadSign = { sign },
+            loadBatch = { start, _ ->
+                val count = (midEmptyAttempts[start] ?: 0) + 1
+                midEmptyAttempts[start] = count
+                if (start == 5 && count == 1) {
+                    emptyList()
+                } else when {
+                    start <= 10 -> listOfNotNull(
+                        MangabzImageRef(start, "https://img.example/$start.jpg"),
+                        if (start + 1 <= 10) MangabzImageRef(start + 1, "https://img.example/${start + 1}.jpg") else null,
+                    )
+                    else -> emptyList()
+                }
+            },
+        )
+        assertEquals(10, recoveredMidEmpty.size, "中段空批应经补查恢复完整章节")
+        assertEquals((1..10).map { "https://img.example/$it.jpg" }, recoveredMidEmpty.map { it.url })
+
+        // 场景 6：前置批持续失败（start=15 抛错）+ 后置批返回空批（start=17 返回 emptyList）-> 必须抛错而非静默截断为 14 页
+        val earlierFailWithTrailingEmpty = runCatching {
+            collectMangabzPages(
+                referer = "https://www.mangabz.com/m100/",
+                loadSign = { sign },
+                loadBatch = { start, _ ->
+                    when {
+                        start <= 13 -> listOf(
+                            MangabzImageRef(start, "https://img.example/$start.jpg"),
+                            MangabzImageRef(start + 1, "https://img.example/${start + 1}.jpg"),
+                        )
+                        start == 15 -> throw java.io.IOException("permanent failure at start=15")
+                        else -> emptyList()
+                    }
+                },
+            )
+        }
+        assertTrue(
+            earlierFailWithTrailingEmpty.isFailure,
+            "前置批持续失败叠加后置空批必须抛错，绝不能静默截断为 14 页",
+        )
+    }
+
+    @Test
+    fun `download rejects slightly truncated page list and preserves higher-index disk pages`() = runBlocking {
+        val driver = JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY)
+        GamangaDatabase.Schema.create(driver)
+        val db = GamangaDatabase(driver)
+        val repo = LibraryRepository(db)
+        val mangaId = "komiic:888"
+        val ch = SourceChapter(id = "ch-short", name = "第1话", index = 0, pageCount = 5)
+        repo.importFromSource(SourceType.KOMIIC, SourceManga("888", "残缺页保护"), listOf(ch))
+        val tempRoot = Files.createTempDirectory("gamanga-dl-short-list-")
+        try {
+            val chapterDir = tempRoot
+                .resolve(DownloadManager.sanitizePathSegment(mangaId))
+                .resolve(DownloadManager.sanitizePathSegment(ch.id))
+            Files.createDirectories(chapterDir)
+            (0..4).forEach { idx -> Files.write(chapterDir.resolve("%04d.jpg".format(idx)), byteArrayOf(1, 2, 3)) }
+
+            val dm = DownloadManager(
+                db = db,
+                rootDir = tempRoot,
+                libraryRepository = repo,
+                pagesOf = { _, _ -> (0..3).map { PageImage("https://cdn.example/$it.jpg") } }, // 少 1 页（4/5）
+                fetchPage = { _, _ -> byteArrayOf(1, 2, 3) },
+            )
+            val taskId = DownloadManager.chapterLocalId(mangaId, ch.id)
+            dm.enqueue(mangaId, listOf(ch), "残缺页保护")
+            val deadline = System.currentTimeMillis() + 5_000
+            while (dm.tasks.value[taskId]?.status !in setOf(DownloadStatus.FAILED, DownloadStatus.COMPLETED) &&
+                System.currentTimeMillis() < deadline
+            ) {
+                delay(25)
+            }
+            assertEquals(DownloadStatus.FAILED, dm.tasks.value[taskId]?.status, "少 1 页的列表绝不能标为 COMPLETED")
+            assertTrue(Files.isRegularFile(chapterDir.resolve("0004.jpg")), "既有高位断点页 0004.jpg 必须完好保留")
+        } finally {
+            driver.close()
+            tempRoot.toFile().deleteRecursively()
+        }
     }
 
     @Test

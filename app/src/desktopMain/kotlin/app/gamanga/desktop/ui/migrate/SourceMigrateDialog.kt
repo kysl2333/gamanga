@@ -45,6 +45,7 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import app.gamanga.desktop.data.CandidateCatalogStatus
 import app.gamanga.desktop.data.CoverCache
 import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.data.MigrateCandidate
@@ -187,6 +188,8 @@ fun SourceMigrateDialog(
 
     var planning by remember { mutableStateOf(false) }
     var fetchingChapters by remember { mutableStateOf(false) }
+    var retryVersion by remember { mutableStateOf(0) }
+    var forceRetryKey by remember { mutableStateOf<String?>(null) }
     var migrating by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
 
@@ -197,7 +200,11 @@ fun SourceMigrateDialog(
             SourceMigration.findCandidatesFlow(repository, entry).collect { batch ->
                 candidates = (candidates + batch)
                     .distinctBy { it.key() }
-                    .sortedWith(compareByDescending<MigrateCandidate> { it.score }.thenByDescending { it.chapters.size })
+                    .sortedWith(
+                        compareByDescending<MigrateCandidate> { it.score }
+                            .thenByDescending { it.isMigratable }
+                            .thenByDescending { it.realChapters.size },
+                    )
             }
         } catch (e: CancellationException) {
             throw e
@@ -214,8 +221,8 @@ fun SourceMigrateDialog(
         if (cur == null || candidates.none { it.key() == cur.key() }) selected = candidates.firstOrNull()
     }
 
-    // 选中变化 → 若章节未预拉则按需拉取，再重算预览（读库放 IO，别在主线程查两次 SQLite）
-    LaunchedEffect(selected?.key()) {
+    // 选中变化或主动重试 → 若章节未预拉或触发强制重试则拉取，再重算预览（读库放 IO，别在主线程查两次 SQLite）
+    LaunchedEffect(selected?.key(), retryVersion) {
         val initialCand = selected
         if (initialCand == null) {
             preview = null
@@ -224,21 +231,21 @@ fun SourceMigrateDialog(
             return@LaunchedEffect
         }
         val targetKey = initialCand.key()
+        val isForceRetry = forceRetryKey == targetKey
+        if (isForceRetry) forceRetryKey = null
         planning = true
         // 先清掉旧预览：否则用户改选后、新计划算完前，卡片上还是上一个候选的话数
         preview = null
         try {
-            val cand = if (initialCand.chapters.isEmpty()) {
+            val cand = if (isForceRetry || !initialCand.chaptersLoaded) {
                 fetchingChapters = true
                 val loaded = try {
-                    SourceMigration.fetchChaptersForCandidate(initialCand)
+                    SourceMigration.fetchChaptersForCandidate(initialCand, force = isForceRetry)
                 } finally {
                     if (selected?.key() == targetKey) fetchingChapters = false
                 }
-                if (loaded.chapters.isNotEmpty()) {
-                    candidates = candidates.map { if (it.key() == loaded.key()) loaded else it }
-                    if (selected?.key() == loaded.key()) selected = loaded
-                }
+                candidates = candidates.map { if (it.key() == loaded.key()) loaded else it }
+                if (selected?.key() == loaded.key()) selected = loaded
                 loaded
             } else {
                 fetchingChapters = false
@@ -266,9 +273,8 @@ fun SourceMigrateDialog(
         }
     }
 
-    val canConfirm = selected != null &&
-        selected?.chapters?.isNotEmpty() == true &&
-        preview != null &&
+    val canConfirm = selected?.isMigratable == true &&
+        preview?.plan?.to?.isMigratable == true &&
         !planning &&
         !migrating
 
@@ -394,7 +400,8 @@ fun SourceMigrateDialog(
                 )
             }
 
-            // 选中了「章节未知」的候选：按需加载中提示加载，加载完仍空则提示换候选
+            // 选中了「章节未知 / 仅阅读入口 / 目录未取全」的候选：按需加载中提示加载，加载完仍不可迁移则提示换候选
+            val selStatus = selected?.catalogStatus
             if (fetchingChapters) {
                 MixText(
                     text = "正在获取该候选的章节列表…",
@@ -402,13 +409,45 @@ fun SourceMigrateDialog(
                     color = Tokens.Color.TextSecondary,
                     style = Tokens.Type.Caption.toTextStyle(),
                 )
-            } else if (selected != null && selected?.chapters?.isEmpty() == true) {
-                MixText(
-                    text = "这个源没有返回章节列表 · 迁移后无法阅读 · 换一个候选",
-                    modifier = Modifier.padding(horizontal = Tokens.Space.Xxl, vertical = Tokens.Space.Md),
-                    color = Tokens.Color.Warning,
-                    style = Tokens.Type.Caption.toTextStyle(),
-                )
+            } else if (selected != null && selStatus != CandidateCatalogStatus.COMPLETE) {
+                val curSel = selected!!
+                val fetchErr = curSel.fetchError
+                val warnText = when {
+                    fetchErr != null ->
+                        "获取章节列表失败（${fetchErr.take(60)}）· 可点击重试或换一个候选"
+                    selStatus == CandidateCatalogStatus.NAVIGATION_ONLY ->
+                        "这个源仅返回阅读入口，没有真实章节目录 · 无法安全迁移 · 换一个候选"
+                    selStatus == CandidateCatalogStatus.PARTIAL ->
+                        "这个源的章节目录未取全 · 无法安全迁移 · 换一个候选"
+                    else ->
+                        "这个源没有返回章节列表 · 迁移后无法阅读 · 换一个候选"
+                }
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = Tokens.Space.Xxl, vertical = Tokens.Space.Md),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(Tokens.Space.Md),
+                ) {
+                    MixText(
+                        text = warnText,
+                        modifier = Modifier.weight(1f),
+                        color = Tokens.Color.Warning,
+                        style = Tokens.Type.Caption.toTextStyle(),
+                    )
+                    MixText(
+                        text = "重试获取章节",
+                        color = if (!migrating) Tokens.Color.AccentText else Tokens.Color.TextTertiary,
+                        style = Tokens.Type.Caption.toTextStyle(),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(Tokens.Radius.Control))
+                            .clickable(enabled = !fetchingChapters && !migrating) {
+                                forceRetryKey = curSel.key()
+                                retryVersion++
+                            }
+                            .padding(horizontal = Tokens.Space.Sm, vertical = Tokens.Space.Xs),
+                    )
+                }
             }
 
             DialogFooter(
@@ -572,10 +611,16 @@ private fun CandidateRow(
     }
 }
 
-/** 「源名 · 作者 · N 话」；章节拉取失败时写「章节未知」。 */
+/** 「源名 · 作者 · N 话」；章节未加载或目录不完整时给出明确状态。 */
 private fun metaLine(candidate: MigrateCandidate): String {
     val author = candidate.manga.author?.takeIf { it.isNotBlank() } ?: "作者未知"
-    val chapters = if (candidate.chapters.isEmpty()) "章节未知" else "${candidate.chapters.size} 话"
+    val chapters = when (candidate.catalogStatus) {
+        CandidateCatalogStatus.COMPLETE -> "${candidate.realChapters.size} 话"
+        CandidateCatalogStatus.NAVIGATION_ONLY -> "仅阅读入口"
+        CandidateCatalogStatus.PARTIAL -> "目录未取全（${candidate.realChapters.size} 话）"
+        CandidateCatalogStatus.EMPTY -> "无章节"
+        CandidateCatalogStatus.UNLOADED -> "章节未知"
+    }
     return "${sourceNameOf(candidate.source)} · $author · $chapters"
 }
 

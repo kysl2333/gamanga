@@ -137,7 +137,7 @@ internal suspend fun saveReaderScreenshot(
                 is MediaRoute.LocalFile -> runCatching { Files.readAllBytes(Paths.get(URI(route.uri))) }.getOrNull()
                 is MediaRoute.LocalArchive ->
                     runCatching { app.gamanga.desktop.source.LocalArchiveImageReader.readBytes(route.uri) }.getOrNull()
-                is MediaRoute.HttpUrl -> PageDiskCache.get(route.url)
+                is MediaRoute.HttpUrl -> PageDiskCache.get(route.url, page.requestHeaders())
                 is MediaRoute.Rejected -> error("当前页地址不受支持")
             }
             if (rawBytes != null && rawBytes.isNotEmpty()) {

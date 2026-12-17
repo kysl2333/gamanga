@@ -50,6 +50,75 @@ private const val PREFETCH_BACK = 3
 internal fun loadErrorMessage(e: Throwable): String = e.message ?: e::class.simpleName ?: "未知错误"
 
 /**
+ * 章节页表加载代际与进度写库守卫。
+ *
+ * CONSTRAINT: 页表未就绪、加载失败或代际不匹配时严禁将 0/0 进度写库覆盖已有续读位置；
+ * 加载失败后重试必须保留原 [pendingRestorePage]，仅在加载成功且完成定位后消费。
+ */
+internal data class ReaderChapterLoadState(
+    val generation: Long = 0L,
+    val targetChapterId: String? = null,
+    val readyGeneration: Long = -1L,
+    val readyChapterId: String? = null,
+    val readyPageCount: Int = 0,
+    val pendingRestorePage: Int? = null,
+) {
+    val isReady: Boolean
+        get() = readyGeneration == generation &&
+            readyChapterId != null &&
+            readyChapterId == targetChapterId &&
+            readyPageCount > 0
+
+    fun beginLoad(chapterId: String?, explicitRestorePage: Int? = null): ReaderChapterLoadState {
+        val chapterChanged = chapterId != targetChapterId
+        val nextRestore = when {
+            explicitRestorePage != null -> explicitRestorePage.coerceAtLeast(0)
+            chapterChanged -> 0
+            else -> pendingRestorePage
+        }
+        return copy(
+            generation = generation + 1L,
+            targetChapterId = chapterId,
+            readyGeneration = -1L,
+            readyChapterId = null,
+            readyPageCount = 0,
+            pendingRestorePage = nextRestore,
+        )
+    }
+
+    fun markReady(chapterId: String?, loadGeneration: Long, pageCount: Int): ReaderChapterLoadState {
+        if (loadGeneration != generation || chapterId == null || chapterId != targetChapterId || pageCount <= 0) {
+            return this
+        }
+        return copy(
+            readyGeneration = loadGeneration,
+            readyChapterId = chapterId,
+            readyPageCount = pageCount,
+            pendingRestorePage = null,
+        )
+    }
+
+    fun switchActiveStripChapter(chapterId: String?, pageCount: Int): ReaderChapterLoadState {
+        if (chapterId == null || pageCount <= 0) return this
+        return copy(
+            targetChapterId = chapterId,
+            readyGeneration = generation,
+            readyChapterId = chapterId,
+            readyPageCount = pageCount,
+            pendingRestorePage = null,
+        )
+    }
+
+    fun canPersistProgress(activeChapterId: String?, chPagesCount: Int): Boolean =
+        isReady && activeChapterId != null && activeChapterId == readyChapterId && chPagesCount > 0
+
+    fun resolveRestorePage(pageCount: Int): Int {
+        val maxPage = (pageCount - 1).coerceAtLeast(0)
+        return (pendingRestorePage ?: 0).coerceIn(0, maxPage)
+    }
+}
+
+/**
  * 阅读器「取一话的图片列表」的 effect 主体（从 ReaderScreen 抽出，便于单测）。
  *
  * **为什么必须把取消单独择出来**：换话 / 点重试都会让 `LaunchedEffect(index, reloadKey)`

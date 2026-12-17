@@ -97,4 +97,39 @@ class ReaderPageLoaderTest {
         assertFalse(ranToCompletion, "取消必须重新抛出，而不是被吞掉后正常返回")
         assertTrue(job.isCancelled)
     }
+
+    @Test
+    fun `ReaderChapterLoadState guards progress until ready and preserves pending restore across retries`() {
+        var state = app.gamanga.desktop.ui.reader.ReaderChapterLoadState()
+        assertFalse(state.canPersistProgress("ch1", 0))
+
+        // 打开章节带初始恢复页 12，加载中严禁落库进度
+        state = state.beginLoad("ch1", explicitRestorePage = 12)
+        val gen1 = state.generation
+        assertFalse(state.canPersistProgress("ch1", 0))
+        assertFalse(state.canPersistProgress("ch1", 20))
+        assertEquals(12, state.resolveRestorePage(20))
+
+        // 首次加载失败后原地重试，pendingRestorePage 必须保留
+        state = state.beginLoad("ch1", explicitRestorePage = null)
+        val gen2 = state.generation
+        assertEquals(12, state.pendingRestorePage)
+        assertFalse(state.canPersistProgress("ch1", 20))
+
+        // 过期代际回调被忽略
+        val afterStale = state.markReady("ch1", gen1, 20)
+        assertFalse(afterStale.isReady)
+
+        // 当前代际就绪后允许写库并消费 pendingRestorePage
+        state = state.markReady("ch1", gen2, 20)
+        assertTrue(state.isReady)
+        assertNull(state.pendingRestorePage)
+        assertTrue(state.canPersistProgress("ch1", 20))
+        assertFalse(state.canPersistProgress("ch2", 20))
+
+        // 切到另一章后重置待恢复页为 0，且需重新等待就绪
+        state = state.beginLoad("ch2", explicitRestorePage = null)
+        assertEquals(0, state.pendingRestorePage)
+        assertFalse(state.canPersistProgress("ch2", 20))
+    }
 }

@@ -210,7 +210,44 @@ class MangaUpscaleTest {
     fun upscaleStatusKeySeparatesModelsAndClearCacheResetsStatus() {
         val k1 = MangaUpscaleService.statusKey("https://example.com/1.webp", UpscaleModelId.SPAN_2X)
         val k2 = MangaUpscaleService.statusKey("https://example.com/1.webp", UpscaleModelId.REAL_CUGAN_2X)
+        val kAuthA = MangaUpscaleService.statusKey(
+            "https://example.com/1.webp",
+            UpscaleModelId.SPAN_2X,
+            headers = mapOf("Authorization" to "Bearer token-alpha"),
+        )
+        val kAuthB = MangaUpscaleService.statusKey(
+            "https://example.com/1.webp",
+            UpscaleModelId.SPAN_2X,
+            headers = mapOf("Authorization" to "Bearer token-beta"),
+        )
         assertTrue(k1 != k2)
+        assertTrue(kAuthA != kAuthB)
+        assertTrue(k1 != kAuthA)
+        assertFalse(kAuthA.contains("token-alpha"))
+        val ckA = MangaUpscaleService.cacheKey(
+            "https://example.com/1.webp",
+            UpscaleModelId.SPAN_2X,
+            allowVerticalTiling = false,
+            headers = mapOf("Authorization" to "Bearer token-alpha"),
+            generation = 1L,
+        )
+        val ckB = MangaUpscaleService.cacheKey(
+            "https://example.com/1.webp",
+            UpscaleModelId.SPAN_2X,
+            allowVerticalTiling = false,
+            headers = mapOf("Authorization" to "Bearer token-beta"),
+            generation = 1L,
+        )
+        val ckGen2 = MangaUpscaleService.cacheKey(
+            "https://example.com/1.webp",
+            UpscaleModelId.SPAN_2X,
+            allowVerticalTiling = false,
+            headers = mapOf("Authorization" to "Bearer token-alpha"),
+            generation = 2L,
+        )
+        assertTrue(ckA != ckB)
+        assertTrue(ckA != ckGen2)
+        assertFalse(ckA.contains("token-alpha"))
         MangaUpscaleService.clearCache()
         assertTrue(MangaUpscaleService.pageStatus.value.isEmpty())
     }
@@ -480,5 +517,46 @@ class MangaUpscaleTest {
             assertTrue(liveVram.dedicatedTotalBytes > 0L)
             assertTrue(liveVram.availableBytes >= 0L)
         }
+    }
+
+    @Test
+    fun clearCacheBlocksStaleAtomicWriteBackAndCancelsInFlightJobs() {
+        MangaUpscaleService.clearCache()
+        val staleGen = MangaUpscaleService.currentCacheGeneration()
+        val url = "https://example.com/upscale-race.jpg"
+        val key = MangaUpscaleService.cacheKey(url, UpscaleModelId.SPAN_2X, allowVerticalTiling = false)
+        val sKey = MangaUpscaleService.statusKey(url, UpscaleModelId.SPAN_2X)
+        val dummyPayload = ImageCache.decodePayloadFromRawRgba(
+            rgbaBytes = ByteArray(2 * 2 * 4) { 255.toByte() },
+            width = 2,
+            height = 2,
+            maxSide = 64,
+            maxPixels = 4096L,
+            allowVerticalTiling = false,
+        )
+        val pendingJob = kotlinx.coroutines.CompletableDeferred<app.gamanga.desktop.ui.PageBitmapPayload?>()
+        MangaUpscaleService.registerInFlightForTest(key, UpscaleModelId.SPAN_2X, pendingJob, staleGen)
+        assertEquals(1, MangaUpscaleService.inFlightCountForTest())
+        assertTrue(MangaUpscaleService.updateStatus(sKey, UpscalePageStatus.Processing, expectedCacheGen = staleGen))
+
+        // Clearing cache bumps generation, clears status, removes and cancels stale in-flight jobs
+        MangaUpscaleService.clearCache()
+        assertTrue(pendingJob.isCancelled, "clearCache() must cancel stale in-flight upscale jobs")
+        assertEquals(0, MangaUpscaleService.inFlightCountForTest())
+        assertTrue(MangaUpscaleService.pageStatus.value.isEmpty())
+
+        // Stale generation write-back to cache and _pageStatus must be atomically rejected
+        assertFalse(MangaUpscaleService.putCacheIfFresh(key, dummyPayload, expectedCacheGen = staleGen))
+        assertNull(MangaUpscaleService.peek(url, UpscaleModelId.SPAN_2X, allowVerticalTiling = false))
+        assertFalse(MangaUpscaleService.updateStatus(sKey, UpscalePageStatus.Applied, expectedCacheGen = staleGen))
+        assertNull(MangaUpscaleService.pageStatus.value[sKey])
+
+        // Fresh generation write-back succeeds
+        val freshGen = MangaUpscaleService.currentCacheGeneration()
+        assertTrue(MangaUpscaleService.putCacheIfFresh(key, dummyPayload, expectedCacheGen = freshGen))
+        assertNotNull(MangaUpscaleService.peek(url, UpscaleModelId.SPAN_2X, allowVerticalTiling = false))
+        assertTrue(MangaUpscaleService.updateStatus(sKey, UpscalePageStatus.Applied, expectedCacheGen = freshGen))
+        assertEquals(UpscalePageStatus.Applied, MangaUpscaleService.pageStatus.value[sKey])
+        MangaUpscaleService.clearCache()
     }
 }

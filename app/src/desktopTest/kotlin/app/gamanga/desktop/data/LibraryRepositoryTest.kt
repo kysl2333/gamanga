@@ -468,4 +468,36 @@ class LibraryRepositoryTest {
         assertEquals(listOf("d", "b", "a", "c", "e"), sorted)
         assertEquals(items, sortByPinned(items, pinnedIds = emptyList()) { it })
     }
+
+    @Test
+    fun `restoreHistory restores absent progress and skips newer progress or deleted manga`() = runTest {
+        val r = repo()
+        r.addToLibrary(MangaEntry("k:hist", "撤销测试", SourceType.KOMIIC, "hist"))
+        db.mangaQueries.insertChapter("k:hist#c1", "k:hist", "第1话", 0, 0, 20, 0)
+        db.mangaQueries.upsertProgress("k:hist", "k:hist#c1", 6, 20, 12345L)
+
+        val oldEntry = r.history.first { list -> list.any { it.mangaId == "k:hist" } }
+            .first { it.mangaId == "k:hist" }
+
+        // 1. 删除后正常撤销恢复，保留原 updatedAt
+        r.deleteProgress("k:hist")
+        assertNull(r.progressOf("k:hist"))
+        assertEquals(LibraryRepository.RestoreHistoryResult.RESTORED, r.restoreHistory(oldEntry))
+        val restored = db.mangaQueries.selectProgressByManga("k:hist").executeAsOneOrNull()
+        assertEquals(6L, restored?.page)
+        assertEquals(12345L, restored?.updatedAt)
+
+        // 2. 删除后另一窗口写入新进度，撤销不得覆盖新进度
+        r.deleteProgress("k:hist")
+        db.mangaQueries.upsertProgress("k:hist", "k:hist#c1", 15, 20, 99999L)
+        assertEquals(LibraryRepository.RestoreHistoryResult.SKIPPED_NEWER_PROGRESS, r.restoreHistory(oldEntry))
+        val newer = db.mangaQueries.selectProgressByManga("k:hist").executeAsOneOrNull()
+        assertEquals(15L, newer?.page)
+        assertEquals(99999L, newer?.updatedAt)
+
+        // 3. 漫画已删除，撤销不得插入孤儿进度或抛出外键异常
+        r.removeFromLibrary("k:hist")
+        assertEquals(LibraryRepository.RestoreHistoryResult.SKIPPED_MANGA_MISSING, r.restoreHistory(oldEntry))
+        assertNull(r.progressOf("k:hist"))
+    }
 }

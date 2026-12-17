@@ -241,9 +241,16 @@ fun HistoryScreen(
         repository.deleteProgress(entry.mangaId)
         undo.show(
             UndoRequest("已从历史移除《${entry.title}》") {
-                // 回撤写回**原始时间戳**：用 saveProgress 会把时间改成「现在」，
-                // 那条记录就跳到列表最前面——用户撤的是「误删」，不是「刚读完」。
-                repository.restoreHistory(entry)
+                // 回撤原子条件写回原始时间戳：已有新进度或作品已删时不覆写最新进度
+                when (repository.restoreHistory(entry)) {
+                    LibraryRepository.RestoreHistoryResult.RESTORED -> Unit
+                    LibraryRepository.RestoreHistoryResult.SKIPPED_NEWER_PROGRESS -> {
+                        error = "《${entry.title}》已有新的阅读进度，已保留最新位置"
+                    }
+                    LibraryRepository.RestoreHistoryResult.SKIPPED_MANGA_MISSING -> {
+                        error = "《${entry.title}》已不存在，无法恢复历史记录"
+                    }
+                }
             }
         )
         // 回撤窗口结束后，若该封面不再被书架/阅读历史/浏览历史引用，则清理本地持久化封面文件

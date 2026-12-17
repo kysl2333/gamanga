@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -136,17 +137,19 @@ fun RemoteImage(
     mediaAccess: MediaAccess = MediaAccess.REMOTE_HTTP_ONLY,
 ) {
     val applyAntiMoire = antiMoire && upscaleModel == null
-    // CONSTRAINT: state 必须按 (url, headers, mediaAccess, maxDecodeSide, maxDecodePixels, allowVerticalTiling) 重建，避免换页或切档位复用上一张位图。
-    val cached = remember(url, headers, mediaAccess, maxDecodeSide, maxDecodePixels, allowVerticalTiling) {
+    val sourcesGeneration by app.gamanga.desktop.source.Sources.generation.collectAsState()
+    val effectiveGen = if (mediaAccess == MediaAccess.TRUSTED_LOCAL) 0L else sourcesGeneration
+    // CONSTRAINT: state 必须按 (url, headers, mediaAccess, maxDecodeSide, maxDecodePixels, allowVerticalTiling, effectiveGen) 重建，避免换页、切档位或重建源配置后复用旧位图。
+    val cached = remember(url, headers, mediaAccess, maxDecodeSide, maxDecodePixels, allowVerticalTiling, effectiveGen) {
         if (allowVerticalTiling) ImageCache.peekTiles(url, headers, maxDecodeSide, maxDecodePixels, allowVerticalTiling = true, mediaAccess = mediaAccess)
         else ImageCache.peekPayload(url, headers, maxDecodeSide, maxDecodePixels, mediaAccess = mediaAccess)
     }
-    val payloadState = remember(url, headers, mediaAccess, maxDecodeSide, maxDecodePixels, allowVerticalTiling) { mutableStateOf(cached) }
-    var finished by remember(url, headers, mediaAccess, maxDecodeSide, maxDecodePixels, allowVerticalTiling) { mutableStateOf(cached != null) }
-    var retryKey by remember(url, headers, mediaAccess, maxDecodeSide, maxDecodePixels, allowVerticalTiling) { androidx.compose.runtime.mutableIntStateOf(0) }
-    var consumedRetryKey by remember(url, headers, mediaAccess, maxDecodeSide, maxDecodePixels, allowVerticalTiling) { androidx.compose.runtime.mutableIntStateOf(0) }
-    var consumedReloadKey by remember(url, headers, mediaAccess, maxDecodeSide, maxDecodePixels, allowVerticalTiling) { androidx.compose.runtime.mutableIntStateOf(reloadKey) }
-    var ratio by remember(url, mediaAccess) {
+    val payloadState = remember(url, headers, mediaAccess, maxDecodeSide, maxDecodePixels, allowVerticalTiling, effectiveGen) { mutableStateOf(cached) }
+    var finished by remember(url, headers, mediaAccess, maxDecodeSide, maxDecodePixels, allowVerticalTiling, effectiveGen) { mutableStateOf(cached != null) }
+    var retryKey by remember(url, headers, mediaAccess, maxDecodeSide, maxDecodePixels, allowVerticalTiling, effectiveGen) { androidx.compose.runtime.mutableIntStateOf(0) }
+    var consumedRetryKey by remember(url, headers, mediaAccess, maxDecodeSide, maxDecodePixels, allowVerticalTiling, effectiveGen) { androidx.compose.runtime.mutableIntStateOf(0) }
+    var consumedReloadKey by remember(url, headers, mediaAccess, maxDecodeSide, maxDecodePixels, allowVerticalTiling, effectiveGen) { androidx.compose.runtime.mutableIntStateOf(reloadKey) }
+    var ratio by remember(url, mediaAccess, effectiveGen) {
         mutableFloatStateOf(
             cached?.takeIf { it.totalWidth > 0 && it.totalHeight > 0 }
                 ?.let { it.totalWidth.toFloat() / it.totalHeight }
@@ -160,7 +163,7 @@ fun RemoteImage(
             onRatioKnown?.invoke(real)
         }
     }
-    LaunchedEffect(url, headers, mediaAccess, maxDecodeSide, maxDecodePixels, allowVerticalTiling, retryKey, reloadKey, loadEnabled, loadDelayMillis) {
+    LaunchedEffect(url, headers, mediaAccess, maxDecodeSide, maxDecodePixels, allowVerticalTiling, retryKey, reloadKey, loadEnabled, loadDelayMillis, effectiveGen) {
         if (!loadEnabled) return@LaunchedEffect
         val hit = payloadState.value ?: if (allowVerticalTiling) {
             ImageCache.peekTiles(url, headers, maxDecodeSide, maxDecodePixels, allowVerticalTiling = true, mediaAccess = mediaAccess)
@@ -226,23 +229,23 @@ fun RemoteImage(
         if (loadedPayload != null) onLoadSuccess?.invoke()
     }
     val payload by payloadState
-    var upscaledPayload by remember(url, headers, mediaAccess, upscaleModel, allowVerticalTiling, upscaleRevision) {
+    var upscaledPayload by remember(url, headers, mediaAccess, upscaleModel, allowVerticalTiling, upscaleRevision, effectiveGen) {
         mutableStateOf(
-            if (upscaleModel != null) MangaUpscaleService.peek(url, upscaleModel, allowVerticalTiling) else null,
+            if (upscaleModel != null) MangaUpscaleService.peek(url, upscaleModel, allowVerticalTiling, headers) else null,
         )
     }
-    LaunchedEffect(url, headers, mediaAccess, upscaleModel, upscaleGpu, allowVerticalTiling, payload, loadEnabled, upscaleRevision) {
+    LaunchedEffect(url, headers, mediaAccess, upscaleModel, upscaleGpu, allowVerticalTiling, payload, loadEnabled, upscaleRevision, effectiveGen) {
         if (!loadEnabled || url.isNullOrBlank() || upscaleModel == null || payload == null) {
             if (upscaleModel == null) upscaledPayload = null
             return@LaunchedEffect
         }
-        MangaUpscaleService.peek(url, upscaleModel, allowVerticalTiling)?.let { hit ->
+        MangaUpscaleService.peek(url, upscaleModel, allowVerticalTiling, headers)?.let { hit ->
             upscaledPayload = hit
             return@LaunchedEffect
         }
         // CONSTRAINT: 若预超分已在跑当前页，0ms 立即接管并提权为前景；
         // 仅在从头新起任务时保留短防抖，防止条漫快滑瞬间占用 GPU 队列。
-        if (!MangaUpscaleService.isInFlight(url, upscaleModel, allowVerticalTiling)) {
+        if (!MangaUpscaleService.isInFlight(url, upscaleModel, allowVerticalTiling, headers)) {
             kotlinx.coroutines.delay(if (allowVerticalTiling) 180L else 60L)
         }
         val enhanced = MangaUpscaleService.upscaleForReader(
@@ -543,6 +546,54 @@ private fun CroppedImageCanvas(
     }
 }
 
+internal data class ImageTicketExpiredEvent(
+    val url: String,
+    val status: Int,
+    val ticketDigest: String,
+)
+
+/** 按章限流的票据失效刷新门控：每章单飞且限制自动刷新次数与冷却窗口，避免配额失控。 */
+internal class ChapterTicketRefreshGate(
+    private val maxAutoRefreshesPerChapter: Int = 1,
+    private val cooldownMs: Long = 30_000L,
+    private val clockMillis: () -> Long = { System.nanoTime() / 1_000_000L },
+) {
+    private data class ChapterState(
+        var count: Int = 0,
+        var inFlight: Boolean = false,
+        var lastAttemptAtMs: Long = Long.MIN_VALUE,
+    )
+
+    private val states = HashMap<String, ChapterState>()
+
+    fun tryAcquire(chapterId: String): Boolean {
+        if (chapterId.isBlank()) return false
+        val now = clockMillis()
+        synchronized(states) {
+            val st = states.getOrPut(chapterId) { ChapterState() }
+            if (st.inFlight) return false
+            if (st.count >= maxAutoRefreshesPerChapter) return false
+            if (st.lastAttemptAtMs != Long.MIN_VALUE && now - st.lastAttemptAtMs < cooldownMs) return false
+            st.inFlight = true
+            st.count++
+            st.lastAttemptAtMs = now
+            return true
+        }
+    }
+
+    fun release(chapterId: String) {
+        synchronized(states) {
+            states[chapterId]?.inFlight = false
+        }
+    }
+
+    fun reset(chapterId: String? = null) {
+        synchronized(states) {
+            if (chapterId == null) states.clear() else states.remove(chapterId)
+        }
+    }
+}
+
 internal data class PageBitmapPayload(
     val tiles: List<ImageBitmap>,
     val cappedByBudget: Boolean = false,
@@ -664,6 +715,11 @@ object ImageCache {
     private val _decodeVersion = kotlinx.coroutines.flow.MutableStateFlow(0L)
     val decodeVersion: kotlinx.coroutines.flow.StateFlow<Long> = _decodeVersion
 
+    private val _ticketExpired = kotlinx.coroutines.flow.MutableSharedFlow<ImageTicketExpiredEvent>(
+        extraBufferCapacity = 16,
+    )
+    internal val ticketExpired: kotlinx.coroutines.flow.SharedFlow<ImageTicketExpiredEvent> = _ticketExpired
+
     private fun isCoverRequest(maxSide: Int): Boolean = maxSide <= COVER_MAX_SIDE
 
     private fun poolFor(maxSide: Int): Pool = if (isCoverRequest(maxSide)) coverPool else pagePool
@@ -674,8 +730,10 @@ object ImageCache {
         maxSide: Int = DECODE_MAX_SIDE,
         maxPixels: Long = DECODE_MAX_PIXELS,
         mediaAccess: MediaAccess = MediaAccess.REMOTE_HTTP_ONLY,
+        generation: Long = app.gamanga.desktop.source.Sources.currentGeneration(),
     ): String {
-        val base = url + '|' + headers.entries.joinToString { "${it.key}=${it.value}" } +
+        val id = PageDiskCache.deriveMediaCacheIdentity(url, headers, generation)
+        val base = "$url|s=${id.scopeDigest}" +
             if (mediaAccess == MediaAccess.TRUSTED_LOCAL) "|local=1" else ""
         return if (maxSide == DECODE_MAX_SIDE && maxPixels == DECODE_MAX_PIXELS) base else "$base|s=$maxSide|p=$maxPixels"
     }
@@ -890,10 +948,11 @@ object ImageCache {
         maxPixels: Long = DECODE_MAX_PIXELS,
         allowVerticalTiling: Boolean = true,
         mediaAccess: MediaAccess = MediaAccess.REMOTE_HTTP_ONLY,
+        generation: Long = app.gamanga.desktop.source.Sources.currentGeneration(),
     ): PageBitmapPayload? {
         if (url == null) return null
         val pool = poolFor(maxSide)
-        val baseKey = baseKeyOf(url, headers, maxSide, maxPixels, mediaAccess)
+        val baseKey = baseKeyOf(url, headers, maxSide, maxPixels, mediaAccess, generation)
         return synchronized(pool) {
             if (allowVerticalTiling && !isCoverRequest(maxSide)) {
                 pool.entries[tileKeyOf(baseKey)]
@@ -960,6 +1019,26 @@ object ImageCache {
         if (hadPages || hadSeekThumbs) maybeScheduleNativeReclaim()
     }
 
+    /** 源配置重建时清理进程内图片池与失败记录，防止旧源或旧凭据在内存池继续命中。 */
+    fun clearOnSourceRebuild() {
+        synchronized(recentRawLock) {
+            recentRawBytes.clear()
+            recentRawTotalBytes = 0L
+        }
+        val hadPages = synchronized(pagePool) {
+            val nonEmpty = pagePool.entries.isNotEmpty()
+            pagePool.clearLocked()
+            nonEmpty
+        }
+        val hadCovers = synchronized(coverPool) {
+            val nonEmpty = coverPool.entries.isNotEmpty()
+            coverPool.clearLocked()
+            nonEmpty
+        }
+        failedAt.clear()
+        if (hadPages || hadCovers) maybeScheduleNativeReclaim()
+    }
+
     internal fun pageCachedBytesForTest(): Long = synchronized(pagePool) { pagePool.cachedBytes }
 
     internal fun coverCachedBytesForTest(): Long = synchronized(coverPool) { coverPool.cachedBytes }
@@ -1024,8 +1103,14 @@ object ImageCache {
     private class RawFlight(val job: Deferred<ByteArray>, var waiters: Int = 0)
     private val rawDownloads = HashMap<String, RawFlight>()
 
-    private fun rawKeyOf(url: String, headers: Map<String, String>): String =
-        url + '|' + headers.entries.joinToString { "${it.key}=${it.value}" }
+    private fun rawKeyOf(
+        url: String,
+        headers: Map<String, String>,
+        generation: Long = app.gamanga.desktop.source.Sources.currentGeneration(),
+    ): String {
+        val id = PageDiskCache.deriveMediaCacheIdentity(url, headers, generation)
+        return "$url|s=${id.scopeDigest}"
+    }
 
     private fun peekRecentRaw(rawKey: String): ByteArray? = synchronized(recentRawLock) {
         recentRawBytes[rawKey]
@@ -1053,11 +1138,15 @@ object ImageCache {
         headers: Map<String, String>,
         isCover: Boolean = false,
         useDiskCache: Boolean = !isCover,
+        generation: Long = app.gamanga.desktop.source.Sources.currentGeneration(),
     ): ByteArray {
-        val rawKey = rawKeyOf(url, headers)
+        val gen = generation
+        val id = PageDiskCache.deriveMediaCacheIdentity(url, headers, gen)
+        val rawKey = "$url|s=${id.scopeDigest}"
         peekRecentRaw(rawKey)?.let { return it }
-        if (useDiskCache) {
-            PageDiskCache.get(url)?.let { diskBytes ->
+        val allowDisk = useDiskCache && id.diskCacheable
+        if (allowDisk) {
+            PageDiskCache.get(url, headers, gen)?.let { diskBytes ->
                 putRecentRaw(rawKey, diskBytes)
                 return diskBytes
             }
@@ -1067,8 +1156,8 @@ object ImageCache {
                 decodeScope.async(start = CoroutineStart.LAZY) {
                     val bytes = fetchImageBytes(url, headers, isCover = isCover)
                     if (!isCover) putRecentRaw(rawKey, bytes)
-                    if (useDiskCache) {
-                        decodeScope.launch { runCatching { PageDiskCache.put(url, bytes) } }
+                    if (allowDisk) {
+                        decodeScope.launch { runCatching { PageDiskCache.put(url, headers, bytes, gen) } }
                     }
                     bytes
                 },
@@ -1406,8 +1495,9 @@ object ImageCache {
     ): PageBitmapPayload? {
         if (url == null) return null
         if (routeMediaRef(url, mediaAccess) is MediaRoute.Rejected) return null
-        peekTiles(url, headers, maxSide, maxPixels, allowVerticalTiling, mediaAccess)?.let { return it }
-        val baseKey = baseKeyOf(url, headers, maxSide, maxPixels, mediaAccess)
+        val gen = app.gamanga.desktop.source.Sources.currentGeneration()
+        peekTiles(url, headers, maxSide, maxPixels, allowVerticalTiling, mediaAccess, gen)?.let { return it }
+        val baseKey = baseKeyOf(url, headers, maxSide, maxPixels, mediaAccess, gen)
         val flightKey = if (allowVerticalTiling && !isCoverRequest(maxSide)) tileKeyOf(baseKey) else baseKey
         val pool = poolFor(maxSide)
         val localRoute = isLocalRoute(url, mediaAccess)
@@ -1428,8 +1518,8 @@ object ImageCache {
                 val promoted = java.util.concurrent.atomic.AtomicBoolean(foreground)
                 Flight(
                     job = decodeScope.async(start = CoroutineStart.LAZY) {
-                        peekTiles(url, headers, maxSide, maxPixels, allowVerticalTiling, mediaAccess)
-                            ?: downloadAndDecode(url, headers, baseKey, maxSide, maxPixels, allowVerticalTiling, pool, mediaAccess) {
+                        peekTiles(url, headers, maxSide, maxPixels, allowVerticalTiling, mediaAccess, gen)
+                            ?: downloadAndDecode(url, headers, baseKey, maxSide, maxPixels, allowVerticalTiling, pool, mediaAccess, gen) {
                                 promoted.get()
                             }
                     },
@@ -1475,6 +1565,7 @@ object ImageCache {
         allowVerticalTiling: Boolean,
         pool: Pool,
         mediaAccess: MediaAccess,
+        generation: Long,
         isForeground: () -> Boolean = { false },
     ): PageBitmapPayload? {
         return try {
@@ -1494,7 +1585,7 @@ object ImageCache {
                         val httpUrl = route.url
                         val useDiskCache = !isCoverRequest(maxSide)
                         if (useDiskCache) {
-                            val bytes = fetchImageBytesShared(httpUrl, headers, isCover = false, useDiskCache = true)
+                            val bytes = fetchImageBytesShared(httpUrl, headers, isCover = false, useDiskCache = true, generation = generation)
                             val decoded = runCatching {
                                 decodeGuarded(bytes, maxSide, maxPixels, allowVerticalTiling, pool, isForeground)
                             }
@@ -1503,14 +1594,15 @@ object ImageCache {
                             } else {
                                 val err = decoded.exceptionOrNull()!!
                                 if (err is OutOfMemoryError || err is kotlinx.coroutines.CancellationException) throw err
+                                val rk = rawKeyOf(httpUrl, headers, generation)
                                 synchronized(recentRawLock) {
-                                    recentRawBytes.remove(rawKeyOf(httpUrl, headers))?.let { recentRawTotalBytes -= it.size }
+                                    recentRawBytes.remove(rk)?.let { recentRawTotalBytes -= it.size }
                                 }
-                                PageDiskCache.remove(httpUrl)
+                                PageDiskCache.remove(httpUrl, headers, generation)
                                 val netBytes = fetchImageBytes(httpUrl, headers, isCover = false)
-                                putRecentRaw(rawKeyOf(httpUrl, headers), netBytes)
+                                putRecentRaw(rk, netBytes)
                                 decodeGuarded(netBytes, maxSide, maxPixels, allowVerticalTiling, pool, isForeground).also {
-                                    decodeScope.launch { runCatching { PageDiskCache.put(httpUrl, netBytes) } }
+                                    decodeScope.launch { runCatching { PageDiskCache.put(httpUrl, headers, netBytes, generation) } }
                                 }
                             }
                         } else {
@@ -1554,6 +1646,21 @@ object ImageCache {
                     failedAt.minByOrNull { it.value }?.key?.let { failedAt.remove(it) }
                 }
                 failedAt[baseKey] = System.currentTimeMillis()
+            }
+            val ticketHeader = headers.entries.firstOrNull {
+                it.key.equals("X-Image-Ticket", ignoreCase = true)
+            }?.value?.trim().orEmpty()
+            if (t is app.gamanga.desktop.source.HttpException &&
+                (t.status == 401 || t.status == 403) &&
+                ticketHeader.isNotEmpty()
+            ) {
+                _ticketExpired.tryEmit(
+                    ImageTicketExpiredEvent(
+                        url = url,
+                        status = t.status,
+                        ticketDigest = app.gamanga.desktop.source.computeScopeFingerprint(ticketHeader),
+                    ),
+                )
             }
             val host = runCatching { java.net.URI(url).host }.getOrNull() ?: "local"
             val category = if (t is app.gamanga.desktop.source.HttpException) "http-${t.status}" else t.javaClass.simpleName

@@ -30,8 +30,10 @@ internal data class LocalTransferResult(
     val localMangaId: String,
     val title: String,
     val exportedChapters: Int,
+    val skippedChapters: Int = 0,
     val outputDir: Path,
     val deletedDownloads: Boolean,
+    val deletedDownloadCount: Int = 0,
 )
 
 internal data class LocalRootScanReport(
@@ -127,7 +129,7 @@ internal object LocalLibraryTransfer {
         if (isUncPath(normRoot) || !Files.isDirectory(normRoot)) {
             return@withLock LocalRootScanReport(0, 0, 0)
         }
-        val existingItems = repository.localLibraryItems.value
+        val existingItems = repository.localLibraryItemsSnapshot()
         val knownPaths = HashSet<Path>()
         existingItems.forEach { item ->
             LocalMangaSource.decodePathId(item.shelfItem.entry.sourceMangaId)
@@ -228,7 +230,7 @@ internal object LocalLibraryTransfer {
             return@withLock LocalTargetSyncOutcome()
         }
 
-        val existingItems = repository.localLibraryItems.value
+        val existingItems = repository.localLibraryItemsSnapshot()
         val matchedExisting = existingItems.mapNotNull { item ->
             val p = LocalMangaSource.decodePathId(item.shelfItem.entry.sourceMangaId)
                 ?.toAbsolutePath()
@@ -382,7 +384,7 @@ internal object LocalLibraryTransfer {
         includeLocalRoot: Boolean = true,
     ): LocalRootScanReport = scanLock.withLock {
         val normLocalRoot = rootDir.toAbsolutePath().normalize()
-        val existingItems = repository.localLibraryItems.value
+        val existingItems = repository.localLibraryItemsSnapshot()
         val knownPaths = HashSet<Path>()
         existingItems.forEach { item ->
             LocalMangaSource.decodePathId(item.shelfItem.entry.sourceMangaId)
@@ -617,7 +619,7 @@ internal object LocalLibraryTransfer {
             }
 
             var migratedCount = 0
-            val snapshotItems = repository.localLibraryItems.value
+            val snapshotItems = repository.localLibraryItemsSnapshot()
             snapshotItems.forEach { item ->
                 val oldItemPath = LocalMangaSource.decodePathId(item.shelfItem.entry.sourceMangaId)
                     ?.toAbsolutePath()
@@ -684,16 +686,25 @@ internal object LocalLibraryTransfer {
                     .thenBy { it.createdAt }
             )
 
-        val pairs = completedTasks.mapNotNull { task ->
-            downloadManager.completedChapterDir(task.id)?.let { dir -> task.chapterName to dir }
+        val chapterInputs = completedTasks.mapNotNull { task ->
+            val dir = downloadManager.completedChapterDir(task.id) ?: return@mapNotNull null
+            CbzExportChapterInput(
+                taskId = task.id,
+                sourceChapterId = task.chapterId,
+                chapterName = task.chapterName,
+                chapterDir = dir,
+                expectedPageCount = task.pageCount.coerceAtLeast(0),
+                taskUpdatedAt = task.updatedAt,
+            )
         }
-        require(pairs.isNotEmpty()) { "《$mangaTitle》暂无已下载完成的章节" }
+        val missingDirChapters = (completedTasks.size - chapterInputs.size).coerceAtLeast(0)
+        require(chapterInputs.isNotEmpty()) { "《$mangaTitle》暂无已下载完成的章节" }
 
         val sourceLabel = DownloadManager.sourceTypeOf(mangaId)?.let(::sourceNameOf)
-        val batch = CbzExporter.exportMangaToCbzDirectory(
+        val batch = CbzExporter.exportMangaChaptersToCbzDirectory(
             mangaTitle = mangaTitle,
             author = author,
-            chapters = pairs,
+            chapters = chapterInputs,
             targetParentDir = targetRoot,
             sourceLabel = sourceLabel,
             originId = mangaId,
@@ -724,21 +735,31 @@ internal object LocalLibraryTransfer {
             addToShelf = false,
         )
 
+        // CONSTRAINT: 仅按成功导出清单与精确 CBZ 路径 ID 对齐章节与清理原任务，
+        // 禁止按序号兜底错配同名/缺章，也禁止整本删除未成功或新入队的下载任务。
+        val localChaptersById = localChapters.associateBy { it.id }
         val srcToTargetChapterId = mutableMapOf<String, String>()
-        completedTasks.forEachIndexed { idx, task ->
-            val expectedExportName = "%03d_%s".format(idx + 1, sanitizeExportName(task.chapterName))
-            val matched = localChapters.firstOrNull { ch ->
-                ch.name == task.chapterName || ch.name == expectedExportName
-            } ?: localChapters.getOrNull(idx)
+        val verifiedForDeletion = mutableListOf<Pair<String, Long>>()
+        batch.items.forEach { outcome ->
+            val outFile = outcome.outputFile
+            if (!outcome.success || outFile == null) return@forEach
+            val encodedId = LocalMangaSource.encodeArchiveChapterId(outFile.toAbsolutePath().normalize())
+            val stem = outFile.fileName.toString().substringBeforeLast('.')
+            val matched = localChaptersById[encodedId]
+                ?: localChapters.firstOrNull { ch -> ch.name == stem }
             if (matched != null) {
-                srcToTargetChapterId[task.chapterId] = "$localMangaId#${matched.id}"
-                if (task.chapterId in readSourceIds) {
+                srcToTargetChapterId[outcome.sourceChapterId] = "$localMangaId#${matched.id}"
+                if (outcome.sourceChapterId in readSourceIds) {
                     repository.setChapterRead(
                         chapterId = "$localMangaId#${matched.id}",
                         read = true,
                         name = matched.name,
                         chapterIndex = matched.index,
                     )
+                }
+                val pageCountOk = outcome.expectedPageCount <= 0 || matched.pageCount == outcome.expectedPageCount
+                if (pageCountOk) {
+                    verifiedForDeletion += outcome.taskId to outcome.taskUpdatedAt
                 }
             }
         }
@@ -758,16 +779,20 @@ internal object LocalLibraryTransfer {
             }
         }
 
-        if (removeOriginalDownloads) {
-            downloadManager.deleteMangaDownloads(mangaId)
+        val deletedCount = if (removeOriginalDownloads && verifiedForDeletion.isNotEmpty()) {
+            downloadManager.deleteVerifiedCompletedTasks(verifiedForDeletion)
+        } else {
+            0
         }
 
         LocalTransferResult(
             localMangaId = localMangaId,
             title = mangaTitle,
             exportedChapters = batch.exportedCount,
+            skippedChapters = batch.skippedCount + missingDirChapters,
             outputDir = batch.outputDir,
-            deletedDownloads = removeOriginalDownloads,
+            deletedDownloads = deletedCount > 0,
+            deletedDownloadCount = deletedCount,
         )
     }
 

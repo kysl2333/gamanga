@@ -135,55 +135,13 @@ class MangabzSource(
     override suspend fun pages(chapterId: String): List<PageImage> =
         logged("pages $chapterId") { pagesInner(chapterId) }
 
-    private suspend fun pagesInner(chapterId: String): List<PageImage> = coroutineScope {
-        // 翻页器第 1 页拿签名（cid/mid/dt/sign），整章复用；过期了下面会重取一次
-        var sign = chapterViewSign(chapterId, 1) ?: return@coroutineScope emptyList()
-        val found = sortedMapOf<Int, String>() // 页号 → 图片 URL（sortedMap 天然按页序）
-        var next = 1
-        var lastMax = 0
-        var rounds = 0
-        // 每轮并发 6 批（12 页），轮内乱序回来也无所谓——按页号并进 found
-        val gate = Semaphore(MANGABZ_BATCH_CONCURRENCY)
-        while (next <= MANGABZ_MAX_PAGES && rounds++ < MANGABZ_MAX_ROUNDS) {
-            val batchStarts = (0 until MANGABZ_BATCH_CONCURRENCY)
-                .map { next + it * 2 }
-                .filter { it <= MANGABZ_MAX_PAGES }
-            if (batchStarts.isEmpty()) break
-            val results = batchStarts.map { start ->
-                async(Dispatchers.IO) {
-                    gate.withPermit {
-                        try {
-                            imageBatch(chapterId, start, sign)
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            if (e.isNonRetryableSourceError) throw e
-                            null
-                        }
-                    }
-                }
-            }.awaitAll()
-            val ok = results.filterNotNull().flatten()
-            if (ok.isEmpty()) {
-                // 整轮失败：sign 可能过期（dt 有时效），重取一次再试
-                if (rounds == 1) {
-                    sign = chapterViewSign(chapterId, 1) ?: return@coroutineScope emptyList()
-                    continue
-                }
-                break
-            }
-            val maxPage = ok.maxOf { it.page }
-            // 超界会夹取到最后一页 → 最大页号不再增长即到末尾
-            if (maxPage <= lastMax) break
-            ok.filter { it.page > lastMax }.forEach { found[it.page] = it.url }
-            lastMax = maxPage
-            next = maxPage + 1
-        }
-        // **必须带 Referer**：image.mangabz.com 是防盗链的，不带
-        // `Referer: https://www.mangabz.com/m<cid>/` 直接 403（实测，
-        // 日志铁证「HTTP 403 @ .../1_3345.jpg」）。浏览器里能看图正是因为它自动带了。
+    private suspend fun pagesInner(chapterId: String): List<PageImage> {
         val referer = "$base/m${pathEncode(chapterId)}/"
-        found.values.map { PageImage(url = it, referer = referer) }
+        return collectMangabzPages(
+            referer = referer,
+            loadSign = { chapterViewSign(chapterId, 1) },
+            loadBatch = { start, sign -> imageBatch(chapterId, start, sign) },
+        )
     }
 
     /**
@@ -235,6 +193,196 @@ private val MANGABZ_DEFAULT_PATHS: Map<String, String> = mapOf(
 
 /** 一批图片引用：页号 + 可直接加载的完整 URL。 */
 data class MangabzImageRef(val page: Int, val url: String)
+
+/**
+ * 收集并校验 MangaBZ 完整连续页表。
+ *
+ * CONSTRAINT: 仅在观测到服务端末页夹取证据（请求 start 却返回 maxPage < start 或空批）
+ * 且 `1..lastPage` 全部连续齐全时返回成功；中段缺批会自动补查，仍缺页或无末页证据时抛错，
+ * 禁止将残缺页表当作完整章节返回。
+ */
+internal suspend fun collectMangabzPages(
+    referer: String,
+    loadSign: suspend () -> MangabzViewSign?,
+    loadBatch: suspend (start: Int, sign: MangabzViewSign) -> List<MangabzImageRef>,
+    maxPages: Int = MANGABZ_MAX_PAGES,
+    maxRounds: Int = MANGABZ_MAX_ROUNDS,
+): List<PageImage> = coroutineScope {
+    var sign = loadSign() ?: return@coroutineScope emptyList()
+    val found = sortedMapOf<Int, String>()
+    var next = 1
+    var rounds = 0
+    var endEvidence = false
+    var refreshedSign = false
+    val gate = Semaphore(MANGABZ_BATCH_CONCURRENCY)
+
+    suspend fun fetchStarts(starts: List<Int>, activeSign: MangabzViewSign): List<Pair<Int, List<MangabzImageRef>?>> =
+        starts.map { start ->
+            async(Dispatchers.IO) {
+                gate.withPermit {
+                    val batch = try {
+                        loadBatch(start, activeSign)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        if (e.isNonRetryableSourceError) throw e
+                        null
+                    }
+                    start to batch
+                }
+            }
+        }.awaitAll()
+
+    while (!endEvidence && next <= maxPages && rounds++ < maxRounds) {
+        val batchStarts = (0 until MANGABZ_BATCH_CONCURRENCY)
+            .map { next + it * 2 }
+            .filter { it <= maxPages }
+        if (batchStarts.isEmpty()) break
+        val results = fetchStarts(batchStarts, sign)
+        var anySuccess = false
+        var roundMaxPage = 0
+        var clampEndEvidence = false
+        for ((start, batch) in results) {
+            if (batch == null || batch.isEmpty()) continue
+            anySuccess = true
+            val batchMax = batch.maxOf { it.page }
+            batch.forEach { ref ->
+                if (ref.page >= 1) found[ref.page] = ref.url
+            }
+            if (batchMax > roundMaxPage) roundMaxPage = batchMax
+            if (batchMax < start) {
+                clampEndEvidence = true
+            }
+        }
+        val knownMaxPage = maxOf(roundMaxPage, found.lastKeyOrNull() ?: 0)
+        val failedStarts = mutableListOf<Int>()
+        var minEmptyStart: Int? = null
+        for ((start, batch) in results) {
+            when {
+                batch == null -> failedStarts += start
+                batch.isEmpty() -> {
+                    // CONSTRAINT: 仅当空批起点严格大于已知最大页号时才视为末页候选；
+                    // 中段空批归入失败批次等待补查，绝不误判为末页导致截断。
+                    if (start > knownMaxPage) {
+                        anySuccess = true
+                        minEmptyStart = minOf(minEmptyStart ?: start, start)
+                    } else {
+                        failedStarts += start
+                    }
+                }
+            }
+        }
+        if (!anySuccess) {
+            if (!refreshedSign) {
+                refreshedSign = true
+                sign = loadSign() ?: throw IllegalStateException("MangaBZ 章节签名刷新失败，请重试")
+                continue
+            }
+            throw IllegalStateException("MangaBZ 章节页表获取中断（已获取 ${found.size} 页），请重试")
+        }
+        if (clampEndEvidence) {
+            endEvidence = true
+        }
+        if (minEmptyStart != null) {
+            val emptyBoundary = minEmptyStart
+            var pendingEarlier = failedStarts.filter { it < emptyBoundary }.sorted()
+            var earlierAttempt = 0
+            while (pendingEarlier.isNotEmpty() && earlierAttempt < 2) {
+                val retryResults = fetchStarts(pendingEarlier, sign)
+                val stillFailed = mutableListOf<Int>()
+                var recoveredAny = false
+                for ((s, b) in retryResults) {
+                    if (b != null && b.isNotEmpty()) {
+                        b.forEach { ref ->
+                            if (ref.page >= 1 && found.put(ref.page, ref.url) == null) {
+                                recoveredAny = true
+                            }
+                        }
+                    } else if (b != null && b.isEmpty()) {
+                        val currentMax = found.lastKeyOrNull() ?: 0
+                        if (s <= currentMax) {
+                            stillFailed += s
+                        }
+                    } else {
+                        stillFailed += s
+                    }
+                }
+                pendingEarlier = stillFailed
+                if (pendingEarlier.isNotEmpty() && !recoveredAny && !refreshedSign) {
+                    refreshedSign = true
+                    loadSign()?.let { sign = it }
+                }
+                earlierAttempt++
+            }
+            if (pendingEarlier.isNotEmpty()) {
+                throw IllegalStateException(
+                    "MangaBZ 章节页表存在未恢复前置批次（第 ${pendingEarlier.take(5).joinToString(",")} 页起始），请重试"
+                )
+            }
+            val updatedMax = found.lastKeyOrNull() ?: 0
+            if (emptyBoundary > updatedMax) {
+                endEvidence = true
+            }
+        }
+        if (endEvidence) break
+        val highest = found.lastKeyOrNull() ?: 0
+        if (roundMaxPage <= 0 || highest < next) {
+            endEvidence = true
+            break
+        }
+        next = maxOf(next + batchStarts.size * 2, highest + 1)
+    }
+
+    if (found.isEmpty()) {
+        if (endEvidence) return@coroutineScope emptyList()
+        throw IllegalStateException("MangaBZ 章节页表获取失败，请重试")
+    }
+    if (!endEvidence) {
+        throw IllegalStateException("MangaBZ 章节页表未到达末页（已获取 ${found.size} 页），请重试")
+    }
+
+    // 补查并发轮次中可能因瞬时失败遗漏的中间缺页
+    val lastPage = found.lastKey()
+    var retryAttempt = 0
+    while (retryAttempt < 2) {
+        val missing = (1..lastPage).filter { it !in found }
+        if (missing.isEmpty()) break
+        val retryStarts = buildList {
+            var idx = 0
+            while (idx < missing.size) {
+                val p = missing[idx]
+                add(p)
+                idx += if (idx + 1 < missing.size && missing[idx + 1] == p + 1) 2 else 1
+            }
+        }
+        val retryResults = fetchStarts(retryStarts, sign)
+        var recoveredAny = false
+        for ((_, batch) in retryResults) {
+            batch?.forEach { ref ->
+                if (ref.page in 1..lastPage && found.put(ref.page, ref.url) == null) {
+                    recoveredAny = true
+                }
+            }
+        }
+        if (!recoveredAny && !refreshedSign) {
+            refreshedSign = true
+            loadSign()?.let { sign = it }
+        }
+        retryAttempt++
+    }
+
+    val finalLastPage = found.lastKey()
+    val stillMissing = (1..finalLastPage).filter { it !in found }
+    if (stillMissing.isNotEmpty()) {
+        throw IllegalStateException(
+            "MangaBZ 章节页表不完整（已获取 ${found.size}/$finalLastPage 页，缺少第 ${stillMissing.take(5).joinToString(",")} 页），请重试"
+        )
+    }
+    (1..finalLastPage).map { p -> PageImage(url = found.getValue(p), referer = referer) }
+}
+
+private fun <K, V> java.util.SortedMap<K, V>.lastKeyOrNull(): K? =
+    if (isEmpty()) null else lastKey()
 
 /** 每轮并发的 asHx 批次数（每批 2 页 → 一轮 12 页）。 */
 private const val MANGABZ_BATCH_CONCURRENCY = 6

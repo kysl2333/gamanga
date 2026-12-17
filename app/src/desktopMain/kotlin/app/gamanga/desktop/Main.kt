@@ -58,6 +58,7 @@ import app.gamanga.desktop.core.AppVersion
 import app.gamanga.desktop.core.BossKeyTray
 import app.gamanga.desktop.core.RenderBackend
 import app.gamanga.desktop.core.SingleInstanceGuard
+import app.gamanga.desktop.core.db.DatabaseRecoveryRequiredException
 import app.gamanga.desktop.core.webview.CefRuntime
 import app.gamanga.desktop.data.AppGraph
 import app.gamanga.desktop.data.LibraryRepository
@@ -117,8 +118,15 @@ fun main(args: Array<String>) {
     } else {
         null
     }
+    val repository: LibraryRepository = try {
+        AppGraph.libraryRepository
+    } catch (e: DatabaseRecoveryRequiredException) {
+        AppLog.e("Database", "启动数据库完整性校验失败，已停止加载并提示恢复", e)
+        showDatabaseRecoveryDialog(e)
+        singleInstanceGuard?.release()
+        exitProcess(1)
+    }
     application {
-    val repository: LibraryRepository = AppGraph.libraryRepository
     // CONSTRAINT: application {} 会在 BossKeyTray.hidden 切换时重组，
     // 全部一次性启动初始化必须包进 remember {}，避免托盘隐藏/恢复时重复执行启动副作用并卡顿闪帧。
     remember {
@@ -729,6 +737,31 @@ private fun LaunchGate(content: @Composable () -> Unit) {
  *
  * 只记录、不吞：EDT 上的异常本就不会终止应用，这里不改变行为，只是让它可见。
  */
+private fun showDatabaseRecoveryDialog(error: DatabaseRecoveryRequiredException) {
+    val backupText = error.backupPath?.toAbsolutePath()?.toString() ?: "（未生成额外副本，请直接备份原库）"
+    val detail = buildString {
+        appendLine("检测到本地数据库异常，为避免数据丢失，应用已停止加载并保留原文件。")
+        appendLine()
+        appendLine("原库路径：${error.dbFile.toAbsolutePath()}")
+        appendLine("备份路径：$backupText")
+        appendLine()
+        appendLine("说明：${error.message ?: "数据库需要恢复"}")
+        append("请先妥善保存上述原库与备份文件，修复或替换后再重新启动应用。")
+    }
+    runCatching {
+        if (!java.awt.GraphicsEnvironment.isHeadless()) {
+            javax.swing.JOptionPane.showMessageDialog(
+                null,
+                detail,
+                "GA漫画 · 数据库恢复提示",
+                javax.swing.JOptionPane.ERROR_MESSAGE,
+            )
+        }
+    }.onFailure {
+        System.err.println(detail)
+    }
+}
+
 private fun installCrashLogging() {
     Thread.setDefaultUncaughtExceptionHandler { thread, error ->
         runCatching { AppLog.uncaught(thread.name, error) }

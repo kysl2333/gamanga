@@ -251,18 +251,68 @@ object Sources {
 
     private val lock = Any()
 
+    private data class RegistrySnapshot(
+        val generation: Long,
+        val adapters: List<SourceAdapter>,
+    )
+
+    private val generationSeq = java.util.concurrent.atomic.AtomicLong(1L)
+    private val _generation = kotlinx.coroutines.flow.MutableStateFlow(1L)
+
+    /** 每次 [rebuild] 原子递增，供阅读器与媒体缓存绑定当前源配置代际。 */
+    val generation: kotlinx.coroutines.flow.StateFlow<Long> get() = _generation
+
+    fun currentGeneration(): Long = snapshot?.generation ?: _generation.value
+
+    @Volatile
+    private var configRevision: Int = SourceConfig.revision.value
+
+    @Volatile
+    private var configFingerprint: String = computeCurrentConfigFingerprint()
+
+    /** 跨重启稳定的源配置摘要（不含明文凭据），用于隔离磁盘缓存键。 */
+    fun currentConfigFingerprint(): String {
+        val rev = SourceConfig.revision.value
+        if (rev != configRevision) {
+            synchronized(lock) {
+                val curRev = SourceConfig.revision.value
+                if (curRev != configRevision) {
+                    configFingerprint = computeCurrentConfigFingerprint()
+                    configRevision = curRev
+                }
+            }
+        }
+        return configFingerprint
+    }
+
+    private fun computeCurrentConfigFingerprint(): String {
+        val parts = SourceType.entries.flatMap { type ->
+            val ep = SourceConfig.effective(type)
+            listOf(
+                type.name,
+                ep.baseUrl,
+                ep.backupBaseUrls.joinToString(","),
+                ep.apiBaseUrls.joinToString(","),
+                ep.userAgent,
+                ep.paths.entries.sortedBy { it.key }.joinToString("&") { "${it.key}=${it.value}" },
+                computeScopeFingerprint(ep.username, ep.apiKey, ep.password),
+            )
+        }
+        return computeScopeFingerprint(*parts.toTypedArray())
+    }
+
     /**
-     * 当前适配器实例（惰性创建 + 可重建）。
+     * 当前适配器快照（惰性创建 + 原子代际发布）。
      *
      * 惰性：必须在 [installCookieProvider] 之后才取到登录态（cookie 闭包在请求时才求值，
      * 所以顺序其实不敏感，但保持惰性可以避免启动时白建 4 个对象）。
      */
     @Volatile
-    private var adapters: List<SourceAdapter>? = null
+    private var snapshot: RegistrySnapshot? = null
 
-    fun all(): List<SourceAdapter> = adapters ?: synchronized(lock) {
-        adapters ?: build().also { adapters = it }
-    }
+    fun all(): List<SourceAdapter> = (snapshot ?: synchronized(lock) {
+        snapshot ?: RegistrySnapshot(generationSeq.get(), build(generationSeq.get())).also { snapshot = it }
+    }).adapters
 
     fun of(type: SourceType): SourceAdapter? = when (type) {
         SourceType.LOCAL -> LocalMangaSource
@@ -275,91 +325,133 @@ object Sources {
      * **为什么必须重建而不是「改字段」**：适配器在构造时就把 baseUrl / api 地址 /
      * 站点候选列表读进了 `val`，改配置只有重建才能生效。
      *
-     * 同时清 [PageCache]：里面缓存的是**旧域名拼出来的图片 URL**，不清的话换域名后
-     * 第一次读同一话仍会去打旧地址（图片 404，用户以为「换了域名也没用」）。
-     * 拷贝漫画的详情/搜索缓存挂在实例里，重建即自然丢弃。
+     * 同时递增配置代际并清 [PageCache] 与超分缓存：旧代际在途请求回填会被版本校验拦截。
      */
     fun rebuild() {
-        synchronized(lock) {
+        val fresh = synchronized(lock) {
+            val nextGen = generationSeq.incrementAndGet()
             PageCache.clear()
-            val fresh = build()
-            adapters = fresh
-            AppLog.i(
-                "Sources",
-                "已按新配置重建：" + fresh.joinToString { "${it.type.name}=${SourceConfig.baseUrl(it.type)}" },
-            )
+            configFingerprint = computeCurrentConfigFingerprint()
+            configRevision = SourceConfig.revision.value
+            val built = build(nextGen)
+            snapshot = RegistrySnapshot(nextGen, built)
+            _generation.value = nextGen
+            built
         }
+        // CONSTRAINT: 在锁外清理图片与超分缓存，避免与缓存锁形成交叉锁序。
+        app.gamanga.desktop.ui.ImageCache.clearOnSourceRebuild()
+        app.gamanga.desktop.core.upscale.MangaUpscaleService.clearCache()
+        AppLog.i(
+            "Sources",
+            "已按新配置重建(gen=${currentGeneration()})：" + fresh.joinToString { "${it.type.name}=${SourceConfig.baseUrl(it.type)}" },
+        )
     }
 
     // 统一套一层 CachedPages：取图是整条链路里最贵、最容易触发配额的一步。
-    private fun build(): List<SourceAdapter> = buildList {
+    private fun build(generation: Long): List<SourceAdapter> = buildList {
+        val komiicBases = SourceConfig.bases(SourceType.KOMIIC)
+        val komiicDomain = SourceConfig.domain(SourceType.KOMIIC)
         add(
             CachedPages(
-                KomiicSource(
-                    siteBases = SourceConfig.bases(SourceType.KOMIIC),
-                    cookies = { cookieProvider(SourceConfig.domain(SourceType.KOMIIC)) },
-                )
+                delegate = KomiicSource(
+                    siteBases = komiicBases,
+                    cookies = { cookieProvider(komiicDomain) },
+                ),
+                generation = generation,
+                scopeKeyProvider = {
+                    computeScopeFingerprint(komiicBases.joinToString(","), cookieProvider(komiicDomain))
+                },
             )
         )
+        val godaBases = SourceConfig.bases(SourceType.GODA)
+        val godaApis = SourceConfig.apiBaseUrls(SourceType.GODA)
+        val godaDomain = SourceConfig.domain(SourceType.GODA)
         add(
             CachedPages(
-                GodaSource(
-                    siteBases = SourceConfig.bases(SourceType.GODA),
-                    apiBases = SourceConfig.apiBaseUrls(SourceType.GODA),
-                    cookies = { cookieProvider(SourceConfig.domain(SourceType.GODA)) },
-                )
+                delegate = GodaSource(
+                    siteBases = godaBases,
+                    apiBases = godaApis,
+                    cookies = { cookieProvider(godaDomain) },
+                ),
+                generation = generation,
+                scopeKeyProvider = {
+                    computeScopeFingerprint(
+                        godaBases.joinToString(","),
+                        godaApis.joinToString(","),
+                        cookieProvider(godaDomain),
+                    )
+                },
             )
         )
+        val mangabzBases = SourceConfig.bases(SourceType.MANGABZ)
         add(
             CachedPages(
-                MangabzSource(
-                    siteBases = SourceConfig.bases(SourceType.MANGABZ),
+                delegate = MangabzSource(
+                    siteBases = mangabzBases,
                     paths = SourceConfig.paths(SourceType.MANGABZ),
-                )
+                ),
+                generation = generation,
+                scopeKeyProvider = { computeScopeFingerprint(mangabzBases.joinToString(",")) },
             )
         )
+        val copyBase = SourceConfig.baseUrl(SourceType.COPYMANGA)
+        val copyApis = SourceConfig.apiBaseUrls(SourceType.COPYMANGA)
         add(
             CachedPages(
-                CopymangaSource(
-                    webBase = SourceConfig.baseUrl(SourceType.COPYMANGA),
-                    apiBases = SourceConfig.apiBaseUrls(SourceType.COPYMANGA),
+                delegate = CopymangaSource(
+                    webBase = copyBase,
+                    apiBases = copyApis,
                     nativeApiEnabled = { System.getProperty("gamanga.copy.nativeApi") == "1" },
                     guard = CopyGuard.shared,
                     pacer = CopyPacer.shared,
-                )
+                ),
+                generation = generation,
+                scopeKeyProvider = { computeScopeFingerprint(copyBase, copyApis.joinToString(",")) },
             )
         )
         // 自建书库协议（Komga / Kavita / OPDS）：仅在用户填写服务地址后挂载，未配置时不干扰主界面。
         val komgaBase = SourceConfig.baseUrl(SourceType.KOMGA)
         if (komgaBase.isNotBlank()) {
+            val komgaEp = SourceConfig.effective(SourceType.KOMGA)
+            val komgaScope = computeScopeFingerprint(komgaBase, komgaEp.username, komgaEp.apiKey, komgaEp.password)
             add(
                 CachedPages(
-                    KomgaSource(
+                    delegate = KomgaSource(
                         baseUrl = komgaBase,
                         authHeaders = { SourceConfig.authHeaders(SourceType.KOMGA) },
-                    )
+                    ),
+                    generation = generation,
+                    scopeKeyProvider = { komgaScope },
                 )
             )
         }
         val kavitaBase = SourceConfig.baseUrl(SourceType.KAVITA)
         if (kavitaBase.isNotBlank()) {
+            val kavitaEp = SourceConfig.effective(SourceType.KAVITA)
+            val kavitaScope = computeScopeFingerprint(kavitaBase, kavitaEp.username, kavitaEp.apiKey, kavitaEp.password)
             add(
                 CachedPages(
-                    KavitaSource(
+                    delegate = KavitaSource(
                         baseUrl = kavitaBase,
-                        apiKey = SourceConfig.effective(SourceType.KAVITA).apiKey,
-                    )
+                        apiKey = kavitaEp.apiKey,
+                    ),
+                    generation = generation,
+                    scopeKeyProvider = { kavitaScope },
                 )
             )
         }
         val opdsBase = SourceConfig.baseUrl(SourceType.OPDS)
         if (opdsBase.isNotBlank()) {
+            val opdsEp = SourceConfig.effective(SourceType.OPDS)
+            val opdsScope = computeScopeFingerprint(opdsBase, opdsEp.username, opdsEp.apiKey, opdsEp.password)
             add(
                 CachedPages(
-                    OpdsSource(
+                    delegate = OpdsSource(
                         baseUrl = opdsBase,
                         authHeaders = { SourceConfig.authHeaders(SourceType.OPDS) },
-                    )
+                    ),
+                    generation = generation,
+                    scopeKeyProvider = { opdsScope },
                 )
             )
         }

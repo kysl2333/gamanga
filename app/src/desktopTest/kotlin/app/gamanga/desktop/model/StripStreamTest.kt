@@ -95,4 +95,109 @@ class StripStreamTest {
         assertEquals(0, removedEmpty)
         assertEquals(flattenStripFeed(emptyFirst).size - flattenStripFeed(trimmedEmpty).size, removedEmpty)
     }
+
+    @Test
+    fun `shouldMarkReadOnJump never marks manual jump as read and requires tail observation`() {
+        // 手动跳章即使到达尾页也不标已读
+        assertTrue(!shouldMarkReadOnJump(delta = 1, reason = ChapterJumpReason.MANUAL, observedMaxPage = 19, pageCount = 20))
+        // 边缘翻章/自动滚屏仅在向前且观察到尾页时标已读
+        assertTrue(shouldMarkReadOnJump(delta = 1, reason = ChapterJumpReason.EDGE_REACHED, observedMaxPage = 18, pageCount = 20))
+        assertTrue(shouldMarkReadOnJump(delta = 1, reason = ChapterJumpReason.AUTO_SCROLL_END, observedMaxPage = 19, pageCount = 20))
+        assertTrue(!shouldMarkReadOnJump(delta = 1, reason = ChapterJumpReason.EDGE_REACHED, observedMaxPage = 5, pageCount = 20))
+        assertTrue(!shouldMarkReadOnJump(delta = -1, reason = ChapterJumpReason.EDGE_REACHED, observedMaxPage = 19, pageCount = 20))
+    }
+
+    @Test
+    fun `evaluateStripChapterTransition marks read only on forward scroll with observed tail`() {
+        val ascChunks = listOf(
+            StripChapterChunk(0, SourceChapter("c0", "第1话", 0), pages("c0", 10)),
+            StripChapterChunk(1, SourceChapter("c1", "第2话", 1), pages("c1", 10)),
+        )
+        // 反向回滚（第2话 -> 第1话）：绝不误标已读
+        val backward = evaluateStripChapterTransition(
+            chunks = ascChunks,
+            fromChapterIndex = 1,
+            toChapterIndex = 0,
+            expectedNextChapterIndex = 2,
+            observedMaxPage = 9,
+            prevPageCount = 10,
+        )
+        assertTrue(!backward.isForward)
+        assertTrue(!backward.shouldMarkPrevRead)
+        assertEquals(9, backward.prevProgressPage)
+
+        // 向前跨章但未读到尾页：不标已读，进度保持已观察页
+        val forwardIncomplete = evaluateStripChapterTransition(
+            chunks = ascChunks,
+            fromChapterIndex = 0,
+            toChapterIndex = 1,
+            expectedNextChapterIndex = 1,
+            observedMaxPage = 3,
+            prevPageCount = 10,
+        )
+        assertTrue(forwardIncomplete.isForward)
+        assertTrue(!forwardIncomplete.shouldMarkPrevRead)
+        assertEquals(3, forwardIncomplete.prevProgressPage)
+
+        // 向前跨章且观察到尾页（含倒序章节流）：标已读并落尾页
+        val descChunks = listOf(
+            StripChapterChunk(5, SourceChapter("c5", "第1话", 5), pages("c5", 10)),
+            StripChapterChunk(4, SourceChapter("c4", "第2话", 4), pages("c4", 10)),
+        )
+        val forwardDesc = evaluateStripChapterTransition(
+            chunks = descChunks,
+            fromChapterIndex = 5,
+            toChapterIndex = 4,
+            expectedNextChapterIndex = 4,
+            observedMaxPage = 8,
+            prevPageCount = 10,
+        )
+        assertTrue(forwardDesc.isForward)
+        assertTrue(forwardDesc.shouldMarkPrevRead)
+        assertEquals(9, forwardDesc.prevProgressPage)
+    }
+
+    @Test
+    fun `short chapters of 1 or 2 pages and null observedMaxPage follow boundary rules`() {
+        // 1 页短章：观察到第 0 页即到达尾页；未观察（null）绝不标已读
+        assertTrue(hasObservedChapterTail(observedMaxPage = 0, pageCount = 1))
+        assertTrue(!hasObservedChapterTail(observedMaxPage = null, pageCount = 1))
+        assertTrue(shouldMarkReadOnJump(delta = 1, reason = ChapterJumpReason.EDGE_REACHED, observedMaxPage = 0, pageCount = 1))
+        assertTrue(!shouldMarkReadOnJump(delta = 1, reason = ChapterJumpReason.EDGE_REACHED, observedMaxPage = null, pageCount = 1))
+
+        // 2 页短章：默认 tailTolerance=2 时观察到第 0 页即可；tailTolerance=1 时须观察到第 1 页；null 时永不标已读
+        assertTrue(hasObservedChapterTail(observedMaxPage = 0, pageCount = 2, tailTolerance = 2))
+        assertTrue(!hasObservedChapterTail(observedMaxPage = 0, pageCount = 2, tailTolerance = 1))
+        assertTrue(hasObservedChapterTail(observedMaxPage = 1, pageCount = 2, tailTolerance = 1))
+        assertTrue(!hasObservedChapterTail(observedMaxPage = null, pageCount = 2, tailTolerance = 2))
+        assertTrue(!shouldMarkReadOnJump(delta = 1, reason = ChapterJumpReason.AUTO_SCROLL_END, observedMaxPage = null, pageCount = 2))
+
+        val shortChunks = listOf(
+            StripChapterChunk(0, SourceChapter("c0", "第1话", 0), pages("c0", 1)),
+            StripChapterChunk(1, SourceChapter("c1", "第2话", 1), pages("c1", 2)),
+        )
+        val onePageForward = evaluateStripChapterTransition(
+            chunks = shortChunks,
+            fromChapterIndex = 0,
+            toChapterIndex = 1,
+            expectedNextChapterIndex = 1,
+            observedMaxPage = 0,
+            prevPageCount = 1,
+        )
+        assertTrue(onePageForward.isForward)
+        assertTrue(onePageForward.shouldMarkPrevRead)
+        assertEquals(0, onePageForward.prevProgressPage)
+
+        val unobservedForward = evaluateStripChapterTransition(
+            chunks = shortChunks,
+            fromChapterIndex = 0,
+            toChapterIndex = 1,
+            expectedNextChapterIndex = 1,
+            observedMaxPage = null,
+            prevPageCount = 2,
+        )
+        assertTrue(unobservedForward.isForward)
+        assertTrue(!unobservedForward.shouldMarkPrevRead)
+        assertNull(unobservedForward.prevProgressPage)
+    }
 }

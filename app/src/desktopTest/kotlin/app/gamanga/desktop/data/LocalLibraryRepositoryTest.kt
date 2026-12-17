@@ -2,8 +2,10 @@ package app.gamanga.desktop.data
 
 import app.cash.sqldelight.driver.jdbc.sqlite.JdbcSqliteDriver
 import app.gamanga.desktop.db.GamangaDatabase
+import app.gamanga.desktop.model.ReaderCropSettings
 import app.gamanga.desktop.model.ReaderDirection
 import app.gamanga.desktop.model.ReaderMode
+import app.gamanga.desktop.model.ReaderRotation
 import app.gamanga.desktop.model.ReaderSettings
 import app.gamanga.desktop.model.ReadingProgress
 import app.gamanga.desktop.model.SourceType
@@ -23,11 +25,12 @@ import kotlin.time.Duration.Companion.seconds
 
 class LocalLibraryRepositoryTest {
 
+    private lateinit var driver: JdbcSqliteDriver
     private lateinit var db: GamangaDatabase
 
     @BeforeTest
     fun setup() {
-        val driver = JdbcSqliteDriver("jdbc:sqlite::memory:")
+        driver = JdbcSqliteDriver("jdbc:sqlite::memory:")
         GamangaDatabase.Schema.create(driver)
         driver.execute(null, "PRAGMA foreign_keys = ON", 0)
         db = GamangaDatabase(driver)
@@ -245,6 +248,232 @@ class LocalLibraryRepositoryTest {
             repo.saveMangaMetaOverride(newId, customTitle = "待清理标题", customAuthor = null, customDescription = null, customYear = null)
             repo.removeLocalMangaData(listOf(newId), recordIgnored = false)
             assertEquals(null, repo.metaOverrideOf(newId))
+        } finally {
+            dir1.toFile().deleteRecursively()
+            dir2.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `relocateLocalManga preserves favorite bangumi tags categories and normalizes bookmark chapterId`() = runTest {
+        val repo = LibraryRepository(db)
+        val dir1 = Files.createTempDirectory("gamanga-reloc-src")
+        val dir2 = Files.createTempDirectory("gamanga-reloc-dst")
+        try {
+            val png = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 1, 2, 3)
+            Files.createDirectories(dir1.resolve("第1话"))
+            Files.write(dir1.resolve("第1话/001.png"), png)
+            Files.createDirectories(dir2.resolve("第1话"))
+            Files.write(dir2.resolve("第1话/001.png"), png)
+
+            val inspected1 = app.gamanga.desktop.source.LocalMangaSource.inspectPath(dir1)!!
+            val oldId = repo.importToLocalLibrary(inspected1.first, inspected1.second, addToShelf = true)
+            repo.setFavorite(oldId, true)
+            repo.setBangumiSubjectId(oldId, 98765)
+            val catId = repo.createCategory("收藏分类").getOrThrow().id
+            repo.setMangaCategories(oldId, setOf(catId))
+            val tagId = repo.addMangaTagsByNames(oldId, listOf("科幻")).single().id
+            val oldChapter = repo.chaptersOf(oldId).first()
+            val oldSourceChId = oldChapter.id.substringAfter('#')
+            repo.toggleBookmark(oldId, oldSourceChId, oldChapter.name, 0, "重定位书签")
+
+            val newId = repo.relocateLocalManga(oldId, dir2).getOrThrow()
+            val row = db.mangaQueries.selectMangaById(newId).executeAsOneOrNull()
+            assertNotNull(row)
+            assertEquals(1L, row.isFavorite, "收藏标记必须迁移保留")
+            assertEquals(98765L, row.bangumiSubjectId, "Bangumi 关联 ID 必须迁移保留")
+            assertEquals(setOf(catId), db.mangaQueries.selectAllMangaCategories().executeAsList().filter { it.mangaId == newId }.map { it.categoryId }.toSet(), "分类映射必须迁移保留")
+            assertEquals(setOf(tagId), db.mangaQueries.selectAllMangaTags().executeAsList().filter { it.mangaId == newId }.map { it.tagId }.toSet(), "标签映射必须迁移保留")
+            val bookmarks = repo.bookmarksOf(newId)
+            assertEquals(1, bookmarks.size)
+            assertFalse(bookmarks.single().chapterId.startsWith("$newId#"), "书签 chapterId 应为源章节 ID，不含新漫画前缀")
+            assertEquals("c1", LibraryRepository.normalizeBookmarkChapterId(newId, "$newId#c1"))
+            assertEquals("c1", LibraryRepository.normalizeBookmarkChapterId(newId, "c1"))
+        } finally {
+            dir1.toFile().deleteRecursively()
+            dir2.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `relocateLocalManga with FAIL_IF_EXISTS rejects existing target without overwriting`() = runTest {
+        val repo = LibraryRepository(db)
+        val dir1 = Files.createTempDirectory("gamanga-conflict-1")
+        val dir2 = Files.createTempDirectory("gamanga-conflict-2")
+        try {
+            val png = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 1, 2, 3)
+            Files.createDirectories(dir1.resolve("第1话"))
+            Files.write(dir1.resolve("第1话/001.png"), png)
+            Files.createDirectories(dir2.resolve("第1话"))
+            Files.write(dir2.resolve("第1话/001.png"), png)
+
+            val book1 = app.gamanga.desktop.source.LocalMangaSource.inspectPath(dir1)!!
+            val book2 = app.gamanga.desktop.source.LocalMangaSource.inspectPath(dir2)!!
+            val id1 = repo.importToLocalLibrary(book1.first, book1.second, addToShelf = true)
+            val id2 = repo.importToLocalLibrary(book2.first, book2.second, addToShelf = true)
+            repo.setFavorite(id2, true)
+
+            val res = repo.relocateLocalManga(
+                oldLocalId = id1,
+                newPath = dir2,
+                conflictPolicy = LibraryRepository.RelocateConflictPolicy.FAIL_IF_EXISTS,
+            )
+            assertTrue(res.isFailure, "目标路径已存在记录时默认冲突策略应拒绝覆盖")
+            assertNotNull(db.mangaQueries.selectMangaById(id1).executeAsOneOrNull(), "源记录应保持完整")
+            assertEquals(1L, db.mangaQueries.selectMangaById(id2).executeAsOneOrNull()?.isFavorite, "目标记录不得被覆盖")
+        } finally {
+            dir1.toFile().deleteRecursively()
+            dir2.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `relocateLocalManga aligns duplicate chapter names 1-to-1 and preserves readAt rotation crop and progress updatedAt`() = runTest {
+        val repo = LibraryRepository(db)
+        val dir1 = Files.createTempDirectory("gamanga-dup-src")
+        val dir2 = Files.createTempDirectory("gamanga-dup-dst")
+        try {
+            val png = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 1, 2, 3)
+            Files.createDirectories(dir1.resolve("第1话"))
+            Files.write(dir1.resolve("第1话/001.png"), png)
+            Files.createDirectories(dir1.resolve("第2话"))
+            Files.write(dir1.resolve("第2话/001.png"), png)
+            Files.createDirectories(dir2.resolve("第1话"))
+            Files.write(dir2.resolve("第1话/001.png"), png)
+            Files.createDirectories(dir2.resolve("第2话"))
+            Files.write(dir2.resolve("第2话/001.png"), png)
+
+            val inspected1 = app.gamanga.desktop.source.LocalMangaSource.inspectPath(dir1)!!
+            val oldId = repo.importToLocalLibrary(inspected1.first, inspected1.second, addToShelf = true)
+            val oldChapters = db.mangaQueries.selectChaptersByManga(oldId).executeAsList()
+            assertEquals(2, oldChapters.size)
+            // 人为将两话改为同名，验证 1-to-1 对应不会把第一话的已读状态串到第二话
+            db.mangaQueries.updateChapterMeta("第1话", 0L, 1L, oldChapters[0].id)
+            db.mangaQueries.updateChapterMeta("第1话", 1L, 1L, oldChapters[1].id)
+            db.mangaQueries.markChapterReadAt(111_222_333L, oldChapters[0].id)
+            db.mangaQueries.upsertProgress(oldId, oldChapters[0].id, 0L, 1L, 987_654_321L)
+            repo.setPref(ReaderRotation.KEY_MANGA_ROTATION_PREFIX + oldId, "90")
+            repo.setPref(ReaderCropSettings.KEY_MANGA_CROP_PREFIX + oldId, "0.1,0.1,0.0,0.0")
+
+            val newId = repo.relocateLocalManga(oldId, dir2).getOrThrow()
+            val newChapters = db.mangaQueries.selectChaptersByManga(newId).executeAsList().sortedBy { it.chapterIndex }
+            assertEquals(2, newChapters.size)
+            assertEquals(1L, newChapters[0].isRead)
+            assertEquals(111_222_333L, newChapters[0].readAt, "已读时间戳 readAt 必须原样保留")
+            assertEquals(0L, newChapters[1].isRead, "同名第二话不得误继承第一话已读状态")
+            assertEquals(0L, newChapters[1].readAt)
+
+            val newProgress = db.mangaQueries.selectProgressByManga(newId).executeAsOneOrNull()
+            assertNotNull(newProgress)
+            assertEquals(987_654_321L, newProgress.updatedAt, "阅读进度 updatedAt 必须保留原值")
+            assertEquals("90", repo.getPref(ReaderRotation.KEY_MANGA_ROTATION_PREFIX + newId))
+            assertEquals("", repo.getPref(ReaderRotation.KEY_MANGA_ROTATION_PREFIX + oldId))
+            assertEquals("0.1,0.1,0.0,0.0", repo.getPref(ReaderCropSettings.KEY_MANGA_CROP_PREFIX + newId))
+            assertEquals("", repo.getPref(ReaderCropSettings.KEY_MANGA_CROP_PREFIX + oldId))
+        } finally {
+            dir1.toFile().deleteRecursively()
+            dir2.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `relocateLocalManga with REPLACE_TARGET replaces existing destination and removes source`() = runTest {
+        val repo = LibraryRepository(db)
+        val dir1 = Files.createTempDirectory("gamanga-replace-src")
+        val dir2 = Files.createTempDirectory("gamanga-replace-dst")
+        try {
+            val png = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 1, 2, 3)
+            Files.createDirectories(dir1.resolve("第1话"))
+            Files.write(dir1.resolve("第1话/001.png"), png)
+            Files.createDirectories(dir2.resolve("第1话"))
+            Files.write(dir2.resolve("第1话/001.png"), png)
+
+            val book1 = app.gamanga.desktop.source.LocalMangaSource.inspectPath(dir1)!!
+            val book2 = app.gamanga.desktop.source.LocalMangaSource.inspectPath(dir2)!!
+            val id1 = repo.importToLocalLibrary(book1.first, book1.second, addToShelf = true)
+            val id2 = repo.importToLocalLibrary(book2.first, book2.second, addToShelf = true)
+            repo.setFavorite(id1, true)
+            repo.setFavorite(id2, false)
+
+            val relocatedId = repo.relocateLocalManga(
+                oldLocalId = id1,
+                newPath = dir2,
+                conflictPolicy = LibraryRepository.RelocateConflictPolicy.REPLACE_TARGET,
+            ).getOrThrow()
+            assertEquals(id2, relocatedId)
+            assertEquals(null, db.mangaQueries.selectMangaById(id1).executeAsOneOrNull(), "源记录应已迁移移除")
+            assertEquals(1L, db.mangaQueries.selectMangaById(id2).executeAsOneOrNull()?.isFavorite, "目标记录应继承源记录状态")
+        } finally {
+            dir1.toFile().deleteRecursively()
+            dir2.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `toggleBookmark removes legacy prefixed bookmark without inserting duplicate`() = runTest {
+        val repo = LibraryRepository(db)
+        val mangaId = "local:legacy_bm"
+        db.mangaQueries.insertManga(
+            id = mangaId, title = "旧书签测试", source = SourceType.LOCAL.name, sourceMangaId = "legacy_bm",
+            coverUrl = null, coverColorHex = "FFB5D4F4", author = null, addedAt = 1L,
+        )
+        db.mangaQueries.upsertBookmark(
+            id = "$mangaId|$mangaId#ch1|3",
+            mangaId = mangaId,
+            chapterId = "$mangaId#ch1",
+            chapterName = "第1话",
+            page = 3L,
+            note = "旧前缀书签",
+            createdAt = 100L,
+        )
+        assertEquals(1, repo.bookmarksOf(mangaId).size)
+
+        // 用不含前缀的源章节 ID 取消旧前缀书签：必须删除而非重复插入
+        assertFalse(repo.toggleBookmark(mangaId, "ch1", "第1话", 3))
+        assertTrue(repo.bookmarksOf(mangaId).isEmpty())
+
+        // 再次添加即使传入带前缀 chapterId，落库也应统一规范化为无前缀源章节 ID
+        assertTrue(repo.toggleBookmark(mangaId, "$mangaId#ch1", "第1话", 3))
+        val saved = repo.bookmarksOf(mangaId)
+        assertEquals(1, saved.size)
+        assertEquals("ch1", saved.single().chapterId)
+    }
+
+    @Test
+    fun `relocateLocalManga rolls back transaction on failure and keeps original record intact`() = runTest {
+        val repo = LibraryRepository(db)
+        val dir1 = Files.createTempDirectory("gamanga-rb-src")
+        val dir2 = Files.createTempDirectory("gamanga-rb-dst")
+        try {
+            val png = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 1, 2, 3)
+            Files.createDirectories(dir1.resolve("第1话"))
+            Files.write(dir1.resolve("第1话/001.png"), png)
+            Files.createDirectories(dir2.resolve("第1话"))
+            Files.write(dir2.resolve("第1话/001.png"), png)
+
+            val book1 = app.gamanga.desktop.source.LocalMangaSource.inspectPath(dir1)!!
+            val oldId = repo.importToLocalLibrary(book1.first, book1.second, addToShelf = true)
+            repo.setFavorite(oldId, true)
+            repo.setPref(ReaderRotation.KEY_MANGA_ROTATION_PREFIX + oldId, "180")
+            val oldChId = repo.chaptersOf(oldId).single().id
+            db.mangaQueries.upsertProgress(oldId, oldChId, 0L, 1L, 555_000L)
+
+            driver.execute(
+                null,
+                """
+                CREATE TRIGGER fail_relocate_chapter BEFORE INSERT ON chapter
+                WHEN NEW.mangaId != '$oldId'
+                BEGIN SELECT RAISE(ABORT, 'relocate fault'); END
+                """.trimIndent(),
+                0,
+            )
+
+            val res = repo.relocateLocalManga(oldId, dir2)
+            assertTrue(res.isFailure, "事务中止时应返回失败结果")
+            assertNotNull(db.mangaQueries.selectMangaById(oldId).executeAsOneOrNull(), "回滚后原漫画记录必须保留")
+            assertEquals(1, repo.chaptersOf(oldId).size, "回滚后原章节必须保留")
+            assertEquals(555_000L, db.mangaQueries.selectProgressByManga(oldId).executeAsOneOrNull()?.updatedAt)
+            assertEquals("180", repo.getPref(ReaderRotation.KEY_MANGA_ROTATION_PREFIX + oldId))
         } finally {
             dir1.toFile().deleteRecursively()
             dir2.toFile().deleteRecursively()

@@ -49,6 +49,109 @@ object PageDiskCache {
     private const val MARKER_NAME = ".gamanga-page-cache"
     private const val IMAGE_EXT = ".img"
 
+    private val AUTH_HEADER_NAMES = setOf(
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "x-api-key",
+        "api-key",
+        "x-auth-token",
+        "x-access-token",
+        "x-session-token",
+        "x-token",
+        "x-image-ticket",
+    )
+
+    private val AUTH_HEADER_KEYWORDS = listOf(
+        "auth",
+        "token",
+        "cookie",
+        "api-key",
+        "apikey",
+        "secret",
+        "ticket",
+    )
+
+    private val AUTH_QUERY_PARAM_NAMES = setOf(
+        "apikey",
+        "api_key",
+        "token",
+        "access_token",
+        "auth",
+        "sig",
+        "signature",
+        "ticket",
+        "session",
+        "key",
+    )
+
+    private fun isAuthHeaderName(normalizedName: String): Boolean =
+        normalizedName in AUTH_HEADER_NAMES || AUTH_HEADER_KEYWORDS.any { normalizedName.contains(it) }
+
+    private fun hasAuthQueryParam(url: String): Boolean {
+        val rawQuery = runCatching { java.net.URI(url).rawQuery }.getOrNull()
+            ?: url.substringAfter('?', "").substringBefore('#').takeIf { url.contains('?') }
+            ?: return false
+        if (rawQuery.isBlank()) return false
+        return rawQuery.split('&').any { pair ->
+            val rawKey = pair.substringBefore('=').trim()
+            if (rawKey.isEmpty()) return@any false
+            val decodedKey = runCatching {
+                java.net.URLDecoder.decode(rawKey, Charsets.UTF_8)
+            }.getOrDefault(rawKey).trim().lowercase()
+            decodedKey in AUTH_QUERY_PARAM_NAMES
+        }
+    }
+
+    internal data class MediaCacheIdentity(
+        val scopeDigest: String,
+        val hasAuthContext: Boolean,
+        val diskCacheable: Boolean,
+        val diskKey: String,
+    )
+
+    /**
+     * 派生不含凭据原值的媒体缓存身份（供内存池、L2 盘缓存与超分缓存共享）。
+     * 携带认证/票据头或查询凭据时禁用跨会话 L2 盘缓存，避免换号或切源后跨会话回显私有图像。
+     */
+    internal fun deriveMediaCacheIdentity(
+        url: String,
+        headers: Map<String, String> = emptyMap(),
+        generation: Long = app.gamanga.desktop.source.Sources.currentGeneration(),
+        configFingerprint: String = app.gamanga.desktop.source.Sources.currentConfigFingerprint(),
+    ): MediaCacheIdentity {
+        val normalized = headers.entries.mapNotNull { (k, v) ->
+            val nk = k.trim().lowercase()
+            if (nk.isEmpty() || v.isEmpty()) null else nk to v
+        }.sortedWith(compareBy<Pair<String, String>> { it.first }.thenBy { it.second })
+        val hasAuth = normalized.any { isAuthHeaderName(it.first) } || hasAuthQueryParam(url)
+        val effectiveGen = if (isCacheableUrl(url)) generation else 0L
+        val effectiveConfigFp = if (isCacheableUrl(url)) configFingerprint else ""
+        val scopeInput = buildString {
+            append("g=").append(effectiveGen)
+            if (effectiveConfigFp.isNotEmpty()) {
+                append('\n').append("c=").append(effectiveConfigFp)
+            }
+            normalized.forEach { (k, v) ->
+                append('\n').append(k).append('=').append(v)
+            }
+        }
+        val scopeDigest = sha256Hex(scopeInput).take(24)
+        val diskCacheable = !hasAuth && isCacheableUrl(url)
+        val diskKey = "v3|c=$effectiveConfigFp|g=$effectiveGen|s=$scopeDigest|$url"
+        return MediaCacheIdentity(
+            scopeDigest = scopeDigest,
+            hasAuthContext = hasAuth,
+            diskCacheable = diskCacheable,
+            diskKey = diskKey,
+        )
+    }
+
+    private fun sha256Hex(text: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+
     private val lock = Any()
     private var trackedDir: Path? = null
     private var estimatedBytes: Long = -1L
@@ -86,14 +189,23 @@ object PageDiskCache {
     private fun isCacheableUrl(url: String): Boolean =
         url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)
 
-    internal fun keyFileName(url: String): String {
-        val digest = MessageDigest.getInstance("SHA-256").digest(url.toByteArray(Charsets.UTF_8))
-        return digest.joinToString("") { "%02x".format(it) } + IMAGE_EXT
+    internal fun keyFileName(cacheKey: String): String = sha256Hex(cacheKey) + IMAGE_EXT
+
+    fun get(url: String): ByteArray? = getByCacheKey(url, url)
+
+    fun get(
+        url: String,
+        headers: Map<String, String>,
+        generation: Long = app.gamanga.desktop.source.Sources.currentGeneration(),
+    ): ByteArray? {
+        val id = deriveMediaCacheIdentity(url, headers, generation)
+        if (!id.diskCacheable) return null
+        return getByCacheKey(url, id.diskKey)
     }
 
-    fun get(url: String): ByteArray? {
+    private fun getByCacheKey(url: String, cacheKey: String): ByteArray? {
         if (maxBytes <= 0L || !isCacheableUrl(url)) return null
-        val target = rootDir().resolve(keyFileName(url))
+        val target = rootDir().resolve(keyFileName(cacheKey))
         if (!Files.isRegularFile(target)) return null
         val bytes = runCatching { Files.readAllBytes(target) }.getOrNull() ?: return null
         if (bytes.isEmpty()) {
@@ -106,11 +218,24 @@ object PageDiskCache {
         return bytes
     }
 
-    fun put(url: String, bytes: ByteArray) {
+    fun put(url: String, bytes: ByteArray) = putByCacheKey(url, url, bytes)
+
+    fun put(
+        url: String,
+        headers: Map<String, String>,
+        bytes: ByteArray,
+        generation: Long = app.gamanga.desktop.source.Sources.currentGeneration(),
+    ) {
+        val id = deriveMediaCacheIdentity(url, headers, generation)
+        if (!id.diskCacheable) return
+        putByCacheKey(url, id.diskKey, bytes)
+    }
+
+    private fun putByCacheKey(url: String, cacheKey: String, bytes: ByteArray) {
         val limit = maxBytes
         if (limit <= 0L || bytes.isEmpty() || bytes.size.toLong() > limit || !isCacheableUrl(url)) return
         val dir = rootDir()
-        val fileName = keyFileName(url)
+        val fileName = keyFileName(cacheKey)
         val target = dir.resolve(fileName)
         val temp = dir.resolve("$fileName.part")
         synchronized(lock) {
@@ -139,10 +264,22 @@ object PageDiskCache {
         }
     }
 
-    fun remove(url: String) {
+    fun remove(url: String) = removeByCacheKey(url, url)
+
+    fun remove(
+        url: String,
+        headers: Map<String, String>,
+        generation: Long = app.gamanga.desktop.source.Sources.currentGeneration(),
+    ) {
+        val id = deriveMediaCacheIdentity(url, headers, generation)
+        if (!id.diskCacheable) return
+        removeByCacheKey(url, id.diskKey)
+    }
+
+    private fun removeByCacheKey(url: String, cacheKey: String) {
         if (!isCacheableUrl(url)) return
         val dir = rootDir()
-        val target = dir.resolve(keyFileName(url))
+        val target = dir.resolve(keyFileName(cacheKey))
         synchronized(lock) {
             val prevSize = if (Files.isRegularFile(target)) {
                 runCatching { Files.size(target) }.getOrDefault(0L)

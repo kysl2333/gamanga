@@ -105,3 +105,82 @@ internal fun trimStripChunks(
     val removedRows = countStripFeedRows(chunks) - countStripFeedRows(kept)
     return kept to removedRows.coerceAtLeast(0)
 }
+
+/** 章节切换来源，用于区分自然读完跨章与手动跳章。 */
+internal enum class ChapterJumpReason {
+    /** 用户主动点选目录、快捷键或工具栏按钮切章。 */
+    MANUAL,
+    /** 单页/双页或滚屏到达章末边缘触发的翻章。 */
+    EDGE_REACHED,
+    /** 自动滚屏到达章末触发的翻章。 */
+    AUTO_SCROLL_END,
+}
+
+/** 判断某章是否已实际观察到尾页（兼容短章与尾页容忍窗口）。 */
+internal fun hasObservedChapterTail(
+    observedMaxPage: Int?,
+    pageCount: Int,
+    tailTolerance: Int = 2,
+): Boolean {
+    if (observedMaxPage == null || pageCount <= 0) return false
+    val threshold = (pageCount - tailTolerance.coerceAtLeast(1)).coerceAtLeast(0)
+    return observedMaxPage >= threshold
+}
+
+/**
+ * 判断切章离开当前章时是否应将该章标记为已读。
+ *
+ * CONSTRAINT: 手动跳章（快捷键/按钮）绝不把离开的章标为已读或改写其进度到尾页；
+ * 仅在到达章末边缘/自动滚屏自然向前跨章且实际观察到尾页时才标已读。
+ */
+internal fun shouldMarkReadOnJump(
+    delta: Int,
+    reason: ChapterJumpReason,
+    observedMaxPage: Int?,
+    pageCount: Int,
+    tailTolerance: Int = 2,
+): Boolean {
+    if (delta <= 0 || reason == ChapterJumpReason.MANUAL) return false
+    return hasObservedChapterTail(observedMaxPage, pageCount, tailTolerance)
+}
+
+/** 条漫无缝跨章时的旧章落库决策。 */
+internal data class StripTransitionDecision(
+    val isForward: Boolean,
+    val shouldMarkPrevRead: Boolean,
+    val prevProgressPage: Int?,
+)
+
+/**
+ * 评估条漫无缝滚屏从 [fromChapterIndex] 切换到 [toChapterIndex] 时，对离开章节的进度与已读判定。
+ *
+ * CONSTRAINT: 仅当自然向前跨章（与相邻下一话一致或流内顺序向前）且实际观察到前章尾页时才标记已读；
+ * 反向回滚或未观察到尾页时绝不误标已读，也不把进度跳写到尾页。
+ */
+internal fun evaluateStripChapterTransition(
+    chunks: List<StripChapterChunk>,
+    fromChapterIndex: Int,
+    toChapterIndex: Int,
+    expectedNextChapterIndex: Int,
+    observedMaxPage: Int?,
+    prevPageCount: Int,
+    tailTolerance: Int = 2,
+): StripTransitionDecision {
+    val fromPos = chunks.indexOfFirst { it.chapterIndex == fromChapterIndex }
+    val toPos = chunks.indexOfFirst { it.chapterIndex == toChapterIndex }
+    val isForward = (expectedNextChapterIndex >= 0 && toChapterIndex == expectedNextChapterIndex) ||
+        (fromPos >= 0 && toPos > fromPos)
+    val observedTail = hasObservedChapterTail(observedMaxPage, prevPageCount, tailTolerance)
+    val markRead = isForward && observedTail
+    val prevPage = when {
+        prevPageCount <= 0 -> null
+        markRead -> prevPageCount - 1
+        observedMaxPage != null -> observedMaxPage.coerceIn(0, prevPageCount - 1)
+        else -> null
+    }
+    return StripTransitionDecision(
+        isForward = isForward,
+        shouldMarkPrevRead = markRead,
+        prevProgressPage = prevPage,
+    )
+}

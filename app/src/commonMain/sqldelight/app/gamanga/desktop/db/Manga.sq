@@ -411,6 +411,12 @@ upsertProgress:
 INSERT OR REPLACE INTO readingProgress (mangaId, chapterId, page, totalPages, updatedAt)
 VALUES (?, ?, ?, ?, ?);
 
+insertProgressIfAbsentAndMangaExists:
+INSERT OR IGNORE INTO readingProgress (mangaId, chapterId, page, totalPages, updatedAt)
+SELECT :mangaId, :chapterId, :page, :totalPages, :updatedAt
+WHERE EXISTS (SELECT 1 FROM manga WHERE id = :mangaId)
+  AND NOT EXISTS (SELECT 1 FROM readingProgress WHERE mangaId = :mangaId);
+
 selectProgressByManga:
 SELECT * FROM readingProgress WHERE mangaId = ?;
 

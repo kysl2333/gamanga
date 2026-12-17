@@ -472,4 +472,144 @@ class GamangaDatabaseFactoryTest {
         db.mangaQueries.deleteProgressByManga("__probe__")
         db.mangaQueries.deleteManga("__probe__")
     }
+
+    @Test
+    fun `latest database missing single table repairs in place and backs up sidecars without wiping data`() {
+        val f = dbFile()
+        val initial = GamangaDatabaseFactory.create(f)
+        initial.mangaQueries.insertManga(
+            id = "keep-v15", title = "单表缺失保留测试", source = "KOMIIC", sourceMangaId = "15",
+            coverUrl = null, coverColorHex = "FFB5D4F4", author = null, addedAt = 100L,
+        )
+        initial.mangaQueries.upsertProgress("keep-v15", "keep-v15#c1", 7, 20, 5000L)
+
+        // 模拟单表缺失（保留最新 user_version）并放置 WAL/SHM 伴生文件
+        val raw = JdbcSqliteDriver("jdbc:sqlite:${f.toAbsolutePath()}")
+        try {
+            raw.execute(null, "DROP TABLE smartCollection", 0)
+        } finally {
+            raw.close()
+        }
+        val walFile = f.resolveSibling("${f.fileName}-wal")
+        val shmFile = f.resolveSibling("${f.fileName}-shm")
+        if (!Files.exists(walFile)) Files.write(walFile, byteArrayOf(1, 2, 3, 4))
+        if (!Files.exists(shmFile)) Files.write(shmFile, byteArrayOf(5, 6, 7, 8))
+
+        val repaired = GamangaDatabaseFactory.create(f)
+        val shelf = repaired.mangaQueries.selectLibraryWithUnread().executeAsList()
+        assertEquals(1, shelf.size, "修复缺失单表不得清空已有书架")
+        assertEquals("keep-v15", shelf.single().id)
+        assertEquals(7L, repaired.mangaQueries.selectProgressByManga("keep-v15").executeAsOneOrNull()?.page)
+        // smartCollection 已就地补齐可查
+        assertEquals(0, repaired.mangaQueries.selectAllSmartCollections().executeAsList().size)
+        val backupDir = f.parent.resolve(".db-backups")
+        assertTrue(Files.isDirectory(backupDir), "修复前应先备份原库")
+        val backups = Files.list(backupDir).use { it.toList() }
+        assertTrue(backups.any { it.fileName.toString().endsWith(".bak") }, "备份目录应包含 .bak 快照文件")
+        assertTrue(backups.any { it.fileName.toString().endsWith(".bak-wal") }, "备份目录应包含 -wal 伴生快照")
+        assertTrue(backups.any { it.fileName.toString().endsWith(".bak-shm") }, "备份目录应包含 -shm 伴生快照")
+    }
+
+    @Test
+    fun `corrupt non-sqlite file is preserved and throws DatabaseRecoveryRequiredException`() {
+        val f = dbFile()
+        val garbage = "NOT_A_SQLITE_DATABASE_HEADER_CONTENT".toByteArray()
+        Files.write(f, garbage)
+
+        val ex = kotlin.test.assertFailsWith<DatabaseRecoveryRequiredException> {
+            GamangaDatabaseFactory.create(f)
+        }
+        val backupPath = ex.backupPath
+        assertTrue(backupPath != null && Files.exists(backupPath), "损坏文件必须先保留备份")
+        assertTrue(Files.exists(f), "原损坏文件不得被静默删除重建")
+        assertEquals(garbage.toList(), Files.readAllBytes(f).toList(), "原损坏文件内容必须完整保留")
+    }
+
+    @Test
+    fun `latest database missing single column repairs in place and preserves rows`() {
+        val f = dbFile()
+        val initial = GamangaDatabaseFactory.create(f)
+        initial.mangaQueries.insertManga(
+            id = "keep-col-1", title = "缺列修复保留测试", source = "KOMIIC", sourceMangaId = "c1",
+            coverUrl = null, coverColorHex = "FFB5D4F4", author = "作者A", addedAt = 200L,
+        )
+
+        // 手工构造 user_version 已达最新但 manga 表缺失 isFavorite 列的异常库
+        val raw = JdbcSqliteDriver("jdbc:sqlite:${f.toAbsolutePath()}")
+        try {
+            raw.execute(null, "PRAGMA foreign_keys = OFF", 0)
+            raw.execute(
+                null,
+                "CREATE TABLE manga_missing_col (" +
+                    "id TEXT NOT NULL PRIMARY KEY, title TEXT NOT NULL, source TEXT NOT NULL, " +
+                    "sourceMangaId TEXT NOT NULL, coverUrl TEXT, coverColorHex TEXT, author TEXT, " +
+                    "addedAt INTEGER NOT NULL DEFAULT 0, inLibrary INTEGER NOT NULL DEFAULT 1, " +
+                    "bangumiSubjectId INTEGER)",
+                0,
+            )
+            raw.execute(
+                null,
+                "INSERT INTO manga_missing_col (id, title, source, sourceMangaId, coverUrl, coverColorHex, author, addedAt, inLibrary, bangumiSubjectId) " +
+                    "SELECT id, title, source, sourceMangaId, coverUrl, coverColorHex, author, addedAt, inLibrary, bangumiSubjectId FROM manga",
+                0,
+            )
+            raw.execute(null, "DROP TABLE manga", 0)
+            raw.execute(null, "ALTER TABLE manga_missing_col RENAME TO manga", 0)
+            raw.execute(null, "PRAGMA user_version = ${GamangaDatabaseFactory.latestMigrationVersion()}", 0)
+        } finally {
+            raw.close()
+        }
+
+        val repaired = GamangaDatabaseFactory.create(f)
+        val row = repaired.mangaQueries.selectMangaById("keep-col-1").executeAsOneOrNull()
+        assertTrue(row != null, "就地补列后已有数据行必须完整保留")
+        assertEquals("缺列修复保留测试", row.title)
+        assertEquals(0L, row.isFavorite)
+        repaired.mangaQueries.setFavoriteFlag(1L, "keep-col-1")
+        assertEquals(1L, repaired.mangaQueries.selectMangaById("keep-col-1").executeAsOne().isFavorite)
+    }
+
+    @Test
+    fun `corrupt sqlite body fails quick_check, preserves original and backup, and throws DatabaseRecoveryRequiredException`() {
+        val f = dbFile()
+        val initial = GamangaDatabaseFactory.create(f)
+        repeat(80) { i ->
+            initial.mangaQueries.insertManga(
+                id = "m-$i",
+                title = "完整性测试漫画-$i-" + "x".repeat(120),
+                source = "KOMIIC",
+                sourceMangaId = "$i",
+                coverUrl = null,
+                coverColorHex = "FFB5D4F4",
+                author = "作者$i",
+                addedAt = i.toLong(),
+            )
+        }
+        // 将 WAL 刷回主库（保持 WAL 模式），确保损坏写入直接作用在主库数据页上
+        val raw = JdbcSqliteDriver("jdbc:sqlite:${f.toAbsolutePath()}")
+        try {
+            raw.getConnection().createStatement().use { st ->
+                st.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            }
+        } finally {
+            raw.close()
+        }
+
+        val bytes = Files.readAllBytes(f)
+        assertTrue(bytes.size >= 8192, "测试库应包含多个数据页以构造页损坏")
+        // 保留 SQLite 文件头（前 100 字节），破坏第 2 页以后的数据页触发 quick_check 失败
+        for (idx in 4096 until minOf(bytes.size, 8192)) {
+            bytes[idx] = 0xFF.toByte()
+        }
+        Files.write(f, bytes)
+
+        val ex = kotlin.test.assertFailsWith<DatabaseRecoveryRequiredException> {
+            GamangaDatabaseFactory.create(f)
+        }
+        assertEquals(f, ex.dbFile)
+        val backupPath = ex.backupPath
+        assertTrue(backupPath != null && Files.exists(backupPath), "quick_check 失败时必须保留快照备份")
+        assertTrue(Files.exists(f), "原损坏库文件不得被删除或覆盖")
+        assertEquals(bytes.toList(), Files.readAllBytes(f).toList(), "原损坏库字节必须完整保留")
+    }
 }

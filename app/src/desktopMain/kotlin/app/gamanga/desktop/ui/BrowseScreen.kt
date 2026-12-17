@@ -384,15 +384,18 @@ fun BrowseScreen(
                         onOpenBrowser = onOpenBrowser,
                     )
                     // ③ 提交过 → 书架 + 各源，常驻到文字被删空
-                    else -> GlobalSearchPane(
-                        query = keyword,
-                        shelfHits = shelfHits,
-                        sourceTypes = remember { Sources.all().map { it.type } },
-                        sourceStates = sourceStates,
-                        onOpenShelf = { item -> openShelfHit(item) },
-                        onOpenSource = { type, manga -> openSourceHit(type, manga) },
-                        onOpenBrowser = onOpenBrowser,
-                    )
+                    else -> {
+                        val sourcesGeneration by Sources.generation.collectAsState()
+                        GlobalSearchPane(
+                            query = keyword,
+                            shelfHits = shelfHits,
+                            sourceTypes = remember(sourcesGeneration) { Sources.all().map { it.type } },
+                            sourceStates = sourceStates,
+                            onOpenShelf = { item -> openShelfHit(item) },
+                            onOpenSource = { type, manga -> openSourceHit(type, manga) },
+                            onOpenBrowser = onOpenBrowser,
+                        )
+                    }
                 }
             }
         }

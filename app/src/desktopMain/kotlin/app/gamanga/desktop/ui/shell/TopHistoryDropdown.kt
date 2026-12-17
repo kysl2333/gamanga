@@ -161,6 +161,7 @@ internal fun TopHistoryDropdown(
     }
     var expanded by remember { mutableStateOf(false) }
     var removedForUndo by remember { mutableStateOf<HistoryEntry?>(null) }
+    var undoNotice by remember { mutableStateOf<String?>(null) }
     var confirmClear by remember { mutableStateOf(false) }
 
     LaunchedEffect(removedForUndo) {
@@ -169,8 +170,17 @@ internal fun TopHistoryDropdown(
             removedForUndo = null
         }
     }
+    LaunchedEffect(undoNotice) {
+        if (undoNotice != null) {
+            delay(3_500)
+            undoNotice = null
+        }
+    }
     LaunchedEffect(expanded) {
-        if (!expanded) confirmClear = false
+        if (!expanded) {
+            confirmClear = false
+            undoNotice = null
+        }
     }
 
     val interaction = remember { MutableInteractionSource() }
@@ -311,6 +321,7 @@ internal fun TopHistoryDropdown(
                                     },
                                     onRemove = {
                                         repository.deleteProgress(entry.mangaId)
+                                        undoNotice = null
                                         removedForUndo = entry
                                     },
                                 )
@@ -341,9 +352,48 @@ internal fun TopHistoryDropdown(
                                 style = Tokens.Type.Caption.toTextStyle().copy(fontWeight = FontWeight.Medium),
                                 color = Tokens.Color.AccentText,
                                 modifier = Modifier.clickable {
-                                    repository.restoreHistory(undoEntry)
+                                    val result = repository.restoreHistory(undoEntry)
                                     removedForUndo = null
+                                    when (result) {
+                                        LibraryRepository.RestoreHistoryResult.RESTORED -> {
+                                            undoNotice = null
+                                        }
+                                        LibraryRepository.RestoreHistoryResult.SKIPPED_NEWER_PROGRESS -> {
+                                            app.gamanga.desktop.core.AppLog.i(
+                                                "History",
+                                                "跳过恢复历史（已有新进度）：${undoEntry.mangaId}",
+                                            )
+                                            undoNotice = "检测到更新的阅读进度，已保留最新进度"
+                                        }
+                                        LibraryRepository.RestoreHistoryResult.SKIPPED_MANGA_MISSING -> {
+                                            app.gamanga.desktop.core.AppLog.i(
+                                                "History",
+                                                "跳过恢复历史（漫画已不在书库中）：${undoEntry.mangaId}",
+                                            )
+                                            undoNotice = "该漫画已不在书库中，无法恢复进度"
+                                        }
+                                    }
                                 },
+                            )
+                        }
+                    }
+
+                    undoNotice?.let { noticeText ->
+                        HorizontalDivider(color = Tokens.Color.BorderHairline)
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .background(Tokens.Color.BgBase)
+                                .padding(horizontal = 14.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            MixText(
+                                text = noticeText,
+                                style = Tokens.Type.Caption.toTextStyle(),
+                                color = Tokens.Color.TextSecondary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
                             )
                         }
                     }

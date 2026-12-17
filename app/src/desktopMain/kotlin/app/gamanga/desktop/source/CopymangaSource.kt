@@ -1046,16 +1046,11 @@ internal data class CopyDomPagesResult(
     val expectedTotal: Int = 0,
 )
 
-/** 判断 DOM 懒加载抓到的图片列表是否明显被网络中断截断。 */
+/** 判断 DOM 懒加载抓到的图片列表是否未达到页面标注总页数。 */
 internal fun isCopyDomPagesTruncated(fetchedCount: Int, expectedTotal: Int): Boolean {
     if (expectedTotal <= 0 || fetchedCount <= 0) return false
-    if (fetchedCount >= expectedTotal) return false
-    val minAcceptable = if (expectedTotal >= 10) {
-        (expectedTotal * 0.85).toInt().coerceAtLeast(1)
-    } else {
-        expectedTotal
-    }
-    return fetchedCount < minAcceptable
+    // CONSTRAINT: 页面已明确给出总页数时必须验齐，禁止放行少页结果进入缓存或下载完成态。
+    return fetchedCount < expectedTotal
 }
 
 /** 章节页 DOM 结果 → 图片地址数组与页面标注总页数（兼容旧纯数组与新对象结构）。 */

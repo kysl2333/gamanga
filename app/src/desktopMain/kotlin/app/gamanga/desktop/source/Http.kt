@@ -1118,13 +1118,14 @@ object Http {
     /** 图片请求瞬断/网关抖动时的礼貌单次重试间隔。 */
     private const val IMAGE_TRANSIENT_RETRY_DELAY_MS = 400L
 
-    /** 漫画单图一次完整等待30秒，避免慢CDN被15秒切断后重发；正文图与封面走各自独立限速桶，并仅对连接瞬断/502/504礼貌重试一次。 */
+    /** 漫画单图一次完整等待30秒，避免慢CDN被15秒切断后重发；正文图与封面走各自独立限速桶，按需对连接瞬断/502/504礼貌重试一次。 */
     internal suspend fun getImageBytes(
         url: String,
         headers: Map<String, String>,
         timeoutSeconds: Long = 30,
         sourceType: SourceType? = null,
         isCover: Boolean = false,
+        retryTransient: Boolean = true,
     ): ByteArray {
         val resolvedType = sourceType ?: inferSourceType(url, headers)
         return try {
@@ -1138,7 +1139,7 @@ object Http {
                 isImage = !isCover,
             )
         } catch (e: Throwable) {
-            if (e is CancellationException || !isTransientImageFailure(e)) throw e
+            if (!retryTransient || e is CancellationException || !isTransientImageFailure(e)) throw e
             delay(IMAGE_TRANSIENT_RETRY_DELAY_MS)
             request(
                 url = url,

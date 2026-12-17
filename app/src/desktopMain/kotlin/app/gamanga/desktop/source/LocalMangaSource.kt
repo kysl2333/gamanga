@@ -347,7 +347,7 @@ object LocalMangaSource : SourceAdapter {
 
     private fun encodeDirChapterId(dir: Path): String = "d_" + encodePathId(dir)
 
-    private fun encodeArchiveChapterId(zip: Path, subDirPrefix: String = ""): String {
+    internal fun encodeArchiveChapterId(zip: Path, subDirPrefix: String = ""): String {
         val z = encodePathId(zip)
         if (subDirPrefix.isEmpty()) return "z_$z"
         val sub = encoder.encodeToString(subDirPrefix.toByteArray(StandardCharsets.UTF_8))

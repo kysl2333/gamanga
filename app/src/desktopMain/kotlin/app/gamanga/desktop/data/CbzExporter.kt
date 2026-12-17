@@ -14,11 +14,35 @@ import kotlin.io.path.isDirectory
 import kotlin.io.path.isRegularFile
 import kotlin.io.path.name
 
+/** 批量导出单章输入项。 */
+internal data class CbzExportChapterInput(
+    val taskId: String,
+    val sourceChapterId: String,
+    val chapterName: String,
+    val chapterDir: Path,
+    val expectedPageCount: Int = 0,
+    val taskUpdatedAt: Long = 0L,
+)
+
+/** 批量导出单章结果明细（用于精确映射进度与按章选择性清理原缓存）。 */
+internal data class CbzExportChapterOutcome(
+    val taskId: String,
+    val sourceChapterId: String,
+    val chapterName: String,
+    val outputFile: Path?,
+    val expectedPageCount: Int,
+    val exportedPageCount: Int,
+    val taskUpdatedAt: Long,
+    val success: Boolean,
+    val error: String? = null,
+)
+
 /** 批量导出整本漫画 .cbz 的结果统计。 */
 internal data class CbzBatchExportResult(
     val exportedCount: Int,
     val skippedCount: Int,
     val outputDir: Path,
+    val items: List<CbzExportChapterOutcome> = emptyList(),
 )
 
 private val WINDOWS_RESERVED_DEVICE_NAMES = setOf(
@@ -90,12 +114,31 @@ internal object CbzExporter {
         chapterDir: Path,
         outputFile: Path,
         meta: ComicInfoMeta? = null,
+        expectedPageCount: Int = 0,
     ): Result<Path> = runCatching {
         require(chapterDir.isDirectory()) { "章节缓存目录不存在" }
-        val images = Files.list(chapterDir).use { stream ->
-            stream.filter { it.isRegularFile() && isSupportedImageName(it.name) }.toList()
+        val rawImages = Files.list(chapterDir).use { stream ->
+            stream.filter { it.isRegularFile() && isSupportedImageName(it.name) && runCatching { Files.size(it) }.getOrDefault(0L) > 0L }.toList()
         }.sortedWith { a, b -> naturalCompare(a.name, b.name) }
-        require(images.isNotEmpty()) { "该话暂无可导出的本地图片" }
+        require(rawImages.isNotEmpty()) { "该话暂无可导出的本地图片" }
+        val images = if (expectedPageCount > 0) {
+            val byIndex = LinkedHashMap<Int, Path>()
+            rawImages.forEach { p ->
+                val idx = p.name.substringBeforeLast('.').toIntOrNull()
+                if (idx != null && idx in 0 until expectedPageCount) {
+                    val prev = byIndex[idx]
+                    if (prev == null || Files.getLastModifiedTime(p) > Files.getLastModifiedTime(prev)) {
+                        byIndex[idx] = p
+                    }
+                }
+            }
+            require(byIndex.size == expectedPageCount && (0 until expectedPageCount).all { it in byIndex }) {
+                "该话本地页文件不完整（仅 ${byIndex.size}/$expectedPageCount 页）"
+            }
+            (0 until expectedPageCount).map { byIndex.getValue(it) }
+        } else {
+            rawImages
+        }
 
         val target = if (outputFile.name.lowercase().endsWith(".cbz")) {
             outputFile
@@ -221,10 +264,10 @@ internal object CbzExporter {
         return targetParentDir.resolve(sanitizeExportNameWithSuffix(labeledBase, hashSuffix))
     }
 
-    fun exportMangaToCbzDirectory(
+    fun exportMangaChaptersToCbzDirectory(
         mangaTitle: String,
         author: String?,
-        chapters: List<Pair<String, Path>>,
+        chapters: List<CbzExportChapterInput>,
         targetParentDir: Path,
         sourceLabel: String? = null,
         originId: String? = null,
@@ -238,18 +281,82 @@ internal object CbzExporter {
         }
         var exported = 0
         var skipped = 0
-        chapters.forEachIndexed { idx, (chapterName, chapterDir) ->
-            val safeCh = sanitizeExportName(chapterName)
+        val outcomes = mutableListOf<CbzExportChapterOutcome>()
+        chapters.forEachIndexed { idx, item ->
+            val safeCh = sanitizeExportName(item.chapterName)
             val fileName = "%03d_%s.cbz".format(idx + 1, safeCh)
             val meta = ComicInfoMeta(
-                title = chapterName,
+                title = item.chapterName,
                 series = mangaTitle,
                 writer = author,
             )
-            val res = exportChapterToCbz(chapterDir, outDir.resolve(fileName), meta)
-            if (res.isSuccess) exported++ else skipped++
+            val targetPath = outDir.resolve(fileName)
+            val res = exportChapterToCbz(
+                chapterDir = item.chapterDir,
+                outputFile = targetPath,
+                meta = meta,
+                expectedPageCount = item.expectedPageCount,
+            )
+            val outPath = res.getOrNull()
+            if (outPath != null &&
+                Files.isRegularFile(outPath) &&
+                runCatching { Files.size(outPath) }.getOrDefault(0L) > 0L
+            ) {
+                exported++
+                outcomes += CbzExportChapterOutcome(
+                    taskId = item.taskId,
+                    sourceChapterId = item.sourceChapterId,
+                    chapterName = item.chapterName,
+                    outputFile = outPath,
+                    expectedPageCount = item.expectedPageCount,
+                    exportedPageCount = if (item.expectedPageCount > 0) item.expectedPageCount else 0,
+                    taskUpdatedAt = item.taskUpdatedAt,
+                    success = true,
+                )
+            } else {
+                skipped++
+                outcomes += CbzExportChapterOutcome(
+                    taskId = item.taskId,
+                    sourceChapterId = item.sourceChapterId,
+                    chapterName = item.chapterName,
+                    outputFile = null,
+                    expectedPageCount = item.expectedPageCount,
+                    exportedPageCount = 0,
+                    taskUpdatedAt = item.taskUpdatedAt,
+                    success = false,
+                    error = res.exceptionOrNull()?.message ?: "导出产物校验失败",
+                )
+            }
         }
         require(exported > 0) { "没有找到可导出的已完成章节" }
-        CbzBatchExportResult(exportedCount = exported, skippedCount = skipped, outputDir = outDir)
+        CbzBatchExportResult(
+            exportedCount = exported,
+            skippedCount = skipped,
+            outputDir = outDir,
+            items = outcomes,
+        )
     }
+
+    fun exportMangaToCbzDirectory(
+        mangaTitle: String,
+        author: String?,
+        chapters: List<Pair<String, Path>>,
+        targetParentDir: Path,
+        sourceLabel: String? = null,
+        originId: String? = null,
+    ): Result<CbzBatchExportResult> = exportMangaChaptersToCbzDirectory(
+        mangaTitle = mangaTitle,
+        author = author,
+        chapters = chapters.mapIndexed { idx, (name, dir) ->
+            CbzExportChapterInput(
+                taskId = "legacy-$idx",
+                sourceChapterId = "legacy-$idx",
+                chapterName = name,
+                chapterDir = dir,
+            )
+        },
+        targetParentDir = targetParentDir,
+        sourceLabel = sourceLabel,
+        originId = originId,
+    )
 }

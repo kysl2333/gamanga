@@ -316,10 +316,18 @@ private fun DownloadsContent(
                         res.fold(
                             onSuccess = { r ->
                                 transferredNotice = true
-                                exportNotice = if (r.deletedDownloads) {
-                                    "已移动《${r.title}》（${r.exportedChapters} 话）到书库浏览器，并清理原下载缓存"
-                                } else {
-                                    "已将《${r.title}》（${r.exportedChapters} 话）放入书库浏览器"
+                                val keptAfterExport = (r.exportedChapters - r.deletedDownloadCount).coerceAtLeast(0)
+                                exportNotice = when {
+                                    r.skippedChapters > 0 && r.deletedDownloadCount > 0 ->
+                                        "已将《${r.title}》的 ${r.exportedChapters} 话放入书库浏览器（${r.skippedChapters} 话未成功已保留原缓存），并清理已验证的 ${r.deletedDownloadCount} 话原缓存"
+                                    r.skippedChapters > 0 ->
+                                        "已将《${r.title}》的 ${r.exportedChapters} 话放入书库浏览器（${r.skippedChapters} 话未成功已保留原缓存）"
+                                    removeOriginal && keptAfterExport > 0 ->
+                                        "已将《${r.title}》（${r.exportedChapters} 话）放入书库浏览器：已清理 ${r.deletedDownloadCount} 话原缓存，保留 ${keptAfterExport} 话未核验原缓存"
+                                    r.deletedDownloads ->
+                                        "已移动《${r.title}》（${r.exportedChapters} 话）到书库浏览器，并清理原下载缓存"
+                                    else ->
+                                        "已将《${r.title}》（${r.exportedChapters} 话）放入书库浏览器"
                                 }
                             },
                             onFailure = { err ->

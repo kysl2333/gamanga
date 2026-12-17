@@ -1,11 +1,27 @@
 package app.gamanga.desktop.core.db
 
 import app.cash.sqldelight.driver.jdbc.sqlite.JdbcSqliteDriver
+import app.gamanga.desktop.core.AppLog
 import app.gamanga.desktop.db.GamangaDatabase
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
+import java.nio.file.StandardCopyOption
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
 import java.util.Properties
+
+/**
+ * 数据库损坏或结构无法无损自修复时抛出的显式恢复异常。
+ *
+ * CONSTRAINT: 绝不能在无法无损修复时静默 DROP 全库，必须保全原库与 WAL 副本后显式暴露恢复路径。
+ */
+class DatabaseRecoveryRequiredException(
+    val dbFile: Path,
+    val backupPath: Path?,
+    message: String,
+    cause: Throwable? = null,
+) : IllegalStateException(message, cause)
 
 /**
  * SQLDelight 驱动工厂（desktop）。
@@ -14,16 +30,50 @@ import java.util.Properties
  * 与 Suwayomi 的 `AppData\Local\Tachidesk` 一致——各自的本地数据互不干扰）。
  * 老版本（Mihon Desktop/mihon.db）首次启动时自动搬到新位置，不丢数据。
  *
- * 启动引导 = **迁移优先，清库兜底**：
- * 1. 按 `PRAGMA user_version` 跑迁移梯子（[STEPS]）：缺表补表、缺列补列，
- *    全程保留数据。老库（version 0）和崩在半途的库（表不齐）都能被修好。
- * 2. 迁移后仍残缺才是未知损坏，此时才清场重建——最后手段，正常升级不会走到。
- *
- * 历史教训（为什么不能「残缺即清库」）：schema 一改（加列），按旧 schema 建的库
- * 在新代码眼里就是「残缺」，整体 DROP 会**吃掉用户整个书架**。于是所有 schema
- * 变更都必须走 [STEPS] 补迁移，见那里的规矩。
+ * 启动引导 = **保全优先，幂等自修复，绝不静默清库**：
+ * 1. 先检查文件头合法性；遇到缺表/缺列或版本迁移前先保全原库与 WAL/SHM 副本。
+ * 2. 按 `PRAGMA user_version` 跑迁移梯子（[STEPS]）；若迁移后仍缺表/缺列，再执行一次全量幂等补表/补列自修复。
+ * 3. 仍无法满足必需表和必要列时，保留原库与备份文件并抛出 [DatabaseRecoveryRequiredException]。
  */
 object GamangaDatabaseFactory {
+
+    private const val TAG = "DatabaseFactory"
+    private val SQLITE_HEADER_MAGIC = "SQLite format 3\u0000".toByteArray(Charsets.US_ASCII)
+    private val BACKUP_TIME_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss-SSS")
+
+    private val REQUIRED_SCHEMA: Map<String, Set<String>> = linkedMapOf(
+        "manga" to setOf(
+            "id", "title", "source", "sourceMangaId", "coverUrl", "coverColorHex",
+            "author", "addedAt", "inLibrary", "isFavorite", "bangumiSubjectId",
+        ),
+        "chapter" to setOf(
+            "id", "mangaId", "name", "chapterIndex", "isRead", "lastOpenedAt", "pageCount", "readAt",
+        ),
+        "readingProgress" to setOf("mangaId", "chapterId", "page", "totalPages", "updatedAt"),
+        "appPrefs" to setOf("key", "value"),
+        "downloadChapter" to setOf(
+            "id", "mangaId", "chapterId", "name", "pageCount", "downloadedPages",
+            "status", "error", "totalBytes", "updatedAt", "createdAt",
+        ),
+        "readingTime" to setOf("day", "seconds"),
+        "mangaReaderPref" to setOf("mangaId", "mode", "direction", "zoom", "coverOffset", "updatedAt"),
+        "bookmark" to setOf("id", "mangaId", "chapterId", "chapterName", "page", "note", "createdAt"),
+        "category" to setOf("id", "name", "sortOrder", "createdAt"),
+        "mangaCategory" to setOf("mangaId", "categoryId"),
+        "mangaMetaOverride" to setOf(
+            "mangaId", "customTitle", "customAuthor", "customDescription", "customYear", "updatedAt",
+        ),
+        "tag" to setOf("id", "name", "normalizedName", "createdAt"),
+        "mangaTag" to setOf("mangaId", "tagId"),
+        "smartCollection" to setOf("id", "name", "ruleJson", "pinToBar", "sortOrder", "updatedAt"),
+    )
+
+    internal data class SchemaInspection(
+        val missingTables: Set<String>,
+        val missingColumns: Map<String, Set<String>>,
+    ) {
+        val isComplete: Boolean get() = missingTables.isEmpty() && missingColumns.isEmpty()
+    }
 
     fun create(): GamangaDatabase {
         val appData = Paths.get(System.getenv("LOCALAPPDATA") ?: System.getProperty("user.home"))
@@ -39,6 +89,9 @@ object GamangaDatabaseFactory {
 
     fun create(dbFile: Path): GamangaDatabase {
         Files.createDirectories(dbFile.parent)
+        validateSqliteHeaderOrPreserve(dbFile)
+        val hadExistingData = Files.isRegularFile(dbFile) &&
+            runCatching { Files.size(dbFile) }.getOrDefault(0L) > 0L
 
         // CONSTRAINT: SQLDelight 文件库底层使用 ThreadedConnectionManager，每条无事务 SQL 后即关闭连接，
         // 必须经由 JDBC Properties 注入连接级 PRAGMA，否则仅在初始化连接执行的设置会在后续连接上静默失效。
@@ -50,9 +103,24 @@ object GamangaDatabaseFactory {
             setProperty("foreign_keys", "true")
         }
         val driver = JdbcSqliteDriver("jdbc:sqlite:${dbFile.toAbsolutePath()}", props)
-        configurePragmas(driver)
-        ensureSchema(driver)
-        return GamangaDatabase(driver)
+        var preservedBackup: Path? = null
+        try {
+            configurePragmas(driver)
+            preservedBackup = ensureSchema(driver, dbFile, checkIntegrity = hadExistingData)
+            return GamangaDatabase(driver)
+        } catch (e: DatabaseRecoveryRequiredException) {
+            runCatching { driver.close() }
+            throw e
+        } catch (e: Throwable) {
+            val backup = preservedBackup ?: preserveDatabaseSnapshot(dbFile)
+            runCatching { driver.close() }
+            throw DatabaseRecoveryRequiredException(
+                dbFile = dbFile,
+                backupPath = backup,
+                message = "数据库初始化或迁移失败，已保留原库与备份（${backup ?: dbFile}）：${e.message ?: e::class.simpleName}",
+                cause = e,
+            )
+        }
     }
 
     /**
@@ -70,31 +138,102 @@ object GamangaDatabaseFactory {
         }
     }
 
-    /** 迁移 + 校验。见类文档：先补迁移，补完还残才清场。 */
-    private fun ensureSchema(driver: JdbcSqliteDriver) {
+    /** 校验已有非空文件是否为合法 SQLite 头，损坏时先保全原件再进入恢复异常。 */
+    private fun validateSqliteHeaderOrPreserve(dbFile: Path) {
+        if (!Files.isRegularFile(dbFile)) return
+        val size = runCatching { Files.size(dbFile) }.getOrDefault(0L)
+        if (size == 0L) return
+        val header = ByteArray(SQLITE_HEADER_MAGIC.size)
+        val read = Files.newInputStream(dbFile).use { it.read(header) }
+        if (read < SQLITE_HEADER_MAGIC.size || !header.contentEquals(SQLITE_HEADER_MAGIC)) {
+            val backup = preserveDatabaseSnapshot(dbFile)
+            throw DatabaseRecoveryRequiredException(
+                dbFile = dbFile,
+                backupPath = backup,
+                message = "数据库文件头损坏，已保全原库副本（${backup ?: dbFile}），拒绝清空重建",
+            )
+        }
+    }
+
+    /**
+     * 在执行修复或遇到异常前，保全原库及关联 WAL/SHM 文件。
+     *
+     * CONSTRAINT: 必须在写修复或抛出恢复异常前复制原件与 WAL/SHM，避免未 checkpoint 的用户数据丢失。
+     */
+    internal fun preserveDatabaseSnapshot(dbFile: Path): Path? {
+        if (!Files.isRegularFile(dbFile)) return null
+        val size = runCatching { Files.size(dbFile) }.getOrDefault(0L)
+        if (size <= 0L) return null
+        return runCatching {
+            val backupDir = dbFile.parent.resolve(".db-backups")
+            Files.createDirectories(backupDir)
+            val stamp = LocalDateTime.now().format(BACKUP_TIME_FMT)
+            val baseName = "${dbFile.fileName}.$stamp.bak"
+            val target = backupDir.resolve(baseName)
+            Files.copy(dbFile, target, StandardCopyOption.REPLACE_EXISTING)
+            listOf("-wal", "-shm").forEach { suffix ->
+                val sidecar = dbFile.resolveSibling("${dbFile.fileName}$suffix")
+                if (Files.isRegularFile(sidecar)) {
+                    Files.copy(
+                        sidecar,
+                        backupDir.resolve("$baseName$suffix"),
+                        StandardCopyOption.REPLACE_EXISTING,
+                    )
+                }
+            }
+            AppLog.w(TAG, "已保全数据库快照：$target")
+            target
+        }.getOrNull()
+    }
+
+    /** 迁移 + 校验 + 幂等无损自修复。遇到无法无损修复的结构损坏时保全原库并抛出 [DatabaseRecoveryRequiredException]。 */
+    private fun ensureSchema(driver: JdbcSqliteDriver, dbFile: Path, checkIntegrity: Boolean): Path? {
+        if (checkIntegrity) {
+            val integrity = quickCheckIntegrity(driver)
+            if (!integrity.equals("ok", ignoreCase = true)) {
+                val backup = preserveDatabaseSnapshot(dbFile)
+                throw DatabaseRecoveryRequiredException(
+                    dbFile = dbFile,
+                    backupPath = backup,
+                    message = "数据库完整性校验失败（quick_check=$integrity），已保全原库与备份（${backup ?: dbFile}），拒绝清空重建",
+                )
+            }
+        }
         val current = userVersion(driver)
+        var backupPath: Path? = null
+        val needsUpgrade = current in 1L until STEPS.last().version
+        if (needsUpgrade) {
+            backupPath = preserveDatabaseSnapshot(dbFile)
+        }
         for (step in STEPS) {
             if (step.version <= current) continue
             step.apply(driver)
             driver.execute(null, "PRAGMA user_version = ${step.version}", 0)
         }
-        if (!schemaComplete(driver)) {
-            // 兜底：梯子走完还缺表——未知损坏 / 人工改坏了库文件。数据本就不可用，
-            // 弃之重建，至少应用能启动（旧行为只在这种情况下保留）。
-            // CONSTRAINT: 外键开启时必须先在同连接临时关闭外键再按表清空，否则父表 DROP 会因外键引用报错。
-            driver.getConnection().createStatement().use { st ->
-                st.execute("PRAGMA foreign_keys = OFF")
-                try {
-                    GamangaDatabase.allTableNames().forEach { table ->
-                        st.execute("DROP TABLE IF EXISTS $table")
-                    }
-                } finally {
-                    st.execute("PRAGMA foreign_keys = ON")
-                }
+        var inspection = inspectSchema(driver)
+        if (!inspection.isComplete) {
+            if (backupPath == null) {
+                backupPath = preserveDatabaseSnapshot(dbFile)
             }
-            GamangaDatabase.Schema.create(driver)
+            AppLog.w(
+                TAG,
+                "检测到 schema 不完整（missingTables=${inspection.missingTables}, missingColumns=${inspection.missingColumns}），执行幂等无损自修复",
+            )
+            // CONSTRAINT: 绝不对缺表/缺列的数据库执行全表 DROP；重跑幂等建表与补列步骤保留全部可读用户数据。
+            for (step in STEPS) {
+                step.apply(driver)
+            }
             driver.execute(null, "PRAGMA user_version = ${STEPS.last().version}", 0)
+            inspection = inspectSchema(driver)
         }
+        if (!inspection.isComplete) {
+            throw DatabaseRecoveryRequiredException(
+                dbFile = dbFile,
+                backupPath = backupPath,
+                message = "数据库结构经幂等自修复后仍不完整（missingTables=${inspection.missingTables}, missingColumns=${inspection.missingColumns}），已保全原库，请进入恢复流程",
+            )
+        }
+        return backupPath
     }
 
     /** 单步迁移。[version] 为迁移后的 schema 版本号（= user_version 目标值）。 */
@@ -368,16 +507,36 @@ object GamangaDatabaseFactory {
     /** 梯子最末版本号（= 全新库写进 user_version 的值）。测试用它，别再写死数字。 */
     internal fun latestMigrationVersion(): Long = STEPS.last().version
 
-    /** 经原始 JDBC 查 sqlite_master（SQLDelight 的 .sq 查询过不了 schema 校验，不能用它）。 */
-    private fun schemaComplete(driver: JdbcSqliteDriver): Boolean {
-        val present = mutableSetOf<String>()
+    /** 经原始 JDBC 校验所有必需表与必要列（SQLDelight 的 .sq 查询过不了 schema 校验，不能用它）。 */
+    internal fun inspectSchema(driver: JdbcSqliteDriver): SchemaInspection {
+        val presentTables = mutableSetOf<String>()
+        val missingColumns = linkedMapOf<String, Set<String>>()
         driver.getConnection().createStatement().use { st ->
             st.executeQuery("SELECT name FROM sqlite_master WHERE type = 'table'").use { rs ->
-                while (rs.next()) present += rs.getString(1)
+                while (rs.next()) presentTables += rs.getString(1)
+            }
+            val expectedTables = GamangaDatabase.allTableNames().toSet() + REQUIRED_SCHEMA.keys
+            val missingTables = expectedTables - presentTables
+            for ((table, reqCols) in REQUIRED_SCHEMA) {
+                if (table !in presentTables) continue
+                val cols = mutableSetOf<String>()
+                st.executeQuery("PRAGMA table_info($table)").use { rs ->
+                    while (rs.next()) cols += rs.getString(2)
+                }
+                val missing = reqCols - cols
+                if (missing.isNotEmpty()) missingColumns[table] = missing
+            }
+            return SchemaInspection(missingTables = missingTables, missingColumns = missingColumns)
+        }
+    }
+
+    /** 对已有非空库执行快速完整性校验，及时拦截页数据或索引损坏。 */
+    private fun quickCheckIntegrity(driver: JdbcSqliteDriver): String =
+        driver.getConnection().createStatement().use { st ->
+            st.executeQuery("PRAGMA quick_check(1)").use { rs ->
+                if (rs.next()) rs.getString(1).orEmpty().trim() else ""
             }
         }
-        return present.containsAll(GamangaDatabase.allTableNames().toSet())
-    }
 
     /** `PRAGMA user_version`：存在库文件头里的 schema 版本。0 = 从未记过（含所有老库）。 */
     private fun userVersion(driver: JdbcSqliteDriver): Long =

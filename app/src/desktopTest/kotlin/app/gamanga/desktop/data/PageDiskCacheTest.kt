@@ -1,13 +1,28 @@
 package app.gamanga.desktop.data
 
+import app.gamanga.desktop.model.SourceType
+import app.gamanga.desktop.source.CachedPages
+import app.gamanga.desktop.source.PageCache
+import app.gamanga.desktop.source.PageImage
+import app.gamanga.desktop.source.SourceAdapter
+import app.gamanga.desktop.source.SourceChapter
+import app.gamanga.desktop.source.SourceManga
+import app.gamanga.desktop.source.Sources
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.attribute.FileTime
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -102,6 +117,232 @@ class PageDiskCacheTest {
         } finally {
             PageDiskCache.dirOverride = tempDir
             unmarked.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `deriveMediaCacheIdentity isolates headers and generation without leaking secrets`() {
+        val url = "https://cdn.example.com/book/page1.jpg"
+        val secretA = "Bearer super-secret-token-alpha"
+        val secretB = "Bearer super-secret-token-beta"
+        val idA = PageDiskCache.deriveMediaCacheIdentity(url, mapOf("Authorization" to secretA), generation = 1L)
+        val idB = PageDiskCache.deriveMediaCacheIdentity(url, mapOf("Authorization" to secretB), generation = 1L)
+        val idGen2 = PageDiskCache.deriveMediaCacheIdentity(url, mapOf("Referer" to "https://site-a.example"), generation = 2L)
+        val idGen1 = PageDiskCache.deriveMediaCacheIdentity(url, mapOf("Referer" to "https://site-a.example"), generation = 1L)
+
+        assertNotEquals(idA.scopeDigest, idB.scopeDigest)
+        assertNotEquals(idGen1.scopeDigest, idGen2.scopeDigest)
+        assertNotEquals(idGen1.diskKey, idGen2.diskKey)
+        assertTrue(idA.hasAuthContext)
+        assertFalse(idA.diskCacheable)
+        assertFalse(idA.scopeDigest.contains("super-secret"))
+        assertFalse(idA.diskKey.contains("super-secret"))
+        assertFalse(idGen1.hasAuthContext)
+        assertTrue(idGen1.diskCacheable)
+    }
+
+    @Test
+    fun `authenticated requests skip disk cache and generation change isolates disk entries`() {
+        val url = "https://private.example.com/page/01.jpg"
+        val authHeaders = mapOf("Authorization" to "Bearer secret-user-1")
+        PageDiskCache.put(url, headers = authHeaders, bytes = byteArrayOf(1, 2, 3), generation = 1L)
+        assertNull(PageDiskCache.get(url, headers = authHeaders, generation = 1L))
+        assertEquals(0 to 0L, PageDiskCache.usage())
+
+        val pubUrl = "https://public.example.com/page/01.jpg"
+        val refA = mapOf("Referer" to "https://a.example/")
+        val refB = mapOf("Referer" to "https://b.example/")
+        PageDiskCache.put(pubUrl, headers = refA, bytes = byteArrayOf(10, 11), generation = 1L)
+        PageDiskCache.put(pubUrl, headers = refB, bytes = byteArrayOf(20, 21), generation = 1L)
+        PageDiskCache.put(pubUrl, headers = refA, bytes = byteArrayOf(30, 31), generation = 2L)
+
+        assertContentEquals(byteArrayOf(10, 11), PageDiskCache.get(pubUrl, headers = refA, generation = 1L))
+        assertContentEquals(byteArrayOf(20, 21), PageDiskCache.get(pubUrl, headers = refB, generation = 1L))
+        assertContentEquals(byteArrayOf(30, 31), PageDiskCache.get(pubUrl, headers = refA, generation = 2L))
+    }
+
+    @Test
+    fun `page cache write token blocks stale backfill and enforces ticket ttl and scope isolation`() = runBlocking {
+        val prevClock = PageCache.clockMillis
+        var nowMs = 1_000_000L
+        PageCache.clockMillis = { nowMs }
+        PageCache.clear()
+        try {
+            val pagesA = listOf(PageImage("https://cdn.example/a1.jpg", ticket = "ticket-a"))
+            val pagesB = listOf(PageImage("https://cdn.example/b1.jpg", ticket = "ticket-b"))
+
+            // 1. Different generation and scopeKey stay isolated on identical (SourceType, chapterId)
+            PageCache.put(SourceType.KOMGA, "ch-1", pagesA, generation = 1L, scopeKey = "scope-a")
+            PageCache.put(SourceType.KOMGA, "ch-1", pagesB, generation = 1L, scopeKey = "scope-b")
+            assertEquals(pagesA, PageCache.get(SourceType.KOMGA, "ch-1", generation = 1L, scopeKey = "scope-a"))
+            assertEquals(pagesB, PageCache.get(SourceType.KOMGA, "ch-1", generation = 1L, scopeKey = "scope-b"))
+            assertNull(PageCache.get(SourceType.KOMGA, "ch-1", generation = 2L, scopeKey = "scope-a"))
+
+            // 2. Ticketed pages expire automatically after DEFAULT_TICKET_TTL_MS
+            nowMs += PageCache.DEFAULT_TICKET_TTL_MS - 1L
+            assertEquals(pagesA, PageCache.get(SourceType.KOMGA, "ch-1", generation = 1L, scopeKey = "scope-a"))
+            nowMs += 1L
+            assertNull(PageCache.get(SourceType.KOMGA, "ch-1", generation = 1L, scopeKey = "scope-a"))
+
+            // 3. In-flight late completion after invalidate() or clear() cannot backfill stale pages
+            val entered = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val calls = AtomicInteger(0)
+            val delegate = object : SourceAdapter {
+                override val type = SourceType.KOMIIC
+                override val displayName = "Test"
+                override suspend fun search(keyword: String, page: Int, pageSize: Int) = emptyList<SourceManga>()
+                override suspend fun detail(mangaId: String): SourceManga? = null
+                override suspend fun chapters(mangaId: String) = emptyList<SourceChapter>()
+                override suspend fun pages(chapterId: String): List<PageImage> {
+                    val call = calls.incrementAndGet()
+                    if (call == 1) {
+                        entered.complete(Unit)
+                        release.await()
+                        return listOf(PageImage("https://cdn.example/stale.jpg", ticket = "old-ticket"))
+                    }
+                    return listOf(PageImage("https://cdn.example/fresh.jpg", ticket = "new-ticket"))
+                }
+            }
+            val cached = CachedPages(delegate, generation = 5L, scopeKeyProvider = { "acc-1" })
+            val slowJob = async(Dispatchers.IO) { cached.pages("ch-race") }
+            entered.await()
+            PageCache.invalidate(SourceType.KOMIIC, "ch-race")
+            release.complete(Unit)
+            assertEquals("https://cdn.example/stale.jpg", slowJob.await().single().url)
+            assertNull(PageCache.get(SourceType.KOMIIC, "ch-race", generation = 5L, scopeKey = "acc-1"))
+
+            // Next call fetches fresh data and populates cache
+            assertEquals("https://cdn.example/fresh.jpg", cached.pages("ch-race").single().url)
+            assertEquals(2, calls.get())
+            assertEquals("https://cdn.example/fresh.jpg", cached.pages("ch-race").single().url)
+            assertEquals(2, calls.get())
+
+            // 4. Sources.rebuild() bumps generation and clears PageCache
+            val genBefore = Sources.currentGeneration()
+            Sources.rebuild()
+            assertTrue(Sources.currentGeneration() > genBefore)
+            assertNull(PageCache.get(SourceType.KOMIIC, "ch-race", generation = 5L, scopeKey = "acc-1"))
+        } finally {
+            PageCache.clockMillis = prevClock
+            PageCache.clear()
+        }
+    }
+
+    @Test
+    fun `page cache clear blocks backfill concurrent single flight invalidation fetches fresh and rejects non positive ttl`() = runBlocking {
+        val prevClock = PageCache.clockMillis
+        var nowMs = 2_000_000L
+        PageCache.clockMillis = { nowMs }
+        PageCache.clear()
+        try {
+            // 1. Non-positive TTL is rejected by putIfFresh
+            val token0 = PageCache.captureToken(SourceType.KOMIIC, "ch-ttl")
+            val samplePages = listOf(PageImage("https://cdn.example/ttl.jpg"))
+            assertFalse(PageCache.putIfFresh(SourceType.KOMIIC, "ch-ttl", samplePages, token0, generation = 1L, ttlMs = 0L))
+            assertFalse(PageCache.putIfFresh(SourceType.KOMIIC, "ch-ttl", samplePages, token0, generation = 1L, ttlMs = -500L))
+            assertNull(PageCache.get(SourceType.KOMIIC, "ch-ttl", generation = 1L))
+
+            // 2. clear() blocks in-flight backfill captured before clear()
+            val tokenBeforeClear = PageCache.captureToken(SourceType.KOMGA, "ch-clear")
+            PageCache.clear()
+            assertFalse(PageCache.putIfFresh(SourceType.KOMGA, "ch-clear", samplePages, tokenBeforeClear, generation = 1L))
+            assertNull(PageCache.get(SourceType.KOMGA, "ch-clear", generation = 1L))
+
+            // 3. Two concurrent coroutines on CachedPages single-flight gate during invalidate():
+            // second coroutine must NOT receive stale cached pages and must fetch fresh pages.
+            val firstEntered = CompletableDeferred<Unit>()
+            val releaseFirst = CompletableDeferred<Unit>()
+            val calls = AtomicInteger(0)
+            val delegate = object : SourceAdapter {
+                override val type = SourceType.KOMIIC
+                override val displayName = "Test"
+                override suspend fun search(keyword: String, page: Int, pageSize: Int) = emptyList<SourceManga>()
+                override suspend fun detail(mangaId: String): SourceManga? = null
+                override suspend fun chapters(mangaId: String) = emptyList<SourceChapter>()
+                override suspend fun pages(chapterId: String): List<PageImage> {
+                    val call = calls.incrementAndGet()
+                    if (call == 1) {
+                        firstEntered.complete(Unit)
+                        releaseFirst.await()
+                        return listOf(PageImage("https://cdn.example/old.jpg", ticket = "t-old"))
+                    }
+                    return listOf(PageImage("https://cdn.example/new.jpg", ticket = "t-new"))
+                }
+            }
+            val cached = CachedPages(delegate, generation = 9L, scopeKeyProvider = { "acc-concurrent" })
+            val first = async(Dispatchers.IO) { cached.pages("ch-concurrent") }
+            firstEntered.await()
+            val second = async(Dispatchers.IO) { cached.pages("ch-concurrent") }
+            kotlinx.coroutines.delay(50)
+            PageCache.invalidate(SourceType.KOMIIC, "ch-concurrent")
+            releaseFirst.complete(Unit)
+
+            assertEquals("https://cdn.example/old.jpg", first.await().single().url)
+            assertEquals("https://cdn.example/new.jpg", second.await().single().url)
+            assertEquals(2, calls.get())
+            assertEquals("https://cdn.example/new.jpg", PageCache.get(SourceType.KOMIIC, "ch-concurrent", generation = 9L, scopeKey = "acc-concurrent")?.single()?.url)
+        } finally {
+            PageCache.clockMillis = prevClock
+            PageCache.clear()
+        }
+    }
+
+    @Test
+    fun `deriveMediaCacheIdentity detects custom auth headers query credentials and config fingerprint changes`() {
+        val baseUrl = "https://cdn.example.com/book/page1.jpg"
+        val customHeaders = listOf(
+            "X-Access-Token" to "tok-1",
+            "Api-Key" to "k-2",
+            "X-Session-Token" to "sess-3",
+            "X-Token" to "xt-4",
+            "X-Custom-Secret" to "sec-5",
+            "X-My-Ticket" to "tkt-6",
+        )
+        customHeaders.forEach { (k, v) ->
+            val id = PageDiskCache.deriveMediaCacheIdentity(baseUrl, mapOf(k to v), generation = 1L)
+            assertTrue(id.hasAuthContext, "Expected auth header $k to be detected")
+            assertFalse(id.diskCacheable, "Expected auth header $k to disable disk caching")
+            assertFalse(id.diskKey.contains(v), "Credential value must never leak into diskKey")
+        }
+
+        val queryCredentialUrls = listOf(
+            "https://cdn.example.com/page1.jpg?token=secret-tok",
+            "https://cdn.example.com/page1.jpg?apiKey=secret-key&page=1",
+            "https://cdn.example.com/page1.jpg?API_KEY=upper-key",
+            "https://cdn.example.com/page1.jpg?sig=deadbeef",
+            "https://cdn.example.com/page1.jpg?access_token=abc",
+        )
+        queryCredentialUrls.forEach { u ->
+            val id = PageDiskCache.deriveMediaCacheIdentity(u, emptyMap(), generation = 1L)
+            assertTrue(id.hasAuthContext, "Expected query credential in $u to be detected")
+            assertFalse(id.diskCacheable, "Expected query credential in $u to disable disk caching")
+        }
+
+        val benignUrl = "https://cdn.example.com/page1.jpg?width=800&format=webp"
+        val benignId = PageDiskCache.deriveMediaCacheIdentity(benignUrl, emptyMap(), generation = 1L)
+        assertFalse(benignId.hasAuthContext)
+        assertTrue(benignId.diskCacheable)
+
+        // Cross-restart config fingerprint change isolates diskKey even at identical generation=1L
+        val fpA = PageDiskCache.deriveMediaCacheIdentity(baseUrl, emptyMap(), generation = 1L, configFingerprint = "0123456789abcdef")
+        val fpB = PageDiskCache.deriveMediaCacheIdentity(baseUrl, emptyMap(), generation = 1L, configFingerprint = "fedcba9876543210")
+        assertNotEquals(fpA.scopeDigest, fpB.scopeDigest)
+        assertNotEquals(fpA.diskKey, fpB.diskKey)
+
+        // Real SourceConfig change refreshes Sources.currentConfigFingerprint() without leaking secrets
+        val origFp = Sources.currentConfigFingerprint()
+        val cfgFile = Files.createTempFile("gamanga-sources-fp-", ".json").toFile()
+        try {
+            cfgFile.writeText("""{"KOMGA":{"baseUrl":"https://komga.local.test","apiKey":"super-secret-komga-key"}}""")
+            SourceConfig.load(cfgFile)
+            val nextFp = Sources.currentConfigFingerprint()
+            assertNotEquals(origFp, nextFp)
+            assertFalse(nextFp.contains("super-secret"))
+        } finally {
+            SourceConfig.reset()
+            Sources.rebuild()
+            cfgFile.delete()
         }
     }
 }

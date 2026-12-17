@@ -622,17 +622,16 @@ internal fun LocalLibraryScreen(
     var refreshing by remember { mutableStateOf(false) }
     var refreshSeed by remember { mutableIntStateOf(0) }
 
-    LaunchedEffect(pendingDeleteIds) {
+    LaunchedEffect(pendingDeleteIds, allItems) {
         deleteMoveToTrash = false
-        val ids = pendingDeleteIds.orEmpty()
-        trashEligibleCount = if (ids.isEmpty()) {
+        val currentById = allItems.associateBy { it.shelfItem.entry.id }
+        val confirmedIds = pendingDeleteIds.orEmpty().filter { it in currentById }
+        trashEligibleCount = if (confirmedIds.isEmpty()) {
             0
         } else {
             withContext(Dispatchers.IO) {
-                ids.count { id ->
-                    val entry = repository.localLibraryItems.value
-                        .firstOrNull { it.shelfItem.entry.id == id }
-                        ?.shelfItem?.entry
+                confirmedIds.count { id ->
+                    val entry = currentById[id]?.shelfItem?.entry
                     val srcPath = entry?.let { LocalMangaSource.decodePathId(it.sourceMangaId) }
                     LocalLibraryTransfer.canMoveOriginalToTrash(srcPath)
                 }
@@ -667,6 +666,13 @@ internal fun LocalLibraryScreen(
     }
 
     val inShelfCount = remember(allItems) { allItems.count { it.inShelf } }
+
+    // 筛选或搜索变化后同步收缩多选选中集，避免对不可见项执行批量操作
+    LaunchedEffect(shownItems) {
+        val visibleIds = shownItems.mapTo(HashSet(shownItems.size)) { it.shelfItem.entry.id }
+        val retained = retainVisibleLocalSelection(picked, visibleIds)
+        if (retained.size != picked.size) picked = retained
+    }
 
     fun importTargets(paths: List<Path>) {
         if (paths.isEmpty()) {
@@ -1863,8 +1869,9 @@ internal fun LocalLibraryScreen(
         // 美化后的底部多选悬浮操作胶囊（仅中性灰 + 危险红双色）
         if (multi) {
             val shownIds = shownItems.map { it.shelfItem.entry.id }
-            val allShownPicked = shownIds.isNotEmpty() && shownIds.all { it in picked }
-            val selectedCount = picked.size
+            val visiblePickedIds = visibleSelectedLocalIds(picked, shownIds)
+            val allShownPicked = shownIds.isNotEmpty() && visiblePickedIds.size == shownIds.size
+            val selectedCount = visiblePickedIds.size
             Row(
                 Modifier
                     .align(Alignment.BottomCenter)
@@ -1913,7 +1920,8 @@ internal fun LocalLibraryScreen(
                     enabled = selectedCount > 0,
                     tone = LocalMultiPillTone.NEUTRAL,
                     onClick = {
-                        val ids = picked.toList()
+                        val ids = visibleSelectedLocalIds(picked, shownIds)
+                        if (ids.isEmpty()) return@LocalMultiActionPill
                         repository.restoreToLibrary(ids)
                         notice = "已将 ${ids.size} 本本地漫画放入主书架"
                         multi = false
@@ -1926,7 +1934,8 @@ internal fun LocalLibraryScreen(
                     enabled = selectedCount > 0,
                     tone = LocalMultiPillTone.NEUTRAL,
                     onClick = {
-                        val ids = picked.toList()
+                        val ids = visibleSelectedLocalIds(picked, shownIds)
+                        if (ids.isEmpty()) return@LocalMultiActionPill
                         repository.hideFromLibrary(ids)
                         notice = "已将 ${ids.size} 本漫画从主书架移出"
                         multi = false
@@ -1938,7 +1947,10 @@ internal fun LocalLibraryScreen(
                     label = "移出书库",
                     enabled = selectedCount > 0,
                     tone = LocalMultiPillTone.DANGER,
-                    onClick = { pendingDeleteIds = picked.toList() },
+                    onClick = {
+                        val ids = visibleSelectedLocalIds(picked, shownIds)
+                        if (ids.isNotEmpty()) pendingDeleteIds = ids
+                    },
                 )
 
                 Box(Modifier.width(1.dp).height(18.dp).background(Tokens.Color.BorderHairline))
@@ -2361,25 +2373,41 @@ internal fun LocalLibraryScreen(
         }
 
         // 从书库浏览器移出二次确认
-        pendingDeleteIds?.let { ids ->
-            val canTrashAll = trashEligibleCount > 0 && trashEligibleCount == ids.size
+        pendingDeleteIds?.let { rawIds ->
+            val currentById = allItems.associateBy { it.shelfItem.entry.id }
+            val confirmedIds = rawIds.filter { it in currentById }
+            LaunchedEffect(confirmedIds.isEmpty()) {
+                if (confirmedIds.isEmpty()) pendingDeleteIds = null
+            }
+            if (confirmedIds.isEmpty()) return@let
+            val confirmedTitles = confirmedIds.mapNotNull { currentById[it]?.shelfItem?.entry?.title }
+            val canTrashAll = trashEligibleCount > 0 && trashEligibleCount == confirmedIds.size
             val moveTrash = deleteMoveToTrash && canTrashAll
             AlertDialog(
                 onDismissRequest = { pendingDeleteIds = null },
                 containerColor = Tokens.Color.BgElevatedSolid,
                 titleContentColor = Tokens.Color.TextPrimary,
                 textContentColor = Tokens.Color.TextSecondary,
-                title = { Text("从书库浏览器移出 ${ids.size} 部漫画？") },
+                title = { Text("从书库浏览器移出 ${confirmedIds.size} 部漫画？") },
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text(
                             text = if (moveTrash) {
-                                "将清理该漫画的所有记录，并将原文件移入系统回收站（可从回收站恢复）。"
+                                "将清理以下漫画的所有记录，并将原文件移入系统回收站（可从回收站恢复）。"
                             } else {
-                                "将清理该漫画的所有记录，原文件保留。"
+                                "将清理以下漫画的所有记录，原文件保留。"
                             },
                             color = if (moveTrash) Tokens.Color.Danger else Tokens.Color.TextSecondary,
                         )
+                        if (confirmedTitles.isNotEmpty()) {
+                            val previewTitles = confirmedTitles.take(5).joinToString("\n") { "• $it" }
+                            val suffix = if (confirmedTitles.size > 5) "\n… 等共 ${confirmedTitles.size} 部" else ""
+                            MixText(
+                                text = previewTitles + suffix,
+                                style = Tokens.Type.Caption.toTextStyle(),
+                                color = Tokens.Color.TextPrimary,
+                            )
+                        }
                         if (canTrashAll) {
                             Row(
                                 Modifier
@@ -2412,12 +2440,23 @@ internal fun LocalLibraryScreen(
                         danger = true,
                         onClick = {
                             scope.launch {
+                                val effectiveIds = withContext(Dispatchers.IO) {
+                                    val liveIds = repository.localLibraryItems.value
+                                        .mapTo(HashSet()) { it.shelfItem.entry.id }
+                                    confirmedIds.filter { it in liveIds }
+                                }
+                                if (effectiveIds.isEmpty()) {
+                                    pendingDeleteIds = null
+                                    multi = false
+                                    picked = emptySet()
+                                    return@launch
+                                }
                                 var trashed = 0
                                 var trashFailed = 0
                                 if (moveTrash) {
                                     withContext(Dispatchers.IO) {
                                         val entries = repository.localLibraryItems.value
-                                        ids.forEach { id ->
+                                        effectiveIds.forEach { id ->
                                             val src = entries.firstOrNull { it.shelfItem.entry.id == id }
                                                 ?.shelfItem?.entry?.sourceMangaId
                                                 ?.let { LocalMangaSource.decodePathId(it) }
@@ -2431,15 +2470,15 @@ internal fun LocalLibraryScreen(
                                 }
                                 withContext(Dispatchers.IO) {
                                     // 交由 removeLocalMangaData 依据磁盘是否仍存在决定是否写入忽略名单（含移入回收站失败时兜底防复活）
-                                    repository.removeLocalMangaData(ids, recordIgnored = true)
+                                    repository.removeLocalMangaData(effectiveIds, recordIgnored = true)
                                 }
                                 pendingDeleteIds = null
                                 multi = false
                                 picked = emptySet()
                                 notice = when {
-                                    moveTrash && trashFailed == 0 -> "已移出 ${ids.size} 部漫画并移除到回收站"
-                                    moveTrash -> "已移出 ${ids.size} 部记录（$trashed 项进回收站，$trashFailed 项移入失败仍保留原文件）"
-                                    else -> "已清理 ${ids.size} 部漫画记录"
+                                    moveTrash && trashFailed == 0 -> "已移出 ${effectiveIds.size} 部漫画并移除到回收站"
+                                    moveTrash -> "已移出 ${effectiveIds.size} 部记录（$trashed 项进回收站，$trashFailed 项移入失败仍保留原文件）"
+                                    else -> "已清理 ${effectiveIds.size} 部漫画记录"
                                 }
                             }
                         },
@@ -3814,4 +3853,26 @@ private fun RemoteLibraryCard(
             overflow = TextOverflow.Ellipsis,
         )
     }
+}
+
+/**
+ * 筛选或搜索视图变化后，将本地多选集合收缩到当前可见项之内，避免对不可见项执行批量操作。
+ */
+internal fun retainVisibleLocalSelection(
+    picked: Set<String>,
+    visibleIds: Set<String>,
+): Set<String> {
+    if (picked.isEmpty() || visibleIds.isEmpty()) return emptySet()
+    return picked.filterTo(LinkedHashSet()) { it in visibleIds }
+}
+
+/**
+ * 按当前可见列表顺序返回实际应执行批量操作的选中 ID 列表（只包含当前可见项）。
+ */
+internal fun visibleSelectedLocalIds(
+    picked: Set<String>,
+    visibleIds: List<String>,
+): List<String> {
+    if (picked.isEmpty() || visibleIds.isEmpty()) return emptyList()
+    return visibleIds.filter { it in picked }.distinct()
 }

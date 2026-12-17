@@ -215,4 +215,75 @@ class DownloadTitleAndTransferTest {
             targetRoot.toFile().deleteRecursively()
         }
     }
+
+    @Test
+    fun `partial transfer only deletes verified exported chapters and preserves failed or queued tasks`() = runBlocking {
+        val root = Files.createTempDirectory("gamanga-dl-partial-transfer")
+        val targetRoot = Files.createTempDirectory("gamanga-local-partial-target")
+        try {
+            val mangaId = repository.importFromSource(
+                SourceType.KOMIIC,
+                SourceManga("501", "部分转存测试", null, "作者"),
+                listOf(
+                    SourceChapter("ch-1", "番外", 0, 2),
+                    SourceChapter("ch-2", "番外", 1, 2),
+                    SourceChapter("ch-3", "第 3 话", 2, 2),
+                ),
+            )
+            repository.setChapterRead("$mangaId#ch-2", read = true)
+            repository.saveProgress(ReadingProgress(mangaId, "$mangaId#ch-2", page = 1, totalPages = 2))
+
+            val dm = DownloadManager(
+                db = db,
+                rootDir = root,
+                libraryRepository = repository,
+                pagesOf = { _, _ -> listOf(PageImage("https://img/0.jpg"), PageImage("https://img/1.jpg")) },
+                fetchPage = { _, _ -> byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 1, 2, 3) },
+            )
+            dm.enqueue(
+                mangaId = mangaId,
+                chapters = listOf(
+                    SourceChapter("ch-1", "番外", 0, 2),
+                    SourceChapter("ch-2", "番外", 1, 2),
+                ),
+                mangaTitle = "部分转存测试",
+            )
+            withTimeout(5_000) {
+                while (
+                    dm.tasks.value["$mangaId#ch-1"]?.status != DownloadStatus.COMPLETED ||
+                    dm.tasks.value["$mangaId#ch-2"]?.status != DownloadStatus.COMPLETED
+                ) {
+                    kotlinx.coroutines.delay(25)
+                }
+            }
+            // 破坏 ch-1 的第 2 页，制造一败（ch-1）一成（ch-2），同时再挂一个暂停未完成任务 ch-3
+            val ch1Dir = dm.completedChapterDir("$mangaId#ch-1")!!
+            Files.deleteIfExists(ch1Dir.resolve("0001.jpg"))
+            dm.pauseAll()
+            dm.enqueue(mangaId, listOf(SourceChapter("ch-3", "第 3 话", 2, 2)), "部分转存测试")
+
+            val res = LocalLibraryTransfer.transferDownloadedToLocalLibrary(
+                repository = repository,
+                downloadManager = dm,
+                mangaId = mangaId,
+                mangaTitle = "部分转存测试",
+                author = "作者",
+                coverUrl = null,
+                removeOriginalDownloads = true,
+                targetRoot = targetRoot,
+            ).getOrThrow()
+
+            assertEquals(1, res.exportedChapters, "仅 ch-2 导出成功")
+            assertEquals(1, res.skippedChapters, "ch-1 缺页应计为跳过")
+            assertEquals(1, res.deletedDownloadCount, "仅允许清理已验证成功的 ch-2")
+            assertTrue(dm.tasks.value.containsKey("$mangaId#ch-1"), "导出失败的 ch-1 原任务必须保留")
+            assertFalse(dm.tasks.value.containsKey("$mangaId#ch-2"), "导出成功的 ch-2 原任务应被清理")
+            assertTrue(dm.tasks.value.containsKey("$mangaId#ch-3"), "未完成的 ch-3 原任务绝不能被误删")
+            assertEquals(1, repository.progressOf(res.localMangaId)?.page, "ch-2 进度应精确映射到其导出的 CBZ")
+            assertTrue(repository.chaptersOf(res.localMangaId).single().read, "ch-2 已读状态应准确保留")
+        } finally {
+            root.toFile().deleteRecursively()
+            targetRoot.toFile().deleteRecursively()
+        }
+    }
 }

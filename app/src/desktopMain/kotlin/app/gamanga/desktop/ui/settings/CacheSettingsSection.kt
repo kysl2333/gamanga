@@ -446,20 +446,32 @@ internal fun CacheSettingsSection(
     ) {
         fun applyRelocateDownload(target: File) {
             cacheBusy = true
-            scope.launch {
-                try {
+            // CONSTRAINT: 迁移与 PREF_DOWNLOAD_ROOT 持久化在应用级 IO 作用域内由 DownloadManager 原子完成，
+            // 避免切换设置分区取消页面协程导致路径未落盘；异常路径同样必须切回主线程复位 cacheBusy。
+            AppGraph.ioScope.launch {
+                val result = runCatching {
                     val effectiveTarget = DownloadManager.resolveUserSelectedRoot(target.toPath())
-                    val err = withContext(Dispatchers.IO) { dm.relocate(effectiveTarget) }
-                    if (err == null) {
-                        val actualPath = dm.rootDir().toAbsolutePath().toString()
-                        repository.setPref(LibraryRepository.PREF_DOWNLOAD_ROOT, actualPath)
-                        loadDownloadUsage()
-                        say("缓存位置已更改，文件已搬到 $actualPath", false)
-                    } else {
-                        say(err, true)
+                    val err = dm.relocate(effectiveTarget)
+                    err to dm.rootDir().toAbsolutePath().toString()
+                }
+                withContext(Dispatchers.Main) {
+                    try {
+                        result.fold(
+                            onSuccess = { (err, actualPath) ->
+                                if (err == null) {
+                                    loadDownloadUsage()
+                                    say("缓存位置已更改，文件已搬到 $actualPath", false)
+                                } else {
+                                    say(err, true)
+                                }
+                            },
+                            onFailure = { err ->
+                                say("更改缓存位置失败：${err.message ?: "未知错误"}", true)
+                            },
+                        )
+                    } finally {
+                        cacheBusy = false
                     }
-                } finally {
-                    cacheBusy = false
                 }
             }
         }

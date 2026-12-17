@@ -147,6 +147,9 @@ import app.gamanga.desktop.model.stepSpreadStart
 import app.gamanga.desktop.model.trimStripChunks
 import app.gamanga.desktop.source.ChapterKind
 import app.gamanga.desktop.source.LocalMangaSource
+import app.gamanga.desktop.model.ChapterJumpReason
+import app.gamanga.desktop.model.evaluateStripChapterTransition
+import app.gamanga.desktop.model.shouldMarkReadOnJump
 import app.gamanga.desktop.source.PageImage
 import app.gamanga.desktop.source.SourceChapter
 import app.gamanga.desktop.source.SourceManga
@@ -187,6 +190,7 @@ import app.gamanga.desktop.ui.reader.ReaderSettingsPanel
 import app.gamanga.desktop.ui.reader.ReaderViewportMotion
 import app.gamanga.desktop.ui.reader.ReaderWindows
 import app.gamanga.desktop.ui.reader.VISIBLE_IMAGE_SETTLE_MILLIS
+import app.gamanga.desktop.ui.reader.ReaderChapterLoadState
 import app.gamanga.desktop.ui.reader.loadChapterPages
 import app.gamanga.desktop.ui.reader.readerPageVisible
 import app.gamanga.desktop.ui.reader.readerVerticalDragAndTap
@@ -234,7 +238,10 @@ fun ReaderScreen(
     downloadManager: DownloadManager = AppGraph.downloadManager,
     onActiveChapterChanged: (String?) -> Unit = {},
 ) {
-    val adapter = remember(target.type) { Sources.of(target.type) }
+    val sourcesGeneration by Sources.generation.collectAsState()
+    val adapter = remember(target.type, sourcesGeneration) { Sources.of(target.type) }
+    val currentAdapter by rememberUpdatedState(adapter)
+    val ticketRefreshGate = remember(target.type, target.sourceMangaId) { ChapterTicketRefreshGate() }
     val detail = rememberDetailHostState(repository, downloadManager)
     var targetChapters by remember(target.chapters) { mutableStateOf(target.chapters) }
     val resolvedChapters = remember(targetChapters) { resolveChapterKinds(targetChapters) }
@@ -260,6 +267,15 @@ fun ReaderScreen(
     var chapterToast by remember { mutableStateOf<String?>(null) }
     var screenshotToastPath by remember { mutableStateOf<java.nio.file.Path?>(null) }
     var pendingJumpPage by remember { mutableStateOf<Int?>(null) }
+    var chapterLoadState by remember {
+        mutableStateOf(
+            ReaderChapterLoadState(
+                targetChapterId = resolvedChapters.getOrNull(initialIndex)?.id,
+                pendingRestorePage = savedPage,
+            )
+        )
+    }
+    val observedMaxPageByChapter = remember { mutableMapOf<Int, Int>() }
     val shortcutBindings by ShortcutStore.bindings.collectAsState()
     val hudSettings by ReaderHudStore.settings.collectAsState()
     var pageEditing by remember { mutableStateOf(false) }
@@ -1002,8 +1018,8 @@ fun ReaderScreen(
         val noticeKey = "${model.id}|$upscaleSwitchSeq"
         if (upscaleDownscaleNotifiedKey == noticeKey) return@LaunchedEffect
         val appliedDownscaled = visibleTranslatePages.mapNotNull { pIdx ->
-            pages.getOrNull(pIdx)?.url?.let { u ->
-                upscalePageStatus[MangaUpscaleService.statusKey(u, model)]
+            pages.getOrNull(pIdx)?.let { p ->
+                upscalePageStatus[MangaUpscaleService.statusKey(p.url, model, p.requestHeaders())]
             }
         }.filterIsInstance<UpscalePageStatus.AppliedDownscaled>().firstOrNull()
         if (appliedDownscaled != null) {
@@ -1136,13 +1152,17 @@ fun ReaderScreen(
             val vramConstrained = LocalOcrClient.isUpscaleVramConstrained() ||
                 MangaUpscaleService.vramFallbackNotice.value?.model == model
             val lookahead = if (vramConstrained) 1 else if (settings.mode == ReaderMode.DOUBLE) 4 else 2
-            val visibleUrls = visibleTranslatePages.mapNotNull { pages.getOrNull(it)?.url }.toSet()
+            val visibleTargets = visibleTranslatePages.mapNotNull { idx ->
+                pages.getOrNull(idx)?.let { it.url to it.requestHeaders() }
+            }.toSet()
             val cachedAhead = buildSet {
                 val anchor = visibleTranslatePages.max()
                 for (p in (anchor + 1) until (anchor + 1 + lookahead).coerceAtMost(pages.size)) {
-                    val u = pages.getOrNull(p)?.url
-                    if (MangaUpscaleService.peek(u, model, allowTiling) != null ||
-                        MangaUpscaleService.isTerminalSkippedOrFailed(u, model)
+                    val pageObj = pages.getOrNull(p)
+                    val u = pageObj?.url
+                    val h = pageObj?.requestHeaders().orEmpty()
+                    if (MangaUpscaleService.peek(u, model, allowTiling, h) != null ||
+                        MangaUpscaleService.isTerminalSkippedOrFailed(u, model, h)
                     ) {
                         add(p)
                     }
@@ -1154,7 +1174,9 @@ fun ReaderScreen(
                 cachedPages = cachedAhead,
                 lookaheadCount = lookahead,
             )
-            val candidateUrls = toPrefetch.mapNotNull { pages.getOrNull(it)?.url }.toSet()
+            val candidateTargets = toPrefetch.mapNotNull { idx ->
+                pages.getOrNull(idx)?.let { it.url to it.requestHeaders() }
+            }.toSet()
             val readyTargets = toPrefetch.mapNotNull { nextIdx ->
                 val nextPage = pages.getOrNull(nextIdx) ?: return@mapNotNull null
                 val nextHeaders = nextPage.requestHeaders()
@@ -1172,7 +1194,7 @@ fun ReaderScreen(
                 MangaUpscaleService.PrefetchTarget(nextPage.url, nextHeaders, nextPage.mediaAccess)
             }
             MangaUpscaleService.updatePrefetchWindow(
-                keepUrls = visibleUrls + candidateUrls,
+                keepTargets = visibleTargets + candidateTargets,
                 targets = readyTargets,
                 model = model,
                 gpuAcceleration = upscaleSettings.gpuAcceleration,
@@ -1326,9 +1348,13 @@ fun ReaderScreen(
         CoverCache.localUri(remote) ?: remote
     }
 
-    fun jumpChapter(delta: Int, edge: ChapterEdge) {
+    fun jumpChapter(
+        delta: Int,
+        edge: ChapterEdge,
+        reason: ChapterJumpReason = ChapterJumpReason.MANUAL,
+    ) {
         val next = adjacentChapterIndex(resolvedChapters, index, delta)
-        sLog("JUMP chapter delta=$delta from=$index to=$next pos=${listState.firstVisibleItemIndex}")
+        sLog("JUMP chapter delta=$delta reason=$reason from=$index to=$next pos=${listState.firstVisibleItemIndex}")
         if (next < 0) {
             if (edge == ChapterEdge.NEXT) showEndPanel = true
             else chapterToast = if (currentIsVolume) "已经是第一卷了" else "已经是第一话了"
@@ -1337,15 +1363,24 @@ fun ReaderScreen(
         if (System.currentTimeMillis() - lastChapterJumpAt < CHAPTER_JUMP_COOLDOWN_MS) return
         lastChapterJumpAt = System.currentTimeMillis()
         val seamless = delta > 0 && settings.mode == ReaderMode.VERTICAL && autoNextChapter
-        if (seamless) {
-            val localId = target.localMangaId
-            val currentCh = chapter
-            if (localId != null && currentCh != null && pages.isNotEmpty()) {
-                repository.saveProgressAsync(
-                    ReadingProgress(localId, "$localId#${currentCh.id}", pages.lastIndex, pages.size),
-                    markChapterRead = true,
-                )
-            }
+        val localId = target.localMangaId
+        val currentCh = chapter
+        if (
+            localId != null &&
+            currentCh != null &&
+            chapterLoadState.canPersistProgress(currentCh.id, pages.size) &&
+            shouldMarkReadOnJump(
+                delta = delta,
+                reason = reason,
+                observedMaxPage = observedMaxPageByChapter[index],
+                pageCount = pages.size,
+                tailTolerance = READ_DONE_TAIL,
+            )
+        ) {
+            repository.saveProgressAsync(
+                ReadingProgress(localId, "$localId#${currentCh.id}", pages.lastIndex, pages.size),
+                markChapterRead = true,
+            )
         }
         index = next
         pageIndex = 0
@@ -1353,7 +1388,7 @@ fun ReaderScreen(
         streamSessionKey++
         val unitLabel = if (resolvedChapters.getOrNull(next)?.kind == ChapterKind.VOLUME) "卷" else "话"
         val prefix = when {
-            seamless -> "已衔接"
+            seamless && reason != ChapterJumpReason.MANUAL -> "已衔接"
             delta > 0 -> "下一$unitLabel"
             else -> "上一$unitLabel"
         }
@@ -1378,11 +1413,11 @@ fun ReaderScreen(
             isEmpty = { pagesEmptyState },
             smoothWheel = { true },
             onScrollUp = { showEndPanel = false },
-            onJumpChapter = { delta, edge -> jumpChapterState(delta, edge) },
+            onJumpChapter = { delta, edge -> jumpChapterState(delta, edge, ChapterJumpReason.EDGE_REACHED) },
             onAutoScrollReachEnd = {
                 when {
                     hasNextState && autoNextState -> {
-                        jumpChapterState(+1, ChapterEdge.NEXT)
+                        jumpChapterState(+1, ChapterEdge.NEXT, ChapterJumpReason.AUTO_SCROLL_END)
                         true
                     }
                     !hasNextState -> {
@@ -1461,22 +1496,64 @@ fun ReaderScreen(
         focus.requestFocus()
     }
 
+    val seenSourcesGeneration = remember { mutableStateOf(sourcesGeneration) }
+    LaunchedEffect(sourcesGeneration, target.type) {
+        if (target.type != SourceType.LOCAL && seenSourcesGeneration.value != sourcesGeneration) {
+            seenSourcesGeneration.value = sourcesGeneration
+            ticketRefreshGate.reset()
+            if (pages.isNotEmpty()) pendingJumpPage = currentPage
+            reloadKey++
+        }
+    }
+
+    val currentPagesForTicket by rememberUpdatedState(pages)
+    val currentChapterForTicket by rememberUpdatedState(chapter)
+    val currentPageForTicket by rememberUpdatedState(currentPage)
+    LaunchedEffect(target.type, target.sourceMangaId) {
+        if (target.type == SourceType.LOCAL) return@LaunchedEffect
+        ImageCache.ticketExpired.collect { event ->
+            val activeChapter = currentChapterForTicket ?: return@collect
+            val activePages = currentPagesForTicket
+            if (activePages.none { it.url == event.url && !it.ticket.isNullOrBlank() }) return@collect
+            if (!ticketRefreshGate.tryAcquire(activeChapter.id)) return@collect
+            try {
+                app.gamanga.desktop.source.PageCache.invalidate(target.type, activeChapter.id)
+                activePages.forEach { ImageCache.clearFailedUrl(it.url) }
+                pendingJumpPage = currentPageForTicket
+                reloadKey++
+            } finally {
+                ticketRefreshGate.release(activeChapter.id)
+            }
+        }
+    }
+
     LaunchedEffect(streamSessionKey, reloadKey) {
+        val loadingChapter = chapter
+        val loadingChapterId = loadingChapter?.id
+        val explicitJump = pendingJumpPage?.also { pendingJumpPage = null }
+        val nextLoadState = chapterLoadState.beginLoad(
+            chapterId = loadingChapterId,
+            explicitRestorePage = explicitJump,
+        )
+        chapterLoadState = nextLoadState
+        val thisGeneration = nextLoadState.generation
+        val probeTarget = nextLoadState.pendingRestorePage ?: 0
+
         loading = true
         error = null
         pages = emptyList()
         stripChunks = emptyList()
         appendingNext = false
-        val restoreTo = pendingJumpPage?.also { pendingJumpPage = null }
-            ?: if (streamSessionKey == 0 && reloadKey == 0 && index == initialIndex) savedPage else 0
+        observedMaxPageByChapter.remove(index)
         scrollController.stopAll(clearEdge = true)
         // CONSTRAINT: 加载路径绝不能调用 suspend 的 scrollToItem / withFrameNanos；
         // 单页/双页下 LazyColumn 未挂载会导致永久挂起，必须使用非挂起的 requestScrollToItem。
         listState.requestScrollToItem(0)
+        var loadedPages: List<PageImage>? = null
         loadChapterPages(
             load = {
                 val localId = target.localMangaId
-                val chId = chapter?.id
+                val chId = loadingChapterId
                 val localKey = if (localId != null && chId != null) "$localId#$chId" else null
                 val local = if (localKey != null) {
                     runCatching { downloadManager.localPages(localKey) }.getOrDefault(emptyList())
@@ -1487,10 +1564,10 @@ fun ReaderScreen(
                     if (reloadKey > 0 && !chId.isNullOrBlank()) {
                         app.gamanga.desktop.source.PageCache.invalidate(target.type, chId)
                     }
-                    withContext(Dispatchers.IO) { adapter?.pages(chId.orEmpty()) ?: emptyList() }
+                    withContext(Dispatchers.IO) { (currentAdapter ?: Sources.of(target.type))?.pages(chId.orEmpty()) ?: emptyList() }
                 }
                 if (list.isNotEmpty()) {
-                    val probe = restoreTo.coerceIn(0, list.lastIndex)
+                    val probe = probeTarget.coerceIn(0, list.lastIndex)
                     // CONSTRAINT: 比例探测必须限时，避免首图网络阻塞导致顶部加载条永不消失；
                     // 超时不取消在飞下载（cancelOnNoWaiters = false），让随后挂载的 RemoteImage 直接无缝接管，避免拷贝等慢 CDN 首图被拦腰掐断重下。
                     val bmp = withTimeoutOrNull(1500) {
@@ -1511,7 +1588,7 @@ fun ReaderScreen(
                         if (real in 0.2f..3.0f && stale) {
                             AppLog.i(
                                 "Reader",
-                                "ratio probe: chapter=${chapter?.id} real=${"%.3f".format(real)} " +
+                                "ratio probe: chapter=$loadingChapterId real=${"%.3f".format(real)} " +
                                     "prev=${"%.3f".format(learnedRatio)} page=$probe/${list.size}",
                             )
                             learnedRatio = real
@@ -1523,25 +1600,31 @@ fun ReaderScreen(
             },
             onSuccess = { list ->
                 sLog("pages SET size=${list.size} first=${list.firstOrNull()?.url?.takeLast(24)}")
+                loadedPages = list
                 pages = list
-                stripChunks = if (chapter != null && list.isNotEmpty()) {
-                    listOf(StripChapterChunk(index, chapter, list))
+                stripChunks = if (loadingChapter != null && list.isNotEmpty()) {
+                    listOf(StripChapterChunk(index, loadingChapter, list))
                 } else {
                     emptyList()
                 }
                 val localId = target.localMangaId
-                val chId = chapter?.id
-                if (localId != null && chId != null && list.isNotEmpty()) {
-                    repository.updateChapterPageCountAsync("$localId#$chId", list.size)
+                if (localId != null && loadingChapterId != null && list.isNotEmpty()) {
+                    repository.updateChapterPageCountAsync("$localId#$loadingChapterId", list.size)
                 }
             },
             onError = { msg -> error = msg },
         )
         loading = false
-        sLog("chapter RESTORE to=$restoreTo pages=${pages.size} mode=${settings.mode} ratio=%.3f".format(learnedRatio))
-        currentPage = restoreTo
-        pageIndex = restoreTo.coerceIn(0, maxOf(0, pages.lastIndex))
-        listState.requestScrollToItem(restoreTo.coerceIn(0, maxOf(0, pages.lastIndex)))
+        val readyList = loadedPages
+        if (readyList != null && readyList.isNotEmpty()) {
+            val restoreTo = chapterLoadState.resolveRestorePage(readyList.size)
+            sLog("chapter RESTORE to=$restoreTo pages=${readyList.size} mode=${settings.mode} ratio=%.3f".format(learnedRatio))
+            currentPage = restoreTo
+            pageIndex = restoreTo
+            observedMaxPageByChapter[index] = maxOf(observedMaxPageByChapter[index] ?: -1, restoreTo)
+            listState.requestScrollToItem(restoreTo)
+            chapterLoadState = chapterLoadState.markReady(loadingChapterId, thisGeneration, readyList.size)
+        }
     }
 
     LaunchedEffect(chapter?.id, currentPage) {
@@ -1656,18 +1739,24 @@ fun ReaderScreen(
     // CONSTRAINT: 切模式页码对齐与页码收集必须留在同一 effect 按顺序执行，
     // 否则页模式收集器先读旧 pageIndex=0 会把 currentPage 冲成 0。
     var lastMode by remember { mutableStateOf(settings.mode) }
-    LaunchedEffect(streamSessionKey, pages.size, settings.mode) {
+    LaunchedEffect(streamSessionKey, chapterLoadState.readyGeneration, pages.size, settings.mode) {
         val localId = target.localMangaId
+        if (!chapterLoadState.canPersistProgress(chapter?.id, pages.size)) {
+            return@LaunchedEffect
+        }
         fun recordForChapter(chIdx: Int, page: Int, chPages: List<PageImage>) {
             val ch = resolvedChapters.getOrNull(chIdx)
-            if (page != currentPage) {
-                sLog("record ch=$chIdx page=$page (was $currentPage) mode=${settings.mode} firstVisible=${listState.firstVisibleItemIndex}")
+            if (!chapterLoadState.canPersistProgress(ch?.id, chPages.size)) return
+            val clampedPage = page.coerceIn(0, chPages.lastIndex)
+            if (clampedPage != currentPage) {
+                sLog("record ch=$chIdx page=$clampedPage (was $currentPage) mode=${settings.mode} firstVisible=${listState.firstVisibleItemIndex}")
             }
-            currentPage = page
+            currentPage = clampedPage
+            observedMaxPageByChapter[chIdx] = maxOf(observedMaxPageByChapter[chIdx] ?: -1, clampedPage)
             if (localId != null && ch != null) {
                 repository.saveProgressAsync(
-                    ReadingProgress(localId, "$localId#${ch.id}", page, chPages.size),
-                    markChapterRead = chPages.isNotEmpty() && page >= maxOf(0, chPages.size - READ_DONE_TAIL),
+                    ReadingProgress(localId, "$localId#${ch.id}", clampedPage, chPages.size),
+                    markChapterRead = clampedPage >= maxOf(0, chPages.size - READ_DONE_TAIL),
                 )
             }
         }
@@ -1696,6 +1785,21 @@ fun ReaderScreen(
                 withFrameNanos { }
                 listState.scrollToItem(targetItem)
                 sLog("mode SYNC done firstVisible=${listState.firstVisibleItemIndex}")
+            } else {
+                // CONSTRAINT: 切章加载使用非挂起的 requestScrollToItem(restoreTo)，进入条漫采集前须等待至少一帧布局落地，
+                // 若续读页大于 0 且首可见项仍停在 0，则主动对齐后再由 snapshotFlow 写库，防止首帧将进度覆写回 0。
+                withFrameNanos { }
+                if (safe > 0 && listState.firstVisibleItemIndex == 0) {
+                    val rowsNow = if (currentAutoNextChapter) currentStripRows else emptyList()
+                    val targetItem = if (rowsNow.isNotEmpty()) {
+                        rowsNow.indexOfFirst { it is StripFeedRow.Page && it.chapterIndex == index && it.pageIndex == safe }
+                            .takeIf { it >= 0 } ?: safe
+                    } else {
+                        safe
+                    }
+                    listState.scrollToItem(targetItem)
+                    withFrameNanos { }
+                }
             }
             snapshotFlow {
                 val rows = currentStripRows
@@ -1707,23 +1811,43 @@ fun ReaderScreen(
                 }
             }.distinctUntilChanged().collect { (visChIdx, visPageIdx) ->
                 if (visChIdx != index && visChIdx in resolvedChapters.indices) {
-                    val prevCh = resolvedChapters.getOrNull(index)
+                    val prevIdx = index
+                    val prevCh = resolvedChapters.getOrNull(prevIdx)
                     val prevPages = pages
-                    if (localId != null && prevCh != null && prevPages.isNotEmpty()) {
+                    val decision = evaluateStripChapterTransition(
+                        chunks = currentStripChunks,
+                        fromChapterIndex = prevIdx,
+                        toChapterIndex = visChIdx,
+                        expectedNextChapterIndex = adjacentChapterIndex(resolvedChapters, prevIdx, +1),
+                        observedMaxPage = observedMaxPageByChapter[prevIdx],
+                        prevPageCount = prevPages.size,
+                        tailTolerance = READ_DONE_TAIL,
+                    )
+                    if (localId != null && prevCh != null && prevPages.isNotEmpty() && decision.shouldMarkPrevRead) {
+                        val prevPage = decision.prevProgressPage ?: prevPages.lastIndex
                         repository.saveProgressAsync(
-                            ReadingProgress(localId, "$localId#${prevCh.id}", prevPages.lastIndex, prevPages.size),
+                            ReadingProgress(localId, "$localId#${prevCh.id}", prevPage, prevPages.size),
                             markChapterRead = true,
                         )
                     }
                     val nextChunk = currentStripChunks.firstOrNull { it.chapterIndex == visChIdx }
-                    if (nextChunk != null) {
+                    if (nextChunk != null && nextChunk.pages.isNotEmpty()) {
+                        val safeVisPage = visPageIdx.coerceIn(0, nextChunk.pages.lastIndex)
                         pages = nextChunk.pages
                         index = visChIdx
-                        currentPage = visPageIdx
+                        currentPage = safeVisPage
+                        chapterLoadState = chapterLoadState.switchActiveStripChapter(
+                            chapterId = nextChunk.chapter.id,
+                            pageCount = nextChunk.pages.size,
+                        )
+                        observedMaxPageByChapter[visChIdx] = maxOf(
+                            observedMaxPageByChapter[visChIdx] ?: -1,
+                            safeVisPage,
+                        )
                         if (localId != null) {
                             repository.saveProgressAsync(
-                                ReadingProgress(localId, "$localId#${nextChunk.chapter.id}", visPageIdx, nextChunk.pages.size),
-                                markChapterRead = nextChunk.pages.isNotEmpty() && visPageIdx >= maxOf(0, nextChunk.pages.size - READ_DONE_TAIL),
+                                ReadingProgress(localId, "$localId#${nextChunk.chapter.id}", safeVisPage, nextChunk.pages.size),
+                                markChapterRead = safeVisPage >= maxOf(0, nextChunk.pages.size - READ_DONE_TAIL),
                             )
                         }
                         val (trimmed, removedRows) = trimStripChunks(currentStripChunks, visChIdx)
@@ -1774,7 +1898,7 @@ fun ReaderScreen(
         },
     ) { pageIndex }
 
-    LaunchedEffect(streamSessionKey, reloadKey, settings.mode, autoNextChapter, listState) {
+    LaunchedEffect(streamSessionKey, reloadKey, settings.mode, autoNextChapter, listState, sourcesGeneration) {
         if (settings.mode != ReaderMode.VERTICAL || !autoNextChapter) return@LaunchedEffect
         snapshotFlow {
             val rows = currentStripRows
@@ -1805,7 +1929,7 @@ fun ReaderScreen(
                         emptyList()
                     }
                     local.ifEmpty {
-                        withContext(Dispatchers.IO) { adapter?.pages(nextCh.id).orEmpty() }
+                        withContext(Dispatchers.IO) { (currentAdapter ?: Sources.of(target.type))?.pages(nextCh.id).orEmpty() }
                     }
                 }.getOrElse { e ->
                     if (e is CancellationException) throw e
@@ -1872,7 +1996,7 @@ fun ReaderScreen(
         } else {
             if (pages.isEmpty()) return
             if (spreadChapterEdge(currentSpreads, pageIndex, forward = false) == ChapterEdge.PREV) {
-                jumpChapter(-1, ChapterEdge.PREV)
+                jumpChapter(-1, ChapterEdge.PREV, ChapterJumpReason.EDGE_REACHED)
                 return
             }
             pageIndex = stepSpreadStart(currentSpreads, pageIndex, forward = false)
@@ -1886,7 +2010,7 @@ fun ReaderScreen(
         } else {
             if (pages.isEmpty()) return
             if (spreadChapterEdge(currentSpreads, pageIndex, forward = true) == ChapterEdge.NEXT) {
-                jumpChapter(+1, ChapterEdge.NEXT)
+                jumpChapter(+1, ChapterEdge.NEXT, ChapterJumpReason.EDGE_REACHED)
                 return
             }
             showEndPanel = false
@@ -1917,7 +2041,10 @@ fun ReaderScreen(
         }
     }
     val isBookmarked = activeChapterId.isNotEmpty() &&
-        bookmarks.any { it.chapterId == activeChapterId && it.page == currentPage }
+        bookmarks.any {
+            LibraryRepository.normalizeBookmarkChapterId(mangaPrefKey, it.chapterId) == activeChapterId &&
+                it.page == currentPage
+        }
 
     fun toggleCurrentBookmark() {
         val ch = chapter ?: return
@@ -2711,7 +2838,7 @@ fun ReaderScreen(
                                                     textAlign = TextAlign.Center,
                                                 )
                                                 Spacer(Modifier.height(2.dp))
-                                                Button(onClick = { jumpChapter(+1, ChapterEdge.NEXT) }) {
+                                                Button(onClick = { jumpChapter(+1, ChapterEdge.NEXT, ChapterJumpReason.EDGE_REACHED) }) {
                                                     Text("进入下一$tailUnit")
                                                 }
                                             }
@@ -2936,7 +3063,8 @@ fun ReaderScreen(
                                     },
                                     bookmarks = bookmarks,
                                     onSelectBookmark = { bm ->
-                                        val bmIdx = resolvedChapters.indexOfFirst { it.id == bm.chapterId }
+                                        val normalizedBmChId = LibraryRepository.normalizeBookmarkChapterId(mangaPrefKey, bm.chapterId)
+                                        val bmIdx = resolvedChapters.indexOfFirst { it.id == normalizedBmChId }
                                         if (bmIdx >= 0) {
                                             if (bmIdx == index) {
                                                 jumpToPage(bm.page)

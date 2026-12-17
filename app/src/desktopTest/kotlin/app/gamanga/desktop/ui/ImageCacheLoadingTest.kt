@@ -285,4 +285,114 @@ class ImageCacheLoadingTest {
             tempDir.toFile().deleteRecursively()
         }
     }
+
+    @Test
+    fun `authenticated requests with same url do not share memory or disk cache across credentials`() = runBlocking {
+        val pngA = org.jetbrains.skia.Surface.makeRasterN32Premul(2, 2).use { surface ->
+            surface.makeImageSnapshot().use { it.encodeToData(org.jetbrains.skia.EncodedImageFormat.PNG)!!.use { d -> d.bytes } }
+        }
+        val pngB = org.jetbrains.skia.Surface.makeRasterN32Premul(4, 3).use { surface ->
+            surface.makeImageSnapshot().use { it.encodeToData(org.jetbrains.skia.EncodedImageFormat.PNG)!!.use { d -> d.bytes } }
+        }
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val authHits = AtomicInteger(0)
+        val publicHits = AtomicInteger(0)
+        server.createContext("/private.png") { e ->
+            authHits.incrementAndGet()
+            val payload = if (e.requestHeaders.getFirst("Authorization") == "Bearer user-A") pngA else pngB
+            e.sendResponseHeaders(200, payload.size.toLong())
+            e.responseBody.use { it.write(payload) }
+            e.close()
+        }
+        server.createContext("/public.png") { e ->
+            publicHits.incrementAndGet()
+            e.sendResponseHeaders(200, pngA.size.toLong())
+            e.responseBody.use { it.write(pngA) }
+            e.close()
+        }
+        server.start()
+        try {
+            val privateUrl = "http://127.0.0.1:${server.address.port}/private.png"
+            val imgA = ImageCache.load(privateUrl, headers = mapOf("Authorization" to "Bearer user-A"), foreground = true)
+            val imgB = ImageCache.load(privateUrl, headers = mapOf("Authorization" to "Bearer user-B"), foreground = true)
+            assertNotNull(imgA)
+            assertNotNull(imgB)
+            assertEquals(2, imgA.width)
+            assertEquals(4, imgB.width)
+            assertEquals(2, authHits.get(), "不同鉴权头的同 URL 必须各自请求，不得跨凭据命中内存或盘缓存")
+            assertEquals(0 to 0L, PageDiskCache.usage(), "带鉴权头的请求不得写入跨会话 L2 盘缓存")
+
+            val publicUrl = "http://127.0.0.1:${server.address.port}/public.png"
+            assertNotNull(ImageCache.load(publicUrl, foreground = true))
+            assertEquals(1, publicHits.get())
+            assertTrue(PageDiskCache.usage().first >= 1, "公开图片应正常写入 L2 盘缓存")
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun `ticketed image 403 emits expiration signal and chapter refresh gate enforces single refresh cap`() = runBlocking {
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/ticketed.png") { e ->
+            e.sendResponseHeaders(403, -1)
+            e.close()
+        }
+        server.createContext("/public-ok.png") { e ->
+            e.sendResponseHeaders(200, png.size.toLong())
+            e.responseBody.use { it.write(png) }
+            e.close()
+        }
+        server.start()
+        try {
+            val expiredUrl = "http://127.0.0.1:${server.address.port}/ticketed.png"
+            val captured = CompletableDeferred<ImageTicketExpiredEvent>()
+            val collector = launch(Dispatchers.Default) {
+                ImageCache.ticketExpired.collect { evt ->
+                    if (evt.url == expiredUrl) {
+                        captured.complete(evt)
+                        cancel()
+                    }
+                }
+            }
+            yield()
+            val secretTicket = "raw-ticket-secret-value"
+            assertNull(
+                ImageCache.load(
+                    expiredUrl,
+                    headers = mapOf("X-Image-Ticket" to secretTicket),
+                    foreground = true,
+                )
+            )
+            val event = withTimeout(2000) { captured.await() }
+            collector.cancel()
+            assertEquals(expiredUrl, event.url)
+            assertEquals(403, event.status)
+            assertTrue(event.ticketDigest.isNotBlank())
+            assertFalse(event.ticketDigest.contains("raw-ticket-secret"))
+
+            // ChapterTicketRefreshGate caps automatic refreshes per chapter to prevent quota runaway
+            var nowMs = 10_000L
+            val gate = ChapterTicketRefreshGate(maxAutoRefreshesPerChapter = 1, cooldownMs = 30_000L, clockMillis = { nowMs })
+            assertTrue(gate.tryAcquire("ch-1"))
+            assertFalse(gate.tryAcquire("ch-1"), "Concurrent in-flight acquisition for same chapter must be blocked")
+            gate.release("ch-1")
+            nowMs += 60_000L
+            assertFalse(gate.tryAcquire("ch-1"), "Second automatic refresh for same chapter must be blocked")
+            assertTrue(gate.tryAcquire("ch-2"), "Different chapter remains independent")
+            gate.release("ch-2")
+            gate.reset("ch-1")
+            assertTrue(gate.tryAcquire("ch-1"), "Explicit reset restores refresh allowance")
+            gate.release("ch-1")
+
+            // Sources.rebuild() clears ImageCache in-memory pools
+            val publicUrl = "http://127.0.0.1:${server.address.port}/public-ok.png"
+            assertNotNull(ImageCache.load(publicUrl, foreground = true))
+            assertTrue(ImageCache.pageCachedBytesForTest() > 0L)
+            app.gamanga.desktop.source.Sources.rebuild()
+            assertEquals(0L, ImageCache.pageCachedBytesForTest())
+        } finally {
+            server.stop(0)
+        }
+    }
 }

@@ -185,4 +185,144 @@ class SourceMigrationTest {
         assertEquals(listOf("2", "3"), results.drop(1).map { it.manga.sourceId })
         assertTrue(results.drop(1).all { it.matchLabel == "相近结果" })
     }
+
+    @Test
+    fun `rejects navigation-only partial and empty candidates while keeping original book intact`() {
+        val (_, db, repo) = fixture()
+        val entry = MangaEntry("komiic:old", "原书", SourceType.KOMIIC, "old")
+        val beforeChapters = repo.chaptersOf("komiic:old")
+        val beforeProgress = repo.progressOf("komiic:old")
+
+        val navOnly = MigrateCandidate(
+            source = SourceType.GODA,
+            manga = SourceManga("nav", "仅导航书"),
+            chapters = listOf(SourceChapter("entry", "开始阅读", 0, navigationOnly = true)),
+            score = 3,
+            matchLabel = "标题完全相同",
+            chaptersLoaded = true,
+        )
+        assertEquals(CandidateCatalogStatus.NAVIGATION_ONLY, navOnly.catalogStatus)
+        assertTrue(!navOnly.isMigratable)
+
+        val partial = MigrateCandidate(
+            source = SourceType.GODA,
+            manga = SourceManga("part", "半成品书"),
+            chapters = listOf(
+                SourceChapter("c1", "第1话", 0, navigationOnly = false),
+                SourceChapter("more", "更多章节", 1, navigationOnly = true),
+            ),
+            score = 3,
+            matchLabel = "标题完全相同",
+            chaptersLoaded = true,
+        )
+        assertEquals(CandidateCatalogStatus.PARTIAL, partial.catalogStatus)
+        assertTrue(!partial.isMigratable)
+
+        val emptyLoaded = MigrateCandidate(
+            source = SourceType.GODA,
+            manga = SourceManga("empty", "空目录书"),
+            chapters = emptyList(),
+            score = 3,
+            matchLabel = "标题完全相同",
+            chaptersLoaded = true,
+        )
+        assertEquals(CandidateCatalogStatus.EMPTY, emptyLoaded.catalogStatus)
+        assertTrue(!emptyLoaded.isMigratable)
+
+        for (bad in listOf(navOnly, partial, emptyLoaded)) {
+            val badPlan = SourceMigration.plan(repo, entry, bad)
+            assertFails { SourceMigration.execute(repo, badPlan) }
+        }
+        assertEquals(beforeChapters, repo.chaptersOf("komiic:old"))
+        assertEquals(beforeProgress, repo.progressOf("komiic:old"))
+        assertEquals("komiic:old", repo.getPref(LibraryRepository.PREF_PINNED))
+        assertNull(db.mangaQueries.selectMangaById("goda:nav").executeAsOneOrNull())
+        assertNull(db.mangaQueries.selectMangaById("goda:part").executeAsOneOrNull())
+        assertNull(db.mangaQueries.selectMangaById("goda:empty").executeAsOneOrNull())
+    }
+
+    @Test
+    fun `allows migration when candidate has a single real chapter`() {
+        val (_, _, repo) = fixture()
+        val entry = MangaEntry("komiic:old", "原书", SourceType.KOMIIC, "old")
+        val singleReal = MigrateCandidate(
+            source = SourceType.GODA,
+            manga = SourceManga("one", "单话书"),
+            chapters = listOf(SourceChapter("only1", "全一话", 0, pageCount = 12, navigationOnly = false)),
+            score = 3,
+            matchLabel = "标题完全相同",
+            chaptersLoaded = true,
+        )
+        assertEquals(CandidateCatalogStatus.COMPLETE, singleReal.catalogStatus)
+        assertTrue(singleReal.isMigratable)
+        val migrationPlan = SourceMigration.plan(repo, entry, singleReal)
+        assertEquals(0, migrationPlan.alignedChapterIndex)
+        assertEquals(5, migrationPlan.alignedPage)
+        val newId = SourceMigration.execute(repo, migrationPlan)
+        assertEquals("goda:one", newId)
+        assertEquals("goda:one#only1", repo.progressOf(newId)?.chapterId)
+        assertEquals(5, repo.progressOf(newId)?.page)
+    }
+
+    @Test
+    fun `plan and execute align consistently when candidate chapters are unordered`() {
+        val (_, _, repo) = fixture()
+        repo.importFromSource(
+            SourceType.KOMIIC,
+            SourceManga("multi", "多话书"),
+            listOf(
+                SourceChapter("c1", "第1话", 0, pageCount = 20),
+                SourceChapter("c2", "第2话", 1, pageCount = 20),
+                SourceChapter("c3", "第3话", 2, pageCount = 20),
+            ),
+        )
+        repo.saveProgress(ReadingProgress("komiic:multi", "komiic:multi#c2", page = 7, totalPages = 20))
+        val entry = MangaEntry("komiic:multi", "多话书", SourceType.KOMIIC, "multi")
+        val unorderedCandidate = MigrateCandidate(
+            source = SourceType.GODA,
+            manga = SourceManga("unordered", "多话书"),
+            chapters = listOf(
+                SourceChapter("n3", "第3话", 2, pageCount = 20),
+                SourceChapter("n1", "第1话", 0, pageCount = 20),
+                SourceChapter("n2", "第2话", 1, pageCount = 20),
+            ),
+            score = 3,
+            matchLabel = "标题完全相同",
+            chaptersLoaded = true,
+        )
+        val migrationPlan = SourceMigration.plan(repo, entry, unorderedCandidate)
+        assertEquals(1, migrationPlan.alignedChapterIndex)
+        assertEquals(7, migrationPlan.alignedPage)
+        val newId = SourceMigration.execute(repo, migrationPlan)
+        assertEquals("goda:unordered", newId)
+        assertEquals("goda:unordered#n2", repo.progressOf(newId)?.chapterId)
+        assertEquals(7, repo.progressOf(newId)?.page)
+    }
+
+    @Test
+    fun `fetchChaptersForCandidate keeps chaptersLoaded false on network error instead of locking EMPTY`() = kotlinx.coroutines.runBlocking {
+        val failingAdapter = object : app.gamanga.desktop.source.SourceAdapter {
+            override val type = SourceType.GODA
+            override val displayName = "GoDa 漫画"
+            override suspend fun search(keyword: String, page: Int, pageSize: Int) = emptyList<SourceManga>()
+            override suspend fun detail(mangaId: String) = SourceManga(mangaId, mangaId)
+            override suspend fun chapters(mangaId: String): List<SourceChapter> {
+                throw RuntimeException("simulated timeout")
+            }
+            override suspend fun pages(chapterId: String) = emptyList<app.gamanga.desktop.source.PageImage>()
+        }
+        val initial = MigrateCandidate(
+            source = SourceType.GODA,
+            manga = SourceManga("err1", "超时书"),
+            chapters = emptyList(),
+            score = 3,
+            matchLabel = "标题完全相同",
+            chaptersLoaded = false,
+        )
+        val afterFail = SourceMigration.fetchChaptersForCandidate(failingAdapter, initial)
+        assertTrue(!afterFail.chaptersLoaded, "拉取异常不应把 chaptersLoaded 锁死为 true")
+        assertEquals(CandidateCatalogStatus.UNLOADED, afterFail.catalogStatus)
+        assertEquals("simulated timeout", afterFail.fetchError)
+        assertTrue(!afterFail.isMigratable)
+    }
 }

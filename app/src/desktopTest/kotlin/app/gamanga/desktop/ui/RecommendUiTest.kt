@@ -54,8 +54,8 @@ class RecommendUiTest {
             }
         } }
         rule.onNodeWithTag("shell-test").performMouseInput {
-            // 底部栏对称居中（52+12+260+12+52=388dp），800dp 窗口下胶囊左边缘 270dp，第一个 44dp 按钮后 6dp 空隙中心在 325dp。
-            click(androidx.compose.ui.geometry.Offset(325.dp.toPx(), 548.dp.toPx()))
+            // 底部栏对称居中（6 项时胶囊宽 8*2+44*6+6*5=310dp），800dp 窗口下胶囊左边缘 245dp，首个 44dp 按钮后 6dp 空隙中心在 300dp。
+            click(androidx.compose.ui.geometry.Offset(300.dp.toPx(), 548.dp.toPx()))
         }
         rule.runOnIdle { assertEquals(0, clicks) }
     }

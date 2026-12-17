@@ -21,6 +21,7 @@ import app.gamanga.desktop.source.TokenBucketPolicy
 import app.gamanga.desktop.source.naturalCompare
 import app.gamanga.desktop.source.rolloverQuotaSnapshot
 import app.gamanga.desktop.ui.ImageCache
+import app.gamanga.desktop.source.MediaAccess
 import app.gamanga.desktop.ui.reader.tokenizeVerticalParagraph
 import app.gamanga.desktop.ui.search.SearchStatus
 import kotlinx.coroutines.CancellationException
@@ -260,6 +261,7 @@ class AuditBatch3RegressionTest {
                     maxSide = 1000,
                     maxPixels = 1_000_000L,
                     allowVerticalTiling = true,
+                    mediaAccess = MediaAccess.TRUSTED_LOCAL,
                 )
             }
             val hit = ImageCache.peekTiles(
@@ -267,6 +269,7 @@ class AuditBatch3RegressionTest {
                 maxSide = 1000,
                 maxPixels = 1_000_000L,
                 allowVerticalTiling = true,
+                mediaAccess = MediaAccess.TRUSTED_LOCAL,
             )
             assertNotNull(
                 hit,

@@ -25,14 +25,26 @@ class AppModeAndConfigTest {
     fun dockItemsSlimOnlyInPureLocalMode() {
         val normal = visibleDockItemsFor(AppModeSettings(pureLocalMode = false))
         assertEquals(
-            listOf(NavItem.LIBRARY, NavItem.BROWSE, NavItem.HISTORY, NavItem.DOWNLOADS, NavItem.SETTINGS),
+            listOf(NavItem.LIBRARY, NavItem.FAVORITES, NavItem.BROWSE, NavItem.HISTORY, NavItem.DOWNLOADS, NavItem.SETTINGS),
             normal,
+        )
+
+        val normalNoFav = visibleDockItemsFor(AppModeSettings(pureLocalMode = false, showFavorites = false))
+        assertEquals(
+            listOf(NavItem.LIBRARY, NavItem.BROWSE, NavItem.HISTORY, NavItem.DOWNLOADS, NavItem.SETTINGS),
+            normalNoFav,
         )
 
         val local = visibleDockItemsFor(AppModeSettings(pureLocalMode = true))
         assertEquals(
-            listOf(NavItem.LIBRARY, NavItem.LOCAL_LIBRARY, NavItem.DOWNLOADS, NavItem.SETTINGS),
+            listOf(NavItem.LIBRARY, NavItem.FAVORITES, NavItem.LOCAL_LIBRARY, NavItem.DOWNLOADS, NavItem.SETTINGS),
             local,
+        )
+
+        val localNoFav = visibleDockItemsFor(AppModeSettings(pureLocalMode = true, showFavorites = false))
+        assertEquals(
+            listOf(NavItem.LIBRARY, NavItem.LOCAL_LIBRARY, NavItem.DOWNLOADS, NavItem.SETTINGS),
+            localNoFav,
         )
     }
 

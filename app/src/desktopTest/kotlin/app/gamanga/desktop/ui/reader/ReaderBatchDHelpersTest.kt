@@ -5,6 +5,7 @@ import androidx.compose.ui.graphics.toComposeImageBitmap
 import app.cash.sqldelight.driver.jdbc.sqlite.JdbcSqliteDriver
 import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.db.GamangaDatabase
+import app.gamanga.desktop.source.MediaAccess
 import app.gamanga.desktop.source.PageImage
 import kotlinx.coroutines.runBlocking
 import org.junit.Test
@@ -63,7 +64,7 @@ class ReaderBatchDHelpersTest {
             val srcFile = dir.resolve("src.png")
             Files.write(srcFile, composeTilesVertically(listOf(solidBitmap(80, 60))))
             val outDir = dir.resolve("shots")
-            val page = PageImage(srcFile.toUri().toString())
+            val page = PageImage(srcFile.toUri().toString(), mediaAccess = MediaAccess.TRUSTED_LOCAL)
 
             val first = saveReaderScreenshot("测试漫画", "第1话", "1", listOf(page), rtl = false, allowVerticalTiling = false, outputDir = outDir)
             assertTrue(first.isSuccess)

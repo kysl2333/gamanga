@@ -2,6 +2,7 @@ package app.gamanga.desktop.ui
 
 import app.gamanga.desktop.source.LocalArchiveContainer
 import app.gamanga.desktop.source.LocalArchiveImageReader
+import app.gamanga.desktop.source.MediaAccess
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Before
@@ -83,24 +84,30 @@ class LocalSeekThumbnailTest {
 
     @Test
     fun `isLocalSeekThumbSupported allows local files and archives but rejects network URLs`() {
-        assertTrue(ImageCache.isLocalSeekThumbSupported("file:///C:/manga/001.jpg"))
-        assertTrue(ImageCache.isLocalSeekThumbSupported(LocalArchiveImageReader.buildUri(tempDir!!.resolve("sample.cbz"), "001.png")))
-        assertFalse(ImageCache.isLocalSeekThumbSupported("https://example.com/1.jpg"))
-        assertFalse(ImageCache.isLocalSeekThumbSupported("http://127.0.0.1/1.jpg"))
-        assertFalse(ImageCache.isLocalSeekThumbSupported(""))
-        assertFalse(ImageCache.isLocalSeekThumbSupported(null))
+        assertTrue(ImageCache.isLocalSeekThumbSupported("file:///C:/manga/001.jpg", MediaAccess.TRUSTED_LOCAL))
+        assertTrue(
+            ImageCache.isLocalSeekThumbSupported(
+                LocalArchiveImageReader.buildUri(tempDir!!.resolve("sample.cbz"), "001.png"),
+                MediaAccess.TRUSTED_LOCAL,
+            ),
+        )
+        assertFalse(ImageCache.isLocalSeekThumbSupported("file:///C:/manga/001.jpg", MediaAccess.REMOTE_HTTP_ONLY))
+        assertFalse(ImageCache.isLocalSeekThumbSupported("https://example.com/1.jpg", MediaAccess.TRUSTED_LOCAL))
+        assertFalse(ImageCache.isLocalSeekThumbSupported("http://127.0.0.1/1.jpg", MediaAccess.TRUSTED_LOCAL))
+        assertFalse(ImageCache.isLocalSeekThumbSupported("", MediaAccess.TRUSTED_LOCAL))
+        assertFalse(ImageCache.isLocalSeekThumbSupported(null, MediaAccess.TRUSTED_LOCAL))
     }
 
     @Test
     fun `loadLocalSeekThumb refuses network URLs and caches local downscaled thumbnail until idle trim`() = runBlocking {
-        assertNull(ImageCache.loadLocalSeekThumb("https://example.com/page.jpg"))
+        assertNull(ImageCache.loadLocalSeekThumb("https://example.com/page.jpg", MediaAccess.TRUSTED_LOCAL))
 
         val file = tempDir!!.resolve("large.png")
         Files.write(file, createPngBytes(1200, 800))
         val uri = file.toUri().toString()
 
         assertNull(ImageCache.peekSeekThumb(uri))
-        val bmp = ImageCache.loadLocalSeekThumb(uri)
+        val bmp = ImageCache.loadLocalSeekThumb(uri, MediaAccess.TRUSTED_LOCAL)
         assertNotNull(bmp)
         assertTrue(maxOf(bmp.width, bmp.height) <= 220, "thumbnail long side should be <= 220, got ${bmp.width}x${bmp.height}")
         assertNotNull(ImageCache.peekSeekThumb(uri))
@@ -134,7 +141,7 @@ class LocalSeekThumbnailTest {
         assertEquals(pngBytes.size, read.size)
 
         val archiveUri = LocalArchiveImageReader.buildUri(cbz, "001.png")
-        val bmp = ImageCache.loadLocalSeekThumb(archiveUri)
+        val bmp = ImageCache.loadLocalSeekThumb(archiveUri, MediaAccess.TRUSTED_LOCAL)
         assertNotNull(bmp)
         assertTrue(maxOf(bmp.width, bmp.height) <= 220)
 

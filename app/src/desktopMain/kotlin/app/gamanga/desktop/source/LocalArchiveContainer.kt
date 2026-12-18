@@ -265,7 +265,9 @@ internal object LocalArchiveContainer {
 
     private const val MAX_ARCHIVE_ENTRY_BYTES = 128 * 1024 * 1024
     internal const val MAX_ARCHIVE_ENTRIES = 200_000
-    private const val MAX_SEVENZ_MEMORY_LIMIT_KB = 128 * 1024
+    // CONSTRAINT: Apache Commons Compress `SevenZFile.Builder.setMaxMemoryLimitKb` internally divides by 1024;
+    // always pass KiB to `setMaxMemoryLimitKiB` so the LZMA2 decoder cap stays 128 MiB instead of 128 KiB.
+    private const val MAX_SEVENZ_MEMORY_LIMIT_KIB = 128 * 1024
     private const val PDF_MAX_DIM_PX = 8192
     private const val PDF_MAX_PIXELS = 32_000_000L
     private const val PDF_THUMBNAIL_HARD_CAP_THRESHOLD = 512
@@ -749,7 +751,7 @@ internal object LocalArchiveContainer {
         NativeArchiveBridge.listSevenZEntries(path)?.let { return it }
         SevenZFile.builder()
             .setPath(path)
-            .setMaxMemoryLimitKb(MAX_SEVENZ_MEMORY_LIMIT_KB)
+            .setMaxMemoryLimitKiB(MAX_SEVENZ_MEMORY_LIMIT_KIB)
             .get()
             .use { sevenZ ->
                 val list = ArrayList<String>()
@@ -779,7 +781,7 @@ internal object LocalArchiveContainer {
         return runCatching {
             SevenZFile.builder()
                 .setPath(path)
-                .setMaxMemoryLimitKb(MAX_SEVENZ_MEMORY_LIMIT_KB)
+                .setMaxMemoryLimitKiB(MAX_SEVENZ_MEMORY_LIMIT_KIB)
                 .get()
                 .use { sevenZ ->
                     var count = 0
@@ -825,7 +827,7 @@ internal object LocalArchiveContainer {
                     }
                     SevenZFile.builder()
                         .setPath(path)
-                        .setMaxMemoryLimitKb(MAX_SEVENZ_MEMORY_LIMIT_KB)
+                        .setMaxMemoryLimitKiB(MAX_SEVENZ_MEMORY_LIMIT_KIB)
                         .get()
                         .use { sevenZ ->
                             var found: ByteArray? = null

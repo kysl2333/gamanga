@@ -922,7 +922,8 @@ internal object LocalLibraryWatcher {
             statusGeneration.incrementAndGet()
             val prev = activeSession
             activeSession = null
-            val restart = (prev != null || isEnabled(repository)) && isEnabled(repository)
+            // CONSTRAINT: 仅在迁库前确实运行着监听会话时才于迁库后恢复，避免未启动监听时被迁库隐式拉起后台线程。
+            val restart = prev != null && isEnabled(repository)
             prev to restart
         }
         sessionToStop?.stop()

@@ -115,47 +115,109 @@ class KavitaSource(
         pageSize: Int,
     ): RemoteBrowsePage {
         val kw = keyword.trim()
+        val lib = libraryId?.trim().orEmpty()
         val safePage = page.coerceAtLeast(0)
         val safeSize = pageSize.coerceIn(1, 100)
         if (kw.isNotEmpty()) {
-            val all = parseKavitaSearch(
-                getWithAuth("$cleanBase/api/Search/search?queryString=${URLEncoder.encode(kw, Charsets.UTF_8)}"),
-                cleanBase,
-                cleanKey,
-            )
-            val slice = all.drop(safePage * safeSize).take(safeSize)
-            return RemoteBrowsePage(
-                items = slice,
-                hasMore = (safePage + 1) * safeSize < all.size,
-                totalCount = all.size,
-            )
-        }
-        val lib = libraryId?.trim().orEmpty()
-        val filterBody = if (lib.isNotEmpty()) {
-            buildJsonObject {
-                put("combination", 0)
-                put(
-                    "statements",
-                    buildJsonArray {
-                        add(
-                            buildJsonObject {
-                                put("comparison", 0)
-                                put("field", 19)
-                                put("value", lib)
-                            }
-                        )
-                    }
+            if (lib.isEmpty()) {
+                val all = parseKavitaSearch(
+                    getWithAuth("$cleanBase/api/Search/search?queryString=${URLEncoder.encode(kw, Charsets.UTF_8)}"),
+                    cleanBase,
+                    cleanKey,
                 )
-            }.toString()
-        } else {
-            """{"statements":[]}"""
+                val slice = all.drop(safePage * safeSize).take(safeSize)
+                return RemoteBrowsePage(
+                    items = slice,
+                    hasMore = (safePage + 1) * safeSize < all.size,
+                    totalCount = all.size,
+                )
+            }
+            return browseLibraryScopedKeyword(lib, kw, safePage, safeSize)
         }
+        val filterBody = buildKavitaFilterBody(libraryId = lib.takeIf { it.isNotEmpty() })
         val body = postWithAuth(
             "$cleanBase/api/Series/all-v2?PageNumber=${safePage + 1}&PageSize=$safeSize",
             filterBody,
         )
-        val items = parseKavitaAllSeries(body, cleanBase, cleanKey)
-        return RemoteBrowsePage(items = items, hasMore = items.size >= safeSize)
+        val entries = parseKavitaAllSeriesEntries(body, cleanBase, cleanKey)
+        val items = if (lib.isNotEmpty()) {
+            entries.filter { it.libraryId == null || it.libraryId == lib }.map { it.manga }
+        } else {
+            entries.map { it.manga }
+        }
+        val hasMore = entries.size >= safeSize
+        val totalCount = if (!hasMore) safePage * safeSize + items.size else null
+        return RemoteBrowsePage(items = items, hasMore = hasMore, totalCount = totalCount)
+    }
+
+    /**
+     * 已选子书库时的关键词检索：
+     * 优先走 `/api/Series/all-v2` 组合过滤（Libraries == lib AND SeriesName Matches kw）；
+     * 若旧版服务不支持该过滤请求，回退全局 `/api/Search/search` 并按可靠子书库成员过滤，
+     * 无法验证成员归属时显式报错，避免静默混入跨库同名书。
+     */
+    private suspend fun browseLibraryScopedKeyword(
+        lib: String,
+        kw: String,
+        safePage: Int,
+        safeSize: Int,
+    ): RemoteBrowsePage {
+        val scopedFilterBody = buildKavitaFilterBody(libraryId = lib, seriesNameQuery = kw)
+        val serverScoped = try {
+            val body = postWithAuth(
+                "$cleanBase/api/Series/all-v2?PageNumber=${safePage + 1}&PageSize=$safeSize",
+                scopedFilterBody,
+            )
+            val entries = parseKavitaAllSeriesEntries(body, cleanBase, cleanKey)
+            // CONSTRAINT: 若服务端响应显式携带 libraryId，只保留当前子书库条目，防止旧服务端忽略过滤条件。
+            val items = entries.filter { it.libraryId == null || it.libraryId == lib }.map { it.manga }
+            val hasMore = entries.size >= safeSize
+            val totalCount = if (!hasMore) safePage * safeSize + items.size else null
+            RemoteBrowsePage(items = items, hasMore = hasMore, totalCount = totalCount)
+        } catch (e: HttpException) {
+            if (e.status !in setOf(400, 404, 405, 500, 501)) throw e
+            null
+        }
+        if (serverScoped != null) return serverScoped
+
+        val searchBody = getWithAuth("$cleanBase/api/Search/search?queryString=${URLEncoder.encode(kw, Charsets.UTF_8)}")
+        val rawEntries = parseKavitaSearchEntries(searchBody, cleanBase, cleanKey)
+        val scopedAll = if (rawEntries.isEmpty() || rawEntries.all { it.libraryId != null }) {
+            rawEntries.filter { it.libraryId == lib }.map { it.manga }
+        } else {
+            val memberIds = fetchLibraryMemberIds(lib)
+                ?: throw IllegalStateException("当前 Kavita 服务无法确认子书库成员范围，已阻止跨库关键词结果")
+            rawEntries.filter { it.manga.sourceId in memberIds }.map { it.manga }
+        }
+        val slice = scopedAll.drop(safePage * safeSize).take(safeSize)
+        return RemoteBrowsePage(
+            items = slice,
+            hasMore = (safePage + 1) * safeSize < scopedAll.size,
+            totalCount = scopedAll.size,
+        )
+    }
+
+    private suspend fun fetchLibraryMemberIds(lib: String): Set<String>? {
+        val filterBody = buildKavitaFilterBody(libraryId = lib)
+        val ids = HashSet<String>()
+        val pageSize = 100
+        val maxPages = 20
+        for (page in 0 until maxPages) {
+            val body = try {
+                postWithAuth("$cleanBase/api/Series/all-v2?PageNumber=${page + 1}&PageSize=$pageSize", filterBody)
+            } catch (_: HttpException) {
+                return null
+            }
+            val entries = parseKavitaAllSeriesEntries(body, cleanBase, cleanKey)
+            if (entries.isEmpty()) break
+            for (entry in entries) {
+                if (entry.libraryId == null || entry.libraryId == lib) {
+                    ids.add(entry.manga.sourceId)
+                }
+            }
+            if (entries.size < pageSize) break
+        }
+        return ids
     }
 
     override suspend fun search(keyword: String, page: Int, pageSize: Int): List<SourceManga> {
@@ -218,7 +280,52 @@ internal fun parseKavitaLibraries(jsonText: String): List<RemoteLibrary> {
     }
 }
 
-internal fun parseKavitaAllSeries(jsonText: String, baseUrl: String, apiKey: String = ""): List<SourceManga> {
+internal data class KavitaSeriesEntry(
+    val manga: SourceManga,
+    val libraryId: String? = null,
+)
+
+internal fun buildKavitaFilterBody(
+    libraryId: String? = null,
+    seriesNameQuery: String? = null,
+): String {
+    val lib = libraryId?.trim().orEmpty()
+    val kw = seriesNameQuery?.trim().orEmpty()
+    if (lib.isEmpty() && kw.isEmpty()) return """{"statements":[]}"""
+    return buildJsonObject {
+        // Kavita FilterV2Dto: combination 1 = AND, field 19 = Libraries, field 1 = SeriesName, comparison 0 = Equal, 5 = Matches.
+        put("combination", if (lib.isNotEmpty() && kw.isNotEmpty()) 1 else 0)
+        put(
+            "statements",
+            buildJsonArray {
+                if (lib.isNotEmpty()) {
+                    add(
+                        buildJsonObject {
+                            put("comparison", 0)
+                            put("field", 19)
+                            put("value", lib)
+                        }
+                    )
+                }
+                if (kw.isNotEmpty()) {
+                    add(
+                        buildJsonObject {
+                            put("comparison", 5)
+                            put("field", 1)
+                            put("value", kw)
+                        }
+                    )
+                }
+            }
+        )
+    }.toString()
+}
+
+internal fun parseKavitaAllSeriesEntries(
+    jsonText: String,
+    baseUrl: String,
+    apiKey: String = "",
+): List<KavitaSeriesEntry> {
     val arr = runCatching { kavitaJson.parseToJsonElement(jsonText).jsonArray }.getOrNull() ?: return emptyList()
     return arr.mapNotNull { el ->
         val obj = el as? JsonObject ?: return@mapNotNull null
@@ -226,15 +333,26 @@ internal fun parseKavitaAllSeries(jsonText: String, baseUrl: String, apiKey: Str
         val title = obj["name"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
             ?: obj["localizedName"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
         if (id.isEmpty() || title.isEmpty()) return@mapNotNull null
-        SourceManga(
-            sourceId = id,
-            title = title,
-            coverUrl = kavitaCoverUrl(baseUrl, id, apiKey),
+        val libId = obj["libraryId"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        KavitaSeriesEntry(
+            manga = SourceManga(
+                sourceId = id,
+                title = title,
+                coverUrl = kavitaCoverUrl(baseUrl, id, apiKey),
+            ),
+            libraryId = libId,
         )
     }
 }
 
-internal fun parseKavitaSearch(jsonText: String, baseUrl: String, apiKey: String = ""): List<SourceManga> {
+internal fun parseKavitaAllSeries(jsonText: String, baseUrl: String, apiKey: String = ""): List<SourceManga> =
+    parseKavitaAllSeriesEntries(jsonText, baseUrl, apiKey).map { it.manga }
+
+internal fun parseKavitaSearchEntries(
+    jsonText: String,
+    baseUrl: String,
+    apiKey: String = "",
+): List<KavitaSeriesEntry> {
     val root = runCatching { kavitaJson.parseToJsonElement(jsonText).jsonObject }.getOrNull() ?: return emptyList()
     val series = root["series"] as? JsonArray ?: return emptyList()
     return series.mapNotNull { el ->
@@ -245,13 +363,20 @@ internal fun parseKavitaSearch(jsonText: String, baseUrl: String, apiKey: String
         val title = obj["name"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
             ?: obj["localizedName"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
             ?: return@mapNotNull null
-        SourceManga(
-            sourceId = id,
-            title = title,
-            coverUrl = kavitaCoverUrl(baseUrl, id, apiKey),
+        val libId = obj["libraryId"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        KavitaSeriesEntry(
+            manga = SourceManga(
+                sourceId = id,
+                title = title,
+                coverUrl = kavitaCoverUrl(baseUrl, id, apiKey),
+            ),
+            libraryId = libId,
         )
     }
 }
+
+internal fun parseKavitaSearch(jsonText: String, baseUrl: String, apiKey: String = ""): List<SourceManga> =
+    parseKavitaSearchEntries(jsonText, baseUrl, apiKey).map { it.manga }
 
 internal fun parseKavitaSeriesDetail(
     seriesJson: String,

@@ -4,19 +4,25 @@
 
 ## 1. 本地编译
 
+本工作区通过 `sidecar/rust-toolchain.toml` 固定已验证的 Rust 工具链（`1.100.1` + MSVC），构建与测试均需附带 `--locked` 以严格锁定 `sidecar/Cargo.lock`。
+
 在 `sidecar/` 目录执行：
 
 ```powershell
 cd sidecar
-cargo build -p gamanga-archive-engine --release --lib
+# 仅构建归档引擎动态库：
+cargo build --locked -p gamanga-archive-engine --release --lib
+# 或一次性构建完整版发行所需的全部 Rust 产物（两 DLL + 回退 CLI EXE）：
+cargo build --locked --workspace --release --lib --bin gamanga-ocr-worker
 ```
 
 编译产物位于：`sidecar/target/release/gamanga_archive_core.dll`。
 
-## 2. 运行期部署与回退
+## 2. 运行期部署、PDFium 按需契约与回退
 
-- 将 `gamanga_archive_core.dll` 与官方/社区编译的 Windows x64 `pdfium.dll` 放置于插件目录 `<PluginRoot>\archive\bin\`（或 `<PluginRoot>\translate\bin\`）。
-- 若上述任一 DLL 缺失或初始化失败，Kotlin 侧 `NativeArchiveBridge` 会自动回退至既有 Apache PDFBox 3.x 后端，不影响正常阅读。
+- **完整版随包范围**：完整版发行包默认随包部署 `gamanga_archive_core.dll`（提供 ZIP/CBZ/EPUB/7z 流式归档、JXL 解码与 Win32 SMB/DPAPI 原生加速），**不随包附带 `pdfium.dll`**。
+- **`pdfium.dll` 按需部署**：如需启用原生 PDFium 渲染，请自行获取 Windows x64 `pdfium.dll` 并放置于 `<PluginRoot>\archive\bin\`（与 `gamanga_archive_core.dll` 同目录，或回退目录 `<PluginRoot>\translate\bin\`）。
+- **后端状态与重启生效条件**：不能仅凭 `gamanga_archive_core.dll` 存在推断 PDF 使用原生 PDFium；当 `pdfium.dll` 未部署或初始化失败时，`NativeArchiveBridge` 会记录后端状态并自动回退至 Apache PDFBox 3.x。**进程内仅在首次加载原生归档引擎时探测一次 `pdfium.dll`，运行期不会热重载或重复探测**，因此在应用运行期间补放或替换 `pdfium.dll` 后需**重启应用**生效。
 
 ## 3. 导出 C-ABI（v4，向下兼容 v1/v2/v3）
 

@@ -14,12 +14,13 @@ import kotlinx.coroutines.flow.asStateFlow
 /**
  * 界面模式与模块化开关配置。
  *
- * - [pureLocalMode]：纯本地看书模式；启用时底部 Dock 瘦身为「书架 / 本地书库 / 下载 / 设置」，
- *   右上角提供快速历史下拉（点击进入详情页），主页隐藏更新流与在线源漫画，下载页仅展示局域网书库下载，
+ * - [pureLocalMode]：纯本地看书模式；启用时底部 Dock 瘦身为「书架 / 收藏（可关闭）/ 本地书库 / 下载 / 设置」，
+ *   右上角提供快速历史下拉（点击进入详情页），主页与收藏页隔离在线源漫画且主页隐藏更新流，下载页仅展示局域网书库下载，
  *   不启动隐藏浏览器并跳过线上源后台探测与自动刷新，同时始终保留本地书库与局域网自建书库（Komga / Kavita / OPDS）；
  *   切回正常模式后所有本地与局域网数据无缝融合展示。
  * - [showRecommend]：是否显示 Bangumi 推荐页入口（底部左侧推荐圆钮及详情面板 Bangumi 检索按钮）。
  * - [showShelfCategories]：是否在书架顶部显示快捷分类与状态筛选胶囊栏。
+ * - [showFavorites]：是否在底部 Dock 显示独立的「收藏」一级导航入口（默认开启）。
  * - [searchAsSecondaryPage]：是否将搜索页视为二级页——底部 Dock 仍保留一级入口，但在搜索页点击右上角关闭 `X`
  *   直接返回主页并保留主页此前状态，不关闭程序也不缩入托盘（默认关闭，维持现有窗口关闭行为）。
  */
@@ -46,7 +47,8 @@ internal fun isLocalOrSelfHostedSource(type: SourceType): Boolean =
 /**
  * 按当前模式计算底部胶囊 Dock 内展示的一级导航项。
  *
- * CONSTRAINT: 底部 Dock 瘦身仅针对纯本地看书模式；正常模式保持原有 5 项不变。
+ * CONSTRAINT: 底部 Dock 瘦身仅针对纯本地看书模式；正常模式默认 6 项（含收藏，关闭收藏开关时为 5 项），
+ * 纯本地模式默认 5 项（含收藏，关闭收藏开关时为 4 项）。
  */
 internal fun visibleDockItemsFor(settings: AppModeSettings): List<NavItem> = buildList {
     add(NavItem.LIBRARY)
@@ -83,6 +85,14 @@ internal fun filterShelfForMode(
 } else {
     items.filter { isLocalOrSelfHostedSource(it.entry.source) }
 }
+
+/**
+ * 按当前模式过滤收藏页条目（复用书架纯本地过滤规则，仅 UI 层隔离线上源，不删除数据库中的收藏记录）。
+ */
+internal fun filterFavoritesForMode(
+    items: List<LibraryRepository.ShelfItem>,
+    pureLocalMode: Boolean,
+): List<LibraryRepository.ShelfItem> = filterShelfForMode(items, pureLocalMode)
 
 /**
  * 按当前模式过滤阅读历史列表（仅 UI 层过滤，不删除数据库中的线上源阅读记录）。

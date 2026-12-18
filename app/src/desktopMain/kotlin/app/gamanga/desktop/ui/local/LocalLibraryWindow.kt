@@ -103,6 +103,7 @@ import app.gamanga.desktop.data.DownloadManager
 import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.data.LocalLibraryTransfer
 import app.gamanga.desktop.data.LocalLibraryWatcher
+import app.gamanga.desktop.data.RemoteBrowseGenerationGuard
 import app.gamanga.desktop.data.RemoteZhCatalogCache
 import app.gamanga.desktop.data.ScanIgnoreRules
 import app.gamanga.desktop.data.SourceConfig
@@ -117,6 +118,7 @@ import app.gamanga.desktop.source.RemoteLibrary
 import app.gamanga.desktop.source.SUPPORTED_ARCHIVE_EXTS
 import app.gamanga.desktop.source.SmbConnectOutcome
 import app.gamanga.desktop.source.SmbLibraryConnector
+import app.gamanga.desktop.source.SmbSessionLease
 import app.gamanga.desktop.source.SmbShareEntry
 import app.gamanga.desktop.source.SourceChapter
 import app.gamanga.desktop.source.SourceManga
@@ -157,6 +159,7 @@ import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -399,6 +402,8 @@ internal fun LocalLibraryScreen(
     var remoteError by remember { mutableStateOf<String?>(null) }
     var remoteReloadTick by remember { mutableIntStateOf(0) }
     val remoteZhCache = remember { RemoteZhCatalogCache() }
+    val remoteBrowseGuard = remember { RemoteBrowseGenerationGuard() }
+    var remoteLoadMoreJob by remember { mutableStateOf<Job?>(null) }
 
     LaunchedEffect(sourceRev) {
         remoteZhCache.invalidate()
@@ -519,7 +524,22 @@ internal fun LocalLibraryScreen(
 
     LaunchedEffect(activeSource, selectedRemoteLibId, remoteSubmittedQuery, remoteReloadTick, sourceRev) {
         val src = activeSource
-        if (src == null || src == SourceType.LOCAL) return@LaunchedEffect
+        remoteLoadMoreJob?.cancel()
+        remoteLoadMoreJob = null
+        if (src == null || src == SourceType.LOCAL) {
+            remoteBrowseGuard.invalidate(sourceRev)
+            remoteLoading = false
+            remoteLoadingMore = false
+            return@LaunchedEffect
+        }
+        val libId = selectedRemoteLibId
+        val kw = remoteSubmittedQuery
+        val token = remoteBrowseGuard.beginFirstPage(
+            source = src,
+            libraryId = libId,
+            keyword = kw,
+            adapterGeneration = sourceRev,
+        )
         remoteLoading = true
         remoteLoadingMore = false
         remoteError = null
@@ -530,8 +550,8 @@ internal fun LocalLibraryScreen(
                     remoteZhCache.browseWithZhFallback(
                         source = src,
                         adapter = adapter,
-                        libraryId = selectedRemoteLibId,
-                        keyword = remoteSubmittedQuery,
+                        libraryId = libId,
+                        keyword = kw,
                         page = 0,
                         pageSize = 36,
                         applyOverride = { s, m -> applyOverride(s, m) },
@@ -540,19 +560,26 @@ internal fun LocalLibraryScreen(
                     RemoteBrowsePage(emptyList(), false, 0)
                 }
             }
-            remoteItems = pageData.items
-            remotePage = 0
-            remoteHasMore = pageData.hasMore
-            remoteTotalCount = pageData.totalCount
+            // CONSTRAINT: 首屏提交结果、错误与 loading 清理均核对查询与源配置代际，防止旧请求覆盖新视图。
+            if (remoteBrowseGuard.matches(token)) {
+                remoteItems = pageData.items
+                remotePage = 0
+                remoteHasMore = pageData.hasMore
+                remoteTotalCount = pageData.totalCount
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            remoteItems = emptyList()
-            remoteHasMore = false
-            remoteTotalCount = null
-            remoteError = e.message ?: e::class.simpleName ?: "读取远端书库失败"
+            if (remoteBrowseGuard.matches(token)) {
+                remoteItems = emptyList()
+                remoteHasMore = false
+                remoteTotalCount = null
+                remoteError = e.message ?: e::class.simpleName ?: "读取远端书库失败"
+            }
         } finally {
-            remoteLoading = false
+            if (remoteBrowseGuard.matches(token)) {
+                remoteLoading = false
+            }
         }
     }
 
@@ -562,8 +589,15 @@ internal fun LocalLibraryScreen(
         val nextPage = remotePage + 1
         val libId = selectedRemoteLibId
         val kw = remoteSubmittedQuery
+        val token = remoteBrowseGuard.captureForNextPage(
+            source = src,
+            libraryId = libId,
+            keyword = kw,
+            adapterGeneration = sourceRev,
+        ) ?: return
         remoteLoadingMore = true
-        scope.launch {
+        remoteLoadMoreJob?.cancel()
+        remoteLoadMoreJob = scope.launch {
             try {
                 val pageData = withContext(Dispatchers.IO) {
                     Sources.of(src)?.browseLibrary(
@@ -573,7 +607,7 @@ internal fun LocalLibraryScreen(
                         pageSize = 36,
                     ) ?: RemoteBrowsePage(emptyList(), false, null)
                 }
-                if (activeSource == src && selectedRemoteLibId == libId && remoteSubmittedQuery == kw) {
+                if (remoteBrowseGuard.matches(token)) {
                     val existingIds = remoteItems.mapTo(HashSet()) { it.sourceId }
                     remoteItems = remoteItems + pageData.items.filter { it.sourceId !in existingIds }
                     remotePage = nextPage
@@ -583,15 +617,22 @@ internal fun LocalLibraryScreen(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                notice = "加载更多失败：${e.message ?: "未知错误"}"
+                if (remoteBrowseGuard.matches(token)) {
+                    notice = "加载更多失败：${e.message ?: "未知错误"}"
+                }
             } finally {
-                remoteLoadingMore = false
+                if (remoteBrowseGuard.matches(token)) {
+                    remoteLoadingMore = false
+                }
             }
         }
     }
 
     fun switchSource(target: SourceType?) {
         if (target == activeSource) return
+        remoteLoadMoreJob?.cancel()
+        remoteLoadMoreJob = null
+        remoteBrowseGuard.invalidate(sourceRev)
         activeSource = target
         multi = false
         picked = emptySet()
@@ -604,6 +645,8 @@ internal fun LocalLibraryScreen(
         remotePage = 0
         remoteHasMore = false
         remoteTotalCount = null
+        remoteLoading = false
+        remoteLoadingMore = false
         remoteError = null
     }
 
@@ -646,15 +689,15 @@ internal fun LocalLibraryScreen(
         }
     }
 
-    val shownItems = remember(allItems, filterTab, sortOrder, query) {
+    val compiledQuery = remember(query) { ZhSearch.compile(query) }
+    val shownItems = remember(allItems, filterTab, sortOrder, compiledQuery) {
         val byTab = when (filterTab) {
             LocalFilterTab.ALL -> allItems
             LocalFilterTab.IN_SHELF -> allItems.filter { it.inShelf }
             LocalFilterTab.LOCAL_ONLY -> allItems.filterNot { it.inShelf }
         }
-        val q = query.trim()
-        val searched = if (q.isEmpty()) byTab else byTab.filter {
-            ZhSearch.matches(it.shelfItem.entry.title, it.shelfItem.entry.author, q)
+        val searched = if (compiledQuery.isEmpty) byTab else byTab.filter {
+            compiledQuery.matches(it.shelfItem.entry.title, it.shelfItem.entry.author)
         }
         when (sortOrder) {
             LocalSortOrder.ADDED_DESC -> searched.sortedByDescending { it.addedAt }
@@ -699,25 +742,52 @@ internal fun LocalLibraryScreen(
         }
     }
 
+    // CONSTRAINT: 目录/压缩包目标发现（collectImportableTargetsAsync）必须在 IO 协程执行，
+    // 禁止在文件选择或拖放回调里同步遍历文件系统阻塞 EDT。
+    fun importFiles(
+        files: List<File>,
+        mode: FolderImportMode = FolderImportMode.AUTO_SMART,
+    ) {
+        if (files.isEmpty()) {
+            notice = "未识别到可导入的漫画文件夹或 CBZ / ZIP 归档"
+            return
+        }
+        scope.launch {
+            val targets = collectImportableTargetsAsync(files, mode)
+            importTargets(targets)
+        }
+    }
+
     fun pickFolder(
         mode: FolderImportMode = FolderImportMode.AUTO_SMART,
         initialDir: File? = null,
         titleOverride: String? = null,
+        onFolderPicked: ((List<File>) -> Unit)? = null,
+        onFolderDismissed: (() -> Unit)? = null,
     ) {
         val dialogTitle = titleOverride ?: when (mode) {
             FolderImportMode.SINGLE_MANGA -> "导入单部漫画文件夹"
             FolderImportMode.BATCH_COLLECTION -> "批量导入合集文件夹"
             FolderImportMode.AUTO_SMART -> "导入本地漫画文件夹"
         }
-        fileDialog?.open(
+        val dialog = fileDialog
+        if (dialog == null) {
+            onFolderDismissed?.invoke()
+            return
+        }
+        dialog.open(
             AppFileDialogRequest(
                 mode = AppFileDialogMode.OPEN_DIRECTORY,
                 title = dialogTitle,
                 confirmText = "导入此文件夹",
                 initialDir = initialDir,
                 scopeKey = if (initialDir != null) "smb-import-dir" else "local-import-dir",
+                onDismiss = {
+                    onFolderDismissed?.invoke()
+                },
                 onPickFiles = { files ->
-                    importTargets(collectImportableTargets(files, mode))
+                    onFolderPicked?.invoke(files)
+                    importFiles(files, mode)
                 },
             )
         )
@@ -732,7 +802,7 @@ internal fun LocalLibraryScreen(
                 extensions = SUPPORTED_ARCHIVE_EXTS,
                 scopeKey = "local-import-archive",
                 onPickFiles = { files ->
-                    importTargets(collectImportableTargets(files, FolderImportMode.AUTO_SMART))
+                    importFiles(files, FolderImportMode.AUTO_SMART)
                 },
             )
         )
@@ -786,7 +856,7 @@ internal fun LocalLibraryScreen(
         if (activeSource != SourceType.LOCAL) return@LaunchedEffect
         delay(260L)
         val localRoot = LocalLibraryTransfer.localLibraryRoot(repository)
-        val watcherCoversLocal = LocalLibraryWatcher.isWatchingLocalRoot(localRoot)
+        val watcherCoversLocal = LocalLibraryWatcher.isLocalRootSettled(localRoot)
         val hasSmbRoots = repository.smbWatchRoots().isNotEmpty()
         if (watcherCoversLocal && !hasSmbRoots) {
             return@LaunchedEffect
@@ -982,7 +1052,7 @@ internal fun LocalLibraryScreen(
         enabled = activeSource == SourceType.LOCAL && coverPickerFor == null && fileDialog?.current == null,
         onDragStateChange = { draggingFiles = it },
         onFilesDropped = { dropped ->
-            importTargets(collectImportableTargets(dropped))
+            importFiles(dropped)
         },
     )
 
@@ -1057,11 +1127,11 @@ internal fun LocalLibraryScreen(
                     }
                 }
                 Spacer(Modifier.width(10.dp))
+                val compiledAllViewQuery = remember(allViewQuery) { ZhSearch.compile(allViewQuery) }
                 val headerSummary = when (activeSource) {
                     null -> {
-                        val q = allViewQuery.trim()
-                        val localCount = if (q.isEmpty()) allItems.size else allItems.count {
-                            ZhSearch.matches(it.shelfItem.entry.title, it.shelfItem.entry.author, q)
+                        val localCount = if (compiledAllViewQuery.isEmpty) allItems.size else allItems.count {
+                            compiledAllViewQuery.matches(it.shelfItem.entry.title, it.shelfItem.entry.author)
                         }
                         val anyLoading = allViewRemoteGroups.values.any { it.loading }
                         val remoteTotal = configuredSelfHosted.sumOf { src ->
@@ -1106,10 +1176,10 @@ internal fun LocalLibraryScreen(
 
             if (activeSource == null) {
                 // 「全部」聚合视图：本地源 + 所有局域网源按源分区展示（与搜索页分组一致）
-                val allViewLocalItems = remember(allItems, allViewQuery, sortOrder) {
-                    val q = allViewQuery.trim()
-                    val searched = if (q.isEmpty()) allItems else allItems.filter {
-                        ZhSearch.matches(it.shelfItem.entry.title, it.shelfItem.entry.author, q)
+                val compiledAllViewQuery = remember(allViewQuery) { ZhSearch.compile(allViewQuery) }
+                val allViewLocalItems = remember(allItems, compiledAllViewQuery, sortOrder) {
+                    val searched = if (compiledAllViewQuery.isEmpty) allItems else allItems.filter {
+                        compiledAllViewQuery.matches(it.shelfItem.entry.title, it.shelfItem.entry.author)
                     }
                     when (sortOrder) {
                         LocalSortOrder.ADDED_DESC -> searched.sortedByDescending { it.addedAt }
@@ -1739,22 +1809,23 @@ internal fun LocalLibraryScreen(
                     }
                 }
 
+                val compiledRemoteQuery = remember(remoteQuery) { ZhSearch.compile(remoteQuery) }
                 val shownRemoteItems = remember(
                     remoteItems,
-                    remoteQuery,
+                    compiledRemoteQuery,
                     remoteSubmittedQuery,
                     remoteSrc,
                     selectedRemoteLibId,
                     metaOverrides,
                 ) {
-                    val liveKw = remoteQuery.trim()
-                    if (liveKw.isEmpty() || liveKw == remoteSubmittedQuery.trim()) {
+                    val liveKw = compiledRemoteQuery.rawQuery
+                    if (compiledRemoteQuery.isEmpty || liveKw == remoteSubmittedQuery.trim()) {
                         remoteItems
                     } else {
                         val pool = remoteZhCache.peek(remoteSrc, selectedRemoteLibId) ?: remoteItems
                         pool.filter { raw ->
                             val display = applyOverride(remoteSrc, raw)
-                            ZhSearch.matches(display.title, display.author, liveKw)
+                            compiledRemoteQuery.matches(display.title, display.author)
                         }
                     }
                 }
@@ -2067,15 +2138,29 @@ internal fun LocalLibraryScreen(
         if (smbDialogOpen) {
             SmbImportDialog(
                 onDismiss = { smbDialogOpen = false },
-                onBrowseShareDir = { dirPath, mode, shareRootToRemember ->
-                    if (shareRootToRemember != null) {
-                        scope.launch(Dispatchers.IO) { repository.addSmbWatchRoot(shareRootToRemember) }
-                    }
+                onBrowseShareDir = { dirPath, mode, shareRootToRemember, lease ->
                     smbDialogOpen = false
                     pickFolder(
                         mode = mode,
                         initialDir = dirPath.toFile(),
                         titleOverride = "选择 SMB 文件夹（${dirPath.fileName ?: dirPath}）",
+                        onFolderPicked = { files ->
+                            scope.launch(Dispatchers.IO) {
+                                if (files.isNotEmpty() && shareRootToRemember != null) {
+                                    if (lease != null) {
+                                        SmbLibraryConnector.retainLeaseForWatchRoot(shareRootToRemember, lease)
+                                    }
+                                    repository.addSmbWatchRoot(shareRootToRemember)
+                                } else {
+                                    lease?.close()
+                                }
+                            }
+                        },
+                        onFolderDismissed = {
+                            if (lease != null) {
+                                scope.launch(Dispatchers.IO) { lease.close() }
+                            }
+                        },
                     )
                 },
             )
@@ -2910,7 +2995,7 @@ private fun LocalMultiCloseButton(onClick: () -> Unit) {
 @Composable
 private fun SmbImportDialog(
     onDismiss: () -> Unit,
-    onBrowseShareDir: (dirPath: Path, mode: FolderImportMode, shareRootToRemember: String?) -> Unit,
+    onBrowseShareDir: (dirPath: Path, mode: FolderImportMode, shareRootToRemember: String?, lease: SmbSessionLease?) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     var address by remember { mutableStateOf("") }
@@ -3041,12 +3126,12 @@ private fun SmbImportDialog(
                                         errorMsg = null
                                         scope.launch {
                                             val verified = withContext(Dispatchers.IO) {
-                                                SmbLibraryConnector.connectAndVerifySmb(share.uncPath, username, password)
+                                                SmbLibraryConnector.connectAndVerifySmbWithLease(share.uncPath, username, password)
                                             }
                                             busy = false
                                             verified.fold(
-                                                onSuccess = { p ->
-                                                    onBrowseShareDir(p, importMode, share.uncPath)
+                                                onSuccess = { result ->
+                                                    onBrowseShareDir(result.path, importMode, share.uncPath, result.lease)
                                                 },
                                                 onFailure = { err ->
                                                     errorMsg = err.message ?: "无法打开 ${share.name}"
@@ -3096,7 +3181,7 @@ private fun SmbImportDialog(
                                 when (outcome) {
                                     is SmbConnectOutcome.DirectDirectory -> {
                                         val shareRoot = SmbLibraryConnector.extractSmbShareRoot(outcome.path.toString())
-                                        onBrowseShareDir(outcome.path, importMode, shareRoot)
+                                        onBrowseShareDir(outcome.path, importMode, shareRoot, outcome.lease)
                                     }
                                     is SmbConnectOutcome.HostShares -> {
                                         discoveredHost = outcome.host

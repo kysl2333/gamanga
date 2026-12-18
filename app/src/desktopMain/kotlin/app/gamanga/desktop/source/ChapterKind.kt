@@ -28,6 +28,32 @@ enum class ChapterKind {
 }
 
 /**
+ * 章节类型 [ChapterKind] 的判定来源。
+ *
+ * CONSTRAINT: 仅 [INFERRED]（含纯数字标题默认归话）与 [UNKNOWN] 允许被页数启发式提档为卷；
+ * [EXPLICIT]（源明确声明）与 [TITLE]（标题带明确单位/关键词）不得被启发式改写，可作为页数参考数据。
+ */
+enum class ChapterKindSource {
+    /** 尚未判定（通常与 [ChapterKind.UNKNOWN] 搭配）。 */
+    UNKNOWN,
+
+    /** 源结构明确声明（如服务端 `type` 字段、单行本分组或自建库卷结构）。 */
+    EXPLICIT,
+
+    /** 由章节标题中的显式单位/关键词匹配得出（不含纯数字）。 */
+    TITLE,
+
+    /** 由纯数字标题默认归话或页数启发式推断得出。 */
+    INFERRED,
+}
+
+/** 章节类型与判定来源的组合值。 */
+data class ChapterKindClassification(
+    val kind: ChapterKind,
+    val source: ChapterKindSource,
+)
+
+/**
  * 显示顺序权重：卷 → 话 → 其它（番外 / 无编号附录 / 未判定）。
  *
  * 番外不占编号，必须和「无编号附录」同档，否则会插到有编号的话前面
@@ -85,22 +111,38 @@ private val ChapterMark = Regex(
 private val NumberOnly = Regex("""^[0-9]+(?:\.[0-9]+)?$""")
 
 /**
+ * 只看章节名判类型并附带判定来源。**纯函数**，不做跨章节推断。
+ *
+ * 纯数字名字（`"01"` / `"012"`）归为 `(CHAPTER, INFERRED)`，保留给 [resolveChapterKinds]
+ * 在存在成对页数证据时提档为卷；带明确单位/关键词的标题归为 `TITLE`，不被启发式覆盖。
+ */
+fun chapterKindWithSourceOf(name: String): ChapterKindClassification {
+    val s = name.trim()
+    if (s.isEmpty()) return ChapterKindClassification(ChapterKind.UNKNOWN, ChapterKindSource.UNKNOWN)
+    if (ExtraMark.containsMatchIn(s)) return ChapterKindClassification(ChapterKind.EXTRA, ChapterKindSource.TITLE)
+    if (ExplicitChapterUnitMark.containsMatchIn(s) && !ExplicitVolumeUnitMark.containsMatchIn(s)) {
+        return ChapterKindClassification(ChapterKind.CHAPTER, ChapterKindSource.TITLE)
+    }
+    if (VolumeMark.containsMatchIn(s)) return ChapterKindClassification(ChapterKind.VOLUME, ChapterKindSource.TITLE)
+    if (ExplicitChapterUnitMark.containsMatchIn(s)) {
+        return ChapterKindClassification(ChapterKind.CHAPTER, ChapterKindSource.TITLE)
+    }
+    if (NumberOnly.matches(s)) {
+        return ChapterKindClassification(ChapterKind.CHAPTER, ChapterKindSource.INFERRED)
+    }
+    if (ChapterMark.containsMatchIn(s)) {
+        return ChapterKindClassification(ChapterKind.CHAPTER, ChapterKindSource.TITLE)
+    }
+    return ChapterKindClassification(ChapterKind.UNKNOWN, ChapterKindSource.UNKNOWN)
+}
+
+/**
  * 只看章节名判类型。**纯函数**，不做跨章节推断。
  *
  * 纯数字名字（`"01"` / `"012"`）默认按「话」——Komiic 的卷靠 `type` 字段纠正，
  * 没有类型的源交给 [resolveChapterKinds] 的结构证据纠正。
  */
-fun chapterKindOf(name: String): ChapterKind {
-    val s = name.trim()
-    if (s.isEmpty()) return ChapterKind.UNKNOWN
-    if (ExtraMark.containsMatchIn(s)) return ChapterKind.EXTRA
-    if (ExplicitChapterUnitMark.containsMatchIn(s) && !ExplicitVolumeUnitMark.containsMatchIn(s)) {
-        return ChapterKind.CHAPTER
-    }
-    if (VolumeMark.containsMatchIn(s)) return ChapterKind.VOLUME
-    if (ChapterMark.containsMatchIn(s)) return ChapterKind.CHAPTER
-    return ChapterKind.UNKNOWN
-}
+fun chapterKindOf(name: String): ChapterKind = chapterKindWithSourceOf(name).kind
 
 /** 名字里除了数字什么都没有（Komiic 的 `"01"` / `"012"`）——这种最需要结构证据。 */
 private fun isNumberOnly(name: String): Boolean = NumberOnly.matches(name.trim())
@@ -164,52 +206,80 @@ private const val VOLUME_MIN_PAGES = 80
  */
 fun resolveChapterKinds(chapters: List<SourceChapter>): List<SourceChapter> {
     if (chapters.isEmpty()) return chapters
-    // 第一层：名字显式标记（EXTRA / VOLUME 一锤定音）
-    var list = chapters.map {
-        if (it.kind == ChapterKind.UNKNOWN) it.copy(kind = chapterKindOf(it.name)) else it
+    // 第一层：未判定项按标题解析（区分 TITLE 与纯数字 INFERRED）；
+    // 调用方已给定具体 kind 但未写明来源时默认视为 EXPLICIT，防止源显式声明被后续启发式改写。
+    var list = chapters.map { ch ->
+        when {
+            ch.kind == ChapterKind.UNKNOWN -> {
+                val parsed = chapterKindWithSourceOf(ch.name)
+                ch.copy(kind = parsed.kind, kindSource = parsed.source)
+            }
+            ch.kindSource == ChapterKindSource.UNKNOWN -> {
+                ch.copy(kindSource = ChapterKindSource.EXPLICIT)
+            }
+            else -> ch
+        }
     }
 
-    // 第二层：成对重复编号 + 页数量级差。只改「名字看不出是卷」的那部分，
-    // 已经明确写了「第3卷」的不再动。
-    val ambiguous = list.indices.filter {
-        val k = list[it].kind
-        k == ChapterKind.UNKNOWN || (k == ChapterKind.CHAPTER && isNumberOnly(list[it].name))
+    // 第二层：成对重复编号 + 页数量级差。
+    // CONSTRAINT: 仅允许改写 UNKNOWN 或纯数字 INFERRED 话；源明确声明（EXPLICIT）与标题显式单位（TITLE）只作为页数参考，绝不覆盖。
+    val modifiable = list.indices.filterTo(HashSet()) { i ->
+        val ch = list[i]
+        ch.kind == ChapterKind.UNKNOWN ||
+            (ch.kind == ChapterKind.CHAPTER && ch.kindSource == ChapterKindSource.INFERRED && isNumberOnly(ch.name))
     }
-    if (ambiguous.size < 2) return list
+    if (modifiable.isEmpty()) return list
+
+    val pairingPool = list.indices.filter { i ->
+        i in modifiable ||
+            (list[i].kind == ChapterKind.CHAPTER &&
+                (list[i].kindSource == ChapterKindSource.EXPLICIT || list[i].kindSource == ChapterKindSource.TITLE))
+    }
+    if (pairingPool.size < 2) return list
 
     val byNumber = LinkedHashMap<Double, MutableList<Int>>()
-    for (i in ambiguous) {
+    for (i in pairingPool) {
         val n = chapterNumberOrNull(list[i].name) ?: continue
         byNumber.getOrPut(n) { mutableListOf() } += i
     }
     val promote = mutableSetOf<Int>()
     for ((_, idxs) in byNumber) {
         if (idxs.size < 2) continue
+        if (idxs.none { it in modifiable }) continue
         val maxPages = idxs.maxOf { list[it].pageCount }
         val minPages = idxs.map { list[it].pageCount }.filter { it > 0 }.minOrNull() ?: continue
         if (maxPages < VOLUME_MIN_PAGES) continue
         if (maxPages < minPages * VOLUME_PAGE_RATIO) continue
-        // 页数最大的一条判卷
-        promote += idxs.maxBy { list[it].pageCount }
+        // 仅当页数最大项本身属于可改写候选时才提档为卷，避免覆盖源明确标为「话」的长话
+        val topIdx = idxs.maxBy { list[it].pageCount }
+        if (topIdx in modifiable) {
+            promote += topIdx
+        }
     }
     if (promote.isEmpty()) return list
-    // 基于成对重复编号已确立的页数分布，把同书里未配对的纯数字高页数卷（如卷比话多）一并升格。
+    // 基于成对重复编号与显式话页数中位数确立的基线，把同书里未配对的纯数字高页数候选一并升格。
     val pairedMaxChPages = byNumber.values
         .filter { it.size >= 2 }
         .flatMap { idxs -> idxs.filter { it !in promote } }
         .map { list[it].pageCount }
         .filter { it > 0 }
         .maxOrNull() ?: 0
+    val explicitChPages = list
+        .filter { it.kind == ChapterKind.CHAPTER && it.kindSource == ChapterKindSource.EXPLICIT && it.pageCount > 0 }
+        .map { it.pageCount }
+        .sorted()
+    val explicitChMedian = if (explicitChPages.isEmpty()) 0 else explicitChPages[explicitChPages.size / 2]
+    val referenceChPages = maxOf(pairedMaxChPages, explicitChMedian)
     val promotedMinVolPages = promote.minOf { list[it].pageCount }
-    if (pairedMaxChPages > 0 && promotedMinVolPages >= VOLUME_MIN_PAGES &&
-        promotedMinVolPages >= pairedMaxChPages * VOLUME_PAGE_RATIO
+    if (referenceChPages > 0 && promotedMinVolPages >= VOLUME_MIN_PAGES &&
+        promotedMinVolPages >= referenceChPages * VOLUME_PAGE_RATIO
     ) {
         val threshold = maxOf(
             VOLUME_MIN_PAGES,
-            (pairedMaxChPages * VOLUME_PAGE_RATIO).toInt(),
+            (referenceChPages * VOLUME_PAGE_RATIO).toInt(),
             (promotedMinVolPages * 0.7).toInt(),
         )
-        for (i in ambiguous) {
+        for (i in modifiable) {
             if (i !in promote && isNumberOnly(list[i].name) && list[i].pageCount >= threshold) {
                 promote += i
             }
@@ -217,8 +287,8 @@ fun resolveChapterKinds(chapters: List<SourceChapter>): List<SourceChapter> {
     }
     list = list.mapIndexed { i, ch ->
         when {
-            i in promote -> ch.copy(kind = ChapterKind.VOLUME)
-            ch.kind == ChapterKind.UNKNOWN -> ch.copy(kind = ChapterKind.CHAPTER)
+            i in promote -> ch.copy(kind = ChapterKind.VOLUME, kindSource = ChapterKindSource.INFERRED)
+            ch.kind == ChapterKind.UNKNOWN -> ch.copy(kind = ChapterKind.CHAPTER, kindSource = ChapterKindSource.INFERRED)
             else -> ch
         }
     }

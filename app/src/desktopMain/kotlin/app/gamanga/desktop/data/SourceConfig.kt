@@ -306,8 +306,8 @@ object SourceConfig {
             backupBaseUrls = cur.backupBaseUrls.ifEmpty { def.backupBaseUrls },
             apiBaseUrls = cur.apiBaseUrls.ifEmpty { def.apiBaseUrls },
             userAgent = cur.userAgent.ifBlank { def.userAgent },
-            // 逐 key 覆盖：只改 search 时，detail/chapter 仍用默认
-            paths = def.paths + cur.paths,
+            // 逐 key 覆盖：只改 search 时，detail/chapter 仍用默认；过滤未知键与无效模板
+            paths = def.paths + sanitizePaths(type, cur.paths),
             apiKey = cur.apiKey.ifBlank { def.apiKey },
             username = cur.username.ifBlank { def.username },
             password = cur.password.ifBlank { def.password },
@@ -402,13 +402,13 @@ object SourceConfig {
      * @throws Exception 磁盘写失败（上层展示原因，不吞）
      */
     fun save(map: Map<SourceType, SourceEndpoint>, to: File = defaultFile()): Map<SourceType, SourceEndpoint> {
-        val normalized = map.mapValues { (_, e) ->
+        val normalized = map.mapValues { (type, e) ->
             SourceEndpoint(
                 baseUrl = normalizeBase(e.baseUrl),
                 backupBaseUrls = normalizeBases(e.backupBaseUrls),
                 apiBaseUrls = normalizeBases(e.apiBaseUrls),
                 userAgent = e.userAgent.trim(),
-                paths = normalizePaths(e.paths),
+                paths = sanitizePaths(type, e.paths),
                 apiKey = e.apiKey.trim(),
                 username = e.username.trim(),
                 password = e.password,
@@ -515,7 +515,7 @@ object SourceConfig {
                 backupBaseUrls = normalizeBases(obj["backupBaseUrls"].asStringList()),
                 apiBaseUrls = normalizeBases(obj["apiBaseUrls"].asStringList()),
                 userAgent = obj["userAgent"].asString().trim(),
-                paths = normalizePaths((obj["paths"] as? JsonObject)?.mapValues { it.value.asString() }.orEmpty()),
+                paths = sanitizePaths(type, (obj["paths"] as? JsonObject)?.mapValues { it.value.asString() }.orEmpty()),
                 apiKey = unprotectSecret(obj["apiKey"].asString()).trim(),
                 username = obj["username"].asString().trim(),
                 password = unprotectSecret(obj["password"].asString()),
@@ -579,16 +579,65 @@ internal fun hostOf(url: String): String {
     return noScheme.substringBefore('/').substringBefore('?').substringBefore('#').substringBefore(':').lowercase()
 }
 
+private val ALLOWED_PATH_KEYS: Map<SourceType, Set<String>> = mapOf(
+    SourceType.KOMIIC to setOf("api"),
+    SourceType.GODA to setOf("search", "detail", "chapter"),
+    SourceType.MANGABZ to setOf("search", "detail"),
+    SourceType.COPYMANGA to setOf("search", "detail", "detailAlt", "chapter"),
+)
+
+private val ALLOWED_PATH_PLACEHOLDERS: Set<String> = setOf("kw", "id", "manga", "chapter", "page")
+
+// CONSTRAINT: 路径模板必须为相对路径且仅含白名单占位符，防止协议相对 URL、绝对 URL 或路径穿越覆盖目标域名。
+internal fun sanitizePathTemplate(raw: String): String? {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return null
+    if (trimmed.startsWith("//") || trimmed.contains("://")) return null
+    if (trimmed.any { it.isWhitespace() || it.isISOControl() || it == '#' || it == '\\' }) return null
+    val normalized = if (trimmed.startsWith("/")) trimmed else "/$trimmed"
+    if (normalized.startsWith("//")) return null
+    if (normalized.substringBefore('?').split('/').any { it == ".." }) return null
+    var idx = 0
+    while (idx < normalized.length) {
+        when (normalized[idx]) {
+            '{' -> {
+                val close = normalized.indexOf('}', idx + 1)
+                if (close <= idx + 1) return null
+                val name = normalized.substring(idx + 1, close)
+                if (name.contains('{') || name !in ALLOWED_PATH_PLACEHOLDERS) return null
+                idx = close + 1
+            }
+            '}' -> return null
+            else -> idx++
+        }
+    }
+    return normalized
+}
+
+internal fun sanitizePaths(type: SourceType, raw: Map<String, String>): Map<String, String> {
+    val allowedKeys = ALLOWED_PATH_KEYS[type] ?: return emptyMap()
+    val out = LinkedHashMap<String, String>()
+    for ((k, v) in raw) {
+        val key = k.trim()
+        if (key !in allowedKeys) continue
+        val valid = sanitizePathTemplate(v) ?: continue
+        out[key] = valid
+    }
+    return out
+}
+
 /**
- * 归一化路径模板：去空白、丢空值、补前导斜杠。
+ * 归一化路径模板：去空白、丢空值、补前导斜杠并过滤非法模板。
  *
  * 补斜杠是因为模板要和 baseUrl 直接拼（`base + path`）：写成 `s/{kw}` 会拼出
  * `https://hosts/...` 这种把主机名吃掉的地址，症状是「换了路径反而整站 404」。
  */
 internal fun normalizePaths(raw: Map<String, String>): Map<String, String> =
-    raw.mapValues { (_, v) -> v.trim() }
-        .filterValues { it.isNotEmpty() }
-        .mapValues { (_, v) -> if (v.startsWith("/")) v else "/$v" }
+    raw.entries.mapNotNull { (k, v) ->
+        val key = k.trim()
+        if (key.isEmpty()) return@mapNotNull null
+        sanitizePathTemplate(v)?.let { key to it }
+    }.toMap()
 
 /**
  * 渲染路径模板：`{kw}` / `{id}` / `{manga}` / `{chapter}` / `{page}` 按 [vars] 替换。

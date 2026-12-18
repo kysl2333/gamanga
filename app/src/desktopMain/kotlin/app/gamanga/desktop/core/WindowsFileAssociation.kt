@@ -1,7 +1,7 @@
 package app.gamanga.desktop.core
 
+import java.nio.file.Files
 import java.nio.file.Path
-import kotlin.io.path.extension
 
 /**
  * Windows 本机漫画压缩包文件关联（HKCU\Software\Classes，无需管理员权限）。
@@ -93,10 +93,40 @@ internal object WindowsFileAssociation {
         return null
     }
 
-    fun resolveCliOpenArchivePath(args: Array<String>): Path? {
+    fun resolveOpenArchivePath(
+        rawPath: String?,
+        workingDir: Path = Path.of("").toAbsolutePath().normalize(),
+    ): Path? {
+        val candidate = rawPath?.trim()?.trim('"') ?: return null
+        if (candidate.isEmpty() || candidate.contains('\n') || candidate.contains('\r') || candidate.contains('\u0000')) {
+            return null
+        }
+        val parsed = runCatching { Path.of(candidate) }.getOrNull() ?: return null
+        val resolved = runCatching {
+            (if (parsed.isAbsolute) parsed else workingDir.toAbsolutePath().resolve(parsed))
+                .toAbsolutePath()
+                .normalize()
+        }.getOrNull() ?: return null
+        val fileName = resolved.fileName?.toString() ?: return null
+        val dotIdx = fileName.lastIndexOf('.')
+        if (dotIdx <= 0) return null
+        val ext = fileName.substring(dotIdx)
+        return resolved.takeIf { isAllowedExtension(ext) }
+    }
+
+    fun resolveCliOpenArchivePath(
+        args: Array<String>,
+        workingDir: Path = Path.of("").toAbsolutePath().normalize(),
+    ): Path? {
         val raw = extractCliOpenFilePath(args) ?: return null
-        val path = runCatching { Path.of(raw).toAbsolutePath().normalize() }.getOrNull() ?: return null
-        val ext = ".${path.extension.lowercase()}"
-        return path.takeIf { isAllowedExtension(ext) }
+        return resolveOpenArchivePath(raw, workingDir)
+    }
+
+    fun validateExistingArchivePath(
+        rawPath: String?,
+        workingDir: Path = Path.of("").toAbsolutePath().normalize(),
+    ): Path? {
+        val resolved = resolveOpenArchivePath(rawPath, workingDir) ?: return null
+        return resolved.takeIf { Files.isRegularFile(it) }
     }
 }

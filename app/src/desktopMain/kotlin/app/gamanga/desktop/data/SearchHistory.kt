@@ -48,25 +48,65 @@ internal fun restoreSearchKeywords(
 
 class SearchHistoryStore(private val repo: LibraryRepository) {
 
+    private val stateLock = Any()
     private val _items = MutableStateFlow(decode(repo.getPref(LibraryRepository.PREF_SEARCH_HISTORY)))
+
+    // CONSTRAINT: 强引用保存在 Store 实例上，避免弱引用监听器被提前回收，
+    // 确保恢复或导入 prefs 后内存副本立即重载，后续写入不会用旧快照回盖。
+    private val prefsListener = PrefsReloadListener { _, changedKeys ->
+        if (changedKeys == null || LibraryRepository.PREF_SEARCH_HISTORY in changedKeys) {
+            reloadFromRepository()
+        }
+    }
+
+    init {
+        repo.registerPrefsReloadListener(prefsListener)
+    }
 
     val items: StateFlow<List<String>> = _items.asStateFlow()
 
-    fun record(keyword: String) {
+    /** 从仓库重新加载并替换内存态（用于备份恢复或外部偏好批量更新后同步）。 */
+    fun reloadFromRepository(): List<String> = synchronized(stateLock) {
+        val reloaded = decode(repo.getPref(LibraryRepository.PREF_SEARCH_HISTORY))
+        _items.value = reloaded
+        reloaded
+    }
+
+    /** 以规范化去重后的关键词列表整体替换当前搜索历史。 */
+    fun replaceAll(keywords: List<String>, persist: Boolean = true): List<String> = synchronized(stateLock) {
+        val normalized = restoreSearchKeywords(emptyList(), keywords)
+        _items.value = normalized
+        if (persist) {
+            repo.setPref(LibraryRepository.PREF_SEARCH_HISTORY, encode(normalized))
+        }
+        normalized
+    }
+
+    /** 将外部关键词合并入当前搜索历史（大小写不敏感去重并截断至上限）。 */
+    fun mergeWith(keywords: List<String>, persist: Boolean = true): List<String> = synchronized(stateLock) {
+        val merged = restoreSearchKeywords(_items.value, keywords)
+        _items.value = merged
+        if (persist) {
+            repo.setPref(LibraryRepository.PREF_SEARCH_HISTORY, encode(merged))
+        }
+        merged
+    }
+
+    fun record(keyword: String) = synchronized(stateLock) {
         val next = recordSearchKeyword(_items.value, keyword)
         if (next != _items.value) commit(next)
     }
 
-    fun remove(keyword: String) {
+    fun remove(keyword: String) = synchronized(stateLock) {
         val next = removeSearchKeyword(_items.value, keyword)
         if (next != _items.value) commit(next)
     }
 
-    fun clear() {
+    fun clear() = synchronized(stateLock) {
         if (_items.value.isNotEmpty()) commit(emptyList())
     }
 
-    fun restore(keywords: List<String>) {
+    fun restore(keywords: List<String>) = synchronized(stateLock) {
         val next = restoreSearchKeywords(_items.value, keywords)
         if (next != _items.value) commit(next)
     }

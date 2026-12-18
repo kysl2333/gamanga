@@ -348,4 +348,35 @@ class LocalArchiveContainerTest {
         assertNull(NativeArchiveBridge.parseImageDecodeJson("""{"ok":false,"error":"bad"}""", rgba))
         assertNull(NativeArchiveBridge.parseImageDecodeJson("""{"ok":true,"width":2,"height":2}""", ByteArray(4)))
     }
+
+    @Test
+    fun `pdfbox render plan enforces thumbnail hard cap matching native pdfium`() {
+        val thumb = LocalArchiveContainer.computePdfBoxRenderPlan(
+            pageWidthPt = 3000f,
+            pageHeightPt = 4000f,
+            rotationDeg = 0,
+            maxSidePx = 220,
+        )
+        assertEquals(220, thumb.heightPx)
+        assertEquals(165, thumb.widthPx)
+        assertTrue(thumb.widthPx.toLong() * thumb.heightPx.toLong() <= 220L * 220L)
+
+        val rotatedThumb = LocalArchiveContainer.computePdfBoxRenderPlan(
+            pageWidthPt = 3000f,
+            pageHeightPt = 4000f,
+            rotationDeg = 90,
+            maxSidePx = 220,
+        )
+        assertEquals(220, rotatedThumb.widthPx)
+        assertEquals(165, rotatedThumb.heightPx)
+
+        val body = LocalArchiveContainer.computePdfBoxRenderPlan(
+            pageWidthPt = 3000f,
+            pageHeightPt = 4000f,
+            rotationDeg = 0,
+            maxSidePx = 2200,
+        )
+        assertEquals(3000, body.widthPx)
+        assertEquals(4000, body.heightPx)
+    }
 }

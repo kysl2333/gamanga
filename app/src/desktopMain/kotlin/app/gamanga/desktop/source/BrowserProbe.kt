@@ -3,6 +3,9 @@ package app.gamanga.desktop.source
 import app.gamanga.desktop.core.AppLog
 import app.gamanga.desktop.core.webview.CefRuntime
 import app.gamanga.desktop.core.webview.JcefWebViewHost
+import app.gamanga.desktop.core.webview.OsrRenderMode
+import app.gamanga.desktop.core.webview.createAndHandOffHost
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -11,32 +14,266 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import javax.swing.SwingUtilities
+import java.net.URI
+import java.security.SecureRandom
+import java.util.concurrent.atomic.AtomicLong
+
+/** 结构化解析后的探针页面来源与规范路径。 */
+internal data class ParsedProbeUrl(
+    val scheme: String,
+    val host: String,
+    val effectivePort: Int,
+    val canonicalPath: String,
+    val rawQuery: String,
+)
+
+/** 解析 http/https URL 为结构化来源；拒绝空串、非 http(s) 协议（如 about:blank / chrome-error / data:）及无主机名地址。 */
+internal fun parseProbeUrl(rawUrl: String?): ParsedProbeUrl? {
+    val trimmed = rawUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
+    val scheme = uri.scheme?.lowercase() ?: return null
+    if (scheme != "http" && scheme != "https") return null
+    val host = uri.host?.lowercase()?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val effectivePort = if (uri.port > 0) uri.port else if (scheme == "https") 443 else 80
+    val rawPath = uri.path.orEmpty()
+    val normalizedPath = rawPath.replace(Regex("/{2,}"), "/").trimEnd('/')
+    val rawQuery = uri.rawQuery.orEmpty()
+    return ParsedProbeUrl(
+        scheme = scheme,
+        host = host,
+        effectivePort = effectivePort,
+        canonicalPath = normalizedPath,
+        rawQuery = rawQuery,
+    )
+}
+
+/** 从域名或完整 URL 中提取规范化主机名（小写、去掉首部 www.）。 */
+internal fun extractProbeHost(hostOrUrl: String?): String? {
+    val raw = hostOrUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val parsedHost = if ("://" in raw) {
+        runCatching { URI(raw).host }.getOrNull()
+    } else {
+        raw.substringBefore('/').substringBefore(':').substringBefore('?').substringBefore('#')
+    }
+    return parsedHost?.lowercase()?.trim()?.removePrefix("www.")?.takeIf { it.isNotEmpty() }
+}
 
 /**
- * 借真实浏览器跑一段 JS 并取回结果（M4）。
- *
- * 用途：有些源站的章节图片列表由前端**加密下发 + 前端解密**（GoDa/包子这类把
- * `images` 字段塞成一串混淆过的密文，解码器还是 javascript-obfuscator 处理过的），
- * 与其硬逆向加密，不如让站点自己在隐藏的 JCEF 里解好，我们只读 DOM。
- *
- * 结果通道：`executeJavaScript` 不返回值，但页面改标题会经 DisplayHandler 回到
- * `uiState.title`，所以约定「结果写进 document.title，前缀 GAJS:」。
+ * 校验实际主机名是否属于期望主机或显式允许的别名域名（仅允许精确匹配、www. 等价或子域点边界匹配，禁止整串子串匹配）。
  */
-/** 规范化比对页面 URL（忽略协议 http/https、www. 前缀与路径尾斜杠差异），用于安全复用已打开章节页。 */
-internal fun isSamePageUrl(currentUrl: String?, targetUrl: String): Boolean {
-    val cur = currentUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return false
-    val tgt = targetUrl.trim()
-    if (cur == tgt) return true
-    return runCatching {
-        val u1 = java.net.URI(cur)
-        val u2 = java.net.URI(tgt)
-        val h1 = u1.host?.lowercase()?.removePrefix("www.") ?: return@runCatching cur == tgt
-        val h2 = u2.host?.lowercase()?.removePrefix("www.") ?: return@runCatching cur == tgt
-        val p1 = (u1.path ?: "").trimEnd('/')
-        val p2 = (u2.path ?: "").trimEnd('/')
-        h1 == h2 && p1 == p2 && (u1.rawQuery ?: "") == (u2.rawQuery ?: "")
-    }.getOrDefault(cur == tgt)
+internal fun matchesProbeHost(
+    actualHost: String,
+    expectedHost: String?,
+    allowedHostAliases: Set<String> = emptySet(),
+): Boolean {
+    val normalizedActual = actualHost.lowercase().trim().removePrefix("www.")
+    if (normalizedActual.isEmpty()) return false
+    val allowed = buildSet {
+        extractProbeHost(expectedHost)?.let(::add)
+        allowedHostAliases.forEach { alias -> extractProbeHost(alias)?.let(::add) }
+    }
+    if (allowed.isEmpty()) return true
+    return allowed.any { candidate ->
+        normalizedActual == candidate || normalizedActual.endsWith(".$candidate")
+    }
+}
+
+/**
+ * 结构化比对两个页面 URL 是否指向同一目标页，用于安全复用已打开页面。
+ *
+ * CONSTRAINT: 必须同时核对 scheme、有效端口、规范主机（含显式允许别名）、规范路径与查询串，
+ * 避免跨协议/跨端口误复用。
+ */
+internal fun isSamePageUrl(
+    currentUrl: String?,
+    targetUrl: String,
+    allowedHostAliases: Set<String> = emptySet(),
+): Boolean {
+    val cur = parseProbeUrl(currentUrl) ?: return false
+    val tgt = parseProbeUrl(targetUrl) ?: return false
+    if (cur.scheme != tgt.scheme || cur.effectivePort != tgt.effectivePort) return false
+    if (!matchesProbeHost(cur.host, tgt.host, allowedHostAliases)) return false
+    return cur.canonicalPath == tgt.canonicalPath && cur.rawQuery == tgt.rawQuery
+}
+
+/**
+ * 结构化校验浏览器探针是否已真正落地到目标来源与规范路径。
+ *
+ * CONSTRAINT: 禁止使用整 URL 子串 `contains` 或裸 `startsWith` 前缀匹配，
+ * 防止错误来源、不同端口或同前缀不同路径被误判为已落地。
+ */
+internal fun isProbeLanded(
+    actualUrl: String?,
+    targetUrl: String,
+    expectHost: String? = null,
+    allowedHostAliases: Set<String> = emptySet(),
+    requireTargetPathMatch: Boolean = false,
+): Boolean {
+    val actual = parseProbeUrl(actualUrl) ?: return false
+    val target = parseProbeUrl(targetUrl)
+    if (target != null) {
+        if (actual.scheme != target.scheme || actual.effectivePort != target.effectivePort) {
+            return false
+        }
+    }
+    val primaryHost = expectHost?.takeIf { it.isNotBlank() } ?: target?.host
+    if (!matchesProbeHost(actual.host, primaryHost, allowedHostAliases)) {
+        return false
+    }
+    if (requireTargetPathMatch && target != null) {
+        if (actual.canonicalPath != target.canonicalPath) return false
+        if (target.rawQuery.isNotEmpty() && actual.rawQuery != target.rawQuery) return false
+    }
+    return true
+}
+
+/**
+ * 浏览器探针的本轮回执与分块协议。
+ *
+ * CONSTRAINT: 每轮求值分配唯一 roundId（nonce），长度阶段与分块阶段均校验 roundId、阶段标记与最大长度上限，
+ * 在分配缓冲前拦截超长标题或超限声明长度，丢弃迟到或非本轮的异步回调。
+ */
+internal object ProbeReceiptProtocol {
+    const val PREFIX = "GAJS:"
+    const val CHUNK_SIZE = 2_000
+    const val MAX_TITLE_CHARS = 4_096
+    const val MAX_PAYLOAD_CHARS = 2 * 1024 * 1024
+
+    private val seqGen = AtomicLong(0L)
+    private val rng = SecureRandom()
+
+    fun nextRoundId(): String {
+        val seq = seqGen.incrementAndGet()
+        val rand = rng.nextInt(0x100000).toString(16).padStart(5, '0')
+        return "r${seq}_$rand"
+    }
+
+    sealed interface LengthReceipt {
+        data class Ready(val length: Int) : LengthReceipt
+        data class Error(val message: String) : LengthReceipt
+        data object Pending : LengthReceipt
+        data object Ignored : LengthReceipt
+    }
+
+    fun parseLengthReceipt(
+        title: String?,
+        expectedRoundId: String,
+        maxTitleChars: Int = MAX_TITLE_CHARS,
+        maxPayloadChars: Int = MAX_PAYLOAD_CHARS,
+    ): LengthReceipt {
+        if (title == null || title.length > maxTitleChars) return LengthReceipt.Ignored
+        val roundPrefix = "$PREFIX$expectedRoundId:"
+        if (!title.startsWith(roundPrefix)) return LengthReceipt.Ignored
+        val body = title.substring(roundPrefix.length)
+        if (body.startsWith("ERR:")) {
+            return LengthReceipt.Error(body.removePrefix("ERR:"))
+        }
+        if (body.startsWith("L:") && body.endsWith(":E")) {
+            val rawLen = body.substring(2, body.length - 2)
+            val parsed = rawLen.toIntOrNull() ?: return LengthReceipt.Ignored
+            return when {
+                parsed > maxPayloadChars -> LengthReceipt.Error("probe payload length exceeds limit: $parsed")
+                parsed <= 0 -> LengthReceipt.Pending
+                else -> LengthReceipt.Ready(parsed)
+            }
+        }
+        return LengthReceipt.Ignored
+    }
+
+    fun parseChunkReceipt(
+        title: String?,
+        expectedRoundId: String,
+        expectedSeq: Int,
+        maxChunkChars: Int = CHUNK_SIZE,
+        maxTitleChars: Int = MAX_TITLE_CHARS,
+    ): String? {
+        if (title == null || title.length > maxTitleChars) return null
+        val header = "$PREFIX$expectedRoundId:C:$expectedSeq:"
+        if (!title.startsWith(header)) return null
+        val data = title.substring(header.length)
+        if (data.length > maxChunkChars) return null
+        return data
+    }
+
+    fun buildStoreScript(roundId: String, expression: String): String = """
+        (function(rid){
+          window.__gaRound = rid;
+          window.__gaP = null;
+          window.__gaErr = null;
+          try {
+            var v = ($expression);
+            if (v && typeof v.then === 'function') {
+              v.then(function(x){
+                if (window.__gaRound !== rid) return;
+                window.__gaP = JSON.stringify(x);
+              }).catch(function(e){
+                if (window.__gaRound !== rid) return;
+                window.__gaErr = String(e && e.message || e);
+              });
+              return;
+            }
+            window.__gaP = JSON.stringify(v === undefined ? null : v);
+          } catch (e) {
+            window.__gaErr = String(e && e.message || e);
+          }
+        })('$roundId');
+    """.trimIndent()
+
+    fun buildLengthQueryScript(roundId: String): String = """
+        (function(rid){
+          if (window.__gaRound !== rid) return;
+          if (window.__gaErr) {
+            document.title = '${PREFIX}' + rid + ':ERR:' + String(window.__gaErr).slice(0, 512);
+            return;
+          }
+          var len = (window.__gaP === null || window.__gaP === 'null' || window.__gaP === undefined) ? -1 : window.__gaP.length;
+          document.title = '${PREFIX}' + rid + ':L:' + len + ':E';
+        })('$roundId');
+    """.trimIndent()
+
+    fun buildChunkQueryScript(
+        roundId: String,
+        seq: Int,
+        offset: Int,
+        chunkSize: Int = CHUNK_SIZE,
+    ): String = """
+        (function(rid){
+          if (window.__gaRound !== rid) return;
+          var p = window.__gaP || '';
+          document.title = '${PREFIX}' + rid + ':C:$seq:' + p.substr($offset, $chunkSize);
+        })('$roundId');
+    """.trimIndent()
+}
+
+/** 判断隐藏浏览器探针本次是否需要执行真实页面导航（无复用会话、禁止同页复用或当前页 URL 不匹配时为 true）。 */
+internal fun shouldNavigateProbe(
+    hasReusedHost: Boolean,
+    reusePage: Boolean,
+    currentUrl: String?,
+    targetUrl: String,
+    allowedHostAliases: Set<String> = emptySet(),
+): Boolean = !hasReusedHost || !(reusePage && isSamePageUrl(currentUrl, targetUrl, allowedHostAliases))
+
+/** 在确认需要导航时才调用准入钩子（如限流许可与熔断复核）；同页复用直接放行且不消耗许可。 */
+internal suspend fun runProbeNavigationGate(
+    hasReusedHost: Boolean,
+    reusePage: Boolean,
+    currentUrl: String?,
+    targetUrl: String,
+    beforeNavigate: (suspend () -> Unit)?,
+    allowedHostAliases: Set<String> = emptySet(),
+): Boolean {
+    val needsNavigation = shouldNavigateProbe(
+        hasReusedHost = hasReusedHost,
+        reusePage = reusePage,
+        currentUrl = currentUrl,
+        targetUrl = targetUrl,
+        allowedHostAliases = allowedHostAliases,
+    )
+    if (needsNavigation) {
+        beforeNavigate?.invoke()
+    }
+    return needsNavigation
 }
 
 object BrowserProbe {
@@ -57,8 +294,7 @@ object BrowserProbe {
     private const val SESSION_TTL_MS = 45_000L
 
     /** 标题传数据的分块大小。document.title 约 4KB 会截断，2000 留足余量。 */
-    private const val CHUNK = 2000
-    private const val ERR = "GAJS_ERR:"
+    private const val CHUNK = ProbeReceiptProtocol.CHUNK_SIZE
 
     /**
      * 探针通道数：**0 = 交互（搜索/详情）**，**1 = 后台（取图/下载）**。
@@ -157,6 +393,10 @@ object BrowserProbe {
         lane: Int = 0,
         /** 同一章节的解密→DOM回落可复用当前页面，避免再次发整页请求。 */
         reusePage: Boolean = false,
+        /** 仅在确认需要真实新建或导航页面时触发的准入钩子（如限流许可与熔断复核）；同页复用时不触发。 */
+        beforeNavigate: (suspend () -> Unit)? = null,
+        /** 显式允许的合法迁移/镜像域名别名（如同一站点的备用域名）。 */
+        allowedHostAliases: Set<String> = emptySet(),
     ): String? =
         withContext(Dispatchers.IO) {
             val safeLane = lane.coerceIn(0, LANES - 1)
@@ -165,26 +405,66 @@ object BrowserProbe {
                 currentCoroutineContext().ensureActive()
                 CefRuntime.ensureStarted()
                 val reused = takeSession(safeLane)
-                val host = reused ?: createOnEdt(url) ?: return@withLock null
+                val needsNavigation = try {
+                    // CONSTRAINT: 仅在确认需要真实导航时消耗限流许可并复核熔断；同页复用若因并发交错或会话过期回落为导航，会在此重新准入。
+                    runProbeNavigationGate(
+                        hasReusedHost = reused != null,
+                        reusePage = reusePage,
+                        currentUrl = reused?.uiState?.value?.url,
+                        targetUrl = url,
+                        beforeNavigate = beforeNavigate,
+                        allowedHostAliases = allowedHostAliases,
+                    )
+                } catch (e: Throwable) {
+                    if (reused != null) keepSession(safeLane, reused)
+                    throw e
+                }
+                currentCoroutineContext().ensureActive()
+                var ownedHost: JcefWebViewHost? = reused
+                val host = reused ?: try {
+                    createAndHandOffHost(
+                        createDispatcher = Dispatchers.IO,
+                        create = {
+                            JcefWebViewHost(
+                                initialUrl = url,
+                                forceFrames = true,
+                                renderMode = OsrRenderMode.HIDDEN_PROBE,
+                            )
+                        },
+                        handOff = { created -> ownedHost = created },
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    AppLog.w("Probe", "failed to create hidden browser host: $url", t)
+                    return@withLock null
+                }
                 val deadline = System.currentTimeMillis() + timeoutMs
+                val roundId = ProbeReceiptProtocol.nextRoundId()
                 var reusable = true
                 try {
-                    if (reused != null && !(reusePage && isSamePageUrl(host.uiState.value.url, url))) {
+                    if (reused != null && needsNavigation) {
                         host.open(url)
                     }
-                    if (!host.awaitLoaded(deadline, expectHost, if (reused != null) url else null)) {
+                    if (!host.awaitLoaded(
+                            deadline = deadline,
+                            targetUrl = url,
+                            expectHost = expectHost,
+                            allowedHostAliases = allowedHostAliases,
+                            requireTargetPathMatch = reused != null,
+                        )
+                    ) {
                         AppLog.w("Probe", "page not loaded in time: $url (last=${host.uiState.value.url})")
                         // finally 统一关闭，避免关闭后又被放回复用池。
                         reusable = false
                         return@withLock null
                     }
-                    // 清掉上一轮的结果，避免复用 host 时读到旧 JSON
-                    host.executeJavaScript("window.__gaP = null; window.__gaEmptyPoll = 0; document.title='';")
+                    // 绑定本轮回执标识并清空上一轮缓存，避免复用 host 时读到旧 JSON 或迟到回调
+                    host.executeJavaScript(
+                        "window.__gaRound='$roundId';window.__gaP=null;window.__gaErr=null;window.__gaEmptyPoll=0;document.title='';"
+                    )
 
-                    // **必须先装一条自维持的 rAF 循环**（第一个关键）。
-                    // CEF 的离屏浏览器只在"有人持续请求帧"时才产帧；单个 requestAnimationFrame
-                    // 回调在没帧的环境里永远不被派发。而站点把"插图"挂在 rAF 上，于是死锁：
-                    // 没帧 → 不加载 → 更没帧。这条循环一开，帧管线点亮，图片才开始进 DOM。
+                    // 装一条自维持 rAF 循环：离屏浏览器只在持续请求帧时才稳定触发 rAF 懒加载。
                     host.executeJavaScript(
                         """
                         (function(){
@@ -194,29 +474,10 @@ object BrowserProbe {
                         })()
                         """.trimIndent()
                     )
-                    // 装上循环后静置，让懒加载把图片逐批插进 DOM。
                     delay(settleMs)
 
-                    // 求值 → 把结果**存进页面**，而不是直接塞进 document.title：
-                    // document.title 有长度上限（实测 >4KB 就被截断），章节图片列表动辄几十上百条，
-                    // 走标题必然断在半路 → JSON 解析失败 → 表现为"取不到图"。
-                    //
-                    // **支持 Promise**（加，给拷贝漫画的 fetch 兜底用）：
-                    // expression 返回 Promise 时先占位 null，等 resolve 后再写入 __gaP；
-                    // 上面的轮询看到长度从 -1 变成非 0 会继续等稳定。同步表达式行为不变。
-                    val store = """
-                        window.__gaP = (function(){
-                          try {
-                            var v = ($expression);
-                            if (v && typeof v.then === 'function') {
-                              v.then(function(x){ window.__gaP = JSON.stringify(x); })
-                               .catch(function(e){ window.__gaP = 'GAJS_ERR:' + (e && e.message || e); });
-                              return null;
-                            }
-                            return JSON.stringify(v === undefined ? null : v);
-                          } catch (e) { return 'GAJS_ERR:' + (e && e.message || e); }
-                        })();
-                    """.trimIndent()
+                    val store = ProbeReceiptProtocol.buildStoreScript(roundId, expression)
+                    val lengthQuery = ProbeReceiptProtocol.buildLengthQueryScript(roundId)
 
                     var length = -1
                     var stableRounds = 0
@@ -227,48 +488,47 @@ object BrowserProbe {
                             host.executeJavaScript(store)
                             evaluated = true
                         }
-                        host.executeJavaScript(
-                            "document.title='$OK'+'L'+((window.__gaP===null||window.__gaP==='null'||window.__gaP===undefined)?-1:window.__gaP.length)+'E'"
-                        )
-                        val t = host.awaitProbeTitle(deadline) ?: return@withLock null
-                        if (t.startsWith(ERR)) return@withLock null
-                        // 用 L...E 包住长度：页面自己也在改标题，裸数字容易被前后缀粘住
-                        val payload = t.removePrefix(OK)
-                        val newLen = if (payload.startsWith("L") && payload.endsWith("E")) {
-                            payload.substring(1, payload.length - 1).toIntOrNull() ?: -1
-                        } else -1
-
-                        if (newLen <= 0) {           // 还没数据（懒加载没开始/没跑完）
-                            length = -1
-                            stableRounds = 0
-                        } else if (newLen == length) { // 长度没变 → 计数，够轮数才收工
-                            if (++stableRounds >= stableRoundsRequired) break
-                        } else {
-                            length = newLen
-                            stableRounds = 0
+                        host.executeJavaScript(lengthQuery)
+                        val receipt = host.awaitLengthReceipt(roundId, deadline) ?: return@withLock null
+                        when (receipt) {
+                            is ProbeReceiptProtocol.LengthReceipt.Error -> {
+                                AppLog.w("Probe", "probe script error ($roundId): ${receipt.message.take(200)}")
+                                return@withLock null
+                            }
+                            ProbeReceiptProtocol.LengthReceipt.Pending -> {
+                                length = -1
+                                stableRounds = 0
+                            }
+                            is ProbeReceiptProtocol.LengthReceipt.Ready -> {
+                                val newLen = receipt.length
+                                if (newLen == length) {
+                                    if (++stableRounds >= stableRoundsRequired) break
+                                } else {
+                                    length = newLen
+                                    stableRounds = 0
+                                }
+                            }
+                            ProbeReceiptProtocol.LengthReceipt.Ignored -> Unit
                         }
                         delay(POLL_MS)
                     }
-                    if (length <= 0) return@withLock null
+                    if (length !in 1..ProbeReceiptProtocol.MAX_PAYLOAD_CHARS) return@withLock null
 
-                    // 分块取回：单块 2000 字符，远低于标题上限。
-                    // **必须带序号并以序号对齐**：executeJavaScript 是异步的，直接读标题会读回
-                    // 上一轮的值（表现是同一块被反复追加，拼出来是重复垃圾）。
+                    // 分块取回：绑定本轮 roundId 与分块序号，并在追加前校验总长度上限。
                     val sb = StringBuilder(length)
                     var offset = 0
                     var seq = 0
                     while (offset < length) {
                         currentCoroutineContext().ensureActive()
-                        val tag = "C${seq}E"
                         host.executeJavaScript(
-                            "document.title='$OK$tag'+window.__gaP.substr($offset,$CHUNK)"
+                            ProbeReceiptProtocol.buildChunkQueryScript(roundId, seq, offset, CHUNK)
                         )
-                        val t = host.awaitProbeTitleWith(OK + tag, deadline)
-                        if (t == null) {
+                        val chunk = host.awaitChunkReceipt(roundId, seq, deadline)
+                        if (chunk == null || sb.length + chunk.length > ProbeReceiptProtocol.MAX_PAYLOAD_CHARS) {
                             reusable = false
                             return@withLock null
                         }
-                        sb.append(t.removePrefix(OK + tag))
+                        sb.append(chunk)
                         offset += CHUNK
                         seq++
                     }
@@ -276,60 +536,65 @@ object BrowserProbe {
                     if (json.startsWith("GAJS_ERR:")) return@withLock null
                     json
                 } finally {
+                    val activeHost = ownedHost ?: host
                     if (!reusable || !currentCoroutineContext().isActive) {
-                        // 已取消请求不再留着网页继续加载；下一次重新创建。
-                        runCatching { host.close() }
-                        if (sessionHosts[safeLane] === host) sessionHosts[safeLane] = null
+                        runCatching { activeHost.close() }
+                        if (sessionHosts[safeLane] === activeHost) sessionHosts[safeLane] = null
                     } else {
-                        keepSession(safeLane, host)
+                        keepSession(safeLane, activeHost)
                     }
                 }
             }
         }
 
-    /** 构造必须在 EDT：JCEF 建 GLCanvas 会碰 AWT/JOGL。 */
-    private fun createOnEdt(url: String): JcefWebViewHost? {
-        var host: JcefWebViewHost? = null
-        val task = Runnable { host = runCatching { JcefWebViewHost(url, forceFrames = true) }.getOrNull() }
-        if (SwingUtilities.isEventDispatchThread()) task.run() else SwingUtilities.invokeAndWait(task)
-        return host
-    }
-
     private suspend fun JcefWebViewHost.awaitLoaded(
         deadline: Long,
+        targetUrl: String,
         expectHost: String? = null,
-        /** 复用浏览器时要求 url 已经切到目标地址（否则会读到上一个页面的「已加载」状态）。 */
-        expectUrlPrefix: String? = null,
+        allowedHostAliases: Set<String> = emptySet(),
+        requireTargetPathMatch: Boolean = false,
     ): Boolean {
         while (System.currentTimeMillis() < deadline) {
+            currentCoroutineContext().ensureActive()
             val s = uiState.value
-            val u = s.url
-            val landed = u.isNotBlank() && u != "about:blank" &&
-                !u.startsWith("chrome-error") && !u.startsWith("data:")
-            val hostOk = expectHost == null || u.contains(expectHost, ignoreCase = true)
-            val urlOk = expectUrlPrefix == null || u.startsWith(expectUrlPrefix) || isSamePageUrl(u, expectUrlPrefix)
-            if (!s.isLoading && landed && hostOk && urlOk) return true
-            delay(50) // 100 → 50，页面就绪能早半拍发现
+            val landed = isProbeLanded(
+                actualUrl = s.url,
+                targetUrl = targetUrl,
+                expectHost = expectHost,
+                allowedHostAliases = allowedHostAliases,
+                requireTargetPathMatch = requireTargetPathMatch,
+            )
+            if (!s.isLoading && landed) return true
+            delay(50)
         }
         return false
     }
 
-    /** 等到标题以 [prefix] 开头（用于分块取回时对齐序号，避免读到上一轮的旧值）。 */
-    private suspend fun JcefWebViewHost.awaitProbeTitleWith(prefix: String, deadline: Long): String? {
+    /** 等到本轮 [roundId] 的长度阶段回执或错误回执，丢弃非本轮与非本阶段的标题。 */
+    private suspend fun JcefWebViewHost.awaitLengthReceipt(
+        roundId: String,
+        deadline: Long,
+    ): ProbeReceiptProtocol.LengthReceipt? {
         while (System.currentTimeMillis() < deadline) {
-            val t = uiState.value.title
-            if (t.startsWith(prefix)) return t
-            delay(30)
+            currentCoroutineContext().ensureActive()
+            val parsed = ProbeReceiptProtocol.parseLengthReceipt(uiState.value.title, roundId)
+            if (parsed != ProbeReceiptProtocol.LengthReceipt.Ignored) return parsed
+            delay(50)
         }
         return null
     }
 
-    /** 等带 GAJS 前缀的标题（页面自己也会改标题，要过滤掉）。 */
-    private suspend fun JcefWebViewHost.awaitProbeTitle(deadline: Long): String? {
+    /** 等到本轮 [roundId] 对应序号 [seq] 的分块回执，丢弃非本轮或乱序分块。 */
+    private suspend fun JcefWebViewHost.awaitChunkReceipt(
+        roundId: String,
+        seq: Int,
+        deadline: Long,
+    ): String? {
         while (System.currentTimeMillis() < deadline) {
-            val t = uiState.value.title
-            if (t.startsWith(OK) || t.startsWith(ERR)) return t
-            delay(50)
+            currentCoroutineContext().ensureActive()
+            val chunk = ProbeReceiptProtocol.parseChunkReceipt(uiState.value.title, roundId, seq)
+            if (chunk != null) return chunk
+            delay(30)
         }
         return null
     }

@@ -85,8 +85,10 @@ object Tokens {
             get() = if (IsDark) BgSunken else BgElevatedSolid
 
         /** 统一标准中性悬停底色。
-         * CONSTRAINT: 颜色动画从透明渐变到浅灰/浅红时，零透明端必须使用 `color.copy(alpha = 0f)`，
-         * 禁止用 `Color.Transparent`（RGB 为纯黑），否则中途帧会闪现浓重暗灰。 */
+         * CONSTRAINT: 颜色动画两端须保持同色系或同为实色（`alpha = 1f`）：
+         * 1) 从透明渐变到浅灰/浅红时，零透明端须用 `color.copy(alpha = 0f)`，禁用 `Color.Transparent`（RGB 为纯黑）；
+         * 2) 浅色实底与悬停态互插值时，禁用 `Color.Black.copy(alpha = ...)` 等低透明纯黑作为目标色（须先 `.compositeOver(surface)` 预合成为实色），否则 Oklab 中途帧会闪现浓重暗灰；
+         * 3) 自绘悬停态的 `.clickable` 须显式传 `indication = null`，避免叠加 Material3 默认 ripple 悬停遮罩。 */
         val HoverNeutral: androidx.compose.ui.graphics.Color
             @Composable @ReadOnlyComposable
             get() = LocalGamangaColors.current.hoverNeutral

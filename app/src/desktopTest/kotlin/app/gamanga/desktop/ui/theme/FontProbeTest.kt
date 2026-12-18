@@ -33,7 +33,7 @@ import kotlin.test.assertTrue
  * ——Compose 只按 weight 选一个 typeface，缺字形走**系统**回落，
  * 不会去列表里找第二个家族。所以最终方案是「MiSans 主字体 + [MixedText] 按字符分段给 Inter」。
  *
- * 本测试渲染三行同文对照图到 `screenshots/font-probe.png`：
+ * 本测试渲染三行同文对照图到隔离产物目录（`-Dgamanga.fontProbeOutDir`，默认落盘于构建产物或系统临时目录）：
  * - 第 1 行 MiSans（中文形态基准，应与第 2 行**不同**）
  * - 第 2 行 Inter（中文回落系统字体）
  * - 第 3 行 [MixedText] 混排（中文同第 1 行、拉丁同第 2 行）
@@ -59,7 +59,7 @@ class FontProbeTest {
 
     @Test
     fun `render font comparison sheet`() {
-        val out = File("../screenshots/font-probe.png").absoluteFile
+        val out = resolveProbeOutputFile()
         out.parentFile?.mkdirs()
 
         val scene = ImageComposeScene(width = 760, height = 300, density = Density(1f)) {
@@ -71,10 +71,29 @@ class FontProbeTest {
                 ProbeRow(AppFont.Ui, mixed = true)
             }
         }
-        val image = scene.render()
-        out.writeBytes(image.encodeToData()!!.bytes)
-        scene.close()
+        val bytes = try {
+            val image = scene.render()
+            image.encodeToData()!!.bytes
+        } finally {
+            scene.close()
+        }
+        assertTrue(bytes.isNotEmpty(), "字体探针图渲染结果为空")
+        out.writeBytes(bytes)
+        assertTrue(out.isFile && out.length() > 0L, "字体探针图未写入：${out.path}")
         println("font probe -> ${out.path}")
+    }
+
+    // CONSTRAINT: 探针图必须输出至专用构建/临时产物目录，禁止默认写入源码树旁污染工作区。
+    private fun resolveProbeOutputFile(): File {
+        val configuredDir = System.getProperty("gamanga.fontProbeOutDir")
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+        val outDir = if (configuredDir != null) {
+            File(configuredDir)
+        } else {
+            File(System.getProperty("java.io.tmpdir"), "gamanga-font-probe")
+        }
+        return File(outDir, "font-probe.png").absoluteFile
     }
 
     @Composable

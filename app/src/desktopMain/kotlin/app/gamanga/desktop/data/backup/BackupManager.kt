@@ -12,7 +12,10 @@ import app.gamanga.desktop.data.CustomCoverStore
 import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.data.SearchAll
 import app.gamanga.desktop.data.WebDavClient
+import app.gamanga.desktop.data.WebDavDownloadResult
 import app.gamanga.desktop.data.WebDavEntry
+import app.gamanga.desktop.data.WebDavPutResult
+import app.gamanga.desktop.data.WebDavPutStatus
 import app.gamanga.desktop.data.backupFilename
 import app.gamanga.desktop.data.joinRelativePath
 import app.gamanga.desktop.db.GamangaDatabase
@@ -28,6 +31,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
@@ -75,38 +79,84 @@ class BackupManager(
     fun hasPendingChangesForAutoSync(): Boolean =
         repository.currentSyncGeneration() != lastSyncedGeneration
 
-    fun createConfiguredWebDavClient(): WebDavClient? {
+    fun createConfiguredWebDavClient(
+        requestTimeoutMs: Long = WebDavClient.DEFAULT_REQUEST_TIMEOUT_MS,
+    ): WebDavClient? {
         val url = repository.getPref(WebDavClient.PREF_URL)?.trim().orEmpty()
         val user = repository.getPref(WebDavClient.PREF_USER)?.trim().orEmpty()
         val pass = app.gamanga.desktop.data.SourceConfig.unprotectSecret(
             repository.getPref(WebDavClient.PREF_PASS).orEmpty(),
         )
-        val dir = repository.getPref(WebDavClient.PREF_DIR)?.trim().orEmpty().ifBlank { WebDavClient.BACKUP_DIR }
+        val dir = WebDavClient.resolveConfiguredDir(repository.getPref(WebDavClient.PREF_DIR))
         if (url.isBlank() || user.isBlank() || pass.isBlank()) return null
-        return WebDavClient(baseUrl = url, user = user, pass = pass, dir = dir)
+        return WebDavClient(
+            baseUrl = url,
+            user = user,
+            pass = pass,
+            dir = dir,
+            requestTimeoutMs = requestTimeoutMs,
+        )
     }
 
     // ---- 我们自己的备份格式 ----
 
-    internal fun captureLocalSnapshot(): BackupSnapshot {
-        val mangaRows = queries.selectAllManga().executeAsList()
-        val libraryIds = mangaRows.mapTo(HashSet(mangaRows.size)) { it.id }
-        val progressRows = queries.selectAllProgress().executeAsList().filter { it.mangaId in libraryIds }
-        val chapterRows = queries.selectProgressAndReadChaptersForBackup().executeAsList().filter { it.mangaId in libraryIds }
+    internal fun captureLocalSnapshot(): BackupSnapshot = db.transactionWithResult {
+        // CONSTRAINT: 在同一只读事务内计算统一成员闭包，避免书架外收藏/标签/覆写/书签产生悬空引用或漏导出。
+        val allMangaRows = queries.selectAllMangaRows().executeAsList()
+        val categoryRows = queries.selectAllCategories().executeAsList()
+        val tagRows = queries.selectAllTags().executeAsList()
+        val validCategoryIds = categoryRows.mapTo(HashSet(categoryRows.size)) { it.id }
+        val validTagIds = tagRows.mapTo(HashSet(tagRows.size)) { it.id }
+
+        val allMangaCategoryRows = queries.selectAllMangaCategories().executeAsList()
+        val allBookmarkRows = queries.selectAllBookmarks().executeAsList()
+        val allMetaOverrideRows = queries.selectAllMangaMetaOverrides().executeAsList()
+        val allMangaTagRows = queries.selectAllMangaTags().executeAsList()
+        val allProgressRows = queries.selectAllProgress().executeAsList()
+
+        val catMangaIds = allMangaCategoryRows.asSequence()
+            .filter { it.categoryId in validCategoryIds }
+            .map { it.mangaId }
+            .toHashSet()
+        val tagMangaIds = allMangaTagRows.asSequence()
+            .filter { it.tagId in validTagIds }
+            .map { it.mangaId }
+            .toHashSet()
+        val overrideMangaIds = allMetaOverrideRows.mapTo(HashSet(allMetaOverrideRows.size)) { it.mangaId }
+        val bookmarkMangaIds = allBookmarkRows.mapTo(HashSet(allBookmarkRows.size)) { it.mangaId }
+
+        val mangaRows = allMangaRows.filter { m ->
+            m.inLibrary != 0L ||
+                m.isFavorite != 0L ||
+                m.id in tagMangaIds ||
+                m.id in catMangaIds ||
+                m.id in overrideMangaIds ||
+                m.id in bookmarkMangaIds
+        }
+        val memberIds = mangaRows.mapTo(HashSet(mangaRows.size)) { it.id }
+
+        val progressRows = allProgressRows.filter { it.mangaId in memberIds }
+        val chapterRows = queries.selectChaptersForBackup().executeAsList().filter { it.mangaId in memberIds }
         val prefRows = queries.selectAllPrefs().executeAsList()
             .filterNot { isSensitiveOrDeviceLocalPref(it.key, it.value_) }
-        val categoryRows = queries.selectAllCategories().executeAsList()
-        val mangaCategoryRows = queries.selectAllMangaCategories().executeAsList().filter { it.mangaId in libraryIds }
-        val bookmarkRows = queries.selectAllBookmarks().executeAsList().filter { it.mangaId in libraryIds }
-        val metaOverrideRows = queries.selectAllMangaMetaOverrides().executeAsList().filter { it.mangaId in libraryIds }
-        val tagRows = queries.selectAllTags().executeAsList()
-        val mangaTagRows = queries.selectAllMangaTags().executeAsList().filter { it.mangaId in libraryIds }
+        val mangaCategoryRows = allMangaCategoryRows.filter {
+            it.mangaId in memberIds && it.categoryId in validCategoryIds
+        }
+        val bookmarkRows = allBookmarkRows.filter { it.mangaId in memberIds }
+        val metaOverrideRows = allMetaOverrideRows.filter { it.mangaId in memberIds }
+        val mangaTagRows = allMangaTagRows.filter {
+            it.mangaId in memberIds && it.tagId in validTagIds
+        }
         val smartCollectionRows = queries.selectAllSmartCollections().executeAsList()
+        val now = System.currentTimeMillis()
+        val tombstoneCutoff = if (now > SYNC_TOMBSTONE_TTL_MS) now - SYNC_TOMBSTONE_TTL_MS else 0L
+        val tombstoneRows = queries.selectAllSyncTombstones().executeAsList()
+            .filter { tombstoneCutoff <= 0L || it.updatedAt <= 0L || it.updatedAt >= tombstoneCutoff }
 
-        return BackupSnapshot(
+        BackupSnapshot(
             format = FORMAT_NAME,
             version = FORMAT_VERSION,
-            createdAt = System.currentTimeMillis(),
+            createdAt = now,
             manga = mangaRows.map { m ->
                 BackupMangaRecord(
                     id = m.id,
@@ -171,6 +221,9 @@ class BackupManager(
             smartCollections = smartCollectionRows.map { sc ->
                 BackupSmartCollectionRecord(sc.id, sc.name, sc.ruleJson, sc.pinToBar != 0L, sc.sortOrder, sc.updatedAt)
             },
+            syncTombstones = tombstoneRows.map { tb ->
+                BackupSyncTombstoneRecord(tb.entityType, tb.entityKey, tb.state.toInt(), tb.updatedAt)
+            },
         )
     }
 
@@ -188,18 +241,58 @@ class BackupManager(
         val jsonText = readSingleJson(zip)
             ?: throw BackupFormatException("备份文件里找不到 $ENTRY_NAME（不是 Gaaa漫画 的备份？）")
         val snapshot = parseBackupSnapshotJson(jsonText)
-        applySnapshotToDatabase(snapshot, skipDeviceLocalPrefs = skipDeviceLocalPrefs)
+        applySnapshotToDatabase(
+            snapshot = snapshot,
+            skipDeviceLocalPrefs = skipDeviceLocalPrefs,
+            applyDeletions = false,
+            markDirty = true,
+        )
     }
 
     internal fun applySnapshotToDatabase(
         snapshot: BackupSnapshot,
         skipDeviceLocalPrefs: Boolean,
+        applyDeletions: Boolean = false,
+        markDirty: Boolean = false,
     ): RestoreReport {
         var mangaCount = 0
         var chapterCount = 0
         var progressCount = 0
         var prefsCount = 0
+        val appliedPrefKeys = LinkedHashSet<String>()
+        val restoreNow = System.currentTimeMillis()
         db.transaction {
+            fun markRestoredActive(entityType: String, entityKey: String) {
+                val existing = queries.selectSyncTombstone(entityType, entityKey).executeAsOneOrNull()
+                val ts = if (existing != null && existing.updatedAt > restoreNow) existing.updatedAt else restoreNow
+                queries.upsertSyncTombstone(entityType, entityKey, 1L, ts)
+            }
+            // 先落库同步变更/墓碑台账（按 updatedAt 较新者胜，同时间戳保留存在态），仅双向同步启用删除传播；
+            // 显式历史恢复（applyDeletions = false）不导入备份中的删除墓碑，避免污染后续双向同步。
+            for (tb in snapshot.syncTombstones) {
+                if (!applyDeletions && tb.state == 0) continue
+                val existing = queries.selectSyncTombstone(tb.entityType, tb.entityKey).executeAsOneOrNull()
+                val shouldReplace = existing == null ||
+                    tb.updatedAt > existing.updatedAt ||
+                    (tb.updatedAt == existing.updatedAt && tb.state == 1 && existing.state == 0L)
+                if (shouldReplace) {
+                    queries.upsertSyncTombstone(tb.entityType, tb.entityKey, tb.state.toLong(), tb.updatedAt)
+                }
+            }
+            val effectiveTombstones: Map<Pair<String, String>, BackupSyncTombstoneRecord> =
+                if (applyDeletions) {
+                    queries.selectAllSyncTombstones().executeAsList().associate { row ->
+                        (row.entityType to row.entityKey) to BackupSyncTombstoneRecord(
+                            entityType = row.entityType,
+                            entityKey = row.entityKey,
+                            state = row.state.toInt(),
+                            updatedAt = row.updatedAt,
+                        )
+                    }
+                } else {
+                    emptyMap()
+                }
+
             // 顺序即外键依赖：manga → chapter / progress / category / bookmark；prefs 无依赖放最后
             for (m in snapshot.manga) {
                 val cleanCoverUrl = m.coverUrl?.let(Http::stripSensitiveQueryParams)
@@ -238,6 +331,14 @@ class BackupManager(
                 }
                 if (m.isFavorite) {
                     queries.setFavoriteFlag(1L, m.id)
+                    if (!applyDeletions) {
+                        markRestoredActive(LibraryRepository.SYNC_ENTITY_FAVORITE, m.id)
+                    }
+                } else if (applyDeletions) {
+                    val favTomb = effectiveTombstones[LibraryRepository.SYNC_ENTITY_FAVORITE to m.id]
+                    if (favTomb != null && favTomb.state == 0) {
+                        queries.setFavoriteFlag(0L, m.id)
+                    }
                 }
                 m.bangumiSubjectId?.let { bgmId ->
                     queries.setBangumiSubjectId(bgmId.toLong(), m.id)
@@ -348,6 +449,10 @@ class BackupManager(
                 val cleanName = tag.name.trim()
                 if (cleanName.isEmpty()) continue
                 val norm = tag.normalizedName.ifBlank { app.gamanga.desktop.data.normalizeTagKey(cleanName) }
+                if (applyDeletions) {
+                    val tagTomb = effectiveTombstones[LibraryRepository.SYNC_ENTITY_TAG to norm]
+                    if (tagTomb != null && tagTomb.state == 0 && tagTomb.updatedAt >= tag.createdAt) continue
+                }
                 val existing = queries.selectTagByNormalizedName(norm).executeAsOneOrNull()
                 if (existing != null) {
                     tagIdRemap[tag.id] = existing.id
@@ -363,19 +468,65 @@ class BackupManager(
                         tagIdRemap[tag.id] = fallback?.id ?: newId
                     }
                 }
+                if (!applyDeletions) {
+                    markRestoredActive(LibraryRepository.SYNC_ENTITY_TAG, norm)
+                }
             }
-            val validTagIds = queries.selectAllTags().executeAsList().mapTo(HashSet()) { it.id }
+            if (applyDeletions) {
+                for (existingTag in queries.selectAllTags().executeAsList()) {
+                    val tagTomb = effectiveTombstones[LibraryRepository.SYNC_ENTITY_TAG to existingTag.normalizedName]
+                    if (tagTomb != null && tagTomb.state == 0 && tagTomb.updatedAt >= existingTag.createdAt) {
+                        queries.deleteMangaTagByTag(existingTag.id)
+                        queries.deleteTag(existingTag.id)
+                    }
+                }
+            }
+            val currentTags = queries.selectAllTags().executeAsList()
+            val validTagIds = currentTags.mapTo(HashSet(currentTags.size)) { it.id }
+            val tagNormById = currentTags.associate { it.id to it.normalizedName }
             for (mt in snapshot.mangaTags) {
                 if (mt.mangaId !in knownMangaIds) continue
                 val resolvedTagId = tagIdRemap[mt.tagId] ?: mt.tagId
                 if (resolvedTagId !in validTagIds) continue
+                val norm = tagNormById[resolvedTagId]
+                if (applyDeletions) {
+                    if (norm != null) {
+                        val linkTomb = effectiveTombstones[
+                            LibraryRepository.SYNC_ENTITY_MANGA_TAG to
+                                LibraryRepository.mangaTagTombstoneKey(mt.mangaId, norm),
+                        ]
+                        if (linkTomb != null && linkTomb.state == 0) continue
+                    }
+                }
                 queries.insertMangaTag(mt.mangaId, resolvedTagId)
+                if (!applyDeletions && norm != null) {
+                    markRestoredActive(
+                        LibraryRepository.SYNC_ENTITY_MANGA_TAG,
+                        LibraryRepository.mangaTagTombstoneKey(mt.mangaId, norm),
+                    )
+                }
+            }
+            if (applyDeletions) {
+                for (existingLink in queries.selectAllMangaTags().executeAsList()) {
+                    val norm = tagNormById[existingLink.tagId] ?: continue
+                    val linkTomb = effectiveTombstones[
+                        LibraryRepository.SYNC_ENTITY_MANGA_TAG to
+                            LibraryRepository.mangaTagTombstoneKey(existingLink.mangaId, norm),
+                    ]
+                    if (linkTomb != null && linkTomb.state == 0) {
+                        queries.deleteMangaTag(existingLink.mangaId, existingLink.tagId)
+                    }
+                }
             }
             val existingScById = queries.selectAllSmartCollections().executeAsList().associateBy { it.id }.toMutableMap()
             val existingScByName = existingScById.values.associateBy { it.name }.toMutableMap()
             for (sc in snapshot.smartCollections) {
                 val cleanName = sc.name.trim()
                 if (cleanName.isEmpty()) continue
+                if (applyDeletions) {
+                    val scTomb = effectiveTombstones[LibraryRepository.SYNC_ENTITY_SMART_COLLECTION to sc.id]
+                    if (scTomb != null && scTomb.state == 0 && scTomb.updatedAt >= sc.updatedAt) continue
+                }
                 val remappedRuleJson = app.gamanga.desktop.data.SmartCollectionRule.remapRuleJson(
                     raw = sc.ruleJson,
                     categoryIdRemap = categoryIdRemap,
@@ -384,7 +535,9 @@ class BackupManager(
                 val byId = existingScById[sc.id]
                 val byName = existingScByName[cleanName]
                 val target = byId ?: byName
+                var restoredScId: String? = null
                 if (target != null) {
+                    restoredScId = target.id
                     if (sc.updatedAt > target.updatedAt) {
                         val nameOwner = existingScByName[cleanName]
                         if (nameOwner == null || nameOwner.id == target.id) {
@@ -420,17 +573,39 @@ class BackupManager(
                     queries.selectSmartCollectionByName(cleanName).executeAsOneOrNull()?.let { inserted ->
                         existingScById[inserted.id] = inserted
                         existingScByName[inserted.name] = inserted
+                        restoredScId = inserted.id
+                    }
+                }
+                val activeScId = restoredScId
+                if (!applyDeletions && activeScId != null) {
+                    markRestoredActive(LibraryRepository.SYNC_ENTITY_SMART_COLLECTION, activeScId)
+                }
+            }
+            if (applyDeletions) {
+                for (existingSc in queries.selectAllSmartCollections().executeAsList()) {
+                    val scTomb = effectiveTombstones[LibraryRepository.SYNC_ENTITY_SMART_COLLECTION to existingSc.id]
+                    if (scTomb != null && scTomb.state == 0 && scTomb.updatedAt >= existingSc.updatedAt) {
+                        queries.deleteSmartCollection(existingSc.id)
                     }
                 }
             }
             for ((key, value) in snapshot.prefs) {
                 if (skipDeviceLocalPrefs && isSensitiveOrDeviceLocalPref(key, value)) continue
-                queries.upsertPref(key, sanitizeBackupPrefValue(key, value))
+                val effectiveValue = if (key == app.gamanga.desktop.data.PREF_TAG_ORDER) {
+                    remapTagOrderPrefValue(value, tagIdRemap, validTagIds).joinToString(",")
+                } else {
+                    sanitizeBackupPrefValue(key, value)
+                }
+                queries.upsertPref(key, effectiveValue)
+                appliedPrefKeys += key
                 prefsCount++
             }
         }
         val compatibility = BackupCompatibility.evaluateSnapshot(snapshot)
-        repository.reloadAfterRestore()
+        if (markDirty) {
+            repository.markSyncDataDirty()
+        }
+        repository.reloadAfterRestore(changedPrefKeys = appliedPrefKeys)
         return RestoreReport(mangaCount, chapterCount, progressCount, prefsCount, compatibility)
     }
 
@@ -454,14 +629,24 @@ class BackupManager(
     internal fun resolveLocalModifiedAt(fileModifiedAt: Long = defaultLocalModifiedAt()): Long {
         // CONSTRAINT: Windows NTFS 下 SQLite WAL 文件 mtime 可能滞后，需与库内最新业务时间戳取较大值。
         val maxProgress = queries.selectAllProgress().executeAsList().maxOfOrNull { it.updatedAt } ?: 0L
-        val maxChapterOpened = queries.selectProgressAndReadChaptersForBackup().executeAsList()
+        val maxChapterOpened = queries.selectChaptersForBackup().executeAsList()
             .maxOfOrNull { it.lastOpenedAt } ?: 0L
-        val maxMangaAdded = queries.selectAllManga().executeAsList().maxOfOrNull { it.addedAt } ?: 0L
+        val maxMangaAdded = queries.selectAllMangaRows().executeAsList().maxOfOrNull { it.addedAt } ?: 0L
         val maxBookmarkCreated = queries.selectAllBookmarks().executeAsList().maxOfOrNull { it.createdAt } ?: 0L
         val maxOverrideUpdated = queries.selectAllMangaMetaOverrides().executeAsList().maxOfOrNull { it.updatedAt } ?: 0L
         val maxTagCreated = queries.selectAllTags().executeAsList().maxOfOrNull { it.createdAt } ?: 0L
         val maxScUpdated = queries.selectAllSmartCollections().executeAsList().maxOfOrNull { it.updatedAt } ?: 0L
-        val dbLatest = maxOf(maxProgress, maxChapterOpened, maxMangaAdded, maxBookmarkCreated, maxOverrideUpdated, maxTagCreated, maxScUpdated)
+        val maxTombstoneUpdated = queries.selectAllSyncTombstones().executeAsList().maxOfOrNull { it.updatedAt } ?: 0L
+        val dbLatest = maxOf(
+            maxProgress,
+            maxChapterOpened,
+            maxMangaAdded,
+            maxBookmarkCreated,
+            maxOverrideUpdated,
+            maxTagCreated,
+            maxScUpdated,
+            maxTombstoneUpdated,
+        )
         return maxOf(fileModifiedAt, dbLatest)
     }
 
@@ -470,8 +655,8 @@ class BackupManager(
         keep: Int = DEFAULT_KEEP,
         force: Boolean = false,
         localModifiedAt: Long = resolveLocalModifiedAt(),
-    ): WebDavBackupReport {
-        val gen = repository.currentSyncGeneration()
+    ): WebDavBackupReport = client.withEndpointLock {
+        val genBefore = repository.currentSyncGeneration()
         val bytes = exportBackup()
         client.ensureDir(client.dir)
         // CONSTRAINT: PROPFIND 异常绝不能静默降级为空目录，否则会绕过防反向备份并覆盖销毁云端最新快照。
@@ -483,41 +668,29 @@ class BackupManager(
             throw BackupRemoteNewerException(remoteAt ?: 0L, localModifiedAt)
         }
 
-        // 覆盖前把上一版留成 prev：MOVE 不支持就跳过（宁可少一份历史，也别让备份失败）
-        var movedToPrev = false
+        // CONSTRAINT: 覆盖前仅用 COPY 保留 prev，禁止先 MOVE 清空主槽，确保上传失败或取消时主槽仍可读。
         if (remoteLatest != null) {
-            movedToPrev = suspendRunCatching {
-                client.move(
+            val copiedToPrev = suspendRunCatching {
+                client.copy(
                     joinRelativePath(client.dir, LATEST_BACKUP_NAME),
                     joinRelativePath(client.dir, PREV_BACKUP_NAME),
                 )
             }.getOrDefault(false)
-            if (!movedToPrev) AppLog.w("WebDav", "服务器不支持 MOVE，本次不保留 prev 版本")
+            if (!copiedToPrev) AppLog.w("WebDav", "服务器不支持 COPY，本次不保留 prev 版本")
         }
 
-        val ok = try {
-            client.upload(joinRelativePath(client.dir, LATEST_BACKUP_NAME), bytes)
-        } catch (t: Throwable) {
-            if (movedToPrev) {
-                suspendRunCatching {
-                    client.move(
-                        joinRelativePath(client.dir, PREV_BACKUP_NAME),
-                        joinRelativePath(client.dir, LATEST_BACKUP_NAME),
-                    )
-                }
-            }
-            throw t
-        }
-        if (!ok) {
-            if (movedToPrev) {
-                suspendRunCatching {
-                    client.move(
-                        joinRelativePath(client.dir, PREV_BACKUP_NAME),
-                        joinRelativePath(client.dir, LATEST_BACKUP_NAME),
-                    )
-                }
-            }
-            throw BackupUploadException("上传被服务器拒绝（HTTP 非 2xx）")
+        val putResult = client.uploadConditional(
+            path = joinRelativePath(client.dir, LATEST_BACKUP_NAME),
+            bytes = bytes,
+            ifMatch = if (!force && remoteLatest != null) remoteLatest.etag else null,
+            ifNoneMatch = if (!force && remoteLatest == null) "*" else null,
+        )
+        when (putResult.status) {
+            WebDavPutStatus.SUCCESS -> Unit
+            WebDavPutStatus.PRECONDITION_FAILED ->
+                throw BackupUploadException("云端备份在上传前已被其他设备更新（HTTP 412），请先执行双向同步或重试")
+            WebDavPutStatus.REJECTED ->
+                throw BackupUploadException(webDavPutErrorMessage(putResult.statusCode, "上传"))
         }
 
         // 老版本的时间戳文件：仍按 keep 份保留，其余删掉（不碰 latest/prev）
@@ -535,105 +708,203 @@ class BackupManager(
             "覆盖式备份完成：${bytes.size} 字节 · 本地 ${localModifiedAt} · 云端旧 ${remoteAt ?: "无"}" +
                 if (deleted.isEmpty()) "" else " · 清理旧备份 ${deleted.size} 份",
         )
-        lastSyncedGeneration = gen
-        return WebDavBackupReport(LATEST_BACKUP_NAME, bytes.size.toLong(), deleted)
+        if (repository.currentSyncGeneration() == genBefore) {
+            lastSyncedGeneration = genBefore
+        }
+        WebDavBackupReport(LATEST_BACKUP_NAME, bytes.size.toLong(), deleted)
     }
 
     /**
      * 双向合并同步：
-     * 1. 拉取云端最新快照（若云端尚无备份则直接上传本机快照）；
-     * 2. 纯函数合并（书架求并集、章节已读求并集、阅读进度按 updatedAt 较新胜、分类与书签去重合并，屏蔽本机路径/代理）；
-     * 3. 先将互补更新落入本机数据库，若云端缺数据或进度落后则留存 `prev` 后上传合并后的新快照。
+     * 1. 同进程按规范化端点串行化，拉取云端最新快照及 ETag（若云端尚无备份则以 `If-None-Match: *` 创建）；
+     * 2. 纯函数合并（书架求并集、章节已读求并集、阅读进度按 updatedAt 较新胜、墓碑传播删除、屏蔽本机路径/代理）；
+     * 3. 先将互补更新落入本机数据库，若需回推云端则通过 `COPY`（不支持时回退 `PUT prev`）保留 `prev`，
+     *    再以 `If-Match` 条件上传；遇 HTTP 412 时在有限次数内重拉重合并。
      */
-    suspend fun syncWithWebDav(client: WebDavClient): WebDavSyncReport {
-        val gen = repository.currentSyncGeneration()
-        val report = syncWithTransport(client.asSyncTransport())
-        lastSyncedGeneration = gen
-        return report
+    suspend fun syncWithWebDav(client: WebDavClient): WebDavSyncReport = client.withEndpointLock {
+        val genBefore = repository.currentSyncGeneration()
+        val report = syncWithTransportUnlocked(client.asSyncTransport())
+        if (repository.currentSyncGeneration() == genBefore) {
+            lastSyncedGeneration = genBefore
+        }
+        report
     }
 
-    internal suspend fun syncWithTransport(transport: WebDavSyncTransport): WebDavSyncReport = withContext(Dispatchers.IO) {
-        transport.ensureBackupDir()
-        // CONSTRAINT: 列目录失败必须 fail-fast 中止同步，禁止误判云端为空而用本机数据覆盖云端。
-        val entries = transport.listBackups()
-        val remoteEntry = entries.firstOrNull { it.name == LATEST_BACKUP_NAME }
-        val localSnapshot = captureLocalSnapshot()
+    internal suspend fun syncWithTransport(transport: WebDavSyncTransport): WebDavSyncReport =
+        WebDavClient.endpointMutexFor(transport.endpointKey()).withLock {
+            syncWithTransportUnlocked(transport)
+        }
 
-        if (remoteEntry == null) {
-            if (entries.any { it.name == PREV_BACKUP_NAME }) {
-                throw BackupFormatException("云端主备份缺失但存在上一版备份，已中止同步以防覆盖云端数据")
+    private suspend fun syncWithTransportUnlocked(transport: WebDavSyncTransport): WebDavSyncReport = withContext(Dispatchers.IO) {
+        for (attempt in 0..MAX_SYNC_CONFLICT_RETRIES) {
+            currentCoroutineContext().ensureActive()
+            if (attempt == 0) {
+                transport.ensureBackupDir()
             }
-            val zip = zipSingleEntry(ENTRY_NAME, encodeBackupSnapshotJson(localSnapshot))
-            val ok = transport.uploadBackup(LATEST_BACKUP_NAME, zip)
-            if (!ok) throw BackupUploadException("首次同步上传被服务器拒绝（HTTP 非 2xx）")
+            // CONSTRAINT: 列目录失败必须 fail-fast 中止同步，禁止误判云端为空而用本机数据覆盖云端。
+            val entries = transport.listBackups()
+            val remoteEntry = entries.firstOrNull { it.name == LATEST_BACKUP_NAME }
+            val localSnapshot = captureLocalSnapshot()
+
+            if (remoteEntry == null) {
+                if (entries.any { it.name == PREV_BACKUP_NAME }) {
+                    throw BackupFormatException("云端主备份缺失但存在上一版备份，已中止同步以防覆盖云端数据")
+                }
+                val zip = zipSingleEntry(ENTRY_NAME, encodeBackupSnapshotJson(localSnapshot))
+                val putResult = transport.uploadBackupConditional(
+                    fileName = LATEST_BACKUP_NAME,
+                    bytes = zip,
+                    ifNoneMatch = "*",
+                )
+                when (putResult.status) {
+                    WebDavPutStatus.SUCCESS -> {
+                        return@withContext WebDavSyncReport(
+                            remoteExisted = false,
+                            uploadedMerged = true,
+                            totalMangaCount = localSnapshot.manga.size,
+                            stats = BackupMergeStats(
+                                addedLocalMangaCount = 0,
+                                addedRemoteMangaCount = localSnapshot.manga.size,
+                                updatedLocalProgressCount = 0,
+                                updatedRemoteProgressCount = localSnapshot.progress.size,
+                                newlyReadChaptersCount = 0,
+                                mergedCategoryCount = localSnapshot.categories.size,
+                                mergedBookmarkCount = localSnapshot.bookmarks.size,
+                            ),
+                        )
+                    }
+                    WebDavPutStatus.PRECONDITION_FAILED -> {
+                        if (attempt < MAX_SYNC_CONFLICT_RETRIES) {
+                            AppLog.w("WebDav", "首次同步命中 412 冲突，重拉重合并（第 ${attempt + 1} 次）")
+                            continue
+                        }
+                        throw BackupUploadException("云端主备份并发写入冲突过多（HTTP 412），请稍后重试")
+                    }
+                    WebDavPutStatus.REJECTED ->
+                        throw BackupUploadException(webDavPutErrorMessage(putResult.statusCode, "首次同步上传"))
+                }
+            }
+
+            val remoteDownload = transport.downloadBackupWithMeta(LATEST_BACKUP_NAME)
+            val expectedEtag = remoteDownload.etag ?: remoteEntry.etag
+            val remoteJson = readSingleJson(remoteDownload.bytes)
+                ?: throw BackupFormatException("云端备份损坏：缺少 $ENTRY_NAME")
+            val remoteSnapshot = parseBackupSnapshotJson(remoteJson)
+            val compatibility = BackupCompatibility.evaluateSnapshot(remoteSnapshot)
+            val mergeResult = mergeBackupSnapshots(localSnapshot, remoteSnapshot)
+
+            if (mergeResult.needsLocalApply) {
+                applySnapshotToDatabase(
+                    snapshot = mergeResult.merged,
+                    skipDeviceLocalPrefs = true,
+                    applyDeletions = true,
+                    markDirty = false,
+                )
+            }
+
+            if (mergeResult.needsRemotePush) {
+                // CONSTRAINT: 优先 COPY 保留 prev；服务器不支持 COPY 时直接上传已下载的远端字节为 prev，绝不 MOVE 清空主槽。
+                val copiedPrev = suspendRunCatching {
+                    transport.backupPrev(LATEST_BACKUP_NAME, PREV_BACKUP_NAME)
+                }.getOrDefault(false)
+                if (!copiedPrev) {
+                    suspendRunCatching {
+                        transport.uploadBackup(PREV_BACKUP_NAME, remoteDownload.bytes)
+                    }
+                }
+                val mergedZip = zipSingleEntry(ENTRY_NAME, encodeBackupSnapshotJson(mergeResult.merged))
+                val putResult = transport.uploadBackupConditional(
+                    fileName = LATEST_BACKUP_NAME,
+                    bytes = mergedZip,
+                    ifMatch = expectedEtag,
+                )
+                when (putResult.status) {
+                    WebDavPutStatus.SUCCESS -> Unit
+                    WebDavPutStatus.PRECONDITION_FAILED -> {
+                        if (attempt < MAX_SYNC_CONFLICT_RETRIES) {
+                            AppLog.w("WebDav", "同步回推命中 412 冲突，重拉重合并（第 ${attempt + 1} 次）")
+                            continue
+                        }
+                        throw BackupUploadException("云端主备份并发写入冲突过多（HTTP 412），请稍后重试")
+                    }
+                    WebDavPutStatus.REJECTED ->
+                        throw BackupUploadException(webDavPutErrorMessage(putResult.statusCode, "同步回推上传"))
+                }
+            }
+
+            AppLog.i(
+                "WebDav",
+                "双向同步完成：本地+${mergeResult.stats.addedLocalMangaCount}本/" +
+                    "更新进度${mergeResult.stats.updatedLocalProgressCount}本，云端+${mergeResult.stats.addedRemoteMangaCount}本/" +
+                    "回推=${mergeResult.needsRemotePush}",
+            )
             return@withContext WebDavSyncReport(
-                remoteExisted = false,
-                uploadedMerged = true,
-                totalMangaCount = localSnapshot.manga.size,
-                stats = BackupMergeStats(
-                    addedLocalMangaCount = 0,
-                    addedRemoteMangaCount = localSnapshot.manga.size,
-                    updatedLocalProgressCount = 0,
-                    updatedRemoteProgressCount = localSnapshot.progress.size,
-                    newlyReadChaptersCount = 0,
-                    mergedCategoryCount = localSnapshot.categories.size,
-                    mergedBookmarkCount = localSnapshot.bookmarks.size,
-                ),
+                remoteExisted = true,
+                uploadedMerged = mergeResult.needsRemotePush,
+                totalMangaCount = mergeResult.merged.manga.size,
+                stats = mergeResult.stats,
+                compatibility = compatibility,
             )
         }
+        throw BackupUploadException("云端主备份并发写入冲突过多（HTTP 412），请稍后重试")
+    }
 
-        val remoteZip = transport.downloadBackup(LATEST_BACKUP_NAME)
-        val remoteJson = readSingleJson(remoteZip)
-            ?: throw BackupFormatException("云端备份损坏：缺少 $ENTRY_NAME")
-        val remoteSnapshot = parseBackupSnapshotJson(remoteJson)
-        val compatibility = BackupCompatibility.evaluateSnapshot(remoteSnapshot)
-        val mergeResult = mergeBackupSnapshots(localSnapshot, remoteSnapshot)
-
-        if (mergeResult.needsLocalApply) {
-            applySnapshotToDatabase(mergeResult.merged, skipDeviceLocalPrefs = true)
-        }
-
-        if (mergeResult.needsRemotePush) {
-            suspendRunCatching { transport.backupPrev(LATEST_BACKUP_NAME, PREV_BACKUP_NAME) }
-            val mergedZip = zipSingleEntry(ENTRY_NAME, encodeBackupSnapshotJson(mergeResult.merged))
-            val ok = transport.uploadBackup(LATEST_BACKUP_NAME, mergedZip)
-            if (!ok) throw BackupUploadException("同步回推上传被服务器拒绝（HTTP 非 2xx）")
-        }
-
-        AppLog.i(
-            "WebDav",
-            "双向同步完成：本地+${mergeResult.stats.addedLocalMangaCount}本/" +
-                "更新进度${mergeResult.stats.updatedLocalProgressCount}本，云端+${mergeResult.stats.addedRemoteMangaCount}本/" +
-                "回推=${mergeResult.needsRemotePush}",
-        )
-        WebDavSyncReport(
-            remoteExisted = true,
-            uploadedMerged = mergeResult.needsRemotePush,
-            totalMangaCount = mergeResult.merged.manga.size,
-            stats = mergeResult.stats,
-            compatibility = compatibility,
-        )
+    private fun webDavPutErrorMessage(statusCode: Int, action: String): String = when (statusCode) {
+        405, 501 -> "$action 失败：服务器不支持所需的 WebDAV 写入能力（HTTP $statusCode）"
+        401, 403 -> "$action 失败：账号鉴权或目录权限不足（HTTP $statusCode）"
+        else -> "$action 被服务器拒绝（HTTP $statusCode）"
     }
 
     internal interface WebDavSyncTransport {
+        fun endpointKey(): String = "default-transport"
         suspend fun ensureBackupDir(): Boolean
         suspend fun listBackups(): List<WebDavEntry>
         suspend fun downloadBackup(fileName: String): ByteArray
+        suspend fun downloadBackupWithMeta(fileName: String): WebDavDownloadResult =
+            WebDavDownloadResult(bytes = downloadBackup(fileName), etag = null)
         suspend fun backupPrev(latestName: String, prevName: String): Boolean
         suspend fun uploadBackup(fileName: String, bytes: ByteArray): Boolean
+        suspend fun uploadBackupConditional(
+            fileName: String,
+            bytes: ByteArray,
+            ifMatch: String? = null,
+            ifNoneMatch: String? = null,
+        ): WebDavPutResult {
+            val ok = uploadBackup(fileName, bytes)
+            return WebDavPutResult(
+                status = if (ok) WebDavPutStatus.SUCCESS else WebDavPutStatus.REJECTED,
+                statusCode = if (ok) 200 else 500,
+                etag = null,
+            )
+        }
     }
 
     private fun WebDavClient.asSyncTransport(): WebDavSyncTransport {
         val c = this
         return object : WebDavSyncTransport {
+            override fun endpointKey(): String = c.normalizedEndpointKey()
             override suspend fun ensureBackupDir(): Boolean = c.ensureDir(c.dir)
             override suspend fun listBackups(): List<WebDavEntry> = c.list()
             override suspend fun downloadBackup(fileName: String): ByteArray =
                 c.download(joinRelativePath(c.dir, fileName))
+            override suspend fun downloadBackupWithMeta(fileName: String): WebDavDownloadResult =
+                c.downloadWithMeta(joinRelativePath(c.dir, fileName))
             override suspend fun backupPrev(latestName: String, prevName: String): Boolean =
-                c.move(joinRelativePath(c.dir, latestName), joinRelativePath(c.dir, prevName))
+                c.copy(joinRelativePath(c.dir, latestName), joinRelativePath(c.dir, prevName))
             override suspend fun uploadBackup(fileName: String, bytes: ByteArray): Boolean =
                 c.upload(joinRelativePath(c.dir, fileName), bytes)
+            override suspend fun uploadBackupConditional(
+                fileName: String,
+                bytes: ByteArray,
+                ifMatch: String?,
+                ifNoneMatch: String?,
+            ): WebDavPutResult =
+                c.uploadConditional(
+                    path = joinRelativePath(c.dir, fileName),
+                    bytes = bytes,
+                    ifMatch = ifMatch,
+                    ifNoneMatch = ifNoneMatch,
+                )
         }
     }
 
@@ -753,6 +1024,7 @@ class BackupManager(
         bytes: ByteArray,
         choices: List<MihonImportChoice>,
         mode: MihonImportMode = MihonImportMode.SHELF_ONLY,
+        progressPolicy: MihonProgressConflictPolicy = MihonProgressConflictPolicy.KEEP_EXISTING_OR_NEWER,
         onProgress: (MihonImportProgress) -> Unit = {},
     ): MihonImportReport = withContext(Dispatchers.IO) {
         val parsed = parseMihonBackup(bytes)
@@ -812,7 +1084,7 @@ class BackupManager(
                     pickedCover = choice.pickedCover ?: best.coverUrl,
                 )
             }
-            val result = importOneMihon(m, type, sourceId, existingIds, effective)
+            val result = importOneMihon(m, type, sourceId, existingIds, effective, progressPolicy)
             when (result) {
                 is OneResult.Ok -> {
                     if (result.newManga > 0) {
@@ -827,7 +1099,8 @@ class BackupManager(
             }
         }
         if (mangaImported > 0 || historyRestored > 0) {
-            repository.reloadAfterRestore()
+            repository.markSyncDataDirty()
+            repository.reloadAfterRestore(changedPrefKeys = emptySet())
         }
         MihonImportReport(
             mangaImported = mangaImported,
@@ -877,6 +1150,7 @@ class BackupManager(
         sourceId: String,
         existingIds: Set<String>,
         choice: MihonImportChoice,
+        progressPolicy: MihonProgressConflictPolicy = MihonProgressConflictPolicy.KEEP_EXISTING_OR_NEWER,
     ): OneResult {
         val adapter = adapterResolver(type) ?: return OneResult.Skip("本地未接入该源")
         val mangaId = mangaIdOf(type, sourceId)
@@ -915,6 +1189,7 @@ class BackupManager(
             var bestChapterId: String? = null
             var bestChapterIndex = Int.MIN_VALUE
             var bestLastPageRead = 0L
+            var bestLastReadAt = 0L
             var bestIsUnread = false
             var bestAlreadyCounted = false
             val now = System.currentTimeMillis()
@@ -933,27 +1208,44 @@ class BackupManager(
                     val candidateUnread = !mc.read
                     val isBetter = bestChapterId == null ||
                         (candidateUnread && !bestIsUnread) ||
-                        (candidateUnread == bestIsUnread && ch.index > bestChapterIndex)
+                        (
+                            candidateUnread == bestIsUnread && (
+                                mc.lastReadAt > bestLastReadAt ||
+                                    (mc.lastReadAt == bestLastReadAt && ch.index > bestChapterIndex)
+                                )
+                            )
                     if (isBetter) {
                         bestChapterId = ch.id
                         bestChapterIndex = ch.index
                         bestLastPageRead = mc.lastPageRead
+                        bestLastReadAt = mc.lastReadAt
                         bestIsUnread = candidateUnread
                         bestAlreadyCounted = markedReadNow
                     }
                 }
             }
+            var wroteProgress = false
             if (chaptersToMarkRead.isNotEmpty() || bestChapterId != null) {
                 db.transaction {
                     chaptersToMarkRead.forEach { chId ->
                         queries.markChapterReadAt(now, chId)
                     }
                     if (bestChapterId != null) {
-                        // CONSTRAINT: readingProgress 按 mangaId 单行存储，必须在遍历完成后统一写入最优候选，避免倒序章节覆盖最新进度。
-                        queries.upsertProgress(mangaId, bestChapterId, bestLastPageRead, 0L, now)
+                        // CONSTRAINT: 默认不得用当前时间无条件覆盖本机已有阅读进度，仅补齐缺失或在源时间戳严格更新时更新。
+                        val existingProgress = queries.selectProgressByManga(mangaId).executeAsOneOrNull()
+                        val shouldWrite = when {
+                            existingProgress == null -> true
+                            progressPolicy == MihonProgressConflictPolicy.OVERWRITE_EXISTING -> true
+                            else -> bestLastReadAt > 0L && bestLastReadAt > existingProgress.updatedAt
+                        }
+                        if (shouldWrite) {
+                            val targetUpdatedAt = if (bestLastReadAt > 0L) bestLastReadAt else now
+                            queries.upsertProgress(mangaId, bestChapterId, bestLastPageRead, 0L, targetUpdatedAt)
+                            wroteProgress = true
+                        }
                     }
                 }
-                if (bestChapterId != null && !bestAlreadyCounted) history++
+                if (wroteProgress && !bestAlreadyCounted) history++
             }
             OneResult.Ok(newManga, newChapters, history, coverRestored)
         } catch (e: kotlinx.coroutines.CancellationException) {
@@ -977,30 +1269,59 @@ class BackupManager(
         return baos.toByteArray()
     }
 
-    /** 取 ZIP 里第一个 `.json` 条目（带解压上限防 Zip Bomb）；没有返回 null。 */
-    private fun readSingleJson(zip: ByteArray): String? {
+    /**
+     * 取 ZIP 里第一个 `.json` 条目，并对整包压缩体积、条目总数、单条目与跨所有条目（含跳过条目）累计解压体积施加上限。
+     */
+    internal fun readSingleJson(
+        zip: ByteArray,
+        maxCompressedBytes: Long = MAX_COMPRESSED_BACKUP_BYTES,
+        maxTotalUncompressedBytes: Long = MAX_BACKUP_UNCOMPRESSED_BYTES,
+        maxEntryUncompressedBytes: Long = MAX_BACKUP_ENTRY_UNCOMPRESSED_BYTES,
+        maxEntries: Int = MAX_BACKUP_ZIP_ENTRIES,
+    ): String? {
+        if (zip.size.toLong() > maxCompressedBytes) {
+            throw BackupFormatException("备份压缩包体积超过安全上限（${(maxCompressedBytes / (1024 * 1024)).coerceAtLeast(1)} MB）")
+        }
+        var jsonBytes: ByteArray? = null
+        var entryCount = 0
+        var totalUncompressed = 0L
+        val buf = ByteArray(16 * 1024)
         ZipInputStream(zip.inputStream()).use { zis ->
             var entry = zis.nextEntry
             while (entry != null) {
-                if (!entry.isDirectory && entry.name.endsWith(".json")) {
-                    val out = ByteArrayOutputStream()
-                    val buf = ByteArray(16 * 1024)
-                    var total = 0L
+                entryCount++
+                if (entryCount > maxEntries) {
+                    throw BackupFormatException("备份压缩包条目数超过安全上限（$maxEntries）")
+                }
+                if (!entry.isDirectory) {
+                    val capture = jsonBytes == null && entry.name.endsWith(".json")
+                    val out = if (capture) ByteArrayOutputStream() else null
+                    var entryBytes = 0L
                     while (true) {
                         val n = zis.read(buf)
                         if (n < 0) break
-                        total += n
-                        if (total > MAX_BACKUP_UNCOMPRESSED_BYTES) {
-                            throw BackupFormatException("备份文件解压体积超过安全上限（64 MB）")
+                        entryBytes += n
+                        totalUncompressed += n
+                        if (entryBytes > maxEntryUncompressedBytes) {
+                            throw BackupFormatException(
+                                "备份条目解压体积超过安全上限（${(maxEntryUncompressedBytes / (1024 * 1024)).coerceAtLeast(1)} MB）",
+                            )
                         }
-                        out.write(buf, 0, n)
+                        if (totalUncompressed > maxTotalUncompressedBytes) {
+                            throw BackupFormatException(
+                                "备份文件总解压体积超过安全上限（${(maxTotalUncompressedBytes / (1024 * 1024)).coerceAtLeast(1)} MB）",
+                            )
+                        }
+                        out?.write(buf, 0, n)
                     }
-                    return out.toByteArray().toString(Charsets.UTF_8)
+                    if (capture && out != null) {
+                        jsonBytes = out.toByteArray()
+                    }
                 }
                 entry = zis.nextEntry
             }
         }
-        return null
+        return jsonBytes?.toString(Charsets.UTF_8)
     }
 
     companion object {
@@ -1019,11 +1340,52 @@ class BackupManager(
         /** 覆盖前保留的上一版。 */
         const val PREV_BACKUP_NAME = "gamanga-prev.zip"
 
-        /** 单备份 JSON 解压上限（防 Zip Bomb OOM）。 */
+        /** 压缩备份文件读取上限（防大文件 OOM）。 */
+        const val MAX_COMPRESSED_BACKUP_BYTES = 32L * 1024L * 1024L
+
+        /** 纯配置 JSON 文件读取上限。 */
+        const val MAX_SETTINGS_JSON_BYTES = 4L * 1024L * 1024L
+
+        /** 单备份 ZIP 总解压上限（防 Zip Bomb OOM）。 */
         const val MAX_BACKUP_UNCOMPRESSED_BYTES = 64L * 1024L * 1024L
+
+        /** 单条目解压上限。 */
+        const val MAX_BACKUP_ENTRY_UNCOMPRESSED_BYTES = 64L * 1024L * 1024L
+
+        /** 单备份 ZIP 允许的最大条目数。 */
+        const val MAX_BACKUP_ZIP_ENTRIES = 64
+
+        /** 双向同步命中 HTTP 412 冲突时的最大重拉重合并次数。 */
+        const val MAX_SYNC_CONFLICT_RETRIES = 3
 
         /** 退出时自动 WebDAV 同步开关（采用 backup. 前缀以允许纯配置 JSON 迁移开关本身）。 */
         const val PREF_AUTO_SYNC_ON_EXIT = "backup.autoSyncWebDavOnExit"
+
+        /** 读取本地备份/配置文件前的有界流校验，避免将超大或恶意文件一次性读入堆内存。 */
+        fun readFileBounded(file: File, maxBytes: Long, label: String = "文件"): ByteArray {
+            if (!file.isFile) {
+                throw BackupFormatException("${label}不存在或不是普通文件")
+            }
+            val limitMb = (maxBytes / (1024L * 1024L)).coerceAtLeast(1L)
+            if (file.length() > maxBytes) {
+                throw BackupFormatException("${label}体积超过安全上限（${limitMb} MB）")
+            }
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(16 * 1024)
+            var total = 0L
+            file.inputStream().use { input ->
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    total += n
+                    if (total > maxBytes) {
+                        throw BackupFormatException("${label}体积超过安全上限（${limitMb} MB）")
+                    }
+                    out.write(buf, 0, n)
+                }
+            }
+            return out.toByteArray()
+        }
     }
 }
 

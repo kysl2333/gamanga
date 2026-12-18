@@ -8,6 +8,9 @@ import app.gamanga.desktop.source.FolderImportMode
 import app.gamanga.desktop.source.LocalMangaSource
 import app.gamanga.desktop.source.isSupportedArchivePath
 import app.gamanga.desktop.ui.shell.LocalComposeWindow
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.awt.Component
 import java.awt.Container
 import java.awt.datatransfer.DataFlavor
@@ -37,6 +40,17 @@ internal fun collectImportableTargets(
         }
     }
     return result.toList()
+}
+
+/**
+ * 在 IO 调度器上异步执行目录/归档导入目标发现，避免在文件选择或拖放回调里阻塞 EDT。
+ */
+internal suspend fun collectImportableTargetsAsync(
+    files: List<File>,
+    mode: FolderImportMode = FolderImportMode.AUTO_SMART,
+    ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+): List<Path> = withContext(ioDispatcher) {
+    collectImportableTargets(files, mode)
 }
 
 /**

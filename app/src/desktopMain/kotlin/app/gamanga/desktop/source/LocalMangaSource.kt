@@ -298,10 +298,20 @@ internal object LocalArchiveImageReader {
     internal fun listZipEntries(zipPath: Path): List<String> {
         NativeArchiveBridge.listZipEntries(zipPath)?.let { return it }
         return openZipReadingEntry(zipPath) { zip ->
-            zip.entries().asSequence()
-                .filterNot { it.isDirectory }
-                .map { it.name }
-                .toList()
+            val result = ArrayList<String>()
+            val entries = zip.entries()
+            var count = 0
+            while (entries.hasMoreElements()) {
+                val entry = entries.nextElement()
+                count++
+                if (count > LocalArchiveContainer.MAX_ARCHIVE_ENTRIES) {
+                    throw IllegalStateException("压缩包条目数超过安全上限（>${LocalArchiveContainer.MAX_ARCHIVE_ENTRIES}）")
+                }
+                if (!entry.isDirectory) {
+                    result += entry.name
+                }
+            }
+            result
         }
     }
 
@@ -353,6 +363,16 @@ object LocalMangaSource : SourceAdapter {
         val sub = encoder.encodeToString(subDirPrefix.toByteArray(StandardCharsets.UTF_8))
         return "s_${z}.$sub"
     }
+
+    internal fun encodeArchiveRootChapterId(zip: Path): String = "r_" + encodePathId(zip)
+
+    private fun archiveEntryDir(entryName: String): String {
+        val norm = entryName.replace('\\', '/')
+        return if ('/' in norm) norm.substringBeforeLast('/') else ""
+    }
+
+    private fun shouldSplitArchiveGroups(grouped: Map<String, List<String>>): Boolean =
+        grouped.size > 1 && grouped.keys.count { it.isNotEmpty() } > 1
 
     /** 探测并构建本地路径（文件夹或 `.cbz` / `.zip`）对应的详情与章节目录。 */
     fun inspectPath(
@@ -626,17 +646,19 @@ object LocalMangaSource : SourceAdapter {
 
         val comicInfo = inspected.meta
         val chapters = if (!inspected.preserveOrder) {
-            val grouped = imageEntries.groupBy { name ->
-                val norm = name.replace('\\', '/')
-                if ('/' in norm) norm.substringBeforeLast('/') else ""
-            }
-            if (grouped.size > 1 && grouped.keys.count { it.isNotEmpty() } > 1) {
+            val grouped = imageEntries.groupBy(::archiveEntryDir)
+            if (shouldSplitArchiveGroups(grouped)) {
                 grouped.entries
                     .sortedWith { a, b -> naturalCompare(a.key, b.key) }
                     .mapIndexed { idx, (subDir, imgs) ->
                         val label = subDir.substringAfterLast('/').ifBlank { archive.nameWithoutExtension }
+                        val chapterId = if (subDir.isEmpty()) {
+                            encodeArchiveRootChapterId(archive)
+                        } else {
+                            encodeArchiveChapterId(archive, subDir)
+                        }
                         SourceChapter(
-                            id = encodeArchiveChapterId(archive, subDir),
+                            id = chapterId,
                             name = label,
                             index = idx,
                             pageCount = imgs.size,
@@ -714,13 +736,30 @@ object LocalMangaSource : SourceAdapter {
                 val dir = decodePathId(chapterId.removePrefix("d_")) ?: return emptyList()
                 listDirImages(dir).map { file -> PageImage(url = file.toUri().toString(), mediaAccess = MediaAccess.TRUSTED_LOCAL) }
             }
+            chapterId.startsWith("r_") -> {
+                val archive = decodePathId(chapterId.removePrefix("r_")) ?: return emptyList()
+                if (!archive.isRegularFile()) return emptyList()
+                val inspected = LocalArchiveContainer.inspect(archive) ?: return emptyList()
+                inspected.orderedImageEntries
+                    .filter { archiveEntryDir(it).isEmpty() }
+                    .map { entryName -> PageImage(url = LocalArchiveImageReader.buildUri(archive, entryName), mediaAccess = MediaAccess.TRUSTED_LOCAL) }
+            }
             chapterId.startsWith("z_") -> {
                 val archive = decodePathId(chapterId.removePrefix("z_")) ?: return emptyList()
                 if (!archive.isRegularFile()) return emptyList()
-                LocalArchiveContainer.inspect(archive)
-                    ?.orderedImageEntries
-                    .orEmpty()
-                    .map { entryName -> PageImage(url = LocalArchiveImageReader.buildUri(archive, entryName), mediaAccess = MediaAccess.TRUSTED_LOCAL) }
+                val inspected = LocalArchiveContainer.inspect(archive) ?: return emptyList()
+                val entries = if (!inspected.preserveOrder) {
+                    val grouped = inspected.orderedImageEntries.groupBy(::archiveEntryDir)
+                    // CONSTRAINT: 兼容历史数据库中混合归档根分组复用 z_ 前缀的章节 ID，仅返回根层图片避免重复读出子目录章节。
+                    if ("" in grouped && shouldSplitArchiveGroups(grouped)) {
+                        grouped.getValue("")
+                    } else {
+                        inspected.orderedImageEntries
+                    }
+                } else {
+                    inspected.orderedImageEntries
+                }
+                entries.map { entryName -> PageImage(url = LocalArchiveImageReader.buildUri(archive, entryName), mediaAccess = MediaAccess.TRUSTED_LOCAL) }
             }
             chapterId.startsWith("s_") -> {
                 val body = chapterId.removePrefix("s_")

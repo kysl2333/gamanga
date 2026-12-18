@@ -118,7 +118,35 @@ tasks.withType<Test>().configureEach {
     System.getProperty("gamanga.contract")?.let { systemProperty("gamanga.contract", it) }
     System.getProperty("gamanga.network")?.let { systemProperty("gamanga.network", it) }
     System.getProperty("gamanga.perf")?.let { systemProperty("gamanga.perf", it) }
-    if (System.getProperty("gamanga.excludeWebView") == "1") {
+
+    // CONSTRAINT: 测试进程默认强制隔离 LOCALAPPDATA 到构建目录，避免读写宿主日常数据；
+    // 仅在显式提供 gamanga.testLocalAppData / GAMANGA_TEST_LOCALAPPDATA 时使用指定隔离路径。
+    val explicitTestLocalAppData = providers.systemProperty("gamanga.testLocalAppData").orNull
+        ?: providers.gradleProperty("gamanga.testLocalAppData").orNull
+        ?: providers.environmentVariable("GAMANGA_TEST_LOCALAPPDATA").orNull
+    val isolatedLocalAppDataDir = if (!explicitTestLocalAppData.isNullOrBlank()) {
+        File(explicitTestLocalAppData.trim()).absoluteFile
+    } else {
+        layout.buildDirectory.dir("test-localappdata").get().asFile.absoluteFile
+    }
+    environment("LOCALAPPDATA", isolatedLocalAppDataDir.absolutePath)
+
+    val fontProbeOutDir = System.getProperty("gamanga.fontProbeOutDir")
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
+        ?: layout.buildDirectory.dir("test-artifacts/font-probe").get().asFile.absolutePath
+    systemProperty("gamanga.fontProbeOutDir", fontProbeOutDir)
+
+    doFirst {
+        isolatedLocalAppDataDir.mkdirs()
+    }
+
+    // CONSTRAINT: CefApp 为进程级单例，默认排除 WebViewIntegrationTest 以避免与非 WebView 单测混跑或触发图形上下文依赖；
+    // 仅在显式传 -Dgamanga.includeWebView=1 或 -Dgamanga.excludeWebView=0（且未同时传 excludeWebView=1）时纳入。
+    val includeWebView = System.getProperty("gamanga.includeWebView") == "1" ||
+        System.getProperty("gamanga.excludeWebView") == "0"
+    val excludeWebView = System.getProperty("gamanga.excludeWebView") == "1" || !includeWebView
+    if (excludeWebView) {
         exclude("**/WebViewIntegrationTest*")
     }
 }

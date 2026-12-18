@@ -56,6 +56,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.gamanga.desktop.core.filterFavoritesForMode
+import app.gamanga.desktop.data.CompiledZhQuery
 import app.gamanga.desktop.data.CoverCache
 import app.gamanga.desktop.data.DownloadManager
 import app.gamanga.desktop.data.LibraryRepository
@@ -86,6 +88,27 @@ import app.gamanga.desktop.ui.theme.Tokens
 import app.gamanga.desktop.ui.theme.pressScale
 import kotlinx.coroutines.delay
 
+/** 组合纯本地模式过滤与预编译搜索词匹配过滤收藏条目（仅 UI 层过滤，恢复正常模式后完整展示）。 */
+internal fun filterFavoriteItems(
+    items: List<LibraryRepository.ShelfItem>,
+    pureLocalMode: Boolean,
+    compiledQuery: CompiledZhQuery,
+): List<LibraryRepository.ShelfItem> {
+    val visibleInMode = filterFavoritesForMode(items, pureLocalMode)
+    return if (compiledQuery.isEmpty) {
+        visibleInMode
+    } else {
+        visibleInMode.filter { compiledQuery.matches(it.entry.title, it.entry.author) }
+    }
+}
+
+/** 组合纯本地模式过滤与搜索词匹配过滤收藏条目（仅 UI 层过滤，恢复正常模式后完整展示）。 */
+internal fun filterFavoriteItems(
+    items: List<LibraryRepository.ShelfItem>,
+    pureLocalMode: Boolean,
+    query: String,
+): List<LibraryRepository.ShelfItem> = filterFavoriteItems(items, pureLocalMode, ZhSearch.compile(query))
+
 /** 收藏视图：独立展示 `isFavorite = 1` 的作品（即使未加入书架也可留存），支持右键菜单、自定义封面与多选。 */
 @Composable
 internal fun FavoritesScreen(
@@ -93,8 +116,12 @@ internal fun FavoritesScreen(
     downloadManager: DownloadManager,
     onRead: (ReaderTarget) -> Unit,
     onOpenBrowser: (url: String, domain: String) -> Unit,
+    pureLocalMode: Boolean = false,
 ) {
-    val favoriteItems by repository.favoriteItems.collectAsState()
+    val rawFavoriteItems by repository.favoriteItems.collectAsState()
+    val favoriteItems = remember(rawFavoriteItems, pureLocalMode) {
+        filterFavoritesForMode(rawFavoriteItems, pureLocalMode)
+    }
     val libraryItems by repository.libraryItems.collectAsState()
     val allTags by repository.tags.collectAsState()
     val mangaTagMap by repository.mangaTagMap.collectAsState()
@@ -109,9 +136,9 @@ internal fun FavoritesScreen(
     val coverController = rememberCustomCoverController(undo, scope)
     val detail = rememberDetailHostState(repository, downloadManager)
 
-    val filtered = remember(favoriteItems, query) {
-        if (query.isBlank()) favoriteItems
-        else favoriteItems.filter { ZhSearch.matches(it.entry.title, it.entry.author, query) }
+    val compiledQuery = remember(query) { ZhSearch.compile(query) }
+    val filtered = remember(rawFavoriteItems, pureLocalMode, compiledQuery) {
+        filterFavoriteItems(rawFavoriteItems, pureLocalMode, compiledQuery)
     }
 
     LaunchedEffect(hint) {
@@ -119,6 +146,12 @@ internal fun FavoritesScreen(
             delay(3_000)
             hint = null
         }
+    }
+
+    // 切换纯本地模式时关闭可能指向已隔离条目的浮层
+    LaunchedEffect(pureLocalMode) {
+        ctx = null
+        tagEditItem = null
     }
 
     // 筛选或移除收藏后同步收缩多选选中集，避免误操作不可见项

@@ -48,3 +48,34 @@ jobs:
           name: desktop-test-reports
           path: app/build/reports/tests/desktopTest
           if-no-files-found: ignore
+
+  rust-sidecar:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: sidecar
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Pinned Rust Toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: clippy, rustfmt
+
+      - name: Rust Clippy (locked, 0-warning gate)
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Rust Workspace Tests (locked)
+        run: cargo test --locked --workspace
+
+      - name: Build Rust Release Artifacts (both DLLs + fallback CLI)
+        run: |
+          cargo build --locked --workspace --release --lib --bin gamanga-ocr-worker
+          foreach ($f in @("target/release/gamanga_ai_core.dll", "target/release/gamanga_archive_core.dll", "target/release/gamanga-ocr-worker.exe")) {
+            if (-not (Test-Path $f) -or (Get-Item $f).Length -le 0) {
+              throw "Missing or empty release artifact: $f"
+            }
+          }

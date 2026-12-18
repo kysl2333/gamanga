@@ -46,6 +46,7 @@ import app.gamanga.desktop.core.translate.TranslateTargetLang
 import app.gamanga.desktop.core.translate.TranslateTextDirection
 import app.gamanga.desktop.core.upscale.UpscaleModelId
 import app.gamanga.desktop.model.CropMode
+import app.gamanga.desktop.model.CropRect
 import app.gamanga.desktop.model.READER_DISPLAY_MAX_PIXELS
 import app.gamanga.desktop.model.READER_DISPLAY_MAX_SIDE
 import app.gamanga.desktop.model.ReaderCropSettings
@@ -85,7 +86,7 @@ internal fun PageSpread(
     upscaleModel: UpscaleModelId? = null,
     upscaleGpu: Boolean = true,
     upscaleRevision: Int = 0,
-    onPageBoundsChanged: (pageIndex: Int, boundsInRoot: Rect) -> Unit = { _, _ -> },
+    onPageBoundsChanged: (pageIndex: Int, boundsInRoot: PageCoordinateBounds) -> Unit = { _, _ -> },
     pageTranslations: Map<Int, List<AiTranslateItem>> = emptyMap(),
     showTranslationOverlay: Boolean = false,
     translateTextDirection: TranslateTextDirection = TranslateTextDirection.AUTO,
@@ -261,12 +262,29 @@ internal fun PageSpread(
                         Spacer(Modifier.width(seamDp.dp))
                     }
                     val page = pages[actualIdx]
+                    val pageAlignment = when {
+                        orderedIndices.size == 2 && i == 0 -> Alignment.CenterEnd
+                        orderedIndices.size == 2 && i == 1 -> Alignment.CenterStart
+                        else -> Alignment.Center
+                    }
+                    val effectiveCrop = if (cropSettings.mode == CropMode.MANUAL) {
+                        cropSettings.manualCropRect() ?: CropRect.FULL
+                    } else {
+                        CropRect.FULL
+                    }
                     Box(
                         Modifier
                             .height(cellHeight.dp)
                             .aspectRatio(ratios[i], matchHeightConstraintsFirst = true)
                             .onGloballyPositioned { coords ->
-                                onPageBoundsChanged(actualIdx, coords.boundsInRoot())
+                                onPageBoundsChanged(
+                                    actualIdx,
+                                    pageCoordinateBoundsOf(
+                                        coords = coords,
+                                        displayedAspectRatio = ratios[i],
+                                        alignment = pageAlignment,
+                                    ),
+                                )
                             }
                     ) {
                         RemoteImage(
@@ -274,11 +292,7 @@ internal fun PageSpread(
                             contentDescription = "第 ${actualIdx + 1} 页",
                             modifier = Modifier.fillMaxSize(),
                             contentScale = ContentScale.Fit,
-                            alignment = when {
-                                orderedIndices.size == 2 && i == 0 -> Alignment.CenterEnd
-                                orderedIndices.size == 2 && i == 1 -> Alignment.CenterStart
-                                else -> Alignment.Center
-                            },
+                            alignment = pageAlignment,
                             filterQuality = FilterQuality.High,
                             headers = page.requestHeaders(),
                             loadDelayMillis = loadDelayMillis,
@@ -300,6 +314,10 @@ internal fun PageSpread(
                                 items = overlayItems,
                                 textDirection = translateTextDirection,
                                 targetLang = translateTargetLang,
+                                crop = effectiveCrop,
+                                rotationDegrees = rotationDegrees,
+                                displayedAspectRatio = ratios[i],
+                                alignment = pageAlignment,
                                 modifier = Modifier.fillMaxSize(),
                             )
                         }

@@ -1,8 +1,13 @@
 package app.gamanga.desktop.data
 
+import app.cash.sqldelight.db.QueryResult
+import app.cash.sqldelight.db.SqlCursor
+import app.cash.sqldelight.db.SqlDriver
+import app.cash.sqldelight.db.SqlPreparedStatement
 import app.cash.sqldelight.driver.jdbc.sqlite.JdbcSqliteDriver
 import app.gamanga.desktop.db.GamangaDatabase
 import app.gamanga.desktop.model.SourceType
+import app.gamanga.desktop.model.UpdateFeedEntry
 import app.gamanga.desktop.source.SourceAdapter
 import app.gamanga.desktop.source.SourceChapter
 import app.gamanga.desktop.source.SourceManga
@@ -10,6 +15,9 @@ import app.gamanga.desktop.source.PageImage
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeout
+import java.time.LocalDate
+import java.time.ZoneId
+import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -32,6 +40,11 @@ class ChapterRefreshPolicyTest {
         val driver = JdbcSqliteDriver("jdbc:sqlite::memory:")
         GamangaDatabase.Schema.create(driver)
         db = GamangaDatabase(driver)
+        ChapterRefresh.resetForTest()
+    }
+
+    @AfterTest
+    fun teardown() {
         ChapterRefresh.resetForTest()
     }
 
@@ -264,5 +277,186 @@ class ChapterRefreshPolicyTest {
         assertEquals(1, result.updated)
         assertEquals(4, r.chapterCountOf(komgaId))
         assertTrue(result.message.contains("已跳过 1 部拷贝漫画"))
+    }
+
+    private class CountingSqlDriver(
+        private val delegate: SqlDriver,
+    ) : SqlDriver by delegate {
+        val executedSqls = java.util.concurrent.CopyOnWriteArrayList<String>()
+        @Volatile
+        var recordOnlyThread: Thread? = null
+
+        override fun <R> executeQuery(
+            identifier: Int?,
+            sql: String,
+            mapper: (SqlCursor) -> QueryResult<R>,
+            parameters: Int,
+            binders: (SqlPreparedStatement.() -> Unit)?,
+        ): QueryResult<R> {
+            val target = recordOnlyThread
+            if (target == null || Thread.currentThread() == target) {
+                executedSqls += sql
+            }
+            return delegate.executeQuery(identifier, sql, mapper, parameters, binders)
+        }
+    }
+
+    @Test
+    fun `recompute uses single batch chapter count query instead of N per-book queries`() = runBlocking {
+        val baseDriver = JdbcSqliteDriver("jdbc:sqlite::memory:")
+        try {
+            GamangaDatabase.Schema.create(baseDriver)
+            val countingDriver = CountingSqlDriver(baseDriver)
+            val countingDb = GamangaDatabase(countingDriver)
+            val r = LibraryRepository(countingDb)
+
+            val mangaIds = (1..15).map { i ->
+                r.importFromSource(SourceType.KOMGA, SourceManga("kg-$i", "书$i"), chapters(2))
+            }
+            withTimeout(2_000) { r.shelfItems.first { it.size == 15 } }
+            mangaIds.forEach { ChapterRefresh.clear(r, it) }
+            // 给前 5 本新增章节，验证绿点批量重算结果准确
+            mangaIds.take(5).forEach { id -> r.syncChapters(id, chapters(5)) }
+
+            countingDriver.recordOnlyThread = Thread.currentThread()
+            countingDriver.executedSqls.clear()
+            try {
+                ChapterRefresh.recompute(r)
+            } finally {
+                countingDriver.recordOnlyThread = null
+            }
+
+            val perBookCountQueries = countingDriver.executedSqls.count { sql ->
+                sql.contains("SELECT COUNT(*) FROM chapter WHERE mangaId = ?", ignoreCase = true)
+            }
+            val batchShelfQueries = countingDriver.executedSqls.count { sql ->
+                sql.contains("FROM manga m", ignoreCase = true) && sql.contains("chapterCount", ignoreCase = true)
+            }
+            assertEquals(0, perBookCountQueries, "绿点重算不得逐书调用 SELECT COUNT(*) FROM chapter WHERE mangaId = ?")
+            assertEquals(1, batchShelfQueries, "绿点重算应仅执行 1 次书架批量章节计数快照查询")
+            assertEquals(5, ChapterRefresh.pending.value.size)
+            mangaIds.take(5).forEach { id ->
+                assertEquals(3, ChapterRefresh.pending.value[id])
+            }
+        } finally {
+            baseDriver.close()
+        }
+    }
+
+    @Test
+    fun `repeated refresh with identical chapters does not duplicate update feed while preserving green dot`() = runBlocking {
+        val r = repo()
+        val id = r.importFromSource(SourceType.KOMGA, SourceManga("kg-feed", "连载书"), chapters(2))
+        withTimeout(2_000) { r.shelfItems.first { it.size == 1 } }
+        ChapterRefresh.clear(r, id)
+
+        val zone = ZoneId.systemDefault()
+        var nowMs = LocalDate.of(2026, 6, 1).atTime(10, 0).atZone(zone).toInstant().toEpochMilli()
+        ChapterRefresh.nowMillisForTest = { nowMs }
+
+        // 首次刷新发现 +2 话
+        assertEquals(1, ChapterRefresh.run(r, "test", skipSources = emptySet()) { adapter { chapters(4) } }.updated)
+        assertEquals(2, ChapterRefresh.pending.value[id], "未打开详情前绿点应保持 +2")
+        assertEquals(1, r.updateFeed.value.size)
+        assertEquals(2, r.updateFeed.value.single().addedCount)
+        assertEquals(4, r.updateFeed.value.single().totalChapters)
+
+        // 未打开详情连续刷新相同目录：更新流不得重复累加，绿点保持 +2
+        nowMs += 30 * 60_000L
+        assertEquals(1, ChapterRefresh.run(r, "test", skipSources = emptySet()) { adapter { chapters(4) } }.updated)
+        assertEquals(2, ChapterRefresh.pending.value[id], "重复刷新相同目录时绿点未读数必须保留")
+        assertEquals(1, r.updateFeed.value.size)
+        assertEquals(2, r.updateFeed.value.single().addedCount, "相同目录连续刷新不能重复累加更新流")
+
+        // 真正再多 1 话：更新流只增 1（累计 3），绿点变为 3
+        nowMs += 30 * 60_000L
+        assertEquals(1, ChapterRefresh.run(r, "test", skipSources = emptySet()) { adapter { chapters(5) } }.updated)
+        assertEquals(3, ChapterRefresh.pending.value[id])
+        assertEquals(1, r.updateFeed.value.size)
+        assertEquals(3, r.updateFeed.value.single().addedCount, "真正多 1 话时更新流只应增量 +1")
+        assertEquals(5, r.updateFeed.value.single().totalChapters)
+        assertEquals("第5话", r.updateFeed.value.single().latestChapterName)
+    }
+
+    @Test
+    fun `cross midnight refresh avoids spurious next day bucket and records only new increment`() = runBlocking {
+        val r = repo()
+        val id = r.importFromSource(SourceType.KOMGA, SourceManga("kg-midnight", "跨午夜书"), chapters(2))
+        withTimeout(2_000) { r.shelfItems.first { it.size == 1 } }
+        ChapterRefresh.clear(r, id)
+
+        val zone = ZoneId.systemDefault()
+        val day1Late = LocalDate.of(2026, 6, 1).atTime(23, 50).atZone(zone).toInstant().toEpochMilli()
+        val day2Early = LocalDate.of(2026, 6, 2).atTime(0, 10).atZone(zone).toInstant().toEpochMilli()
+        val day2Later = LocalDate.of(2026, 6, 2).atTime(0, 25).atZone(zone).toInstant().toEpochMilli()
+
+        var nowMs = day1Late
+        ChapterRefresh.nowMillisForTest = { nowMs }
+        assertEquals(1, ChapterRefresh.run(r, "test", skipSources = emptySet()) { adapter { chapters(4) } }.updated)
+        assertEquals(1, r.updateFeed.value.size)
+        assertEquals(2, r.updateFeed.value.single().addedCount)
+
+        // 跨午夜后刷新相同目录：不得生成次日重复组，且保留绿点
+        nowMs = day2Early
+        assertEquals(1, ChapterRefresh.run(r, "test", skipSources = emptySet()) { adapter { chapters(4) } }.updated)
+        assertEquals(1, r.updateFeed.value.size, "跨午夜刷新相同目录不得生成新的一天记录")
+        assertEquals(2, r.updateFeed.value.single().addedCount)
+        assertEquals(2, ChapterRefresh.pending.value[id])
+
+        // 跨午夜后真正新增 1 话：次日组只记 +1，前一日保持 +2，绿点为 +3
+        nowMs = day2Later
+        assertEquals(1, ChapterRefresh.run(r, "test", skipSources = emptySet()) { adapter { chapters(5) } }.updated)
+        assertEquals(2, r.updateFeed.value.size)
+        assertEquals(1, r.updateFeed.value[0].addedCount)
+        assertEquals(5, r.updateFeed.value[0].totalChapters)
+        assertEquals(2, r.updateFeed.value[1].addedCount)
+        assertEquals(4, r.updateFeed.value[1].totalChapters)
+        assertEquals(3, ChapterRefresh.pending.value[id])
+    }
+
+    @Test
+    fun `failed refresh preserves feed baseline and mergeUpdateFeed caps same day duplicate total`() = runBlocking {
+        val r = repo()
+        val id = r.importFromSource(SourceType.KOMGA, SourceManga("kg-fail", "回退书"), chapters(2))
+        withTimeout(2_000) { r.shelfItems.first { it.size == 1 } }
+        ChapterRefresh.clear(r, id)
+
+        assertEquals(1, ChapterRefresh.run(r, "test", skipSources = emptySet()) { adapter { chapters(4) } }.updated)
+        assertEquals(2, r.updateFeed.value.single().addedCount)
+        assertEquals(2, ChapterRefresh.pending.value[id])
+
+        // 网络异常与不完整导航失败都不应破坏既有更新流与已上报基线
+        val errRes = ChapterRefresh.run(r, "test", skipSources = emptySet()) { adapter { error("offline") } }
+        assertEquals(1, errRes.failed)
+        assertEquals(2, r.updateFeed.value.single().addedCount)
+        assertEquals(2, ChapterRefresh.pending.value[id])
+
+        val navRes = ChapterRefresh.run(r, "test", skipSources = emptySet()) {
+            adapter { listOf(SourceChapter("nav", "入口", 0, navigationOnly = true)) }
+        }
+        assertEquals(1, navRes.failed)
+        assertEquals(2, r.updateFeed.value.single().addedCount)
+        assertEquals(2, ChapterRefresh.pending.value[id])
+
+        // 恢复后刷新相同目录不重复累加，再增 1 话只加 1
+        assertEquals(1, ChapterRefresh.run(r, "test", skipSources = emptySet()) { adapter { chapters(4) } }.updated)
+        assertEquals(2, r.updateFeed.value.single().addedCount)
+        assertEquals(1, ChapterRefresh.run(r, "test", skipSources = emptySet()) { adapter { chapters(5) } }.updated)
+        assertEquals(3, r.updateFeed.value.single().addedCount)
+        assertEquals(3, ChapterRefresh.pending.value[id])
+
+        // 纯函数与 mergeUpdateFeed 兜底防重
+        assertEquals(4, feedBaselineBeforeRefresh(reported = 4, seenBaseline = 2))
+        assertEquals(5, feedBaselineBeforeRefresh(reported = 4, seenBaseline = 5))
+        assertEquals(2, feedBaselineBeforeRefresh(reported = null, seenBaseline = 2))
+
+        val zone = ZoneId.of("Asia/Shanghai")
+        val t1 = LocalDate.of(2026, 6, 1).atTime(9, 0).atZone(zone).toInstant().toEpochMilli()
+        val t2 = LocalDate.of(2026, 6, 1).atTime(10, 0).atZone(zone).toInstant().toEpochMilli()
+        val first = UpdateFeedEntry(id, "回退书", SourceType.KOMGA, "kg-fail", addedCount = 2, latestChapterName = "第4话", totalChapters = 4, detectedAt = t1)
+        val duplicate = UpdateFeedEntry(id, "回退书", SourceType.KOMGA, "kg-fail", addedCount = 2, latestChapterName = "第4话", totalChapters = 4, detectedAt = t2)
+        val merged = mergeUpdateFeed(listOf(first), listOf(duplicate), zoneId = zone)
+        assertEquals(1, merged.size)
+        assertEquals(2, merged.single().addedCount)
     }
 }

@@ -45,8 +45,13 @@ data class MihonChapter(
     /** 0 起页码；mihon 不记总页数。 */
     val lastPageRead: Long,
     /** 1 起话数（第 1 话 = 1.0；第 1.5 话之类的小数也存在）。 */
-    val chapterNumber: Float
+    val chapterNumber: Float,
+    /** 来自 BackupHistory（字段 17）的阅读时间（毫秒）；无可靠时间时为 0。 */
+    val lastReadAt: Long = 0L,
 )
+
+const val MAX_MIHON_COMPRESSED_BYTES: Long = 32L * 1024L * 1024L
+const val MAX_MIHON_UNCOMPRESSED_BYTES: Long = 64L * 1024L * 1024L
 
 /**
  * 解析 mihon 备份字节（**gzip 后的**原始文件内容）。
@@ -54,8 +59,17 @@ data class MihonChapter(
  * 结构不匹配/截断抛 [IllegalArgumentException]；单部漫画解析失败只跳过那一部
  * （坏一部不影响剩下的），收集进 [MihonBackupResult.skipped]。
  */
-fun parseMihonBackup(gzipped: ByteArray): MihonBackupResult {
-    val raw = gunzip(gzipped)
+fun parseMihonBackup(
+    gzipped: ByteArray,
+    maxCompressedBytes: Long = MAX_MIHON_COMPRESSED_BYTES,
+    maxUncompressedBytes: Long = MAX_MIHON_UNCOMPRESSED_BYTES,
+): MihonBackupResult {
+    if (gzipped.size.toLong() > maxCompressedBytes) {
+        throw IllegalArgumentException(
+            "Mihon 备份压缩体积超过安全上限（${(maxCompressedBytes / (1024 * 1024)).coerceAtLeast(1)} MB）"
+        )
+    }
+    val raw = gunzip(gzipped, maxUncompressedBytes)
     val top = parseProtobuf(raw)
     val mangas = ArrayList<MihonManga>()
     val skipped = ArrayList<String>()
@@ -79,6 +93,18 @@ fun parseMihonBackup(gzipped: ByteArray): MihonBackupResult {
             continue
         }
         val title = m.stringAny(3) ?: url
+        val historyByUrl = runCatching {
+            val map = HashMap<String, Long>()
+            for (h in m.messagesAny(17)) {
+                val hUrl = h.stringAny(1) ?: continue
+                val lastRead = h.longAny(2) ?: 0L
+                if (lastRead > 0L) {
+                    val prev = map[hUrl] ?: 0L
+                    if (lastRead > prev) map[hUrl] = lastRead
+                }
+            }
+            map
+        }.getOrDefault(emptyMap())
         val chapters = runCatching {
             m.messagesAny(16, 12).mapNotNull { c ->
                 val cUrl = c.stringAny(1, 2) ?: return@mapNotNull null
@@ -87,7 +113,8 @@ fun parseMihonBackup(gzipped: ByteArray): MihonBackupResult {
                     name = c.stringAny(2, 3) ?: cUrl,
                     read = c.bool(4) ?: false,
                     lastPageRead = c.longAny(6, 5) ?: 0L,
-                    chapterNumber = c.float(9) ?: 0f
+                    chapterNumber = c.float(9) ?: 0f,
+                    lastReadAt = historyByUrl[cUrl] ?: 0L,
                 )
             }
         }.getOrElse {
@@ -115,7 +142,7 @@ data class MihonBackupResult(
     val skipped: List<String>
 )
 
-private fun gunzip(bytes: ByteArray): ByteArray {
+private fun gunzip(bytes: ByteArray, maxUncompressedBytes: Long): ByteArray {
     val gz = java.util.zip.GZIPInputStream(bytes.inputStream())
     return gz.use { stream ->
         val out = java.io.ByteArrayOutputStream()
@@ -125,8 +152,10 @@ private fun gunzip(bytes: ByteArray): ByteArray {
             val n = stream.read(buf)
             if (n < 0) break
             total += n
-            if (total > 64L * 1024L * 1024L) {
-                throw IllegalArgumentException("Mihon 备份解压体积超过安全上限（64 MB）")
+            if (total > maxUncompressedBytes) {
+                throw IllegalArgumentException(
+                    "Mihon 备份解压体积超过安全上限（${(maxUncompressedBytes / (1024 * 1024)).coerceAtLeast(1)} MB）"
+                )
             }
             out.write(buf, 0, n)
         }

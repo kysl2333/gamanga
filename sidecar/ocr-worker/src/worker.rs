@@ -6,8 +6,8 @@ use std::time::Instant;
 
 use crate::pipeline::{init_ort_runtime, load_session_with_fallback, OcrPipeline};
 use crate::upscale::{
-    compute_downscale_target, decode_input_bytes, decode_input_image, pack_rgb_to_rgba_with_lut,
-    resize_rgb_simd, write_upscaled_output_with_lut, UpscalePipeline,
+    compute_downscale_target, decode_input_bytes, decode_input_image, resize_rgb_simd,
+    UpscalePipeline,
 };
 
 #[derive(Debug, Deserialize)]
@@ -176,6 +176,7 @@ impl WorkerState {
     pub fn unload_all(&mut self) {
         self.ocr = None;
         self.upscale = None;
+        crate::upscale::reset_thread_resizer();
     }
 
     fn current_provider(&self) -> Option<String> {
@@ -200,6 +201,22 @@ impl WorkerState {
     }
 }
 
+/// Acquire the shared worker mutex, recovering once from panic poison by unloading stale sessions
+/// and clearing the poison flag so subsequent inferences do not repeatedly tear down healthy models.
+pub(crate) fn lock_worker_state(
+    state_mutex: &Mutex<WorkerState>,
+) -> std::sync::MutexGuard<'_, WorkerState> {
+    match state_mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            let mut inner = poisoned.into_inner();
+            inner.unload_all();
+            state_mutex.clear_poison();
+            inner
+        }
+    }
+}
+
 /// In-memory zero-disk upscale: decodes encoded image bytes and runs optional SIMD pre-downscale
 /// outside the GPU inference mutex, returning contiguous RGBA8888 bytes for direct Skia ingestion.
 pub fn handle_upscale_mem_locked(
@@ -220,7 +237,7 @@ pub fn handle_upscale_mem_locked(
             );
         }
     };
-    let decoded = match decode_input_bytes(img_bytes) {
+    let decoded = match crate::upscale::decode_input_bytes_with_alpha(img_bytes) {
         Ok(i) => i,
         Err(e) => {
             return (
@@ -232,8 +249,10 @@ pub fn handle_upscale_mem_locked(
             );
         }
     };
-    let (orig_w, orig_h) = decoded.dimensions();
-    if orig_w < 64 || orig_h < 64 {
+    let alpha_orig = decoded.alpha;
+    let decoded_rgb = decoded.rgb;
+    let (orig_w, orig_h) = decoded_rgb.dimensions();
+    if !is_upscale_input_size_valid(orig_w, orig_h) {
         return (
             serialize_response(&WorkerResponse::err(
                 Some(started.elapsed().as_millis()),
@@ -245,7 +264,7 @@ pub fn handle_upscale_mem_locked(
     let (img, downscaled_from) = if let Some((tw, th)) =
         compute_downscale_target(orig_w, orig_h, req.max_input_long_side, req.max_input_pixels)
     {
-        match resize_rgb_simd(&decoded, tw, th) {
+        match resize_rgb_simd(&decoded_rgb, tw, th) {
             Ok(resized) => (resized, Some((orig_w, orig_h))),
             Err(e) => {
                 return (
@@ -258,16 +277,12 @@ pub fn handle_upscale_mem_locked(
             }
         }
     } else {
-        (decoded, None)
+        (decoded_rgb, None)
     };
     let (in_w, in_h) = img.dimensions();
 
     let infer_res = {
-        let mut guard = state_mutex.lock().unwrap_or_else(|poisoned| {
-            let mut inner = poisoned.into_inner();
-            inner.unload_all();
-            inner
-        });
+        let mut guard = lock_worker_state(state_mutex);
         match guard.ensure_upscale() {
             Ok(up) => {
                 let out = up.run_inference_with_lut(
@@ -299,7 +314,26 @@ pub fn handle_upscale_mem_locked(
         }
     };
     let (ow, oh) = final_img.dimensions();
-    let rgba = pack_rgb_to_rgba_with_lut(&final_img, lut.as_ref());
+    let upscaled_alpha = match alpha_orig {
+        Some(a) => match crate::upscale::resize_gray_simd(&a, ow, oh) {
+            Ok(resized) => Some(resized),
+            Err(e) => {
+                return (
+                    serialize_response(&WorkerResponse::err(
+                        Some(started.elapsed().as_millis()),
+                        e.to_string(),
+                    )),
+                    None,
+                );
+            }
+        },
+        None => None,
+    };
+    let rgba = crate::upscale::pack_rgb_to_rgba_with_lut_and_alpha(
+        &final_img,
+        upscaled_alpha.as_ref(),
+        lut.as_ref(),
+    );
     let resp = WorkerResponse {
         ok: true,
         provider: Some(provider),
@@ -341,11 +375,7 @@ pub fn handle_analyze_mem_locked(
             ));
         }
     };
-    let mut guard = state_mutex.lock().unwrap_or_else(|poisoned| {
-        let mut inner = poisoned.into_inner();
-        inner.unload_all();
-        inner
-    });
+    let mut guard = lock_worker_state(state_mutex);
     let p = match guard.ensure_ocr() {
         Ok(p) => p,
         Err(e) => {
@@ -399,7 +429,7 @@ pub fn handle_json_command_locked(state_mutex: &Mutex<WorkerState>, raw_json: &s
     } = cmd
     {
         let started = Instant::now();
-        let img = match decode_input_image(&image_path) {
+        let decoded = match crate::upscale::decode_input_image_with_alpha(&image_path) {
             Ok(i) => i,
             Err(e) => {
                 return (
@@ -412,15 +442,11 @@ pub fn handle_json_command_locked(state_mutex: &Mutex<WorkerState>, raw_json: &s
             }
         };
         let infer_res = {
-            let mut guard = state_mutex.lock().unwrap_or_else(|poisoned| {
-                let mut inner = poisoned.into_inner();
-                inner.unload_all();
-                inner
-            });
+            let mut guard = lock_worker_state(state_mutex);
             match guard.ensure_upscale() {
                 Ok(up) => {
                     let out = up.run_inference_with_lut(
-                        &img,
+                        &decoded.rgb,
                         &model_path,
                         range_255,
                         tile_size,
@@ -433,7 +459,7 @@ pub fn handle_json_command_locked(state_mutex: &Mutex<WorkerState>, raw_json: &s
                 Err(e) => Err(e),
             }
         };
-        drop(img);
+        drop(decoded.rgb);
         let (final_img, lut, provider) = match infer_res {
             Ok(triple) => triple,
             Err(e) => {
@@ -446,7 +472,28 @@ pub fn handle_json_command_locked(state_mutex: &Mutex<WorkerState>, raw_json: &s
                 );
             }
         };
-        let resp = match write_upscaled_output_with_lut(&final_img, &output_path, lut.as_ref()) {
+        let (ow, oh) = final_img.dimensions();
+        let upscaled_alpha = match decoded.alpha {
+            Some(a) => match crate::upscale::resize_gray_simd(&a, ow, oh) {
+                Ok(resized) => Some(resized),
+                Err(e) => {
+                    return (
+                        serialize_response(&WorkerResponse::err(
+                            Some(started.elapsed().as_millis()),
+                            e.to_string(),
+                        )),
+                        false,
+                    );
+                }
+            },
+            None => None,
+        };
+        let resp = match crate::upscale::write_upscaled_output_with_lut_and_alpha(
+            &final_img,
+            upscaled_alpha.as_ref(),
+            &output_path,
+            lut.as_ref(),
+        ) {
             Ok((ow, oh)) => WorkerResponse {
                 output_width: Some(ow),
                 output_height: Some(oh),
@@ -481,11 +528,7 @@ pub fn handle_json_command_locked(state_mutex: &Mutex<WorkerState>, raw_json: &s
                 );
             }
         };
-        let mut guard = state_mutex.lock().unwrap_or_else(|poisoned| {
-            let mut inner = poisoned.into_inner();
-            inner.unload_all();
-            inner
-        });
+        let mut guard = lock_worker_state(state_mutex);
         let p = match guard.ensure_ocr() {
             Ok(p) => p,
             Err(e) => {
@@ -520,11 +563,7 @@ pub fn handle_json_command_locked(state_mutex: &Mutex<WorkerState>, raw_json: &s
         return (serialize_response(&resp), false);
     }
 
-    let mut guard = state_mutex.lock().unwrap_or_else(|poisoned| {
-        let mut inner = poisoned.into_inner();
-        inner.unload_all();
-        inner
-    });
+    let mut guard = lock_worker_state(state_mutex);
     handle_parsed_command(&mut guard, cmd)
 }
 
@@ -670,6 +709,7 @@ fn handle_parsed_command(state: &mut WorkerState, cmd: WorkerCommand) -> (String
             match target.as_str() {
                 "upscale" => {
                     state.upscale = None;
+                    crate::upscale::reset_thread_resizer();
                 }
                 "ocr" => {
                     state.ocr = None;
@@ -694,6 +734,12 @@ fn handle_parsed_command(state: &mut WorkerState, cmd: WorkerCommand) -> (String
     };
 
     (serialize_response(&resp), should_exit)
+}
+
+/// Reject tiny icon/empty inputs while allowing slender webtoon strips whose short edge
+/// may be below 64px after aspect-preserving pre-downscale.
+pub(crate) fn is_upscale_input_size_valid(orig_w: u32, orig_h: u32) -> bool {
+    orig_w > 0 && orig_h > 0 && orig_w.max(orig_h) >= 64
 }
 
 fn serialize_response(resp: &WorkerResponse) -> String {
@@ -721,4 +767,57 @@ pub fn inspect_model(path: &str, use_gpu: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::codecs::png::PngEncoder;
+    use image::{ImageEncoder, Rgb, RgbImage};
+
+    #[test]
+    fn upscale_input_size_check_allows_slender_strips_and_rejects_tiny_icons() {
+        assert!(is_upscale_input_size_valid(19, 1920));
+        assert!(is_upscale_input_size_valid(61, 1920));
+        assert!(is_upscale_input_size_valid(1920, 19));
+        assert!(is_upscale_input_size_valid(1, 64));
+        assert!(is_upscale_input_size_valid(64, 64));
+
+        assert!(!is_upscale_input_size_valid(0, 1920));
+        assert!(!is_upscale_input_size_valid(1920, 0));
+        assert!(!is_upscale_input_size_valid(63, 63));
+        assert!(!is_upscale_input_size_valid(32, 48));
+    }
+
+    #[test]
+    fn handle_upscale_mem_rejects_tiny_icon_but_accepts_slender_strip_past_size_gate() {
+        let state = Mutex::new(WorkerState::default());
+        let req = r#"{"model_path":"nonexistent-upscale-model.onnx","range_255":false,"tile_size":256,"tile_pad":16,"gpu":false}"#;
+
+        let tiny = RgbImage::from_pixel(32, 48, Rgb([120, 120, 120]));
+        let mut tiny_png = Vec::new();
+        PngEncoder::new(&mut tiny_png)
+            .write_image(tiny.as_raw(), 32, 48, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        let (tiny_resp, tiny_out) = handle_upscale_mem_locked(&state, req, &tiny_png);
+        assert!(tiny_out.is_none());
+        assert!(
+            tiny_resp.contains("Input image too small for upscaling"),
+            "unexpected response for tiny image: {}",
+            tiny_resp
+        );
+
+        let slender = RgbImage::from_pixel(19, 1920, Rgb([120, 120, 120]));
+        let mut slender_png = Vec::new();
+        PngEncoder::new(&mut slender_png)
+            .write_image(slender.as_raw(), 19, 1920, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        let (slender_resp, slender_out) = handle_upscale_mem_locked(&state, req, &slender_png);
+        assert!(slender_out.is_none());
+        assert!(
+            !slender_resp.contains("Input image too small for upscaling"),
+            "slender webtoon strip must pass the input size gate: {}",
+            slender_resp
+        );
+    }
 }

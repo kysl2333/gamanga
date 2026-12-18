@@ -2,6 +2,7 @@ package app.gamanga.desktop.source
 
 import app.gamanga.desktop.data.normalizeBases
 import app.gamanga.desktop.data.renderPath
+import app.gamanga.desktop.data.sanitizePaths
 import app.gamanga.desktop.model.SourceType
 import kotlin.math.floor
 import kotlinx.serialization.json.Json
@@ -39,7 +40,9 @@ class GodaSource(
     private val jsonReader: (suspend (String) -> String)? = null,
 ) : SourceAdapter {
 
-    private val paths: Map<String, String> = DEFAULT_PATHS + paths
+    private val paths: Map<String, String> = DEFAULT_PATHS + sanitizePaths(SourceType.GODA, paths)
+
+    internal fun configuredPaths(): Map<String, String> = paths
 
     /** 渲染一条路径模板（`{kw}`/`{id}`/`{manga}`/`{chapter}`）。 */
     private fun path(key: String, vararg vars: Pair<String, String>): String =
@@ -156,13 +159,16 @@ class GodaSource(
             val attrs = ch["attributes"] as? JsonObject ?: return@mapIndexedNotNull null
             val cid = ch.str("id") ?: return@mapIndexedNotNull null
             val slug = attrs.str("slug") ?: return@mapIndexedNotNull null
+            val rawTitle = attrs.str("title")
+            val classified = chapterKindWithSourceOf(rawTitle.orEmpty())
             Parsed(
                 chapter = SourceChapter(
                     id = "$mid|$cid|$slug",
-                    name = attrs.str("title") ?: "第 ${position + 1} 话",
+                    name = rawTitle ?: "第 ${position + 1} 话",
                     index = position, // 占位：排完序统一回填
                     pageCount = 0,
-                    kind = chapterKindOf(attrs.str("title").orEmpty()),
+                    kind = classified.kind,
+                    kindSource = classified.source,
                 ),
                 order = attrs.double("order")?.takeIf { it.isFinite() }
             )
@@ -202,7 +208,16 @@ class GodaSource(
             })()
         """.trimIndent()
         val pageUrl = base + path("chapter", "manga" to mangaSlug, "chapter" to chapterSlug)
-        val json = BrowserProbe.evalJson(pageUrl, js, timeoutMs = 45_000, lane = 1)
+        val expectHost = extractProbeHost(base)
+        val allowedAliases = (bases.mapNotNull(::extractProbeHost) + KNOWN_SITE_HOST_ALIASES).toSet()
+        val json = BrowserProbe.evalJson(
+            url = pageUrl,
+            expression = js,
+            timeoutMs = 45_000,
+            expectHost = expectHost,
+            lane = 1,
+            allowedHostAliases = allowedAliases,
+        )
         return parsePaths(json).map { path ->
             // data-path 是 "/scomic/..." 这种相对路径；data-src 已是完整 URL
             PageImage(if (path.startsWith("http")) path else host + path)
@@ -223,6 +238,7 @@ class GodaSource(
         // 与 SourceConfig.DEFAULTS 保持一致（正常启动由 Sources 显式传值）
         const val DEFAULT_BASE = "https://m.g-mh.org"
         const val DEFAULT_API = "https://v2.apikk.top"
+        val KNOWN_SITE_HOST_ALIASES: Set<String> = setOf("m.g-mh.org", "g-mh.org", "godamh.com", "baozimh.org")
 
         val CARD = Regex(
             """<a href="/manga/([^"]+)"[^>]*>\s*<div[^>]*>\s*<div[^>]*>\s*<img[^>]*src="([^"]*)".*?<h3[^>]*>(.*?)</h3>""",

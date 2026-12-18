@@ -3,8 +3,10 @@ package app.gamanga.desktop.source
 import app.gamanga.desktop.core.AppLog
 import app.gamanga.desktop.model.SourceType
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.CoroutineContext
 import kotlin.math.ceil
@@ -38,20 +40,26 @@ data class TokenBucketPolicy(
 }
 
 /**
- * 线程安全的非阻塞预定式令牌桶。
+ * 线程安全的单调时钟 + 可取消队列式令牌桶。
  *
- * 锁内只做令牌账本计算与预扣，绝不在持锁期间挂起或阻塞线程；
- * 多个协程并发进入时按预支差额自动顺延错峰，取消信号可立即唤醒中断。
+ * 锁内只做状态与队列维护，绝不在持锁期间挂起或阻塞线程；
+ * 等待者按 FIFO 排队并在真正发放许可时扣减令牌，取消等待者立即移出队列并唤醒后继，
+ * 避免提前预扣负债务导致的空闲空洞或重启碰撞。
  */
 class SourceTokenBucket(
     val policy: TokenBucketPolicy,
-    private val clockMs: () -> Long = System::currentTimeMillis,
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
     private val sleepMs: suspend (Long) -> Unit = { delay(it) },
     private val jitterProvider: (Long, Long) -> Long = { minMs, maxMs ->
         if (maxMs <= minMs) minMs else Random.nextLong(minMs, maxMs + 1)
     },
 ) {
+    private class Waiter {
+        val turn = CompletableDeferred<Unit>()
+    }
+
     private val lock = Any()
+    private val waiters = ArrayDeque<Waiter>()
     private var tokens: Double = policy.capacity
     private var lastRefillMs: Long = clockMs()
     private var acquiredCount: Long = 0L
@@ -60,52 +68,131 @@ class SourceTokenBucket(
     /** 当前统计快照，仅用于观测或单测校验。 */
     fun snapshot(): Pair<Long, Long> = synchronized(lock) { acquiredCount to throttledCount }
 
-    /** 按纯计算预订下一枚令牌并返还需等待的基准毫秒数（不计 Jitter）。 */
-    internal fun reserveWaitMs(): Long = synchronized(lock) {
-        val now = clockMs()
+    private fun refillLocked(now: Long) {
         val elapsedMs = (now - lastRefillMs).coerceAtLeast(0L)
         if (elapsedMs > 0L) {
             val added = elapsedMs * (policy.refillPerSec / 1000.0)
             tokens = min(policy.capacity, tokens + added)
             lastRefillMs = now
         }
-        val waitMs = if (tokens >= 1.0) {
-            tokens -= 1.0
-            0L
-        } else {
-            val deficit = 1.0 - tokens
-            tokens -= 1.0
-            throttledCount++
-            ceil((deficit / policy.refillPerSec) * 1000.0).toLong().coerceAtLeast(1L)
-        }
-        acquiredCount++
-        waitMs
     }
 
-    /** 取消等待时归还已预扣的令牌，避免批量取消预加载留下负令牌债务阻塞后续正常请求。 */
-    private fun refundReservedToken() = synchronized(lock) {
-        tokens = min(policy.capacity, tokens + 1.0)
+    /** 估算并尝试立即消费一枚可用令牌（无可用令牌时仅返回估算等待时长，不透支负债务）。 */
+    internal fun reserveWaitMs(): Long = synchronized(lock) {
+        refillLocked(clockMs())
+        if (tokens >= 1.0 && waiters.isEmpty()) {
+            tokens -= 1.0
+            acquiredCount++
+            0L
+        } else {
+            val deficit = (1.0 - tokens).coerceAtLeast(0.0)
+            val queued = waiters.size.toDouble()
+            ceil(((deficit + queued) / policy.refillPerSec) * 1000.0).toLong().coerceAtLeast(1L)
+        }
+    }
+
+    private fun removeWaiterAndWakeNextLocked(waiter: Waiter) {
+        val wasHead = waiters.firstOrNull() === waiter
+        waiters.remove(waiter)
+        if (wasHead) {
+            waiters.firstOrNull()?.turn?.complete(Unit)
+        }
     }
 
     /** 获取一个请求许可；开启抖动时会叠加随机延迟以打散规则性请求特征。[skipJitterOnBurst] 为 true 且桶内有余量令牌时免去首包抖动。 */
     suspend fun acquire(applyJitter: Boolean = true, skipJitterOnBurst: Boolean = false): Long {
-        val baseWaitMs = reserveWaitMs()
-        val jitterMs = if (applyJitter && policy.maxJitterMs > 0L && (!skipJitterOnBurst || baseWaitMs > 0L)) {
+        currentCoroutineContext().ensureActive()
+        val enteredAt = clockMs()
+        val waiter = Waiter()
+        var countedThrottled = false
+        synchronized(lock) {
+            acquiredCount++
+            waiters.addLast(waiter)
+            if (waiters.firstOrNull() === waiter) {
+                waiter.turn.complete(Unit)
+            }
+        }
+
+        var waitedTokenMs = 0L
+        var granted = false
+        try {
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val isHead = synchronized(lock) { waiters.firstOrNull() === waiter }
+                if (!isHead) {
+                    if (!countedThrottled) {
+                        synchronized(lock) {
+                            if (!countedThrottled) {
+                                throttledCount++
+                                countedThrottled = true
+                            }
+                        }
+                    }
+                    waiter.turn.await()
+                    continue
+                }
+
+                val waitNeededMs = synchronized(lock) {
+                    if (waiters.firstOrNull() !== waiter) return@synchronized -1L
+                    refillLocked(clockMs())
+                    if (tokens >= 1.0) {
+                        // CONSTRAINT: 仅在真正发放许可时扣减令牌，避免提前预约造成取消后空洞或并发挤兑。
+                        tokens -= 1.0
+                        waiters.removeFirst()
+                        waiters.firstOrNull()?.turn?.complete(Unit)
+                        granted = true
+                        0L
+                    } else {
+                        if (!countedThrottled) {
+                            throttledCount++
+                            countedThrottled = true
+                        }
+                        val deficit = 1.0 - tokens
+                        ceil((deficit / policy.refillPerSec) * 1000.0).toLong().coerceAtLeast(1L)
+                    }
+                }
+
+                if (waitNeededMs == 0L) break
+                if (waitNeededMs < 0L) continue
+
+                val beforeSleep = clockMs()
+                sleepMs(waitNeededMs)
+                waitedTokenMs += waitNeededMs
+                val afterSleep = clockMs()
+                if (afterSleep <= beforeSleep) {
+                    synchronized(lock) {
+                        val added = waitNeededMs * (policy.refillPerSec / 1000.0)
+                        tokens = min(policy.capacity, tokens + added)
+                    }
+                }
+            }
+        } catch (e: CancellationException) {
+            synchronized(lock) {
+                if (!granted) {
+                    removeWaiterAndWakeNextLocked(waiter)
+                }
+            }
+            throw e
+        }
+
+        val waitedBeforeJitter = maxOf(waitedTokenMs, (clockMs() - enteredAt).coerceAtLeast(0L))
+        val jitterMs = if (applyJitter && policy.maxJitterMs > 0L && (!skipJitterOnBurst || waitedBeforeJitter > 0L)) {
             jitterProvider(policy.minJitterMs, policy.maxJitterMs).coerceAtLeast(0L)
         } else {
             0L
         }
-        val totalWaitMs = baseWaitMs + jitterMs
-        if (totalWaitMs > 0L) {
-            // CONSTRAINT: 必须响应协程取消并归还预扣令牌，禁止吞掉 CancellationException 或遗留负令牌债务。
+        if (jitterMs > 0L) {
             try {
-                sleepMs(totalWaitMs)
+                sleepMs(jitterMs)
             } catch (e: CancellationException) {
-                refundReservedToken()
+                synchronized(lock) {
+                    tokens = min(policy.capacity, tokens + 1.0)
+                    waiters.firstOrNull()?.turn?.complete(Unit)
+                }
                 throw e
             }
         }
-        return totalWaitMs
+        return waitedBeforeJitter + jitterMs
     }
 }
 

@@ -86,9 +86,17 @@ internal fun mergeUpdateFeed(
             buckets[key] = entry
         } else {
             val newer = if (entry.detectedAt >= prev.detectedAt) entry else prev
+            val older = if (newer === entry) prev else entry
+            // CONSTRAINT: 同一自然日内双方均有总章数时，按总章数真实增量封顶，防止重复上报同一目录时累加膨胀。
+            val effectiveAdded = if (older.totalChapters > 0 && newer.totalChapters > 0) {
+                val chapterDelta = (newer.totalChapters - older.totalChapters).coerceAtLeast(0)
+                older.addedCount + minOf(newer.addedCount, chapterDelta)
+            } else {
+                older.addedCount + newer.addedCount
+            }
             buckets[key] = newer.copy(
-                addedCount = (prev.addedCount + entry.addedCount).coerceAtLeast(1),
-                latestChapterName = newer.latestChapterName ?: prev.latestChapterName,
+                addedCount = effectiveAdded.coerceAtLeast(1),
+                latestChapterName = newer.latestChapterName ?: older.latestChapterName,
                 totalChapters = maxOf(prev.totalChapters, entry.totalChapters),
             )
         }

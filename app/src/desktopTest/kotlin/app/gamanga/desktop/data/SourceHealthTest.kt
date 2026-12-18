@@ -1,6 +1,7 @@
 package app.gamanga.desktop.data
 
 import app.gamanga.desktop.model.SourceType
+import app.gamanga.desktop.source.OpdsSource
 import app.gamanga.desktop.source.PageImage
 import app.gamanga.desktop.source.SourceAdapter
 import app.gamanga.desktop.source.SourceChapter
@@ -77,5 +78,24 @@ class SourceHealthTest {
         assertEquals(1, copyProbes, "被跳过的源不得再次调用 probe")
         assertEquals(2, godaProbes)
         assertEquals(SourceStatus.OK, second[SourceType.COPYMANGA]?.status, "被跳过的源应保留上次报告")
+    }
+
+    @Test
+    fun `opds health check marks bad html response as fail while valid empty atom feed stays ok`() = runBlocking {
+        val badOpds = OpdsSource(
+            baseUrl = "http://nas.local:8080/opds",
+            fetcher = { _, _ -> "<html><body>Login Required</body></html>" },
+        )
+        val badReport = SourceHealth.checkOne(SourceType.OPDS, adapter = badOpds)
+        assertEquals(SourceStatus.FAIL, badReport?.status)
+        assertFalse(badReport?.ok == true)
+
+        val validEmptyOpds = OpdsSource(
+            baseUrl = "http://nas.local:8080/opds",
+            fetcher = { _, _ -> """<feed xmlns="http://www.w3.org/2005/Atom"><title>Empty</title></feed>""" },
+        )
+        val okReport = SourceHealth.checkOne(SourceType.OPDS, adapter = validEmptyOpds)
+        assertEquals(SourceStatus.OK, okReport?.status)
+        assertTrue(okReport?.ok == true)
     }
 }

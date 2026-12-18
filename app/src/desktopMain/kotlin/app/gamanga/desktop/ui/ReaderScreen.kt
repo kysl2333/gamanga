@@ -161,8 +161,10 @@ import app.gamanga.desktop.ui.detail.DetailHost
 import app.gamanga.desktop.ui.detail.rememberDetailHostState
 import app.gamanga.desktop.ui.reader.AiIslandPopover
 import app.gamanga.desktop.ui.reader.PageBubbleOverlay
+import app.gamanga.desktop.ui.reader.PageCoordinateBounds
 import app.gamanga.desktop.ui.reader.PageTranslateSlot
 import app.gamanga.desktop.ui.reader.ReaderRegionSelectOverlay
+import app.gamanga.desktop.ui.reader.pageCoordinateBoundsOf
 import app.gamanga.desktop.ui.reader.ReaderTranslateHost
 import app.gamanga.desktop.ui.reader.PageSpread
 import app.gamanga.desktop.ui.reader.ReaderAutoScrollBar
@@ -202,18 +204,48 @@ import app.gamanga.desktop.ui.shell.LocalComposeWindow
 import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.Tokens
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
+
+internal const val READER_PLACEHOLDER_RATIO_MIN = 0.2f
+internal const val READER_PLACEHOLDER_RATIO_MAX = 3.0f
+
+internal data class ProbedPageRatio(
+    val fullRatio: Float,
+    val isUltraTallWebtoon: Boolean,
+    val placeholderRatioToLearn: Float?,
+)
+
+/**
+ * 基于整页总宽高计算真实比例，并区分极长条漫比例与通用章节占位比例（[READER_PLACEHOLDER_RATIO_MIN]..[READER_PLACEHOLDER_RATIO_MAX]）。
+ */
+internal fun resolveProbedPageRatio(
+    totalWidth: Int,
+    totalHeight: Int,
+    currentLearnedRatio: Float,
+): ProbedPageRatio? {
+    val fullRatio = computeFullPageAspectRatio(totalWidth, totalHeight) ?: return null
+    val isUltraTall = fullRatio < READER_PLACEHOLDER_RATIO_MIN
+    val inPlaceholderRange = fullRatio in READER_PLACEHOLDER_RATIO_MIN..READER_PLACEHOLDER_RATIO_MAX
+    val stale = currentLearnedRatio <= 0f || abs(fullRatio - currentLearnedRatio) > fullRatio * 0.03f
+    return ProbedPageRatio(
+        fullRatio = fullRatio,
+        isUltraTallWebtoon = isUltraTall,
+        placeholderRatioToLearn = if (!isUltraTall && inPlaceholderRange && stale) fullRatio else null,
+    )
+}
 
 /** 阅读器入口参数：源站漫画与起始章节。 */
 data class ReaderTarget(
@@ -505,7 +537,7 @@ fun ReaderScreen(
     val pageTranslateErrors = remember(index) { mutableStateMapOf<Int, String?>() }
     var readerRootOrigin by remember { mutableStateOf(Offset.Zero) }
     var readerViewportSize by remember { mutableStateOf(IntSize.Zero) }
-    val pageBoundsInRoot = remember { HashMap<Int, Rect>() }
+    val pageBoundsInRoot = remember { HashMap<Int, PageCoordinateBounds>() }
     var verticalVisiblePages by remember(index) { mutableStateOf<List<Int>>(emptyList()) }
 
     fun visibleTranslatePagesNow(): List<Int> {
@@ -1400,6 +1432,14 @@ fun ReaderScreen(
     val autoNextState by rememberUpdatedState(autoNextChapter)
     val streamActiveState by rememberUpdatedState(settings.mode == ReaderMode.VERTICAL && autoNextChapter)
     val hasNextState by rememberUpdatedState(nextChapterIdx >= 0)
+    val streamTailNextChapterIdState by rememberUpdatedState(
+        run {
+            val tailIdx = stripChunks.lastOrNull()?.chapterIndex ?: index
+            val tailNextIdx = adjacentChapterIndex(resolvedChapters, tailIdx, +1)
+            resolvedChapters.getOrNull(tailNextIdx)?.id
+        }
+    )
+    val appendBlockedChIdState by rememberUpdatedState(appendBlockedChId)
     val nextReadyState by rememberUpdatedState(
         autoNextChapter &&
             settings.mode == ReaderMode.VERTICAL &&
@@ -1415,16 +1455,25 @@ fun ReaderScreen(
             onScrollUp = { showEndPanel = false },
             onJumpChapter = { delta, edge -> jumpChapterState(delta, edge, ChapterJumpReason.EDGE_REACHED) },
             onAutoScrollReachEnd = {
-                when {
-                    hasNextState && autoNextState -> {
+                when (
+                    resolveAutoScrollEndAction(
+                        streamActive = streamActiveState,
+                        autoNextChapter = autoNextState,
+                        hasNextForCurrent = hasNextState,
+                        nextChapterIdForStreamTail = streamTailNextChapterIdState,
+                        appendBlockedChapterId = appendBlockedChIdState,
+                    )
+                ) {
+                    AutoScrollEndAction.WAIT_SEAMLESS_APPEND -> true
+                    AutoScrollEndAction.JUMP_NEXT_CHAPTER -> {
                         jumpChapterState(+1, ChapterEdge.NEXT, ChapterJumpReason.AUTO_SCROLL_END)
                         true
                     }
-                    !hasNextState -> {
+                    AutoScrollEndAction.SHOW_END_PANEL_AND_STOP -> {
                         showEndPanel = true
                         false
                     }
-                    else -> false
+                    AutoScrollEndAction.STOP_ONLY -> false
                 }
             },
             instantNextEdge = { nextReadyState },
@@ -1436,7 +1485,7 @@ fun ReaderScreen(
     LaunchedEffect(BossKeyTray.hidden) {
         if (BossKeyTray.hidden) scrollController.stopAutoScroll()
     }
-    LaunchedEffect(streamSessionKey, pages.size, loading) {
+    LaunchedEffect(streamSessionKey, pages.size, stripChunks.size, loading, appendBlockedChId) {
         if (!loading && pages.isNotEmpty()) scrollController.notifyContentReady()
     }
     DisposableEffect(scrollController) {
@@ -1537,7 +1586,6 @@ fun ReaderScreen(
         )
         chapterLoadState = nextLoadState
         val thisGeneration = nextLoadState.generation
-        val probeTarget = nextLoadState.pendingRestorePage ?: 0
 
         loading = true
         error = null
@@ -1555,50 +1603,19 @@ fun ReaderScreen(
                 val localId = target.localMangaId
                 val chId = loadingChapterId
                 val localKey = if (localId != null && chId != null) "$localId#$chId" else null
-                val local = if (localKey != null) {
-                    runCatching { downloadManager.localPages(localKey) }.getOrDefault(emptyList())
-                } else {
-                    emptyList()
-                }
-                val list = local.ifEmpty {
-                    if (reloadKey > 0 && !chId.isNullOrBlank()) {
-                        app.gamanga.desktop.source.PageCache.invalidate(target.type, chId)
-                    }
-                    withContext(Dispatchers.IO) { (currentAdapter ?: Sources.of(target.type))?.pages(chId.orEmpty()) ?: emptyList() }
-                }
-                if (list.isNotEmpty()) {
-                    val probe = probeTarget.coerceIn(0, list.lastIndex)
-                    // CONSTRAINT: 比例探测必须限时，避免首图网络阻塞导致顶部加载条永不消失；
-                    // 超时不取消在飞下载（cancelOnNoWaiters = false），让随后挂载的 RemoteImage 直接无缝接管，避免拷贝等慢 CDN 首图被拦腰掐断重下。
-                    val bmp = withTimeoutOrNull(1500) {
-                        ImageCache.load(
-                            list[probe].url,
-                            list[probe].requestHeaders(),
-                            foreground = true,
-                            maxSide = READER_DISPLAY_MAX_SIDE,
-                            maxPixels = READER_DISPLAY_MAX_PIXELS,
-                            allowVerticalTiling = settings.mode == ReaderMode.VERTICAL,
-                            cancelOnNoWaiters = false,
-                        )
-                    }
-                    if (bmp != null && bmp.height > 0) {
-                        val real = bmp.width.toFloat() / bmp.height
-                        pageRatios[probe] = real
-                        val stale = learnedRatio <= 0f || abs(real - learnedRatio) > real * 0.03f
-                        if (real in 0.2f..3.0f && stale) {
-                            AppLog.i(
-                                "Reader",
-                                "ratio probe: chapter=$loadingChapterId real=${"%.3f".format(real)} " +
-                                    "prev=${"%.3f".format(learnedRatio)} page=$probe/${list.size}",
-                            )
-                            learnedRatio = real
-                            ratioPrefKey?.let { repository.setPrefAsync(it, real.toString()) }
+                resolveChapterPagesWithLocalFirst(
+                    localKey = localKey,
+                    loadLocalPages = { key -> downloadManager.localPages(key) },
+                    loadRemotePages = {
+                        if (reloadKey > 0 && !chId.isNullOrBlank()) {
+                            app.gamanga.desktop.source.PageCache.invalidate(target.type, chId)
                         }
-                    }
-                }
-                list
+                        (currentAdapter ?: Sources.of(target.type))?.pages(chId.orEmpty()) ?: emptyList()
+                    },
+                )
             },
             onSuccess = { list ->
+                if (chapterLoadState.generation != thisGeneration || chapter?.id != loadingChapterId) return@loadChapterPages
                 sLog("pages SET size=${list.size} first=${list.firstOrNull()?.url?.takeLast(24)}")
                 loadedPages = list
                 pages = list
@@ -1612,8 +1629,11 @@ fun ReaderScreen(
                     repository.updateChapterPageCountAsync("$localId#$loadingChapterId", list.size)
                 }
             },
-            onError = { msg -> error = msg },
+            onError = { msg ->
+                if (chapterLoadState.generation == thisGeneration) error = msg
+            },
         )
+        if (chapterLoadState.generation != thisGeneration) return@LaunchedEffect
         loading = false
         val readyList = loadedPages
         if (readyList != null && readyList.isNotEmpty()) {
@@ -1624,6 +1644,57 @@ fun ReaderScreen(
             observedMaxPageByChapter[index] = maxOf(observedMaxPageByChapter[index] ?: -1, restoreTo)
             listState.requestScrollToItem(restoreTo)
             chapterLoadState = chapterLoadState.markReady(loadingChapterId, thisGeneration, readyList.size)
+
+            // CONSTRAINT: 首屏先发布页表与可见项，比例探测在当前章节作用域内异步运行；
+            // 探测超时时以可取消租约保留同章短期单飞接管，离开该章/切会话/关窗立即释放并禁止迟到写入缓存。
+            val probe = restoreTo.coerceIn(0, readyList.lastIndex)
+            val probePage = readyList[probe]
+            val retainLease = ImageCache.acquireRetainLease()
+            try {
+                val payload = withTimeoutOrNull(1500) {
+                    ImageCache.loadTiles(
+                        probePage.url,
+                        probePage.requestHeaders(),
+                        foreground = true,
+                        maxSide = READER_DISPLAY_MAX_SIDE,
+                        maxPixels = READER_DISPLAY_MAX_PIXELS,
+                        allowVerticalTiling = settings.mode == ReaderMode.VERTICAL,
+                        cancelOnNoWaiters = false,
+                        mediaAccess = probePage.mediaAccess,
+                        retainLease = retainLease,
+                    )
+                }
+                val probed = payload?.let {
+                    resolveProbedPageRatio(
+                        totalWidth = it.totalWidth,
+                        totalHeight = it.totalHeight,
+                        currentLearnedRatio = learnedRatio,
+                    )
+                }
+                if (probed != null &&
+                    chapterLoadState.generation == thisGeneration &&
+                    chapter?.id == loadingChapterId
+                ) {
+                    // CONSTRAINT: 首图比例探测必须读取 PageBitmapPayload 的整页总宽高，禁止取分片 primary 尺寸导致长条漫比例失真。
+                    pageRatios[probe] = probed.fullRatio
+                    val nextPlaceholder = probed.placeholderRatioToLearn
+                    if (nextPlaceholder != null) {
+                        AppLog.i(
+                            "Reader",
+                            "ratio probe: chapter=$loadingChapterId real=${"%.3f".format(nextPlaceholder)} " +
+                                "prev=${"%.3f".format(learnedRatio)} page=$probe/${readyList.size}",
+                        )
+                        learnedRatio = nextPlaceholder
+                        ratioPrefKey?.let { repository.setPrefAsync(it, nextPlaceholder.toString()) }
+                    }
+                }
+                if (payload == null) {
+                    snapshotFlow { chapter?.id to chapterLoadState.generation }
+                        .first { (curId, curGen) -> curId != loadingChapterId || curGen != thisGeneration }
+                }
+            } finally {
+                retainLease.release()
+            }
         }
     }
 
@@ -1903,8 +1974,13 @@ fun ReaderScreen(
         snapshotFlow {
             val rows = currentStripRows
             val chunks = currentStripChunks
-            Triple(listState.firstVisibleItemIndex, rows.size, chunks.lastOrNull()?.chapterIndex)
-        }.distinctUntilChanged().collect { (firstVis, rowCount, lastChIdx) ->
+            StripAppendSignal(
+                firstVisibleIndex = listState.firstVisibleItemIndex,
+                rowCount = rows.size,
+                lastChapterIndex = chunks.lastOrNull()?.chapterIndex,
+                canScrollForward = listState.canScrollForward,
+            )
+        }.distinctUntilChanged().collect { (firstVis, rowCount, lastChIdx, canScrollForward) ->
             if (loading || appendingNext || lastChIdx == null || rowCount == 0) return@collect
             val nextIdx = adjacentChapterIndex(resolvedChapters, lastChIdx, +1)
             val nextCh = resolvedChapters.getOrNull(nextIdx) ?: return@collect
@@ -1912,69 +1988,69 @@ fun ReaderScreen(
             val isCopymanga = target.type == SourceType.COPYMANGA
             val threshold = if (isCopymanga) 2 else 4
             val remaining = (rowCount - 1) - firstVis
-            if (remaining > threshold) return@collect
+            if (remaining > threshold && canScrollForward) return@collect
             val sessionAtStart = streamSessionKey
+            val generationAtStart = chapterLoadState.generation
+            fun isAppendGenerationActive(): Boolean =
+                sessionAtStart == streamSessionKey &&
+                    generationAtStart == chapterLoadState.generation &&
+                    currentAutoNextChapter &&
+                    settings.mode == ReaderMode.VERTICAL
             appendingNext = true
             try {
                 delay(if (isCopymanga) 350L else 150L)
-                if (sessionAtStart != streamSessionKey || !currentAutoNextChapter || settings.mode != ReaderMode.VERTICAL) {
-                    return@collect
-                }
-                val nextPages = runCatching {
+                if (!isAppendGenerationActive()) return@collect
+                val nextPages = try {
                     val localId = target.localMangaId
                     val localKey = if (localId != null) "$localId#${nextCh.id}" else null
-                    val local = if (localKey != null) {
-                        runCatching { downloadManager.localPages(localKey) }.getOrDefault(emptyList())
-                    } else {
-                        emptyList()
-                    }
-                    local.ifEmpty {
-                        withContext(Dispatchers.IO) { (currentAdapter ?: Sources.of(target.type))?.pages(nextCh.id).orEmpty() }
-                    }
-                }.getOrElse { e ->
-                    if (e is CancellationException) throw e
+                    resolveChapterPagesWithLocalFirst(
+                        localKey = localKey,
+                        loadLocalPages = { key -> downloadManager.localPages(key) },
+                        loadRemotePages = { (currentAdapter ?: Sources.of(target.type))?.pages(nextCh.id).orEmpty() },
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
                     if (e is app.gamanga.desktop.source.CopyRestrictedException) {
                         chapterToast = e.message ?: "拷贝漫画已暂停自动请求"
                     }
                     emptyList()
                 }
-                if (sessionAtStart != streamSessionKey || !currentAutoNextChapter || settings.mode != ReaderMode.VERTICAL) {
-                    return@collect
-                }
+                if (!isAppendGenerationActive()) return@collect
                 if (nextPages.isEmpty()) {
                     appendBlockedChId = nextCh.id
                     return@collect
                 }
                 val warmCount = if (isCopymanga) 1 else 2
-                coroutineScope {
-                    nextPages.take(warmCount).map { p ->
-                        async {
-                            try {
-                                ImageCache.loadTiles(
-                                    url = p.url,
-                                    headers = p.requestHeaders(),
-                                    foreground = false,
-                                    maxSide = READER_DISPLAY_MAX_SIDE,
-                                    maxPixels = READER_DISPLAY_MAX_PIXELS,
-                                    allowVerticalTiling = true,
-                                )
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (_: Throwable) {
-                                // 预热失败不阻断续接下一话，正文可见时会自动重试
+                // CONSTRAINT: 下一话页表就绪后立即追加可呈现条目，不再等待首图预热完成；
+                // 首图预热改为受当前条漫会话作用域控制的低优先级后台任务，避免短章触底卡顿或重开会话。
+                if (currentStripChunks.lastOrNull()?.chapterIndex == lastChIdx &&
+                    currentStripChunks.none { it.chapterIndex == nextIdx }
+                ) {
+                    appendStripChunkAndLaunchWarmup(
+                        warmScope = this@LaunchedEffect,
+                        nextPages = nextPages,
+                        warmCount = warmCount,
+                        isGenerationActive = ::isAppendGenerationActive,
+                        onAppendChunk = {
+                            stripChunks = currentStripChunks + StripChapterChunk(nextIdx, nextCh, nextPages)
+                            nextPrefetchedChapterId = nextCh.id
+                            target.localMangaId?.let { lid ->
+                                repository.updateChapterPageCountAsync("$lid#${nextCh.id}", nextPages.size)
                             }
-                        }
-                    }.awaitAll()
-                }
-                if (sessionAtStart != streamSessionKey || !currentAutoNextChapter || settings.mode != ReaderMode.VERTICAL) {
-                    return@collect
-                }
-                if (currentStripChunks.none { it.chapterIndex == nextIdx }) {
-                    stripChunks = currentStripChunks + StripChapterChunk(nextIdx, nextCh, nextPages)
-                    nextPrefetchedChapterId = nextCh.id
-                    target.localMangaId?.let { lid ->
-                        repository.updateChapterPageCountAsync("$lid#${nextCh.id}", nextPages.size)
-                    }
+                        },
+                        warmPage = { p ->
+                            ImageCache.loadTiles(
+                                url = p.url,
+                                headers = p.requestHeaders(),
+                                foreground = false,
+                                maxSide = READER_DISPLAY_MAX_SIDE,
+                                maxPixels = READER_DISPLAY_MAX_PIXELS,
+                                allowVerticalTiling = true,
+                                mediaAccess = p.mediaAccess,
+                            )
+                        },
+                    )
                 }
             } finally {
                 appendingNext = false
@@ -2689,7 +2765,7 @@ fun ReaderScreen(
                                                     modifier = pageModifier
                                                         .onGloballyPositioned { coords ->
                                                             if (row.chapterIndex == index) {
-                                                                pageBoundsInRoot[row.pageIndex] = coords.boundsInRoot()
+                                                                pageBoundsInRoot[row.pageIndex] = pageCoordinateBoundsOf(coords)
                                                             }
                                                         },
                                                     contentScale = ContentScale.FillWidth,
@@ -2724,10 +2800,17 @@ fun ReaderScreen(
                                                 )
                                                 val stripItems = if (row.chapterIndex == index) chapterTranslations[row.pageIndex]?.items else null
                                                 if (translateOverlayOnPage && !stripItems.isNullOrEmpty()) {
+                                                    val effectiveCrop = if (crop.mode == CropMode.MANUAL) {
+                                                        crop.manualCropRect() ?: CropRect.FULL
+                                                    } else {
+                                                        CropRect.FULL
+                                                    }
                                                     PageBubbleOverlay(
                                                         items = stripItems,
                                                         textDirection = aiSettings.textDirection,
                                                         targetLang = aiSettings.targetLang,
+                                                        crop = effectiveCrop,
+                                                        rotationDegrees = rotation.degrees,
                                                         modifier = Modifier.matchParentSize(),
                                                     )
                                                 }
@@ -2749,7 +2832,7 @@ fun ReaderScreen(
                                             contentDescription = "第 ${i + 1} 页",
                                             modifier = pageModifier
                                                 .onGloballyPositioned { coords ->
-                                                    pageBoundsInRoot[i] = coords.boundsInRoot()
+                                                    pageBoundsInRoot[i] = pageCoordinateBoundsOf(coords)
                                                 },
                                             contentScale = ContentScale.FillWidth,
                                             filterQuality = FilterQuality.High,
@@ -2783,10 +2866,17 @@ fun ReaderScreen(
                                         )
                                         val vertItems = chapterTranslations[i]?.items
                                         if (translateOverlayOnPage && !vertItems.isNullOrEmpty()) {
+                                            val effectiveCrop = if (crop.mode == CropMode.MANUAL) {
+                                                crop.manualCropRect() ?: CropRect.FULL
+                                            } else {
+                                                CropRect.FULL
+                                            }
                                             PageBubbleOverlay(
                                                 items = vertItems,
                                                 textDirection = aiSettings.textDirection,
                                                 targetLang = aiSettings.targetLang,
+                                                crop = effectiveCrop,
+                                                rotationDegrees = rotation.degrees,
                                                 modifier = Modifier.matchParentSize(),
                                             )
                                         }
@@ -3280,16 +3370,23 @@ fun ReaderScreen(
         }
 
         if (translateRegionSelecting) {
+            val effectiveCrop = if (crop.mode == CropMode.MANUAL) {
+                crop.manualCropRect() ?: CropRect.FULL
+            } else {
+                CropRect.FULL
+            }
             val visibleBoundsLocal = buildMap {
                 visibleTranslatePages.forEach { pIdx ->
-                    pageBoundsInRoot[pIdx]?.let { rect ->
-                        put(pIdx, rect.translate(-readerRootOrigin.x, -readerRootOrigin.y))
+                    pageBoundsInRoot[pIdx]?.let { bounds ->
+                        put(pIdx, bounds.translate(-readerRootOrigin.x, -readerRootOrigin.y))
                     }
                 }
             }
             ReaderRegionSelectOverlay(
                 pageBoundsMap = visibleBoundsLocal,
                 fallbackPageIndex = visibleTranslatePages.firstOrNull() ?: currentPage.coerceIn(0, maxOf(0, pages.lastIndex)),
+                crop = effectiveCrop,
+                rotationDegrees = rotation.degrees,
                 onSelected = { targetIdx, rect ->
                     runAiTranslate(
                         mode = AiTranslateMode.REGION,
@@ -3609,3 +3706,109 @@ private const val ZOOM_PREF_DEBOUNCE_MS = 400L
 private const val CENTER_DOUBLE_TAP_MS = 250L
 private const val CONTINUOUS_TRANSLATE_DELAY_MS = 450L
 private const val TRANSLATE_SLOW_TIMEOUT_MS = 45_000L
+
+private data class StripAppendSignal(
+    val firstVisibleIndex: Int,
+    val rowCount: Int,
+    val lastChapterIndex: Int?,
+    val canScrollForward: Boolean,
+)
+
+internal enum class AutoScrollEndAction {
+    WAIT_SEAMLESS_APPEND,
+    JUMP_NEXT_CHAPTER,
+    SHOW_END_PANEL_AND_STOP,
+    STOP_ONLY,
+}
+
+/**
+ * 决策自动滚动触底动作：
+ * - 条漫无缝衔接开启且尾部章节仍有同分组下一话、未被阻断时，停驻等待无缝追加（不重开会话）；
+ * - 尾部章节已无同分组下一话（含卷末不跨话卷边界）时展示末话面板并停止；
+ * - 其余情形按自动翻话设置决定切话或停止。
+ */
+internal fun resolveAutoScrollEndAction(
+    streamActive: Boolean,
+    autoNextChapter: Boolean,
+    hasNextForCurrent: Boolean,
+    nextChapterIdForStreamTail: String?,
+    appendBlockedChapterId: String?,
+): AutoScrollEndAction {
+    if (streamActive) {
+        if (nextChapterIdForStreamTail == null) return AutoScrollEndAction.SHOW_END_PANEL_AND_STOP
+        if (appendBlockedChapterId == nextChapterIdForStreamTail) return AutoScrollEndAction.STOP_ONLY
+        return AutoScrollEndAction.WAIT_SEAMLESS_APPEND
+    }
+    return when {
+        hasNextForCurrent && autoNextChapter -> AutoScrollEndAction.JUMP_NEXT_CHAPTER
+        !hasNextForCurrent -> AutoScrollEndAction.SHOW_END_PANEL_AND_STOP
+        else -> AutoScrollEndAction.STOP_ONLY
+    }
+}
+
+/**
+ * 离线优先解析章节页表：将 SQLite 查询与目录文件枚举完整移至 [ioDispatcher]，
+ * 仅在离线无完整页表时回源；[CancellationException] 原样传播，绝不降级为回源或空列表。
+ */
+internal suspend fun resolveChapterPagesWithLocalFirst(
+    localKey: String?,
+    loadLocalPages: suspend (String) -> List<PageImage>,
+    loadRemotePages: suspend () -> List<PageImage>,
+    ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+): List<PageImage> {
+    val local = if (localKey != null) {
+        try {
+            withContext(ioDispatcher) {
+                currentCoroutineContext().ensureActive()
+                loadLocalPages(localKey).also {
+                    currentCoroutineContext().ensureActive()
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    } else {
+        emptyList()
+    }
+    currentCoroutineContext().ensureActive()
+    if (local.isNotEmpty()) return local
+    return withContext(ioDispatcher) {
+        currentCoroutineContext().ensureActive()
+        loadRemotePages()
+    }
+}
+
+/**
+ * 条漫无缝追加：下一话页表就绪后立即回调 [onAppendChunk] 发布可呈现条目，
+ * 首图预热改为低优先级后台协程在 [warmScope] 中运行并受代际校验控制，不阻塞页表追加。
+ */
+internal fun appendStripChunkAndLaunchWarmup(
+    warmScope: CoroutineScope,
+    nextPages: List<PageImage>,
+    warmCount: Int,
+    isGenerationActive: () -> Boolean,
+    onAppendChunk: () -> Unit,
+    warmPage: suspend (PageImage) -> Unit,
+): Job? {
+    if (nextPages.isEmpty() || !isGenerationActive()) return null
+    onAppendChunk()
+    val targets = nextPages.take(warmCount.coerceAtLeast(0))
+    if (targets.isEmpty()) return null
+    return warmScope.launch {
+        targets.forEach { page ->
+            if (!isGenerationActive()) return@launch
+            launch {
+                if (!isGenerationActive()) return@launch
+                try {
+                    warmPage(page)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    // 后台预热失败不阻断已追加的下一话，正文可见时由可见加载通道自动接管
+                }
+            }
+        }
+    }
+}

@@ -34,19 +34,27 @@ enum class OcrDetectorTier(
     }
 }
 
-/** 文本识别模型档位（基础多语 PP-OCRv6 小型 vs 扩展高精度 Hayai-OCR v2.7）。 */
+/** 文本识别模型档位（当前仅开放已实现的 PP-OCRv6 小型；保留历史枚举项以兼容旧配置迁移）。 */
 enum class OcrRecognizerTier(
     val id: String,
     val label: String,
     val shortLabel: String,
     val packId: LocalOcrPackId,
+    val implemented: Boolean = true,
 ) {
-    PPOCR_V6_SMALL("ppocr_v6_small", "PP-OCRv6 小型（中英日通用）", "PP-OCRv6 小型", LocalOcrPackId.PPOCR_V6_SMALL),
-    HAYAI_V27_QUANT("hayai_v27_quant", "Hayai-OCR v2.7 量化（日英高精度）", "Hayai-OCR v2.7", LocalOcrPackId.OCR_HAYAI_V27_QUANT);
+    PPOCR_V6_SMALL("ppocr_v6_small", "PP-OCRv6 小型（中英日通用）", "PP-OCRv6 小型", LocalOcrPackId.PPOCR_V6_SMALL, implemented = true),
+    HAYAI_V27_QUANT("hayai_v27_quant", "Hayai-OCR v2.7 量化（日英高精度）", "Hayai-OCR v2.7", LocalOcrPackId.OCR_HAYAI_V27_QUANT, implemented = false);
 
     companion object {
-        fun of(id: String?): OcrRecognizerTier =
-            entries.firstOrNull { it.id == id } ?: PPOCR_V6_SMALL
+        val selectableEntries: List<OcrRecognizerTier> = entries.filter { it.implemented }
+
+        fun normalizeImplemented(tier: OcrRecognizerTier): OcrRecognizerTier =
+            if (tier.implemented) tier else PPOCR_V6_SMALL
+
+        fun of(id: String?): OcrRecognizerTier {
+            val matched = entries.firstOrNull { it.id == id }
+            return if (matched != null && matched.implemented) matched else PPOCR_V6_SMALL
+        }
     }
 }
 
@@ -80,11 +88,27 @@ data class PluginFileArtifact(
     val hfPath: String = "",
     /** 可选国内直链（如魔搭 ModelScope 或国内镜像直链），优先于通用 hf-mirror。 */
     val domesticDirectUrl: String = "",
-    /** 预期大小估算（字节），用于界面展示。 */
+    /** 预期大小估算（字节），用于界面展示与下载大小合理性校验。 */
     val approxBytes: Long,
-    /** 可选 SHA-256 校验值（小写 64 位 hex，留空则仅校验非空与完整性）。 */
+    /** SHA-256 校验值（64 位十六进制）；所有允许自动下载的模型产物均必须填写且非空。 */
     val sha256: String = "",
-)
+) {
+    fun hasValidSha256(): Boolean = SHA256_HEX_REGEX.matches(sha256.trim())
+
+    fun hasRemoteSource(): Boolean =
+        (hfRepo.isNotBlank() && hfPath.isNotBlank()) || domesticDirectUrl.isNotBlank()
+
+    /**
+     * CONSTRAINT: 仅当远端来源、正数大小估算与 64 位十六进制 SHA-256 摘要全部齐备时才允许自动下载；
+     * 缺少摘要的条目只能以本地手动投放方式使用。
+     */
+    fun isAutoDownloadEligible(): Boolean =
+        hasRemoteSource() && approxBytes > 0L && hasValidSha256()
+
+    companion object {
+        val SHA256_HEX_REGEX: Regex = Regex("^[0-9a-fA-F]{64}$")
+    }
+}
 
 /** 本地 OCR 插件清单分组类别（用于设置页分段排版与统一前缀标识）。 */
 enum class LocalOcrPackCategory(val label: String) {
@@ -118,7 +142,7 @@ object LocalOcrPluginCatalog {
     const val HF_OFFICIAL_HOST = "https://huggingface.co"
     const val HF_DOMESTIC_MIRROR_HOST = "https://hf-mirror.com"
 
-    val packs: List<LocalOcrPackSpec> = listOf(
+    private val allPacks: List<LocalOcrPackSpec> = listOf(
         LocalOcrPackSpec(
             id = LocalOcrPackId.BASE_RUNTIME,
             category = LocalOcrPackCategory.RUNTIME,
@@ -149,7 +173,7 @@ object LocalOcrPluginCatalog {
                     hfRepo = "DjB314/RapidOCR",
                     hfPath = "v3.9.2/onnx/PP-OCRv6/det/PP-OCRv6_det_small.onnx",
                     domesticDirectUrl = "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.9.2/onnx/PP-OCRv6/det/PP-OCRv6_det_small.onnx",
-                    approxBytes = 9_930_000L,
+                    approxBytes = 9_929_594L,
                     sha256 = "090f04abcd9d9a7498bc4ebf677e4cb9bdce1fe4197ddb7e529f1ef44e1ff94f",
                 ),
                 PluginFileArtifact(
@@ -157,7 +181,7 @@ object LocalOcrPluginCatalog {
                     hfRepo = "DjB314/RapidOCR",
                     hfPath = "v3.9.2/onnx/PP-OCRv6/rec/PP-OCRv6_rec_small.onnx",
                     domesticDirectUrl = "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.9.2/onnx/PP-OCRv6/rec/PP-OCRv6_rec_small.onnx",
-                    approxBytes = 21_240_000L,
+                    approxBytes = 21_234_383L,
                     sha256 = "6f327246b50388f3c176ae304bd95767ea6dc0c9ae92153ef8cbe210b3c14884",
                 ),
             ),
@@ -175,13 +199,15 @@ object LocalOcrPluginCatalog {
                     relativePath = "models/hayai-v27/config.json",
                     hfRepo = "JustANormalTinkerer/hayai-ocr-v2.7-supernova",
                     hfPath = "config.json",
-                    approxBytes = 4_096L,
+                    approxBytes = 540L,
+                    sha256 = "e5cf0e59b888ef29155edb40b28f42184b1e22523fca3b38ba62261e743cb91b",
                 ),
                 PluginFileArtifact(
                     relativePath = "models/hayai-v27/tokenizer.json",
                     hfRepo = "JustANormalTinkerer/hayai-ocr-v2.7-supernova",
                     hfPath = "tokenizer.json",
-                    approxBytes = 1_300_000L,
+                    approxBytes = 1_247_253L,
+                    sha256 = "f8a0a909c628a684fe463094614e236a8b1d3609e7770f77e7beafaf1056bf13",
                 ),
             ),
         ),
@@ -198,7 +224,8 @@ object LocalOcrPluginCatalog {
                     relativePath = "models/detector/detector_int8.onnx",
                     hfRepo = "ogkalu/comic-text-and-bubble-detector",
                     hfPath = "detector_int8.onnx",
-                    approxBytes = 45_920_000L,
+                    approxBytes = 43_838_857L,
+                    sha256 = "b5022ad46416b6fe4f88b0cc082cfd2ff5b1cfc624088c2f19879485493f5913",
                 ),
             ),
         ),
@@ -215,7 +242,8 @@ object LocalOcrPluginCatalog {
                     relativePath = "models/detector/detector-v4-s_int8.onnx",
                     hfRepo = "ogkalu/comic-text-and-bubble-detector",
                     hfPath = "detector-v4-s_int8.onnx",
-                    approxBytes = 11_640_000L,
+                    approxBytes = 11_120_765L,
+                    sha256 = "5fe9e4f576e49d4e7e8b0e029d6d3cdc252abd4694113e1cae120e62c931ea79",
                 ),
             ),
         ),
@@ -239,8 +267,14 @@ object LocalOcrPluginCatalog {
         ),
     )
 
+    // CONSTRAINT: 仅对外暴露推理引擎已实际实现的插件包，隐藏未实现的识别器扩展包，避免用户下载无效模型。
+    val packs: List<LocalOcrPackSpec> = allPacks.filterNot { it.id == LocalOcrPackId.OCR_HAYAI_V27_QUANT }
+
     fun specOf(id: LocalOcrPackId): LocalOcrPackSpec =
-        packs.first { it.id == id }
+        allPacks.first { it.id == id }
+
+    fun isPackAutoDownloadable(spec: LocalOcrPackSpec): Boolean =
+        !spec.localBuildOnly && spec.files.isNotEmpty() && spec.files.all { it.isAutoDownloadEligible() }
 
     /**
      * 按用户选择的线路生成有序下载候选地址列表（失败时依次自动回退）。
@@ -306,11 +340,17 @@ object LocalOcrStore {
 
     fun loadFrom(repository: LibraryRepository): LocalOcrSettings {
         val storedEnabled = repository.getPref(LocalOcrSettings.KEY_ENABLED)
+        val rawRecognizer = repository.getPref(LocalOcrSettings.KEY_RECOGNIZER_TIER)
+        val resolvedRecognizer = OcrRecognizerTier.of(rawRecognizer)
+        // CONSTRAINT: 历史配置若曾选中尚未实现的识别器档位，加载时自动安全迁移到默认实现档位并回写持久化。
+        if (rawRecognizer != null && rawRecognizer != resolvedRecognizer.id) {
+            repository.setPrefAsync(LocalOcrSettings.KEY_RECOGNIZER_TIER, resolvedRecognizer.id)
+        }
         val loaded = LocalOcrSettings(
             // 首次安装时：完整版已随包携带基础包则默认开启，轻量版未安装则默认关闭
             enabled = if (storedEnabled != null) storedEnabled == "1" else LocalOcrPluginManager.isBaseReady(),
             detectorTier = OcrDetectorTier.of(repository.getPref(LocalOcrSettings.KEY_DETECTOR_TIER)),
-            recognizerTier = OcrRecognizerTier.of(repository.getPref(LocalOcrSettings.KEY_RECOGNIZER_TIER)),
+            recognizerTier = resolvedRecognizer,
             inpaintEnabled = repository.getPref(LocalOcrSettings.KEY_INPAINT_ENABLED) == "1",
             detectPriority = OcrDetectPriority.of(repository.getPref(LocalOcrSettings.KEY_DETECT_PRIORITY)),
             gpuAcceleration = repository.getPref(LocalOcrSettings.KEY_GPU_ACCEL) != "0",
@@ -325,6 +365,7 @@ object LocalOcrStore {
 
     fun save(next: LocalOcrSettings, repository: LibraryRepository) {
         val normalized = next.copy(
+            recognizerTier = OcrRecognizerTier.normalizeImplemented(next.recognizerTier),
             idleShutdownMinutes = next.idleShutdownMinutes.coerceIn(1, 60),
         )
         _settings.value = normalized

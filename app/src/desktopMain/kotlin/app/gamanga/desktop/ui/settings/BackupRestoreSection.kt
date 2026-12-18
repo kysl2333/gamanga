@@ -26,6 +26,7 @@ import app.gamanga.desktop.data.SourceConfig
 import app.gamanga.desktop.data.WebDavClient
 import app.gamanga.desktop.data.WebDavEntry
 import app.gamanga.desktop.data.backup.BackupManager
+import app.gamanga.desktop.data.backup.MAX_MIHON_COMPRESSED_BYTES
 import app.gamanga.desktop.data.backup.MihonImportPreview
 import app.gamanga.desktop.data.backup.MihonImportProgress
 import app.gamanga.desktop.data.backup.MihonImportReport
@@ -55,7 +56,9 @@ internal fun BackupRestoreSection(
     var pass by remember {
         mutableStateOf(SourceConfig.unprotectSecret(repository.getPref(WebDavClient.PREF_PASS) ?: ""))
     }
-    var dir by remember { mutableStateOf(repository.getPref(WebDavClient.PREF_DIR) ?: WebDavClient.BACKUP_DIR) }
+    var dir by remember {
+        mutableStateOf(WebDavClient.resolveConfiguredDir(repository.getPref(WebDavClient.PREF_DIR)))
+    }
     var localBusy by remember { mutableStateOf(false) }
     var webdavBusy by remember { mutableStateOf(false) }
     var backups by remember { mutableStateOf<List<WebDavEntry>>(emptyList()) }
@@ -145,7 +148,9 @@ internal fun BackupRestoreSection(
         localBusy = true
         scope.launch {
             try {
-                val bytes = withContext(Dispatchers.IO) { f.readBytes() }
+                val bytes = withContext(Dispatchers.IO) {
+                    BackupManager.readFileBounded(f, BackupManager.MAX_COMPRESSED_BACKUP_BYTES, "备份文件")
+                }
                 val report = backupManager.restoreBackup(bytes, skipDeviceLocalPrefs = true)
                 val compatSuffix = report.compatibility.summaryText()?.let { " · $it" } ?: ""
                 say(
@@ -186,7 +191,10 @@ internal fun BackupRestoreSection(
         localBusy = true
         scope.launch {
             try {
-                val raw = withContext(Dispatchers.IO) { f.readText(Charsets.UTF_8) }
+                val raw = withContext(Dispatchers.IO) {
+                    BackupManager.readFileBounded(f, BackupManager.MAX_SETTINGS_JSON_BYTES, "配置文件")
+                        .toString(Charsets.UTF_8)
+                }
                 val report = withContext(Dispatchers.IO) {
                     SettingsConfigCodec.importToRepository(repository, raw)
                 }
@@ -207,7 +215,9 @@ internal fun BackupRestoreSection(
         mihonBusy = true
         scope.launch {
             try {
-                val bytes = withContext(Dispatchers.IO) { f.readBytes() }
+                val bytes = withContext(Dispatchers.IO) {
+                    BackupManager.readFileBounded(f, MAX_MIHON_COMPRESSED_BYTES, "Mihon 备份文件")
+                }
                 val preview = backupManager.previewMihonImport(bytes)
                 mihonBytes = bytes
                 mihonPreview = preview
@@ -610,14 +620,19 @@ internal fun BackupRestoreSection(
             },
             progress = mihonProgress,
             onSearch = { alias, title -> backupManager.searchMihonCandidatesStreaming(alias, title) },
-            onImport = { choices, mode ->
+            onImport = { choices, mode, progressPolicy ->
                 mihonJob?.cancel()
                 mihonBusy = true
                 mihonProgress = MihonImportProgress(done = 0, total = choices.size, title = "")
                 var launchedJob: Job? = null
                 launchedJob = scope.launch {
                     try {
-                        val report = backupManager.importMihonSelection(bytes, choices, mode) { p ->
+                        val report = backupManager.importMihonSelection(
+                            bytes = bytes,
+                            choices = choices,
+                            mode = mode,
+                            progressPolicy = progressPolicy,
+                        ) { p ->
                             // CONSTRAINT: 桌面端回调在 IO 线程，直接写 Compose snapshot state 即可，切勿 launch 到 Dispatchers.Main。
                             mihonProgress = p
                         }

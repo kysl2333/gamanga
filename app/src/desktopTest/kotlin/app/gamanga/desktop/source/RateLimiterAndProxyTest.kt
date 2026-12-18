@@ -5,8 +5,13 @@ import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.db.GamangaDatabase
 import app.gamanga.desktop.model.SourceType
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.junit.Test
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -27,17 +32,20 @@ class RateLimiterAndProxyTest {
                 maxJitterMs = 40L,
             ),
             clockMs = { nowMs },
-            sleepMs = { recordedSleeps += it },
+            sleepMs = { ms ->
+                recordedSleeps += ms
+                nowMs += ms
+            },
             jitterProvider = { minMs, _ -> minMs },
         )
 
         // 前 2 次突发消耗桶内既有令牌，只有固定 40ms jitter
         assertEquals(40L, bucket.acquire(applyJitter = true))
         assertEquals(40L, bucket.acquire(applyJitter = true))
-        // 第 3 次桶空，需补足 1.0 令牌 = 500ms + 40ms jitter
-        assertEquals(540L, bucket.acquire(applyJitter = true))
-        // 紧接着第 4 次在同时刻排队预支，需补足第 2 枚令牌 = 1000ms + 40ms jitter
-        assertEquals(1040L, bucket.acquire(applyJitter = true))
+        // 经过 80ms jitter 期间补充了 0.16 枚令牌，第 3 次需补足剩余 0.84 枚 = 420ms + 40ms jitter
+        assertEquals(460L, bucket.acquire(applyJitter = true))
+        // 第 4 次前已过 40ms jitter（补 0.08 枚），需补足 0.92 枚 = 460ms + 40ms jitter
+        assertEquals(500L, bucket.acquire(applyJitter = true))
 
         // 经过 3000ms（足够回满到 capacity=2.0，不会无限累积超过上限）
         nowMs += 3_000L
@@ -49,7 +57,139 @@ class RateLimiterAndProxyTest {
         val (total, throttled) = bucket.snapshot()
         assertEquals(7L, total)
         assertEquals(3L, throttled)
-        assertEquals(listOf(40L, 40L, 540L, 1040L, 500L), recordedSleeps)
+        assertEquals(listOf(40L, 40L, 420L, 40L, 460L, 40L, 500L), recordedSleeps)
+    }
+
+    @Test
+    fun `token bucket cancels head middle and tail waiters without creating gaps or collisions`() = runBlocking {
+        var nowMs = 0L
+        val firstSleepEntered = CompletableDeferred<Unit>()
+        val firstSleepGate = CompletableDeferred<Unit>()
+        val bucket = SourceTokenBucket(
+            policy = TokenBucketPolicy(capacity = 1.0, refillPerSec = 1.0, minJitterMs = 0L, maxJitterMs = 0L),
+            clockMs = { nowMs },
+            sleepMs = { ms ->
+                if (!firstSleepEntered.isCompleted) {
+                    firstSleepEntered.complete(Unit)
+                    firstSleepGate.await()
+                } else {
+                    nowMs += ms
+                }
+            },
+        )
+        // 先耗尽初始突发令牌
+        assertEquals(0L, bucket.acquire(applyJitter = false))
+
+        // 按序排入 4 个等待者：head(w1), middle(w2), survivor(w3), tail(w4)
+        val w1 = async(Dispatchers.Default) { bucket.acquire(applyJitter = false) }
+        firstSleepEntered.await()
+        val w2 = async(Dispatchers.Default) { bucket.acquire(applyJitter = false) }
+        while (bucket.snapshot().first < 3L) delay(1L)
+        val w3 = async(Dispatchers.Default) { bucket.acquire(applyJitter = false) }
+        while (bucket.snapshot().first < 4L) delay(1L)
+        val w4 = async(Dispatchers.Default) { bucket.acquire(applyJitter = false) }
+        while (bucket.snapshot().first < 5L) delay(1L)
+
+        // 先取消中间(w2)与尾部(w4)，推进 200ms 后取消队首(w1)
+        w2.cancel()
+        w4.cancel()
+        nowMs = 200L
+        w1.cancel()
+
+        // 队首取消后，幸存者 w3 应立即补位并在剩余 800ms（时刻 1000ms）拿到令牌，不留空洞
+        val w3Wait = w3.await()
+        assertEquals(1000L, nowMs)
+        assertEquals(1000L, w3Wait)
+        // 验证 skipJitterOnBurst 在有突发余量时免抖动
+        val burstBucket = SourceTokenBucket(
+            policy = TokenBucketPolicy(capacity = 1.0, refillPerSec = 1.0, minJitterMs = 50L, maxJitterMs = 50L),
+            clockMs = { nowMs },
+            sleepMs = { nowMs += it },
+            jitterProvider = { minMs, _ -> minMs },
+        )
+        assertEquals(0L, burstBucket.acquire(applyJitter = true, skipJitterOnBurst = true))
+    }
+
+    @Test
+    fun `probe navigation gate skips permit on same-page reuse and re-admits on fallback navigation`() = runBlocking {
+        val target = "https://www.mangacopy.com/comic/demo/chapter/1"
+        val admits = AtomicInteger(0)
+
+        // 同页复用命中：不触发准入、不消耗令牌
+        val navigatedReuse = runProbeNavigationGate(
+            hasReusedHost = true,
+            reusePage = true,
+            currentUrl = "https://mangacopy.com/comic/demo/chapter/1/",
+            targetUrl = target,
+            beforeNavigate = { admits.incrementAndGet() },
+        )
+        assertFalse(navigatedReuse)
+        assertEquals(0, admits.get())
+
+        // 并发交错切到了其他章节页 -> 回落重新导航并触发准入
+        val navigatedMismatch = runProbeNavigationGate(
+            hasReusedHost = true,
+            reusePage = true,
+            currentUrl = "https://www.mangacopy.com/comic/other/chapter/2",
+            targetUrl = target,
+            beforeNavigate = { admits.incrementAndGet() },
+        )
+        assertTrue(navigatedMismatch)
+        assertEquals(1, admits.get())
+
+        // 复用会话过期丢失 -> 新建导航并触发准入，熔断生效时阻止导航零发送
+        val now = 1_000L
+        val guard = CopyGuard(clock = { now })
+        guard.report(CopyRestrictionKind.SHORT, waitSeconds = 60L)
+        assertFailsWith<CopyRestrictedException> {
+            runProbeNavigationGate(
+                hasReusedHost = false,
+                reusePage = true,
+                currentUrl = null,
+                targetUrl = target,
+                beforeNavigate = {
+                    guard.checkOrThrow()
+                    admits.incrementAndGet()
+                },
+            )
+        }
+        assertEquals(1, admits.get())
+    }
+
+    @Test
+    fun `copy guard tripped during token wait blocks outbound send with zero extra sends`() = runBlocking {
+        var now = 10_000L
+        val guard = CopyGuard(clock = { now })
+        val sends = AtomicInteger(0)
+        val waitingStarted = CompletableDeferred<Unit>()
+        val releaseWait = CompletableDeferred<Unit>()
+        val bucket = SourceTokenBucket(
+            policy = TokenBucketPolicy(capacity = 1.0, refillPerSec = 1.0),
+            clockMs = { now },
+            sleepMs = { ms ->
+                waitingStarted.complete(Unit)
+                releaseWait.await()
+                now += ms
+            },
+        )
+        assertEquals(0L, bucket.acquire(applyJitter = false))
+
+        val pendingJob = async(Dispatchers.Default) {
+            runCatching {
+                guard.checkOrThrow()
+                bucket.acquire(applyJitter = false)
+                guard.checkOrThrow()
+                sends.incrementAndGet()
+            }
+        }
+        waitingStarted.await()
+        // 等令牌期间另一路收到限流触发熔断
+        guard.report(CopyRestrictionKind.SHORT, waitSeconds = 30L)
+        releaseWait.complete(Unit)
+
+        val err = pendingJob.await().exceptionOrNull()
+        assertTrue(err is CopyRestrictedException, "expected CopyRestrictedException, got $err")
+        assertEquals(0, sends.get(), "熔断触发后排队请求不得发出任何新增请求")
     }
 
     @Test

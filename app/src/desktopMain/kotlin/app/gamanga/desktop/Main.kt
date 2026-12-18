@@ -106,7 +106,7 @@ private object Chrome {
 
 fun main(args: Array<String>) {
     installCrashLogging()
-    val initialOpenPath = app.gamanga.desktop.core.WindowsFileAssociation.extractCliOpenFilePath(args)
+    val initialOpenPath = app.gamanga.desktop.core.WindowsFileAssociation.resolveCliOpenArchivePath(args)?.toString()
     val singleInstanceGuard = if (System.getProperty("gamanga.singleInstance") != "0") {
         SingleInstanceGuard().also { guard ->
             if (!guard.tryAcquire(initialOpenPath = initialOpenPath)) {
@@ -129,13 +129,11 @@ fun main(args: Array<String>) {
     application {
     // CONSTRAINT: application {} 会在 BossKeyTray.hidden 切换时重组，
     // 全部一次性启动初始化必须包进 remember {}，避免托盘隐藏/恢复时重复执行启动副作用并卡顿闪帧。
-    remember {
+    val startupFreezeJob = remember {
         // ---- 渲染后端必须在第一个 Window（也就是第一个 SkiaLayer）之前定下来 ----
         runCatching {
             RenderBackend.apply(hwAccel = repository.getPref(RenderBackend.PREF_HW_ACCEL) != "0")
         }.onFailure { AppLog.w("Render", "读取渲染偏好失败，按默认（硬件加速）启动", it) }
-        runCatching { repository.purgeDemoData() }
-            .onSuccess { n -> if (n > 0) AppLog.i("Library", "已清理 $n 本历史示例数据") }
         SourceConfig.loadOnce()
         app.gamanga.desktop.core.PluginPaths.loadFrom(repository)
         app.gamanga.desktop.core.PluginPaths.seedBundledPluginsAsync()
@@ -144,6 +142,7 @@ fun main(args: Array<String>) {
         app.gamanga.desktop.core.upscale.MangaUpscaleStore.loadFrom(repository)
         Runtime.getRuntime().addShutdownHook(thread(start = false) {
             app.gamanga.desktop.data.LocalLibraryWatcher.stop()
+            app.gamanga.desktop.source.SmbLibraryConnector.releaseAllWatchRootLeases()
             app.gamanga.desktop.core.translate.LocalOcrClient.shutdown()
         })
         ShortcutStore.loadFrom(repository)
@@ -152,11 +151,6 @@ fun main(args: Array<String>) {
         app.gamanga.desktop.core.AppMotionStore.loadFrom(repository)
         app.gamanga.desktop.ui.theme.AppThemeStore.loadFrom(repository)
         app.gamanga.desktop.ui.theme.AppThemeStore.startSystemWatcher()
-        runCatching {
-            app.gamanga.desktop.data.LocalLibraryWatcher.start(repository)
-        }.onFailure { err ->
-            app.gamanga.desktop.core.AppLog.w("LocalWatcher", "启动实时监听失败：${err.message}")
-        }
         Sources.installCookieProvider { domain ->
             repository.getPref(LibraryRepository.cookiePrefKey(domain))
         }
@@ -169,7 +163,6 @@ fun main(args: Array<String>) {
             load = { repository.getPref(app.gamanga.desktop.source.CopyGuard.PREF_STATE) },
             save = { raw -> repository.setPrefAsync(app.gamanga.desktop.source.CopyGuard.PREF_STATE, raw.orEmpty()) },
         )
-        AppGraph.downloadManager.pauseUnfinishedOnStartup()
         Http.configureProxy(
             enabled = repository.getPref(LibraryRepository.PREF_PROXY_ENABLED) == "1",
             host = repository.getPref(LibraryRepository.PREF_PROXY_HOST),
@@ -183,7 +176,21 @@ fun main(args: Array<String>) {
                 ?.toIntOrNull()
                 ?: app.gamanga.desktop.data.PageDiskCache.DEFAULT_MAX_MB
         )
-        Unit
+        // CONSTRAINT: 在首个 Window 创建/渲染前同步置位启动冻结标志并调度后台冻结，
+        // 消除首帧渲染至 purgeDemoData() 之间的竞态窗口。
+        AppGraph.downloadManager.pauseUnfinishedOnStartupAsync()
+    }
+    // CONSTRAINT: 渲染后端已在首个 Window 前同步确定；耗时磁盘/库扫描（示例数据清理、未完成下载冻结收尾、本地目录监听）
+    // 统一在后台 IO 协程协调执行，避免阻塞首窗创建与首帧绘制。
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) {
+            runCatching { repository.purgeDemoData() }
+                .onSuccess { n -> if (n > 0) AppLog.i("Library", "已清理 $n 本历史示例数据") }
+            runCatching { startupFreezeJob.join() }
+                .onFailure { err -> AppLog.w("Download", "后台冻结未完成下载失败：${err.message}") }
+            runCatching { app.gamanga.desktop.data.LocalLibraryWatcher.start(repository) }
+                .onFailure { err -> AppLog.w("LocalWatcher", "启动实时监听失败：${err.message}") }
+        }
     }
     var mainWindowRef by remember { mutableStateOf<java.awt.Window?>(null) }
 
@@ -197,19 +204,12 @@ fun main(args: Array<String>) {
         val candidate = rawPath.trim().trim('"')
         if (candidate.isEmpty()) return
         appIoScope.launch(Dispatchers.IO) {
-            val resolved = runCatching {
-                java.nio.file.Path.of(candidate).toAbsolutePath().normalize()
-            }.getOrNull() ?: run {
-                app.gamanga.desktop.core.AppLog.w("QuickView", "忽略无效直开路径: $candidate")
+            val resolved = app.gamanga.desktop.core.WindowsFileAssociation.resolveOpenArchivePath(candidate) ?: run {
+                app.gamanga.desktop.core.AppLog.w("QuickView", "忽略无效或不受支持的直开路径: $candidate")
                 return@launch
             }
             if (!java.nio.file.Files.isRegularFile(resolved)) {
                 app.gamanga.desktop.core.AppLog.w("QuickView", "直开文件不存在或不是常规文件: $resolved")
-                return@launch
-            }
-            val ext = "." + resolved.fileName.toString().substringAfterLast('.', "").lowercase()
-            if (!app.gamanga.desktop.core.WindowsFileAssociation.isAllowedExtension(ext)) {
-                app.gamanga.desktop.core.AppLog.w("QuickView", "直开文件扩展名不受支持: $ext")
                 return@launch
             }
             val source = app.gamanga.desktop.source.LocalMangaSource
@@ -298,6 +298,7 @@ fun main(args: Array<String>) {
     fun finishExit() {
         if (!exited.compareAndSet(false, true)) return
         app.gamanga.desktop.data.LocalLibraryWatcher.stop()
+        app.gamanga.desktop.source.SmbLibraryConnector.releaseAllWatchRootLeases()
         AppKeyDispatcher.uninstall()
         BossKeyTray.dispose(keepHidden = true)
         runCatching {
@@ -339,7 +340,7 @@ fun main(args: Array<String>) {
             try {
                 val client = withContext(Dispatchers.IO) {
                     val autoSync = repository.getPref(app.gamanga.desktop.data.backup.BackupManager.PREF_AUTO_SYNC_ON_EXIT) == "1"
-                    if (autoSync) backupManager.createConfiguredWebDavClient() else null
+                    if (autoSync) backupManager.createConfiguredWebDavClient(requestTimeoutMs = EXIT_SYNC_BUDGET_MS) else null
                 }
                 if (client != null) {
                     app.gamanga.desktop.ui.reader.ReaderWindows.closeAll()
@@ -347,18 +348,16 @@ fun main(args: Array<String>) {
                     if (!BossKeyTray.hidden) {
                         exitingSyncOverlay = true
                     }
-                    val synced = withTimeoutOrNull(5_000L) {
-                        withContext(Dispatchers.IO) {
-                            app.gamanga.desktop.core.suspendRunCatching {
-                                backupManager.syncWithWebDav(client)
-                                true
-                            }.onFailure { err ->
-                                AppLog.w("WebDav", "退出自动同步失败，已放行退出：${err.message}")
-                            }.getOrDefault(false)
+                    when (
+                        runExitAutoSyncWithBudget(budgetMs = EXIT_SYNC_BUDGET_MS) {
+                            backupManager.syncWithWebDav(client)
                         }
-                    }
-                    if (synced == null) {
-                        AppLog.w("WebDav", "退出自动同步超过 5 秒超时，已放行退出")
+                    ) {
+                        ExitSyncOutcome.SYNCED -> Unit
+                        ExitSyncOutcome.TIMED_OUT ->
+                            AppLog.w("WebDav", "退出自动同步超过 5 秒超时，已放行退出")
+                        ExitSyncOutcome.FAILED ->
+                            AppLog.w("WebDav", "退出自动同步失败，已放行退出")
                     }
                 }
             } finally {
@@ -393,8 +392,11 @@ fun main(args: Array<String>) {
 
     /** 窗口关闭请求：若开启「常驻系统托盘」则缩进托盘，否则退出应用。 */
     fun onWindowCloseRequest() {
-        if (BossKeyTray.trayEnabled && BossKeyTray.hide(::activateMainWindow)) {
-            return
+        if (BossKeyTray.trayEnabled) {
+            if (BossKeyTray.hide(::activateMainWindow)) {
+                return
+            }
+            AppLog.w("BossKeyTray", "系统托盘不可用或注册失败，改为退出应用")
         }
         exitApp()
     }
@@ -760,6 +762,39 @@ private fun showDatabaseRecoveryDialog(error: DatabaseRecoveryRequiredException)
     }.onFailure {
         System.err.println(detail)
     }
+}
+
+private const val EXIT_SYNC_BUDGET_MS = 5_000L
+
+internal enum class ExitSyncOutcome {
+    SYNCED,
+    TIMED_OUT,
+    FAILED,
+}
+
+/**
+ * 在单一绝对截止时间预算内执行退出自动同步：
+ * 既通过 [withTimeoutOrNull] 取消外层协程，也通过 [app.gamanga.desktop.data.withWebDavDeadline]
+ * 把同一截止时间传播给底层所有 HTTP 请求，避免阻塞退出流程。
+ */
+internal suspend fun runExitAutoSyncWithBudget(
+    budgetMs: Long = EXIT_SYNC_BUDGET_MS,
+    syncBlock: suspend () -> Unit,
+): ExitSyncOutcome {
+    val deadlineMs = System.currentTimeMillis() + budgetMs.coerceAtLeast(1L)
+    val result = withTimeoutOrNull(budgetMs.coerceAtLeast(1L)) {
+        withContext(Dispatchers.IO) {
+            app.gamanga.desktop.data.withWebDavDeadline(deadlineMs) {
+                app.gamanga.desktop.core.suspendRunCatching {
+                    syncBlock()
+                    ExitSyncOutcome.SYNCED
+                }.onFailure { err ->
+                    AppLog.w("WebDav", "退出自动同步失败：${err.message}")
+                }.getOrDefault(ExitSyncOutcome.FAILED)
+            }
+        }
+    }
+    return result ?: ExitSyncOutcome.TIMED_OUT
 }
 
 private fun installCrashLogging() {

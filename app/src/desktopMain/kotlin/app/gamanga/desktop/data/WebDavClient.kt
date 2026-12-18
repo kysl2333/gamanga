@@ -1,8 +1,18 @@
 package app.gamanga.desktop.data
 
 import app.gamanga.desktop.core.AppVersion
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.net.URI
 import java.net.URLEncoder
 import java.net.http.HttpClient
@@ -13,6 +23,11 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Base64
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import javax.xml.XMLConstants
 import javax.xml.parsers.DocumentBuilderFactory
 import org.w3c.dom.Element
@@ -35,7 +50,9 @@ class WebDavClient(
      * 备份子目录。**留空 = 直接放在上面那个地址里**，不再套一层（实测
      * 地址已经指向备份文件夹时，再套 `Gamanga/` 会多出一层同名目录）。
      */
-    val dir: String = BACKUP_DIR
+    val dir: String = BACKUP_DIR,
+    /** 单次 HTTP 请求超时上限（毫秒）；若协程上下文附带 [WebDavDeadlineElement]，会进一步收紧到剩余预算。 */
+    private val requestTimeoutMs: Long = DEFAULT_REQUEST_TIMEOUT_MS,
 ) {
 
     /** 预置 Basic auth：`user:pass` 的 Base64。空用户时退化成匿名。 */
@@ -47,30 +64,144 @@ class WebDavClient(
     // CONSTRAINT: 复用全局共享 HttpClient，避免 UI 表单每次击键重建 WebDavClient 时泄漏 SelectorManager 线程。
     private val http: HttpClient get() = sharedHttp
 
+    /** 规范化的端点锁键（同进程对同一远端目录串行化，避免并发同步/备份交错写）。 */
+    fun normalizedEndpointKey(): String {
+        val normBase = baseUrl.trim().trimEnd('/').lowercase()
+        val normDir = joinRelativePath(dir).lowercase()
+        val normUser = user.trim().lowercase()
+        return "$normUser|$normBase|$normDir"
+    }
+
+    /** 在同进程端点互斥锁保护下执行 WebDAV 组合流程。 */
+    suspend fun <T> withEndpointLock(block: suspend () -> T): T =
+        endpointMutexFor(normalizedEndpointKey()).withLock { block() }
+
+    private data class RawResponse(
+        val statusCode: Int,
+        val body: ByteArray,
+        val etag: String?,
+    )
+
     private suspend fun send(
         method: String,
         url: String,
         body: HttpRequest.BodyPublisher?,
-        headers: Map<String, String> = emptyMap()
-    ): Pair<Int, ByteArray> = withContext(Dispatchers.IO) {
+        headers: Map<String, String> = emptyMap(),
+        maxResponseBytes: Long = MAX_DOWNLOAD_BYTES,
+    ): RawResponse = withContext(Dispatchers.IO) {
+        currentCoroutineContext().ensureActive()
+        val deadlineMs = currentCoroutineContext()[WebDavDeadlineElement]?.deadlineEpochMs
+        val effectiveTimeoutMs = if (deadlineMs != null) {
+            val remaining = deadlineMs - System.currentTimeMillis()
+            if (remaining <= 0L) {
+                throw CancellationException("WebDAV 请求已超出截止时间预算")
+            }
+            minOf(requestTimeoutMs, remaining).coerceAtLeast(100L)
+        } else {
+            requestTimeoutMs
+        }
+
         val builder = HttpRequest.newBuilder(URI.create(url))
-            .timeout(Duration.ofSeconds(120))
+            .timeout(Duration.ofMillis(effectiveTimeoutMs))
             .header("User-Agent", "${AppVersion.UA_PRODUCT} (WebDAV backup)")
         authHeader?.let { builder.header("Authorization", it) }
         headers.forEach { (k, v) -> builder.header(k, v) }
         builder.method(method, body ?: HttpRequest.BodyPublishers.noBody())
-        val response = http.send(builder.build(), HttpResponse.BodyHandlers.ofByteArray())
+
+        // CONSTRAINT: 必须使用 sendAsync + 可取消流读取，确保退出 5 秒超时或取消时立即中断网络阻塞。
+        val future = http.sendAsync(builder.build(), HttpResponse.BodyHandlers.ofInputStream())
+        val response: HttpResponse<InputStream> = suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation {
+                future.cancel(true)
+            }
+            future.whenComplete { resp, err ->
+                if (err != null) {
+                    val cause = if (err is java.util.concurrent.CompletionException && err.cause != null) {
+                        err.cause!!
+                    } else {
+                        err
+                    }
+                    if (cont.isActive) cont.resumeWithException(cause)
+                } else {
+                    if (cont.isActive) {
+                        cont.resume(resp)
+                    } else {
+                        runCatching { resp.body()?.close() }
+                    }
+                }
+            }
+        }
+
         val code = response.statusCode()
-        // 跟随失败（或服务器给的地址仍然 3xx）时，把 Location 直接告诉用户——
-        // 比"HTTP 301"这种裸码有用得多：改地址就能好。
+        val etag = response.headers().firstValue("ETag").orElse(null)?.trim()?.takeIf { it.isNotEmpty() }
+        val contentLength = response.headers().firstValueAsLong("Content-Length").let {
+            if (it.isPresent) it.asLong else -1L
+        }
+        val stream = response.body()
         if (code in 300..399) {
+            runCatching { stream?.close() }
             val location = response.headers().firstValue("Location").orElse("")
             throw WebDavException(
                 if (location.isBlank()) "$method 被重定向（HTTP $code），但服务器没给新地址"
                 else "$method 被重定向（HTTP $code）→ $location。请把 WebDAV 地址改成它后重试"
             )
         }
-        code to (response.body() ?: ByteArray(0))
+        if (contentLength > maxResponseBytes) {
+            runCatching { stream?.close() }
+            throw WebDavException("云端响应体积超过安全上限（${maxResponseBytes / (1024 * 1024)} MB）")
+        }
+
+        val payload = if (stream == null) {
+            ByteArray(0)
+        } else {
+            readStreamBoundedCancellable(stream, maxResponseBytes, deadlineMs)
+        }
+        RawResponse(code, payload, etag)
+    }
+
+    private suspend fun readStreamBoundedCancellable(
+        stream: InputStream,
+        maxBytes: Long,
+        deadlineMs: Long?,
+    ): ByteArray {
+        val job = currentCoroutineContext()[Job]
+        val cancelHandle = job?.invokeOnCompletion {
+            runCatching { stream.close() }
+        }
+        return try {
+            runInterruptible {
+                stream.use { input ->
+                    val out = ByteArrayOutputStream()
+                    val buf = ByteArray(16 * 1024)
+                    var total = 0L
+                    while (true) {
+                        if (Thread.currentThread().isInterrupted || job?.isCancelled == true) {
+                            throw CancellationException("WebDAV 响应读取已取消")
+                        }
+                        if (deadlineMs != null && System.currentTimeMillis() > deadlineMs) {
+                            throw CancellationException("WebDAV 响应读取超出截止时间预算")
+                        }
+                        val n = try {
+                            input.read(buf)
+                        } catch (e: java.io.IOException) {
+                            if (job?.isCancelled == true || Thread.interrupted()) {
+                                throw CancellationException("WebDAV 响应读取已取消", e)
+                            }
+                            throw e
+                        }
+                        if (n < 0) break
+                        total += n
+                        if (total > maxBytes) {
+                            throw WebDavException("云端响应体积超过安全上限（${(maxBytes / (1024 * 1024)).coerceAtLeast(1)} MB）")
+                        }
+                        out.write(buf, 0, n)
+                    }
+                    out.toByteArray()
+                }
+            }
+        } finally {
+            cancelHandle?.dispose()
+        }
     }
 
     /**
@@ -79,49 +210,103 @@ class WebDavClient(
      */
     suspend fun list(dir: String = this.dir): List<WebDavEntry> {
         val url = joinUrl(baseUrl, dir) + "/"
-        val (code, body) = send(
+        val resp = send(
             "PROPFIND", url,
             HttpRequest.BodyPublishers.ofString(PROPFIND_BODY, Charsets.UTF_8),
-            mapOf("Depth" to "1", "Content-Type" to "application/xml")
+            mapOf("Depth" to "1", "Content-Type" to "application/xml"),
+            maxResponseBytes = MAX_PROPFIND_BYTES,
         )
-        if (code !in 200..299) throw WebDavException("PROPFIND $url → HTTP $code（地址/账号密码？）")
-        val entries = parsePropfind(body.toString(Charsets.UTF_8))
+        if (resp.statusCode !in 200..299) {
+            throw WebDavException("PROPFIND $url → HTTP ${resp.statusCode}（地址/账号密码？）")
+        }
+        val entries = parsePropfind(resp.body.toString(Charsets.UTF_8))
         // 目录自身的 href 以 "/" 结尾 → name 为空，顺带过滤掉
         return entries.filter { it.name.isNotBlank() }
     }
 
+    /** 下载文件并附带 ETag 元数据（带体积上限防 OOM）。非 2xx 抛 [WebDavException]。 */
+    suspend fun downloadWithMeta(
+        path: String,
+        maxBytes: Long = MAX_DOWNLOAD_BYTES,
+    ): WebDavDownloadResult {
+        val resp = send("GET", joinUrl(baseUrl, path), null, maxResponseBytes = maxBytes)
+        if (resp.statusCode !in 200..299) throw WebDavException("GET $path → HTTP ${resp.statusCode}")
+        return WebDavDownloadResult(bytes = resp.body, etag = resp.etag)
+    }
+
     /** 下载文件。非 2xx 抛 [WebDavException]。 */
-    suspend fun download(path: String): ByteArray {
-        val (code, body) = send("GET", joinUrl(baseUrl, path), null)
-        if (code !in 200..299) throw WebDavException("GET $path → HTTP $code")
-        return body
+    suspend fun download(path: String, maxBytes: Long = MAX_DOWNLOAD_BYTES): ByteArray =
+        downloadWithMeta(path, maxBytes = maxBytes).bytes
+
+    /** 条件上传（支持 If-Match / If-None-Match 乐观并发控制）。 */
+    suspend fun uploadConditional(
+        path: String,
+        bytes: ByteArray,
+        ifMatch: String? = null,
+        ifNoneMatch: String? = null,
+    ): WebDavPutResult {
+        val headers = linkedMapOf<String, String>()
+        if (!ifMatch.isNullOrBlank()) {
+            headers["If-Match"] = ifMatch
+        } else if (!ifNoneMatch.isNullOrBlank()) {
+            headers["If-None-Match"] = ifNoneMatch
+        }
+        val resp = send(
+            "PUT",
+            joinUrl(baseUrl, path),
+            HttpRequest.BodyPublishers.ofByteArray(bytes),
+            headers = headers,
+            maxResponseBytes = MAX_SMALL_RESPONSE_BYTES,
+        )
+        val status = when {
+            resp.statusCode in 200..299 -> WebDavPutStatus.SUCCESS
+            resp.statusCode == 412 -> WebDavPutStatus.PRECONDITION_FAILED
+            else -> WebDavPutStatus.REJECTED
+        }
+        return WebDavPutResult(status = status, statusCode = resp.statusCode, etag = resp.etag)
     }
 
     /** 上传（覆盖写）。true = 服务器接受。 */
-    suspend fun upload(path: String, bytes: ByteArray): Boolean {
-        val (code, _) = send("PUT", joinUrl(baseUrl, path), HttpRequest.BodyPublishers.ofByteArray(bytes))
-        return code in 200..299
+    suspend fun upload(path: String, bytes: ByteArray): Boolean =
+        uploadConditional(path, bytes).status == WebDavPutStatus.SUCCESS
+
+    /**
+     * 复制文件（WebDAV COPY）。true = 成功。
+     *
+     * 用于在不清空主槽（`latest`）的前提下安全留存上一版 `prev`。
+     */
+    suspend fun copy(from: String, to: String): Boolean {
+        val resp = send(
+            "COPY", joinUrl(baseUrl, from), null,
+            mapOf("Destination" to joinUrl(baseUrl, to), "Overwrite" to "T"),
+            maxResponseBytes = MAX_SMALL_RESPONSE_BYTES,
+        )
+        return resp.statusCode in 200..299
     }
 
     /**
      * 移动/重命名（WebDAV MOVE）。true = 成功。
      *
-     * 用来把 `gamanga-latest.zip` 改名成 `gamanga-prev.zip` 再上传新版（覆盖式备份）。
-     * **部分服务器不支持 MOVE**（405/501）→ 返回 false，调用方降级为「不留上一版」，
-     * 不能因此让整个备份失败。
+     * 保留供兼容场景调用；主槽发布流程优先使用 [copy] 或安全回退写入，避免清空主槽。
      */
     suspend fun move(from: String, to: String): Boolean {
-        val (code, _) = send(
+        val resp = send(
             "MOVE", joinUrl(baseUrl, from), null,
-            mapOf("Destination" to joinUrl(baseUrl, to), "Overwrite" to "T")
+            mapOf("Destination" to joinUrl(baseUrl, to), "Overwrite" to "T"),
+            maxResponseBytes = MAX_SMALL_RESPONSE_BYTES,
         )
-        return code in 200..299
+        return resp.statusCode in 200..299
     }
 
     /** 删除。true = 成功（404 也当成功——目标本来就不在）。 */
     suspend fun delete(path: String): Boolean {
-        val (code, _) = send("DELETE", joinUrl(baseUrl, path), null)
-        return code in 200..299 || code == 404
+        val resp = send(
+            "DELETE",
+            joinUrl(baseUrl, path),
+            null,
+            maxResponseBytes = MAX_SMALL_RESPONSE_BYTES,
+        )
+        return resp.statusCode in 200..299 || resp.statusCode == 404
     }
 
     /**
@@ -137,11 +322,16 @@ class WebDavClient(
         var currentPath = ""
         for (seg in segments) {
             currentPath = if (currentPath.isEmpty()) seg else "$currentPath/$seg"
-            val (code, _) = send("MKCOL", joinUrl(baseUrl, currentPath) + "/", null)
+            val resp = send(
+                "MKCOL",
+                joinUrl(baseUrl, currentPath) + "/",
+                null,
+                maxResponseBytes = MAX_SMALL_RESPONSE_BYTES,
+            )
             when {
-                code in 200..299 -> createdAny = true
-                code == 405 -> Unit
-                else -> throw WebDavException("MKCOL $currentPath → HTTP $code")
+                resp.statusCode in 200..299 -> createdAny = true
+                resp.statusCode == 405 -> Unit
+                else -> throw WebDavException("MKCOL $currentPath → HTTP ${resp.statusCode}")
             }
         }
         return createdAny
@@ -163,6 +353,20 @@ class WebDavClient(
     }
 
     companion object {
+        const val DEFAULT_REQUEST_TIMEOUT_MS = 30_000L
+        const val MAX_DOWNLOAD_BYTES = 32L * 1024L * 1024L
+        const val MAX_PROPFIND_BYTES = 4L * 1024L * 1024L
+        private const val MAX_SMALL_RESPONSE_BYTES = 2L * 1024L * 1024L
+
+        private val endpointLocks = ConcurrentHashMap<String, Mutex>()
+
+        internal fun endpointMutexFor(endpointKey: String): Mutex =
+            endpointLocks.computeIfAbsent(endpointKey) { Mutex() }
+
+        /** 区分未配置（null -> 默认子目录）与明确保存的空子目录（"" -> 根目录）。 */
+        fun resolveConfiguredDir(savedPref: String?): String =
+            if (savedPref == null) BACKUP_DIR else savedPref.trim()
+
         private val sharedHttp: HttpClient by lazy {
             HttpClient.newBuilder()
                 .version(HttpClient.Version.HTTP_1_1)
@@ -185,7 +389,7 @@ class WebDavClient(
         private val PROPFIND_BODY = """
             <?xml version="1.0" encoding="utf-8"?>
             <d:propfind xmlns:d="DAV:"><d:prop>
-            <d:getcontentlength/><d:getlastmodified/><d:resourcetype/>
+            <d:getcontentlength/><d:getlastmodified/><d:getetag/><d:resourcetype/>
             </d:prop></d:propfind>
         """.trimIndent()
 
@@ -223,6 +427,8 @@ class WebDavClient(
                     ?.textContent?.trim()?.toLongOrNull() ?: 0L
                 val modified = descendants.firstOrNull { it.localName() == "getlastmodified" }
                     ?.textContent?.trim() ?: ""
+                val etag = descendants.firstOrNull { it.localName() == "getetag" }
+                    ?.textContent?.trim()?.takeIf { it.isNotEmpty() }
                 // CONSTRAINT: 部分 WebDAV 服务返回目录时不带尾斜杠，必须同时依据 resourcetype/collection 过滤。
                 val isCollection = descendants
                     .filter { it.localName() == "resourcetype" }
@@ -238,7 +444,7 @@ class WebDavClient(
                 if (name.isBlank() || name == "." || name == ".." || name.contains('/') || name.contains('\\')) {
                     continue
                 }
-                out += WebDavEntry(name = name, sizeBytes = size, lastModified = modified)
+                out += WebDavEntry(name = name, sizeBytes = size, lastModified = modified, etag = etag)
             }
             return out
         }
@@ -309,7 +515,35 @@ fun backupFilename(millis: Long): String {
 data class WebDavEntry(
     val name: String,
     val sizeBytes: Long,
-    val lastModified: String
+    val lastModified: String,
+    val etag: String? = null,
 )
+
+data class WebDavDownloadResult(
+    val bytes: ByteArray,
+    val etag: String? = null,
+)
+
+enum class WebDavPutStatus {
+    SUCCESS,
+    PRECONDITION_FAILED,
+    REJECTED,
+}
+
+data class WebDavPutResult(
+    val status: WebDavPutStatus,
+    val statusCode: Int,
+    val etag: String? = null,
+)
+
+/** 传播整次 WebDAV 同步会话的绝对截止时间（用于退出自动同步 5 秒预算）。 */
+class WebDavDeadlineElement(
+    val deadlineEpochMs: Long,
+) : AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<WebDavDeadlineElement>
+}
+
+suspend fun <T> withWebDavDeadline(deadlineEpochMs: Long, block: suspend () -> T): T =
+    withContext(WebDavDeadlineElement(deadlineEpochMs)) { block() }
 
 class WebDavException(message: String) : RuntimeException(message)

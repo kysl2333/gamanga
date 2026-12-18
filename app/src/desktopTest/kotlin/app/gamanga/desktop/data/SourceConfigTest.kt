@@ -1,6 +1,9 @@
 package app.gamanga.desktop.data
 
 import app.gamanga.desktop.model.SourceType
+import app.gamanga.desktop.source.CopymangaSource
+import app.gamanga.desktop.source.GodaSource
+import app.gamanga.desktop.source.KomiicSource
 import app.gamanga.desktop.source.PageCache
 import app.gamanga.desktop.source.PageImage
 import app.gamanga.desktop.source.Sources
@@ -376,5 +379,99 @@ class SourceConfigTest {
         assertTrue(SourceConfig.validateEndpointUrl(SourceType.OPDS, "ftp:8080/feed").isFailure)
         assertTrue(SourceConfig.validateEndpointUrl(SourceType.OPDS, "javascript:123").isFailure)
         assertTrue(SourceConfig.validateEndpointUrl(SourceType.KOMGA, "   ").isFailure)
+    }
+
+    @Test
+    fun `assembled production adapters consume saved path templates for komiic goda and copymanga`() {
+        val file = File(tmp, "sources.json")
+        SourceConfig.save(
+            mapOf(
+                SourceType.KOMIIC to SourceEndpoint(
+                    paths = mapOf("api" to "graphql/v2"),
+                ),
+                SourceType.GODA to SourceEndpoint(
+                    paths = mapOf(
+                        "search" to "/find/{kw}",
+                        "detail" to "/book/{id}",
+                        "chapter" to "/read/{manga}/{chapter}",
+                    ),
+                ),
+                SourceType.COPYMANGA to SourceEndpoint(
+                    paths = mapOf(
+                        "search" to "/s?q={kw}",
+                        "detail" to "/series/{id}",
+                        "detailAlt" to "/series-alt/{id}",
+                        "chapter" to "/series/{id}/ep/{chapter}",
+                    ),
+                ),
+            ),
+            to = file,
+        )
+
+        val assembled = Sources.assembleConfiguredAdapters().associate { it.delegate.type to it.delegate }
+        val komiic = assembled[SourceType.KOMIIC] as KomiicSource
+        val goda = assembled[SourceType.GODA] as GodaSource
+        val copy = assembled[SourceType.COPYMANGA] as CopymangaSource
+
+        assertEquals("/graphql/v2", komiic.configuredPaths()["api"])
+        assertEquals("/find/{kw}", goda.configuredPaths()["search"])
+        assertEquals("/book/{id}", goda.configuredPaths()["detail"])
+        assertEquals("/read/{manga}/{chapter}", goda.configuredPaths()["chapter"])
+        assertEquals("/s?q={kw}", copy.configuredPaths()["search"])
+        assertEquals("/series/{id}", copy.configuredPaths()["detail"])
+        assertEquals("/series-alt/{id}", copy.configuredPaths()["detailAlt"])
+        assertEquals("/series/{id}/ep/{chapter}", copy.configuredPaths()["chapter"])
+        assertEquals(System.getProperty("gamanga.copy.nativeApi") == "1", copy.isNativeApiEnabled())
+    }
+
+    @Test
+    fun `unknown keys blank values and invalid path templates fall back to defaults during assembly`() {
+        val file = write(
+            """
+            {
+              "KOMIIC": {
+                "paths": {
+                  "api": "https://evil.example/api",
+                  "unknown": "/ignored"
+                }
+              },
+              "GODA": {
+                "paths": {
+                  "search": "//evil.example/s/{kw}",
+                  "detail": "   ",
+                  "chapter": "/manga/{badPlaceholder}/{chapter}",
+                  "extra": "/nope"
+                }
+              },
+              "COPYMANGA": {
+                "paths": {
+                  "search": "/../escape/{kw}",
+                  "detail": "/comic/{id} extra",
+                  "chapter": "/custom/{id}/c/{chapter}",
+                  "rogue": "/rogue"
+                }
+              }
+            }
+            """.trimIndent(),
+        )
+        SourceConfig.load(file)
+        val assembled = Sources.assembleConfiguredAdapters().associate { it.delegate.type to it.delegate }
+        val komiic = assembled[SourceType.KOMIIC] as KomiicSource
+        val goda = assembled[SourceType.GODA] as GodaSource
+        val copy = assembled[SourceType.COPYMANGA] as CopymangaSource
+
+        assertEquals("/api/query", komiic.configuredPaths()["api"])
+        assertFalse("unknown" in komiic.configuredPaths())
+
+        assertEquals("/s/{kw}", goda.configuredPaths()["search"])
+        assertEquals("/manga/{id}", goda.configuredPaths()["detail"])
+        assertEquals("/manga/{manga}/{chapter}", goda.configuredPaths()["chapter"])
+        assertFalse("extra" in goda.configuredPaths())
+
+        assertEquals("/search?q={kw}", copy.configuredPaths()["search"])
+        assertEquals("/comic/{id}", copy.configuredPaths()["detail"])
+        assertEquals("/comicdetail/{id}", copy.configuredPaths()["detailAlt"])
+        assertEquals("/custom/{id}/c/{chapter}", copy.configuredPaths()["chapter"])
+        assertFalse("rogue" in copy.configuredPaths())
     }
 }

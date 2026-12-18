@@ -359,19 +359,48 @@ object CoverCache {
         return removed
     }
 
-    /** 汇总当前书架、阅读历史与浏览历史仍在引用的封面 URL，供删除历史时安全回收缓存。 */
+    /**
+     * 汇总当前所有仍在消费封面的书目来源所引用的封面 URL：
+     * 书架、独立收藏、阅读历史、浏览历史、下载任务/已下载条目与本地书库，
+     * 供删除历史时安全回收无引用派生封面缓存。
+     */
     fun collectActiveCoverUrls(
         repository: LibraryRepository,
-        browseHistory: BrowseHistoryStore = AppGraph.browseHistory,
+        browseHistory: BrowseHistoryStore? = AppGraph.browseHistory,
+        downloadManager: DownloadManager? = null,
     ): Set<String> = buildSet {
-        repository.libraryItems.value.forEach { item ->
-            item.entry.coverUrl?.trim()?.takeIf { it.isNotEmpty() }?.let(::add)
+        fun addUrl(raw: String?) {
+            raw?.trim()?.takeIf { it.isNotEmpty() }?.let(::add)
         }
-        repository.history.value.forEach { entry ->
-            entry.coverUrl?.trim()?.takeIf { it.isNotEmpty() }?.let(::add)
-        }
-        browseHistory.items.value.forEach { entry ->
-            entry.coverUrl?.trim()?.takeIf { it.isNotEmpty() }?.let(::add)
+
+        repository.libraryItems.value.forEach { addUrl(it.entry.coverUrl) }
+        repository.shelfItems.value.forEach { addUrl(it.entry.coverUrl) }
+        repository.favoriteItems.value.forEach { addUrl(it.entry.coverUrl) }
+        repository.history.value.forEach { addUrl(it.coverUrl) }
+        browseHistory?.items?.value?.forEach { addUrl(it.coverUrl) }
+
+        val localItems = runCatching { repository.localLibraryItemsSnapshot() }
+            .getOrElse { repository.localLibraryItems.value }
+        localItems.forEach { addUrl(it.shelfItem.entry.coverUrl) }
+
+        val metadata = runCatching { repository.mangaMetadataSnapshot() }
+            .getOrElse { repository.mangaMetadata.value }
+        downloadManager?.tasks?.value?.values
+            ?.asSequence()
+            ?.map { it.mangaId }
+            ?.distinct()
+            ?.forEach { mangaId ->
+                addUrl(metadata[mangaId]?.coverUrl ?: repository.coverUrlOf(mangaId))
+            }
+
+        // CONSTRAINT: 结合库内全量元数据同步复核收藏与下载标记，防止未入架作品在异步流滞后或未传入 downloadManager 时被误回收。
+        metadata.forEach { (mangaId, entry) ->
+            val url = entry.coverUrl?.trim()
+            if (!url.isNullOrEmpty() && url !in this) {
+                if (repository.isFavorite(mangaId) || repository.hasDownloads(mangaId)) {
+                    add(url)
+                }
+            }
         }
     }
 

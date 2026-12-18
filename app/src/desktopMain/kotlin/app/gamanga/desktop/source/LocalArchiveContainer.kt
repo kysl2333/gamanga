@@ -121,6 +121,7 @@ internal object LocalArchiveContainer {
 
     private val zipCacheLock = Any()
     private val zipDocCache = object : LinkedHashMap<ZipDocKey, CachedZipDoc>(6, 0.75f, true) {}
+    private var zipEvictGeneration: Long = 0L
     private var zipIdleReaperJob: Job? = null
 
     private val archiveGates = ConcurrentHashMap<String, ArchiveStreamGate>()
@@ -157,6 +158,7 @@ internal object LocalArchiveContainer {
     private fun closeAllZipDocs() {
         NativeArchiveBridge.clearAllArchives()
         val toClose = synchronized(zipCacheLock) {
+            zipEvictGeneration++
             zipIdleReaperJob?.cancel()
             zipIdleReaperJob = null
             val vals = zipDocCache.values.toList()
@@ -208,21 +210,27 @@ internal object LocalArchiveContainer {
         }
     }
 
-    private fun acquireZipDoc(path: Path, mtime: Long): CachedZipDoc {
+    private fun acquireZipDoc(path: Path, mtime: Long): Pair<CachedZipDoc, Boolean> {
         val norm = path.toAbsolutePath().normalize().toString()
         val key = ZipDocKey(norm, mtime)
-        synchronized(zipCacheLock) {
+        val startGen = synchronized(zipCacheLock) {
             zipDocCache[key]?.takeIf { !it.closed }?.let { hit ->
                 hit.lastUsedMs = System.currentTimeMillis()
-                return hit
+                return hit to false
             }
+            zipEvictGeneration
         }
         val opened = openZipFile(path)
         val entryMap = try {
             val map = HashMap<String, ZipEntry>()
             val entries = opened.entries()
+            var count = 0
             while (entries.hasMoreElements()) {
                 val e = entries.nextElement()
+                count++
+                if (count > MAX_ARCHIVE_ENTRIES) {
+                    throw IllegalStateException("压缩包条目数超过安全上限（>$MAX_ARCHIVE_ENTRIES）")
+                }
                 if (!e.isDirectory) map[e.name] = e
             }
             map
@@ -232,11 +240,16 @@ internal object LocalArchiveContainer {
         }
         val created = CachedZipDoc(opened, entryMap)
         val evicted = mutableListOf<CachedZipDoc>()
-        val winner = synchronized(zipCacheLock) {
+        val result = synchronized(zipCacheLock) {
+            if (zipEvictGeneration != startGen) {
+                // CONSTRAINT: Never repopulate zipDocCache if eviction ran while opening;
+                // caller uses this ephemeral handle for the current read and closes it immediately.
+                return@synchronized created to true
+            }
             zipDocCache[key]?.takeIf { !it.closed }?.let { existing ->
                 existing.lastUsedMs = System.currentTimeMillis()
                 evicted += created
-                return@synchronized existing
+                return@synchronized existing to false
             }
             zipDocCache[key] = created
             while (zipDocCache.size > ZIP_HANDLE_LRU_MAX) {
@@ -244,13 +257,18 @@ internal object LocalArchiveContainer {
                 zipDocCache.remove(oldestKey)?.let { evicted += it }
             }
             scheduleZipIdleReaperLocked()
-            created
+            created to false
         }
         evicted.forEach(::closeZipDoc)
-        return winner
+        return result
     }
 
     private const val MAX_ARCHIVE_ENTRY_BYTES = 128 * 1024 * 1024
+    internal const val MAX_ARCHIVE_ENTRIES = 200_000
+    private const val MAX_SEVENZ_MEMORY_LIMIT_KB = 128 * 1024
+    private const val PDF_MAX_DIM_PX = 8192
+    private const val PDF_MAX_PIXELS = 32_000_000L
+    private const val PDF_THUMBNAIL_HARD_CAP_THRESHOLD = 512
 
     private class BoundedByteArrayOutputStream(
         private val maxBytes: Int = MAX_ARCHIVE_ENTRY_BYTES,
@@ -309,7 +327,7 @@ internal object LocalArchiveContainer {
         NativeArchiveBridge.readZipEntryBytes(zipPath, entryName)?.let { return it }
         val mtime = mtimeOf(zipPath)
         repeat(2) { attempt ->
-            val cached = acquireZipDoc(zipPath, mtime)
+            val (cached, ephemeral) = acquireZipDoc(zipPath, mtime)
             try {
                 return synchronized(cached.ioLock) {
                     if (cached.closed) throw IllegalStateException("zip handle closed")
@@ -321,6 +339,8 @@ internal object LocalArchiveContainer {
                 }
             } catch (e: IllegalStateException) {
                 if (attempt == 1 || e.message != "zip handle closed") throw e
+            } finally {
+                if (ephemeral) closeZipDoc(cached)
             }
         }
         error("压缩包读取失败：$entryName")
@@ -355,7 +375,10 @@ internal object LocalArchiveContainer {
     internal fun clearSolidCacheForPath(path: Path) {
         val norm = path.toAbsolutePath().normalize().toString()
         val ignoreCase = java.io.File.separatorChar == '\\'
-        evictNormalizedPaths { it.equals(norm, ignoreCase = ignoreCase) }
+        val evictedNatively = evictNormalizedPaths { it.equals(norm, ignoreCase = ignoreCase) }
+        if (!evictedNatively) {
+            runCatching { NativeArchiveBridge.evictArchive(path) }
+        }
     }
 
     internal fun clearSolidCacheUnderDir(dir: Path) {
@@ -368,9 +391,11 @@ internal object LocalArchiveContainer {
         }
     }
 
-    private fun evictNormalizedPaths(predicate: (String) -> Boolean) {
+    private fun evictNormalizedPaths(predicate: (String) -> Boolean): Boolean {
+        val evictedArchives = LinkedHashSet<String>()
         val matchedKeys = archiveGates.keys.filter(predicate)
         matchedKeys.forEach { key ->
+            evictedArchives += key
             archiveGates[key]?.generation?.incrementAndGet()
         }
         synchronized(solidCacheLock) {
@@ -378,12 +403,12 @@ internal object LocalArchiveContainer {
             while (it.hasNext()) {
                 val e = it.next()
                 if (predicate(e.key.path)) {
+                    evictedArchives += e.key.path
                     solidCacheBytes -= e.value.size
                     it.remove()
                 }
             }
         }
-        val evictedArchives = mutableSetOf<String>()
         synchronized(inspectionCacheLock) {
             val it = inspectionCache.keys.iterator()
             while (it.hasNext()) {
@@ -394,15 +419,13 @@ internal object LocalArchiveContainer {
                 }
             }
         }
-        evictedArchives.forEach { raw ->
-            runCatching { NativeArchiveBridge.evictArchive(Path.of(raw)) }
-        }
         val toClosePdf = synchronized(pdfCacheLock) {
             val removed = mutableListOf<CachedPdfDoc>()
             val it = pdfDocCache.entries.iterator()
             while (it.hasNext()) {
                 val e = it.next()
                 if (predicate(e.key.path)) {
+                    evictedArchives += e.key.path
                     removed += e.value
                     it.remove()
                 }
@@ -411,11 +434,13 @@ internal object LocalArchiveContainer {
         }
         toClosePdf.forEach(::closePdfDoc)
         val toCloseZip = synchronized(zipCacheLock) {
+            zipEvictGeneration++
             val removed = mutableListOf<CachedZipDoc>()
             val it = zipDocCache.entries.iterator()
             while (it.hasNext()) {
                 val e = it.next()
                 if (predicate(e.key.path)) {
+                    evictedArchives += e.key.path
                     removed += e.value
                     it.remove()
                 }
@@ -423,6 +448,10 @@ internal object LocalArchiveContainer {
             removed
         }
         toCloseZip.forEach(::closeZipDoc)
+        evictedArchives.forEach { raw ->
+            runCatching { NativeArchiveBridge.evictArchive(Path.of(raw)) }
+        }
+        return evictedArchives.isNotEmpty()
     }
 
     /** 所有阅读器窗口关闭后释放 RAR/7z 固实缓存并异步关闭 PDF/ZIP 句柄，回收内存与文件锁。 */
@@ -447,6 +476,7 @@ internal object LocalArchiveContainer {
             vals
         }
         val toCloseZip = synchronized(zipCacheLock) {
+            zipEvictGeneration++
             zipIdleReaperJob?.cancel()
             zipIdleReaperJob = null
             val vals = zipDocCache.values.toList()
@@ -468,6 +498,7 @@ internal object LocalArchiveContainer {
             vals
         }
         val toCloseZip = synchronized(zipCacheLock) {
+            zipEvictGeneration++
             zipIdleReaperJob?.cancel()
             zipIdleReaperJob = null
             val vals = zipDocCache.values.toList()
@@ -716,12 +747,25 @@ internal object LocalArchiveContainer {
 
     private fun listSevenZEntries(path: Path): List<String> {
         NativeArchiveBridge.listSevenZEntries(path)?.let { return it }
-        SevenZFile.builder().setPath(path).get().use { sevenZ ->
-            return sevenZ.entries
-                .filterNot { it.isDirectory }
-                .map { normalizeEntryPath(it.name) }
-                .filter { it.isNotEmpty() }
-        }
+        SevenZFile.builder()
+            .setPath(path)
+            .setMaxMemoryLimitKb(MAX_SEVENZ_MEMORY_LIMIT_KB)
+            .get()
+            .use { sevenZ ->
+                val list = ArrayList<String>()
+                var count = 0
+                for (entry in sevenZ.entries) {
+                    count++
+                    if (count > MAX_ARCHIVE_ENTRIES) {
+                        throw IllegalStateException("7z 压缩包条目数超过安全上限（>$MAX_ARCHIVE_ENTRIES）")
+                    }
+                    if (!entry.isDirectory) {
+                        val norm = normalizeEntryPath(entry.name)
+                        if (norm.isNotEmpty()) list.add(norm)
+                    }
+                }
+                return list
+            }
     }
 
     private fun readOptionalSevenZEntry(path: Path, exactOrSuffix: String): ByteArray? {
@@ -733,21 +777,28 @@ internal object LocalArchiveContainer {
             is NativeOptionalReadResult.Unavailable -> Unit
         }
         return runCatching {
-            SevenZFile.builder().setPath(path).get().use { sevenZ ->
-                var entry = sevenZ.nextEntry
-                while (entry != null) {
-                    if (!entry.isDirectory) {
-                        val norm = normalizeEntryPath(entry.name)
-                        if (norm.equals(exactOrSuffix, ignoreCase = true) ||
-                            norm.substringAfterLast('/').equals(exactOrSuffix, ignoreCase = true)
-                        ) {
-                            return@runCatching sevenZ.getInputStream(entry).use { readBoundedBytes(it) }
+            SevenZFile.builder()
+                .setPath(path)
+                .setMaxMemoryLimitKb(MAX_SEVENZ_MEMORY_LIMIT_KB)
+                .get()
+                .use { sevenZ ->
+                    var count = 0
+                    var entry = sevenZ.nextEntry
+                    while (entry != null) {
+                        count++
+                        if (count > MAX_ARCHIVE_ENTRIES) return@runCatching null
+                        if (!entry.isDirectory) {
+                            val norm = normalizeEntryPath(entry.name)
+                            if (norm.equals(exactOrSuffix, ignoreCase = true) ||
+                                norm.substringAfterLast('/').equals(exactOrSuffix, ignoreCase = true)
+                            ) {
+                                return@runCatching sevenZ.getInputStream(entry).use { readBoundedBytes(it) }
+                            }
                         }
+                        entry = sevenZ.nextEntry
                     }
-                    entry = sevenZ.nextEntry
+                    null
                 }
-                null
-            }
         }.getOrNull()
     }
 
@@ -772,11 +823,20 @@ internal object LocalArchiveContainer {
                         future.complete(it)
                         return@launch
                     }
-                    SevenZFile.builder().setPath(path).get().use { sevenZ ->
-                        var found: ByteArray? = null
-                        var lookaheadLeft = SOLID_LOOKAHEAD_COUNT
-                        var entry = sevenZ.nextEntry
-                        while (entry != null) {
+                    SevenZFile.builder()
+                        .setPath(path)
+                        .setMaxMemoryLimitKb(MAX_SEVENZ_MEMORY_LIMIT_KB)
+                        .get()
+                        .use { sevenZ ->
+                            var found: ByteArray? = null
+                            var lookaheadLeft = SOLID_LOOKAHEAD_COUNT
+                            var count = 0
+                            var entry = sevenZ.nextEntry
+                            while (entry != null) {
+                                count++
+                                if (count > MAX_ARCHIVE_ENTRIES) {
+                                    throw IllegalStateException("7z 压缩包条目数超过安全上限（>$MAX_ARCHIVE_ENTRIES）")
+                                }
                             if (!entry.isDirectory) {
                                 val norm = normalizeEntryPath(entry.name)
                                 if (found == null && norm == targetNorm) {
@@ -884,6 +944,67 @@ internal object LocalArchiveContainer {
         return winner
     }
 
+    internal data class PdfBoxRenderPlan(
+        val dpi: Float,
+        val widthPx: Int,
+        val heightPx: Int,
+    )
+
+    /**
+     * Unified PDF render sizing matching native PDFium:
+     * - Thumbnail/preview requests (`maxSidePx <= 512`) enforce `maxSidePx` as a hard ceiling.
+     * - Body pages use 72..200 DPI capped proportionally at 8192px / 32M pixels.
+     */
+    internal fun computePdfBoxRenderPlan(
+        pageWidthPt: Float,
+        pageHeightPt: Float,
+        rotationDeg: Int,
+        maxSidePx: Int,
+    ): PdfBoxRenderPlan {
+        val rotated = ((rotationDeg % 360) + 360) % 360 in setOf(90, 270)
+        val rawW = if (rotated) pageHeightPt else pageWidthPt
+        val rawH = if (rotated) pageWidthPt else pageHeightPt
+        val wPt = if (rawW.isFinite() && rawW > 1f) rawW else 1f
+        val hPt = if (rawH.isFinite() && rawH > 1f) rawH else 1f
+        val maxPt = maxOf(wPt, hPt)
+        val isThumbnail = maxSidePx <= PDF_THUMBNAIL_HARD_CAP_THRESHOLD
+        val targetMaxPx = if (isThumbnail) {
+            maxSidePx.coerceIn(32, PDF_THUMBNAIL_HARD_CAP_THRESHOLD).toFloat()
+        } else {
+            maxSidePx.coerceIn(64, 4096).toFloat()
+        }
+        val baseDpi = if (isThumbnail) {
+            (targetMaxPx * 72f / maxPt).coerceAtMost(200f)
+        } else {
+            (targetMaxPx * 72f / maxPt).coerceIn(72f, 200f)
+        }
+        var fw = wPt * baseDpi / 72f
+        var fh = hPt * baseDpi / 72f
+        val maxAllowedDim = if (isThumbnail) targetMaxPx else PDF_MAX_DIM_PX.toFloat()
+        val maxAllowedPixels = if (isThumbnail) {
+            targetMaxPx.toDouble() * targetMaxPx.toDouble()
+        } else {
+            PDF_MAX_PIXELS.toDouble()
+        }
+        val sideMax = maxOf(fw, fh)
+        if (sideMax > maxAllowedDim) {
+            val scale = maxAllowedDim / sideMax
+            fw *= scale
+            fh *= scale
+        }
+        val pixels = fw.toDouble() * fh.toDouble()
+        if (pixels > maxAllowedPixels) {
+            val scale = kotlin.math.sqrt(maxAllowedPixels / pixels).toFloat()
+            fw *= scale
+            fh *= scale
+        }
+        val dimCap = kotlin.math.round(maxAllowedDim).toInt()
+        val tw = kotlin.math.round(fw).toInt().coerceIn(1, dimCap)
+        val th = kotlin.math.round(fh).toInt().coerceIn(1, dimCap)
+        val effectiveDpi = (maxOf(tw, th).toFloat() * 72f / maxPt).coerceIn(1f, 200f)
+        return PdfBoxRenderPlan(dpi = effectiveDpi, widthPx = tw, heightPx = th)
+    }
+
     private fun readPdfPageBytes(
         path: Path,
         entryName: String,
@@ -897,7 +1018,7 @@ internal object LocalArchiveContainer {
             getCachedBytes(path, mtime, entryName)?.let { return it }
         }
 
-        val targetMaxPx = maxSidePx.coerceIn(64, minOf(READER_DISPLAY_MAX_SIDE, 1720))
+        val targetMaxPx = maxSidePx.coerceIn(32, minOf(READER_DISPLAY_MAX_SIDE, 1720))
         // CONSTRAINT: Uncompressed GRGB frames are ~12-16 MB; ImageCache already caches decoded bitmaps,
         // so return directly without evicting compressed RAR/7z entries from solidCache.
         NativeArchiveBridge.renderPdfPageGrgb(path, pageIndex, targetMaxPx)?.let { grgbBytes ->
@@ -913,10 +1034,15 @@ internal object LocalArchiveContainer {
                     if (pageIndex !in 0 until doc.numberOfPages) {
                         error("PDF 页码越界：$pageIndex / ${doc.numberOfPages}")
                     }
-                    val box = doc.getPage(pageIndex).cropBox ?: doc.getPage(pageIndex).mediaBox
-                    val maxPt = maxOf(box.width, box.height).coerceAtLeast(1f)
-                    val dpi = (targetMaxPx.toFloat() * 72f / maxPt).coerceIn(24f, 200f)
-                    val rendered = cached.renderer.renderImageWithDPI(pageIndex, dpi, ImageType.RGB)
+                    val page = doc.getPage(pageIndex)
+                    val box = page.cropBox ?: page.mediaBox
+                    val plan = computePdfBoxRenderPlan(
+                        pageWidthPt = box.width,
+                        pageHeightPt = box.height,
+                        rotationDeg = page.rotation,
+                        maxSidePx = targetMaxPx,
+                    )
+                    val rendered = cached.renderer.renderImageWithDPI(pageIndex, plan.dpi, ImageType.RGB)
                     encodeBufferedImage(rendered)
                 }
                 if (allowSolidCache) {

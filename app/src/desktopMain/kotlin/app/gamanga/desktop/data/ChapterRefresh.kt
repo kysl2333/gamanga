@@ -84,6 +84,12 @@ object ChapterRefresh {
     const val PREF_LAST_ATTEMPT = "library.refresh.lastAttempt"
     private const val AUTO_ATTEMPT_GAP_MS = 10 * 60_000L
     const val PREF_SEEN = "library.refresh.seen"
+    const val PREF_FEED_REPORTED = "library.refresh.feedReported"
+
+    @Volatile
+    internal var nowMillisForTest: (() -> Long)? = null
+
+    private fun currentTimeMillis(): Long = nowMillisForTest?.invoke() ?: System.currentTimeMillis()
 
     /** 各档的展示文案（设置页与文档共用一份，别在两处各写一遍）。 */
     val MODE_LABELS: List<Pair<String, String>> = listOf(
@@ -149,7 +155,7 @@ object ChapterRefresh {
         adapterOf: (SourceType) -> SourceAdapter? = Sources::of,
     ): ChapterRefreshResult {
         if (!_running.compareAndSet(false, true)) return ChapterRefreshResult(_pending.value.size, alreadyRunning = true)
-        val started = System.currentTimeMillis()
+        val started = currentTimeMillis()
         try {
             val allShelf = repository.shelfItems.value
             val items = if (onlySources == null) allShelf else allShelf.filter { it.entry.source in onlySources }
@@ -168,6 +174,7 @@ object ChapterRefresh {
             repository.setPref(PREF_LAST_ATTEMPT, started.toString())
             val semaphore = Semaphore(CONCURRENCY)
             val detectedFeedEntries = mutableListOf<UpdateFeedEntry>()
+            val pendingFeedReported = mutableMapOf<String, Int>()
             suspend fun refresh(item: app.gamanga.desktop.model.MangaEntry): Boolean {
                 val adapter = adapterOf(item.source) ?: return false
                 return try {
@@ -175,12 +182,15 @@ object ChapterRefresh {
                     if (remote.isEmpty() || remote.any { it.navigationOnly }) return false
                     synchronized(stateLock) {
                         val seen = readSeen(repository)
+                        val reported = readFeedReported(repository)
                         val local = repository.chapterCountOf(item.id)
                         val baseline = seenAfterRefresh(seen[item.id], local, remote.size)
+                        // CONSTRAINT: 更新流上报基线与未查看绿点基线分离，避免未打开详情时连续刷新重复累加更新流。
+                        val feedBaseline = feedBaselineBeforeRefresh(reported[item.id], baseline)
                         repository.syncChapters(item.id, remote)
                         seen[item.id] = baseline
                         writeSeen(repository, seen)
-                        if (remote.size > baseline) {
+                        if (remote.size > feedBaseline) {
                             detectedFeedEntries += UpdateFeedEntry(
                                 mangaId = item.id,
                                 title = item.title,
@@ -188,11 +198,14 @@ object ChapterRefresh {
                                 sourceMangaId = item.sourceMangaId,
                                 coverUrl = item.coverUrl,
                                 author = item.author,
-                                addedCount = remote.size - baseline,
+                                addedCount = remote.size - feedBaseline,
                                 latestChapterName = remote.lastOrNull()?.name,
                                 totalChapters = remote.size,
-                                detectedAt = System.currentTimeMillis(),
+                                detectedAt = currentTimeMillis(),
                             )
+                            pendingFeedReported[item.id] = maxOf(pendingFeedReported[item.id] ?: 0, remote.size)
+                        } else if (reported[item.id] == null) {
+                            pendingFeedReported[item.id] = maxOf(pendingFeedReported[item.id] ?: 0, feedBaseline)
                         }
                     }
                     true
@@ -229,12 +242,26 @@ object ChapterRefresh {
             if (detectedFeedEntries.isNotEmpty()) {
                 repository.recordUpdateFeedEntries(detectedFeedEntries)
             }
-            if (results.all { it }) repository.setPref(PREF_LAST_RUN, System.currentTimeMillis().toString())
+            if (pendingFeedReported.isNotEmpty()) {
+                synchronized(stateLock) {
+                    val reported = readFeedReported(repository)
+                    var changed = false
+                    pendingFeedReported.forEach { (id, count) ->
+                        val next = maxOf(reported[id] ?: 0, count)
+                        if (reported[id] != next) {
+                            reported[id] = next
+                            changed = true
+                        }
+                    }
+                    if (changed) writeFeedReported(repository, reported)
+                }
+            }
+            if (results.all { it }) repository.setPref(PREF_LAST_RUN, currentTimeMillis().toString())
             val found = _pending.value
             AppLog.i(
                 "Refresh",
                 "$reason 完成：${items.size} 本，有更新 ${found.size} 本，失败 ${results.count { !it }} 本，" +
-                    "${System.currentTimeMillis() - started}ms",
+                    "${currentTimeMillis() - started}ms",
             )
             return ChapterRefreshResult(found.size, results.count { !it }, items.size, skipped = skipped)
         } finally {
@@ -291,18 +318,22 @@ object ChapterRefresh {
     /** 重新算一遍绿点（刷新后 / 看过之后 / 启动时）。 */
     fun recompute(repository: LibraryRepository) = synchronized(stateLock) {
         val seen = readSeen(repository)
-        _pending.value = repository.shelfItems.value.mapNotNull { item ->
-            val id = item.entry.id
+        if (seen.isEmpty()) {
+            _pending.value = emptyMap()
+            return@synchronized
+        }
+        // CONSTRAINT: 单次批量查询书架作品章节计数快照，避免按书逐条 chapterCountOf 产生 N+1 查库。
+        val counts = repository.shelfChapterCountsSnapshot()
+        _pending.value = counts.mapNotNull { (id, now) ->
             val baseline = seen[id] ?: return@mapNotNull null
-            val now = repository.chapterCountOf(id)
             if (now > baseline) id to (now - baseline) else null
         }.toMap()
     }
 
-    // ---- seen 的存取（JSON 存在 appPrefs 里，不动 schema）----
+    // ---- seen / feedReported 的存取（JSON 存在 appPrefs 里，不动 schema）----
 
-    private fun readSeen(repository: LibraryRepository): MutableMap<String, Int> {
-        val raw = repository.getPref(PREF_SEEN) ?: return mutableMapOf()
+    private fun readIntMapPref(repository: LibraryRepository, key: String): MutableMap<String, Int> {
+        val raw = repository.getPref(key) ?: return mutableMapOf()
         return runCatching {
             val obj = Json.parseToJsonElement(raw) as JsonObject
             obj.mapNotNull { (k, v) ->
@@ -311,17 +342,30 @@ object ChapterRefresh {
         }.getOrDefault(mutableMapOf())
     }
 
-    private fun writeSeen(repository: LibraryRepository, seen: Map<String, Int>) {
+    private fun writeIntMapPref(repository: LibraryRepository, key: String, map: Map<String, Int>) {
         val json = buildJsonObject {
-            seen.forEach { (k, v) -> put(k, JsonPrimitive(v)) }
+            map.forEach { (k, v) -> put(k, JsonPrimitive(v)) }
         }.toString()
-        repository.setPref(PREF_SEEN, json)
+        repository.setPref(key, json)
     }
 
-    /** 测试用：清掉内存态。 */
+    private fun readSeen(repository: LibraryRepository): MutableMap<String, Int> =
+        readIntMapPref(repository, PREF_SEEN)
+
+    private fun writeSeen(repository: LibraryRepository, seen: Map<String, Int>) =
+        writeIntMapPref(repository, PREF_SEEN, seen)
+
+    private fun readFeedReported(repository: LibraryRepository): MutableMap<String, Int> =
+        readIntMapPref(repository, PREF_FEED_REPORTED)
+
+    private fun writeFeedReported(repository: LibraryRepository, reported: Map<String, Int>) =
+        writeIntMapPref(repository, PREF_FEED_REPORTED, reported)
+
+    /** 测试用：清掉内存态与测试时钟。 */
     internal fun resetForTest() {
         _pending.value = emptyMap()
         _running.value = false
+        nowMillisForTest = null
     }
 }
 
@@ -345,3 +389,12 @@ internal fun seenAfterView(current: Int?, loaded: Int): Int? =
  */
 internal fun seenAfterRefresh(current: Int?, local: Int, remoteSize: Int): Int =
     current ?: if (local > 0) local else remoteSize
+
+/**
+ * 计算本次刷新写入更新流前的已上报基线（纯函数）。
+ *
+ * 与绿点未查看基线 [seenBaseline] 分离：始终不低于已查看基线，避免已看过的章节再次写入更新流，
+ * 同时在未打开详情时保持已上报水位，避免同一批章节在连续刷新中重复累加。
+ */
+internal fun feedBaselineBeforeRefresh(reported: Int?, seenBaseline: Int): Int =
+    maxOf(reported ?: seenBaseline, seenBaseline)

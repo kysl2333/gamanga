@@ -6,10 +6,19 @@ import app.gamanga.desktop.source.RemoteBrowsePage
 import app.gamanga.desktop.source.SourceAdapter
 import app.gamanga.desktop.source.SourceChapter
 import app.gamanga.desktop.source.SourceManga
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
@@ -134,5 +143,231 @@ class ZhSearchTest {
             pageSize = 36,
         )
         assertEquals(listOf("迷宫饭"), page.items.map { it.title })
+    }
+
+    @Test
+    fun `remote zh cache coalesces concurrent misses and survives single waiter cancellation`() = runBlocking {
+        val fetchCount = AtomicInteger(0)
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val adapter = object : SourceAdapter {
+            override val type = SourceType.KOMGA
+            override val displayName = "Komga"
+            override suspend fun search(keyword: String, page: Int, pageSize: Int) = emptyList<SourceManga>()
+            override suspend fun browseLibrary(
+                libraryId: String?,
+                keyword: String,
+                page: Int,
+                pageSize: Int,
+            ): RemoteBrowsePage {
+                fetchCount.incrementAndGet()
+                started.complete(Unit)
+                release.await()
+                return RemoteBrowsePage(
+                    items = listOf(SourceManga("s1", "迷宫饭", null)),
+                    hasMore = false,
+                    totalCount = 1,
+                )
+            }
+            override suspend fun detail(mangaId: String): SourceManga? = null
+            override suspend fun chapters(mangaId: String): List<SourceChapter> = emptyList()
+            override suspend fun pages(chapterId: String): List<PageImage> = emptyList()
+        }
+
+        val cache = RemoteZhCatalogCache()
+        val first = async(Dispatchers.Default) { cache.getOrFetchCatalog(SourceType.KOMGA, "lib-1", adapter) }
+        started.await()
+        val second = async(Dispatchers.Default) { cache.getOrFetchCatalog(SourceType.KOMGA, "lib-1", adapter) }
+        kotlinx.coroutines.delay(30L)
+        first.cancel()
+        release.complete(Unit)
+
+        val result = second.await()
+        assertEquals(1, fetchCount.get(), "同键并发冷缓存必须共享单飞拉取")
+        assertEquals(listOf("迷宫饭"), result.map { it.title })
+        assertEquals(listOf("迷宫饭"), cache.peek(SourceType.KOMGA, "lib-1")?.map { it.title })
+    }
+
+    @Test
+    fun `remote zh cache cancels shared fetch when last waiter leaves and blocks stale backfill after invalidate`() = runBlocking {
+        val cancelled = AtomicBoolean(false)
+        val started1 = CompletableDeferred<Unit>()
+        val neverComplete = CompletableDeferred<Unit>()
+        val cancellingAdapter = object : SourceAdapter {
+            override val type = SourceType.KOMGA
+            override val displayName = "Komga"
+            override suspend fun search(keyword: String, page: Int, pageSize: Int) = emptyList<SourceManga>()
+            override suspend fun browseLibrary(
+                libraryId: String?,
+                keyword: String,
+                page: Int,
+                pageSize: Int,
+            ): RemoteBrowsePage {
+                started1.complete(Unit)
+                try {
+                    neverComplete.await()
+                } catch (ce: CancellationException) {
+                    cancelled.set(true)
+                    throw ce
+                }
+                return RemoteBrowsePage(emptyList(), false, 0)
+            }
+            override suspend fun detail(mangaId: String): SourceManga? = null
+            override suspend fun chapters(mangaId: String): List<SourceChapter> = emptyList()
+            override suspend fun pages(chapterId: String): List<PageImage> = emptyList()
+        }
+
+        val cache = RemoteZhCatalogCache()
+        val loneJob = launch(Dispatchers.Default) {
+            cache.getOrFetchCatalog(SourceType.KOMGA, "lib-a", cancellingAdapter)
+        }
+        started1.await()
+        loneJob.cancel()
+        loneJob.join()
+        kotlinx.coroutines.delay(50L)
+        assertTrue(cancelled.get(), "最后一个等待者取消后必须中止共享目录拉取")
+
+        val started2 = CompletableDeferred<Unit>()
+        val release2 = CompletableDeferred<Unit>()
+        val staleAdapter = object : SourceAdapter {
+            override val type = SourceType.KOMGA
+            override val displayName = "Komga"
+            override suspend fun search(keyword: String, page: Int, pageSize: Int) = emptyList<SourceManga>()
+            override suspend fun browseLibrary(
+                libraryId: String?,
+                keyword: String,
+                page: Int,
+                pageSize: Int,
+            ): RemoteBrowsePage {
+                started2.complete(Unit)
+                release2.await()
+                return RemoteBrowsePage(
+                    items = listOf(SourceManga("old-1", "旧目录", null)),
+                    hasMore = false,
+                    totalCount = 1,
+                )
+            }
+            override suspend fun detail(mangaId: String): SourceManga? = null
+            override suspend fun chapters(mangaId: String): List<SourceChapter> = emptyList()
+            override suspend fun pages(chapterId: String): List<PageImage> = emptyList()
+        }
+
+        val staleFetch = async(Dispatchers.Default) {
+            cache.getOrFetchCatalog(SourceType.KOMGA, "lib-b", staleAdapter)
+        }
+        started2.await()
+        cache.invalidate(SourceType.KOMGA)
+        release2.complete(Unit)
+        staleFetch.await()
+        assertNull(cache.peek(SourceType.KOMGA, "lib-b"), "清缓存后旧请求完成不得回填缓存")
+    }
+
+    @Test
+    fun `remote browse generation guard rejects stale pagination across reload and adapter change`() {
+        val guard = RemoteBrowseGenerationGuard()
+        val firstGen = guard.beginFirstPage(
+            source = SourceType.KAVITA,
+            libraryId = "1",
+            keyword = "龙珠",
+            adapterGeneration = 1,
+        )
+        val nextPageToken = guard.captureForNextPage(
+            source = SourceType.KAVITA,
+            libraryId = "1",
+            keyword = "龙珠",
+            adapterGeneration = 1,
+        )
+        assertNotNull(nextPageToken)
+        assertTrue(guard.matches(nextPageToken))
+
+        // 手动刷新同条件首屏 -> 旧续页代际立刻失效
+        val reloadedGen = guard.beginFirstPage(
+            source = SourceType.KAVITA,
+            libraryId = "1",
+            keyword = "龙珠",
+            adapterGeneration = 1,
+        )
+        assertFalse(guard.matches(firstGen))
+        assertFalse(guard.matches(nextPageToken))
+        assertTrue(guard.matches(reloadedGen))
+
+        // 源配置重建（adapterGeneration 递增，源与子库 ID 相同）-> 旧代际失效
+        val rebuiltGen = guard.beginFirstPage(
+            source = SourceType.KAVITA,
+            libraryId = "1",
+            keyword = "龙珠",
+            adapterGeneration = 2,
+        )
+        assertFalse(guard.matches(reloadedGen))
+        assertTrue(guard.matches(rebuiltGen))
+    }
+
+    @Test
+    fun `compiled query matches identically across traditional mixed polyphone and multi-word author queries`() {
+        val candidates = listOf(
+            "鬼灭之刃 第1卷" to "吾峠呼世晴",
+            "旋風管家" to "畑健二郎",
+            "装备我最强" to null,
+            "重生之都市修仙" to "洛书",
+            "Re:从零开始的异世界生活" to "长月达平",
+            "Fate/Zero" to "虚渊玄",
+            "银行" to "测试作者",
+        )
+        val queries = listOf(
+            "",
+            "   ",
+            "旋风",
+            "旋風",
+            "gmzr wqh",
+            "鬼灭 吾峠",
+            "鬼灭 尾田",
+            "cszdsxx",
+            "zszdsxx",
+            "reclk",
+            "fz",
+            "yh",
+            "yx",
+            "zbwzq",
+            "d1j",
+            "xyz",
+        )
+        for (q in queries) {
+            val compiled = ZhSearch.compile(q)
+            assertEquals(q.isBlank(), compiled.isEmpty, "isEmpty 应与空白查询一致: '$q'")
+            for ((title, author) in candidates) {
+                assertEquals(
+                    ZhSearch.matches(title, author, q),
+                    compiled.matches(title, author),
+                    "预编译查询结果应与直接匹配完全等价: query='$q', title='$title', author='$author'",
+                )
+            }
+        }
+    }
+
+    @Test
+    fun `candidate representation cache reuses entries across queries and enforces bounded LRU eviction`() {
+        ZhSearch.clearCandidateCacheForTest()
+        val titles = listOf("鬼灭之刃", "装备我最强", "旋風管家", "迷宫饭")
+        val q1 = ZhSearch.compile("gmz")
+        val q2 = ZhSearch.compile("zbwzq")
+        titles.forEach { q1.matches(it, null) }
+        val afterFirst = ZhSearch.candidateCacheStatsForTest()
+        assertEquals(titles.size.toLong(), afterFirst.misses)
+        assertEquals(0L, afterFirst.hits)
+        assertEquals(titles.size, afterFirst.size)
+
+        titles.forEach { q2.matches(it, null) }
+        val afterSecond = ZhSearch.candidateCacheStatsForTest()
+        assertEquals(afterFirst.misses, afterSecond.misses, "重复过滤相同候选不应再次未命中缓存")
+        assertTrue(afterSecond.hits >= titles.size.toLong(), "第二次过滤应命中候选表示缓存")
+
+        // 超过缓存上限后应受有界 LRU 约束，不会无限增长
+        val cap = afterSecond.capacity
+        val probe = ZhSearch.compile("cs")
+        for (i in 0 until cap + 128) {
+            probe.matches("测试漫画条目_$i", null)
+        }
+        val afterOverflow = ZhSearch.candidateCacheStatsForTest()
+        assertTrue(afterOverflow.size <= cap, "候选缓存大小(${afterOverflow.size})不得超过上限($cap)")
     }
 }

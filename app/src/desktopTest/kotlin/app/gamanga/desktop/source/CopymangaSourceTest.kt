@@ -613,7 +613,8 @@ class CopymangaSourceTest {
         assertEquals(ChapterKind.VOLUME, chapters.first { it.id == "pw#u1" }.kind)
         assertEquals(ChapterKind.CHAPTER, chapters.first { it.id == "pw#u2" }.kind)
 
-        assertTrue(isSamePageUrl("https://www.mangacopy.com/comic/pw/chapter/u1/", "http://mangacopy.com/comic/pw/chapter/u1"))
+        assertTrue(isSamePageUrl("https://www.mangacopy.com/comic/pw/chapter/u1/", "https://mangacopy.com/comic/pw/chapter/u1"))
+        assertTrue(!isSamePageUrl("https://www.mangacopy.com/comic/pw/chapter/u1/", "http://mangacopy.com/comic/pw/chapter/u1"))
         assertTrue(!isSamePageUrl("https://www.mangacopy.com/comic/pw/chapter/u1", "https://www.mangacopy.com/comic/pw/chapter/u2"))
     }
 }

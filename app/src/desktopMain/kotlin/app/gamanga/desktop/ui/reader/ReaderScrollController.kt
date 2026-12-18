@@ -147,6 +147,7 @@ internal class ReaderScrollController(
     fun stopAutoScroll() {
         autoScrollEnabled = false
         autoScrollPaused = false
+        wakeup.trySend(Unit)
     }
 
     fun setAutoScrollSpeed(speedPx: Float) {
@@ -463,7 +464,18 @@ internal class ReaderScrollController(
         }
         if (reachedEnd && autoScrollEnabled && !autoScrollPaused) {
             val continued = onAutoScrollReachEnd()
-            if (!continued) stopAutoScroll()
+            if (!continued) {
+                stopAutoScroll()
+            } else if (!listState.canScrollForward &&
+                pendingDragX == 0f &&
+                pendingDragY == 0f &&
+                pendingWheelPx == 0f &&
+                flingVelocity == 0f
+            ) {
+                // CONSTRAINT: 触底等待下一话页表追加或新章加载时停驻，避免每帧空转重复触发触底回调；
+                // 页表就绪后由 notifyContentReady() 唤醒继续自动滚动。
+                wakeup.receive()
+            }
         }
     }
 

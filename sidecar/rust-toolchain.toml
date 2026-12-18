@@ -1,0 +1,5 @@
+# CONSTRAINT: 固定已验证的 Rust 工具链版本，确保 sidecar/Cargo.lock 依赖树在本地与 CI 具备一致的 MSRV 与可重复构建。
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

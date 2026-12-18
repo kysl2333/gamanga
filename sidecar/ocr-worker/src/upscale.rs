@@ -2,7 +2,7 @@ use anyhow::{anyhow, Result};
 use fast_image_resize::images::Image as FirImage;
 use fast_image_resize::{FilterType as FirFilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
-use image::{ImageEncoder, RgbImage};
+use image::{GrayImage, ImageEncoder, RgbImage};
 use ort::environment::Environment;
 use ort::session::Session;
 use ort::value::TensorRef;
@@ -309,11 +309,27 @@ impl UpscalePipeline {
         tile_pad: u32,
         gpu: bool,
     ) -> Result<(u32, u32)> {
-        let img = decode_input_image(image_path)?;
-        let (final_img, lut) =
-            self.run_inference_with_lut(&img, model_path, range_255, tile_size, tile_pad, gpu)?;
-        drop(img);
-        write_upscaled_output_with_lut(&final_img, output_path, lut.as_ref())
+        let decoded = decode_input_image_with_alpha(image_path)?;
+        let (final_img, lut) = self.run_inference_with_lut(
+            &decoded.rgb,
+            model_path,
+            range_255,
+            tile_size,
+            tile_pad,
+            gpu,
+        )?;
+        let (ow, oh) = final_img.dimensions();
+        let upscaled_alpha = match decoded.alpha {
+            Some(a) => Some(resize_gray_simd(&a, ow, oh)?),
+            None => None,
+        };
+        drop(decoded.rgb);
+        write_upscaled_output_with_lut_and_alpha(
+            &final_img,
+            upscaled_alpha.as_ref(),
+            output_path,
+            lut.as_ref(),
+        )
     }
 
     fn session_has_fixed_hw(&self) -> bool {
@@ -751,31 +767,175 @@ fn reflect_tile_index(idx: usize, len: usize) -> usize {
     }
 }
 
-pub fn decode_input_image(image_path: &str) -> Result<RgbImage> {
-    let img = image::ImageReader::open(image_path)?
-        .with_guessed_format()?
-        .decode()?
-        .to_rgb8();
-    let (w, h) = img.dimensions();
+pub const MAX_AI_ENCODED_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_AI_DECODE_DIM: u32 = 16_384;
+pub const MAX_AI_DECODE_PIXELS: u64 = 64_000_000;
+const MAX_AI_DECODE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
+
+fn ai_decode_limits(max_dim: u32, max_alloc_bytes: u64) -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(max_dim);
+    limits.max_image_height = Some(max_dim);
+    limits.max_alloc = Some(max_alloc_bytes);
+    limits
+}
+
+fn validate_ai_input_dimensions(
+    w: u32,
+    h: u32,
+    max_dim: u32,
+    max_pixels: u64,
+) -> Result<()> {
     if w == 0 || h == 0 {
         return Err(anyhow!("Empty input image"));
     }
-    Ok(img)
+    if w > max_dim || h > max_dim {
+        return Err(anyhow!(
+            "Input image dimensions exceed safety budget ({}x{}, max {})",
+            w,
+            h,
+            max_dim
+        ));
+    }
+    let pixels = (w as u64).saturating_mul(h as u64);
+    if pixels > max_pixels {
+        return Err(anyhow!(
+            "Input image pixel count exceeds safety budget ({}x{} = {} > {})",
+            w,
+            h,
+            pixels,
+            max_pixels
+        ));
+    }
+    Ok(())
+}
+
+pub struct DecodedInputImage {
+    pub rgb: RgbImage,
+    pub alpha: Option<GrayImage>,
+}
+
+fn split_dynamic_image_alpha(dyn_img: image::DynamicImage) -> DecodedInputImage {
+    if !dyn_img.color().has_alpha() {
+        return DecodedInputImage {
+            rgb: dyn_img.to_rgb8(),
+            alpha: None,
+        };
+    }
+    let rgba = dyn_img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let pixel_count = (w as usize).saturating_mul(h as usize);
+    let mut rgb_raw = Vec::with_capacity(pixel_count.saturating_mul(3));
+    let mut alpha_raw = Vec::with_capacity(pixel_count);
+    let mut has_transparency = false;
+    for px in rgba.as_raw().as_chunks::<4>().0 {
+        rgb_raw.push(px[0]);
+        rgb_raw.push(px[1]);
+        rgb_raw.push(px[2]);
+        let a = px[3];
+        if a != 255 {
+            has_transparency = true;
+        }
+        alpha_raw.push(a);
+    }
+    let rgb = RgbImage::from_raw(w, h, rgb_raw).expect("valid rgb buffer");
+    let alpha = if has_transparency {
+        GrayImage::from_raw(w, h, alpha_raw)
+    } else {
+        None
+    };
+    DecodedInputImage { rgb, alpha }
+}
+
+pub fn decode_input_image(image_path: &str) -> Result<RgbImage> {
+    decode_input_image_with_alpha(image_path).map(|d| d.rgb)
+}
+
+pub fn decode_input_image_with_alpha(image_path: &str) -> Result<DecodedInputImage> {
+    decode_input_image_with_limits(
+        image_path,
+        MAX_AI_ENCODED_BYTES,
+        MAX_AI_DECODE_DIM,
+        MAX_AI_DECODE_PIXELS,
+        MAX_AI_DECODE_ALLOC_BYTES,
+    )
+}
+
+fn decode_input_image_with_limits(
+    image_path: &str,
+    max_encoded_bytes: usize,
+    max_dim: u32,
+    max_pixels: u64,
+    max_alloc_bytes: u64,
+) -> Result<DecodedInputImage> {
+    let meta = std::fs::metadata(image_path)?;
+    if meta.len() == 0 {
+        return Err(anyhow!("Empty input image file"));
+    }
+    if meta.len() > max_encoded_bytes as u64 {
+        return Err(anyhow!(
+            "Input image file exceeds safety budget ({} > {} bytes)",
+            meta.len(),
+            max_encoded_bytes
+        ));
+    }
+    // CONSTRAINT: Inspect dimensions from the header before decoding full pixel buffers.
+    let (w, h) = image::ImageReader::open(image_path)?
+        .with_guessed_format()?
+        .into_dimensions()?;
+    validate_ai_input_dimensions(w, h, max_dim, max_pixels)?;
+
+    let mut reader = image::ImageReader::open(image_path)?.with_guessed_format()?;
+    reader.limits(ai_decode_limits(max_dim, max_alloc_bytes));
+    let decoded = split_dynamic_image_alpha(reader.decode()?);
+    let (dw, dh) = decoded.rgb.dimensions();
+    validate_ai_input_dimensions(dw, dh, max_dim, max_pixels)?;
+    Ok(decoded)
 }
 
 pub fn decode_input_bytes(bytes: &[u8]) -> Result<RgbImage> {
+    decode_input_bytes_with_alpha(bytes).map(|d| d.rgb)
+}
+
+pub fn decode_input_bytes_with_alpha(bytes: &[u8]) -> Result<DecodedInputImage> {
+    decode_input_bytes_with_limits(
+        bytes,
+        MAX_AI_ENCODED_BYTES,
+        MAX_AI_DECODE_DIM,
+        MAX_AI_DECODE_PIXELS,
+        MAX_AI_DECODE_ALLOC_BYTES,
+    )
+}
+
+fn decode_input_bytes_with_limits(
+    bytes: &[u8],
+    max_encoded_bytes: usize,
+    max_dim: u32,
+    max_pixels: u64,
+    max_alloc_bytes: u64,
+) -> Result<DecodedInputImage> {
     if bytes.is_empty() {
         return Err(anyhow!("Empty input image bytes"));
     }
-    let img = image::ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()?
-        .decode()?
-        .to_rgb8();
-    let (w, h) = img.dimensions();
-    if w == 0 || h == 0 {
-        return Err(anyhow!("Empty input image"));
+    if bytes.len() > max_encoded_bytes {
+        return Err(anyhow!(
+            "Input image bytes exceed safety budget ({} > {} bytes)",
+            bytes.len(),
+            max_encoded_bytes
+        ));
     }
-    Ok(img)
+    // CONSTRAINT: Inspect dimensions from the header before allocating full decoded pixel buffers.
+    let (w, h) = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()?
+        .into_dimensions()?;
+    validate_ai_input_dimensions(w, h, max_dim, max_pixels)?;
+
+    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    reader.limits(ai_decode_limits(max_dim, max_alloc_bytes));
+    let decoded = split_dynamic_image_alpha(reader.decode()?);
+    let (dw, dh) = decoded.rgb.dimensions();
+    validate_ai_input_dimensions(dw, dh, max_dim, max_pixels)?;
+    Ok(decoded)
 }
 
 pub fn compute_downscale_target(
@@ -804,18 +964,18 @@ pub fn compute_downscale_target(
     } else {
         1.0
     };
-    let scale = scale_by_side.min(scale_by_pixels).clamp(0.01, 1.0);
-    // CONSTRAINT: Use rounding instead of floor so downscaled high-res pages preserve the exact
-    // source aspect ratio and avoid visible micro-zoom jitter on page turns.
-    let mut tw = ((width as f64) * scale).round().max(64.0) as u32;
-    let mut th = ((height as f64) * scale).round().max(64.0) as u32;
+    let scale = scale_by_side.min(scale_by_pixels).clamp(1e-6, 1.0);
+    // CONSTRAINT: Use rounding with a 1px floor (not 64px) so slender/tall webtoon pages preserve
+    // their exact aspect ratio without horizontal stretching or micro-zoom jitter.
+    let mut tw = ((width as f64) * scale).round().max(1.0) as u32;
+    let mut th = ((height as f64) * scale).round().max(1.0) as u32;
     if max_long_side > 0 {
         tw = tw.min(max_long_side);
         th = th.min(max_long_side);
     }
     if max_pixels > 0 && (tw as u64).saturating_mul(th as u64) > max_pixels {
-        tw = ((width as f64) * scale).floor().max(64.0) as u32;
-        th = ((height as f64) * scale).floor().max(64.0) as u32;
+        tw = ((width as f64) * scale).floor().max(1.0) as u32;
+        th = ((height as f64) * scale).floor().max(1.0) as u32;
         if max_long_side > 0 {
             tw = tw.min(max_long_side);
             th = th.min(max_long_side);
@@ -1019,8 +1179,24 @@ fn denorm_to_u8(v: f32, denorm: f32) -> u8 {
     ((v * denorm).clamp(0.0, 255.0) + 0.5) as u8
 }
 
+const THREAD_RESIZER_RETAIN_LIMIT_BYTES: usize = 4 * 1024 * 1024;
+
 thread_local! {
     static THREAD_RESIZER: std::cell::RefCell<Resizer> = std::cell::RefCell::new(Resizer::new());
+}
+
+/// Release cached SIMD scratch buffers on the current thread so large-page resizes do not pin RAM.
+pub fn reset_thread_resizer() {
+    THREAD_RESIZER.with(|cell| {
+        if let Ok(mut resizer) = cell.try_borrow_mut() {
+            resizer.reset_internal_buffers();
+        }
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn thread_resizer_buffer_bytes() -> usize {
+    THREAD_RESIZER.with(|cell| cell.borrow().size_of_internal_buffers())
 }
 
 fn resize_rgb_simd_filter(
@@ -1039,12 +1215,40 @@ fn resize_rgb_simd_filter(
     let options = ResizeOptions::new()
         .resize_alg(ResizeAlg::Convolution(filter));
     THREAD_RESIZER.with(|cell| {
-        cell.borrow_mut()
-            .resize(&src_image, &mut dst_image, Some(&options))
+        let mut resizer = cell.borrow_mut();
+        let res = resizer.resize(&src_image, &mut dst_image, Some(&options));
+        if resizer.size_of_internal_buffers() > THREAD_RESIZER_RETAIN_LIMIT_BYTES {
+            resizer.reset_internal_buffers();
+        }
+        res
     })
     .map_err(|e| anyhow!("SIMD resize failed: {}", e))?;
     RgbImage::from_raw(target_w, target_h, dst_image.into_vec())
         .ok_or_else(|| anyhow!("Invalid resized RGB buffer length"))
+}
+
+pub fn resize_gray_simd(img: &GrayImage, target_w: u32, target_h: u32) -> Result<GrayImage> {
+    let (src_w, src_h) = img.dimensions();
+    if src_w == target_w && src_h == target_h {
+        return Ok(img.clone());
+    }
+    let src_image = fast_image_resize::images::ImageRef::new(src_w, src_h, img.as_raw(), PixelType::U8)
+        .map_err(|e| anyhow!("Failed to create source alpha SIMD image: {}", e))?;
+    let mut dst_image = FirImage::new(target_w, target_h, PixelType::U8);
+    // CONSTRAINT: Bilinear avoids Catmull-Rom overshoot/ringing on sharp transparency edges.
+    let options = ResizeOptions::new()
+        .resize_alg(ResizeAlg::Convolution(FirFilterType::Bilinear));
+    THREAD_RESIZER.with(|cell| {
+        let mut resizer = cell.borrow_mut();
+        let res = resizer.resize(&src_image, &mut dst_image, Some(&options));
+        if resizer.size_of_internal_buffers() > THREAD_RESIZER_RETAIN_LIMIT_BYTES {
+            resizer.reset_internal_buffers();
+        }
+        res
+    })
+    .map_err(|e| anyhow!("SIMD alpha resize failed: {}", e))?;
+    GrayImage::from_raw(target_w, target_h, dst_image.into_vec())
+        .ok_or_else(|| anyhow!("Invalid resized alpha buffer length"))
 }
 
 #[cfg(test)]
@@ -1053,24 +1257,54 @@ pub fn pack_rgb_to_rgba(img: &RgbImage) -> Vec<u8> {
 }
 
 pub fn pack_rgb_to_rgba_with_lut(img: &RgbImage, lut: Option<&[u8; 256]>) -> Vec<u8> {
+    pack_rgb_to_rgba_with_lut_and_alpha(img, None, lut)
+}
+
+pub fn pack_rgb_to_rgba_with_lut_and_alpha(
+    img: &RgbImage,
+    alpha: Option<&GrayImage>,
+    lut: Option<&[u8; 256]>,
+) -> Vec<u8> {
     let (w, h) = img.dimensions();
     let pixel_count = (w as usize).saturating_mul(h as usize);
     let mut rgba = vec![0u8; pixel_count.saturating_mul(4)];
     let (src_px, _) = img.as_raw().as_chunks::<3>();
     let (dst_px, _) = rgba.as_chunks_mut::<4>();
-    if let Some(table) = lut {
-        for (src, dst) in src_px.iter().zip(dst_px.iter_mut()) {
-            dst[0] = table[src[0] as usize];
-            dst[1] = table[src[1] as usize];
-            dst[2] = table[src[2] as usize];
-            dst[3] = 255;
+    let alpha_raw = alpha
+        .filter(|a| a.dimensions() == (w, h))
+        .map(|a| a.as_raw().as_slice());
+    match (lut, alpha_raw) {
+        (Some(table), Some(a_slice)) => {
+            for ((src, &a), dst) in src_px.iter().zip(a_slice.iter()).zip(dst_px.iter_mut()) {
+                dst[0] = table[src[0] as usize];
+                dst[1] = table[src[1] as usize];
+                dst[2] = table[src[2] as usize];
+                dst[3] = a;
+            }
         }
-    } else {
-        for (src, dst) in src_px.iter().zip(dst_px.iter_mut()) {
-            dst[0] = src[0];
-            dst[1] = src[1];
-            dst[2] = src[2];
-            dst[3] = 255;
+        (Some(table), None) => {
+            for (src, dst) in src_px.iter().zip(dst_px.iter_mut()) {
+                dst[0] = table[src[0] as usize];
+                dst[1] = table[src[1] as usize];
+                dst[2] = table[src[2] as usize];
+                dst[3] = 255;
+            }
+        }
+        (None, Some(a_slice)) => {
+            for ((src, &a), dst) in src_px.iter().zip(a_slice.iter()).zip(dst_px.iter_mut()) {
+                dst[0] = src[0];
+                dst[1] = src[1];
+                dst[2] = src[2];
+                dst[3] = a;
+            }
+        }
+        (None, None) => {
+            for (src, dst) in src_px.iter().zip(dst_px.iter_mut()) {
+                dst[0] = src[0];
+                dst[1] = src[1];
+                dst[2] = src[2];
+                dst[3] = 255;
+            }
         }
     }
     rgba
@@ -1086,7 +1320,17 @@ pub fn write_upscaled_output_with_lut(
     output_path: &str,
     lut: Option<&[u8; 256]>,
 ) -> Result<(u32, u32)> {
+    write_upscaled_output_with_lut_and_alpha(final_img, None, output_path, lut)
+}
+
+pub fn write_upscaled_output_with_lut_and_alpha(
+    final_img: &RgbImage,
+    alpha: Option<&GrayImage>,
+    output_path: &str,
+    lut: Option<&[u8; 256]>,
+) -> Result<(u32, u32)> {
     let (fw, fh) = final_img.dimensions();
+    let valid_alpha = alpha.filter(|a| a.dimensions() == (fw, fh));
     if let Some(parent) = Path::new(output_path).parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -1104,21 +1348,45 @@ pub fn write_upscaled_output_with_lut(
         writer.write_all(&GRGB_FORMAT_RGBA8888.to_le_bytes())?;
         let raw = final_img.as_raw();
         let row_rgb_len = (fw as usize) * 3;
+        let row_alpha_len = fw as usize;
         let mut row_rgba = vec![255u8; (fw as usize) * 4];
-        for row in raw.chunks_exact(row_rgb_len) {
+        for (row_idx, row) in raw.chunks_exact(row_rgb_len).enumerate() {
             let (src_px, _) = row.as_chunks::<3>();
             let (dst_px, _) = row_rgba.as_chunks_mut::<4>();
-            if let Some(table) = lut {
-                for (src, dst) in src_px.iter().zip(dst_px.iter_mut()) {
-                    dst[0] = table[src[0] as usize];
-                    dst[1] = table[src[1] as usize];
-                    dst[2] = table[src[2] as usize];
+            let alpha_row = valid_alpha.map(|a| {
+                let start = row_idx * row_alpha_len;
+                &a.as_raw()[start..start + row_alpha_len]
+            });
+            match (lut, alpha_row) {
+                (Some(table), Some(a_row)) => {
+                    for ((src, &a), dst) in src_px.iter().zip(a_row.iter()).zip(dst_px.iter_mut()) {
+                        dst[0] = table[src[0] as usize];
+                        dst[1] = table[src[1] as usize];
+                        dst[2] = table[src[2] as usize];
+                        dst[3] = a;
+                    }
                 }
-            } else {
-                for (src, dst) in src_px.iter().zip(dst_px.iter_mut()) {
-                    dst[0] = src[0];
-                    dst[1] = src[1];
-                    dst[2] = src[2];
+                (Some(table), None) => {
+                    for (src, dst) in src_px.iter().zip(dst_px.iter_mut()) {
+                        dst[0] = table[src[0] as usize];
+                        dst[1] = table[src[1] as usize];
+                        dst[2] = table[src[2] as usize];
+                    }
+                }
+                (None, Some(a_row)) => {
+                    for ((src, &a), dst) in src_px.iter().zip(a_row.iter()).zip(dst_px.iter_mut()) {
+                        dst[0] = src[0];
+                        dst[1] = src[1];
+                        dst[2] = src[2];
+                        dst[3] = a;
+                    }
+                }
+                (None, None) => {
+                    for (src, dst) in src_px.iter().zip(dst_px.iter_mut()) {
+                        dst[0] = src[0];
+                        dst[1] = src[1];
+                        dst[2] = src[2];
+                    }
                 }
             }
             writer.write_all(&row_rgba)?;
@@ -1131,7 +1399,10 @@ pub fn write_upscaled_output_with_lut(
             CompressionType::Fast,
             PngFilterType::Sub,
         );
-        if let Some(table) = lut {
+        if let Some(a) = valid_alpha {
+            let rgba = pack_rgb_to_rgba_with_lut_and_alpha(final_img, Some(a), lut);
+            encoder.write_image(&rgba, fw, fh, image::ExtendedColorType::Rgba8)?;
+        } else if let Some(table) = lut {
             let mapped: Vec<u8> = final_img.as_raw().iter().map(|&b| table[b as usize]).collect();
             encoder.write_image(&mapped, fw, fh, image::ExtendedColorType::Rgb8)?;
         } else {
@@ -1213,9 +1484,9 @@ mod tests {
         assert!(target.0.max(target.1) <= 1920);
         assert!((target.0 as u64) * (target.1 as u64) <= 2_600_000);
 
-        // Tall webtoon (> 10x max_long_side) must not clamp scale at 0.1 and stretch horizontally.
+        // Tall webtoon (> 10x max_long_side) must preserve aspect ratio instead of stretching.
         let tall = compute_downscale_target(800, 25000, 1920, 4_000_000).unwrap();
-        assert_eq!(tall, (64, 1920));
+        assert_eq!(tall, (61, 1920));
 
         let solid = RgbImage::from_pixel(256, 128, Rgb([100, 150, 200]));
         let resized = resize_rgb_simd(&solid, 128, 64).unwrap();
@@ -1339,5 +1610,127 @@ mod tests {
             assert_eq!(px[1], px[2]);
             assert!(px[0] > 120 && px[0] < 140);
         }
+    }
+
+    #[test]
+    fn decode_input_bytes_enforces_pre_decode_budget_limits() {
+        let img = RgbImage::from_pixel(32, 24, Rgb([10, 20, 30]));
+        let mut png_bytes = Vec::new();
+        let encoder = PngEncoder::new(&mut png_bytes);
+        encoder
+            .write_image(img.as_raw(), 32, 24, image::ExtendedColorType::Rgb8)
+            .unwrap();
+
+        // Tight encoded-byte budget fails before decoding.
+        assert!(decode_input_bytes_with_limits(&png_bytes, 16, 1024, 1_000_000, 64 * 1024 * 1024).is_err());
+        // Tight dimension budget fails at header inspection.
+        assert!(decode_input_bytes_with_limits(&png_bytes, 64 * 1024, 16, 1_000_000, 64 * 1024 * 1024).is_err());
+        // Tight pixel budget fails at header inspection.
+        assert!(decode_input_bytes_with_limits(&png_bytes, 64 * 1024, 1024, 500, 64 * 1024 * 1024).is_err());
+        // Within budget succeeds.
+        let decoded = decode_input_bytes_with_limits(&png_bytes, 64 * 1024, 64, 1024, 64 * 1024 * 1024).unwrap();
+        assert_eq!(decoded.rgb.dimensions(), (32, 24));
+        assert!(decoded.alpha.is_none());
+    }
+
+    #[test]
+    fn thread_resizer_reclaims_buffers_on_reset_and_large_resize() {
+        reset_thread_resizer();
+        assert_eq!(thread_resizer_buffer_bytes(), 0);
+
+        let small = RgbImage::from_pixel(256, 256, Rgb([80, 90, 100]));
+        let _ = resize_rgb_simd(&small, 128, 128).unwrap();
+        reset_thread_resizer();
+        assert_eq!(thread_resizer_buffer_bytes(), 0);
+
+        // A large resize that grows internal scratch buffers beyond 4 MiB must auto-reclaim.
+        let large = RgbImage::from_pixel(3000, 2000, Rgb([100, 120, 140]));
+        let resized = resize_rgb_simd(&large, 1500, 1000).unwrap();
+        assert_eq!(resized.dimensions(), (1500, 1000));
+        assert!(thread_resizer_buffer_bytes() <= THREAD_RESIZER_RETAIN_LIMIT_BYTES);
+    }
+
+    #[test]
+    fn transparent_png_preserves_alpha_in_pack_grgba_and_png() {
+        let mut rgba = image::RgbaImage::new(4, 2);
+        rgba.put_pixel(0, 0, image::Rgba([200, 100, 50, 0]));
+        rgba.put_pixel(1, 0, image::Rgba([20, 40, 60, 128]));
+        rgba.put_pixel(2, 0, image::Rgba([10, 20, 30, 255]));
+        rgba.put_pixel(3, 1, image::Rgba([90, 80, 70, 64]));
+
+        let mut png_bytes = Vec::new();
+        let encoder = PngEncoder::new(&mut png_bytes);
+        encoder
+            .write_image(rgba.as_raw(), 4, 2, image::ExtendedColorType::Rgba8)
+            .unwrap();
+
+        let decoded = decode_input_bytes_with_alpha(&png_bytes).unwrap();
+        let alpha = decoded.alpha.expect("transparent PNG must retain alpha channel");
+        assert_eq!(alpha.get_pixel(0, 0)[0], 0);
+        assert_eq!(alpha.get_pixel(1, 0)[0], 128);
+        assert_eq!(alpha.get_pixel(2, 0)[0], 255);
+        assert_eq!(alpha.get_pixel(3, 1)[0], 64);
+
+        let up_rgb = resize_rgb_simd(&decoded.rgb, 8, 4).unwrap();
+        let up_alpha = resize_gray_simd(&alpha, 8, 4).unwrap();
+        let packed = pack_rgb_to_rgba_with_lut_and_alpha(&up_rgb, Some(&up_alpha), None);
+        assert_eq!(packed.len(), 8 * 4 * 4);
+        assert_eq!(packed[3], up_alpha.get_pixel(0, 0)[0]);
+        assert!(packed[3] < 64, "transparent corner must remain transparent");
+
+        let tmp = std::env::temp_dir().join("gamanga_alpha_upscale_test");
+        let _ = std::fs::create_dir_all(&tmp);
+        let grgba_path = tmp.join("alpha.grgba");
+        let png_path = tmp.join("alpha.png");
+
+        write_upscaled_output_with_lut_and_alpha(
+            &up_rgb,
+            Some(&up_alpha),
+            grgba_path.to_str().unwrap(),
+            None,
+        )
+        .unwrap();
+        let grgba_bytes = std::fs::read(&grgba_path).unwrap();
+        assert_eq!(grgba_bytes.len(), 16 + 8 * 4 * 4);
+        assert_eq!(grgba_bytes[16 + 3], up_alpha.get_pixel(0, 0)[0]);
+
+        write_upscaled_output_with_lut_and_alpha(
+            &up_rgb,
+            Some(&up_alpha),
+            png_path.to_str().unwrap(),
+            None,
+        )
+        .unwrap();
+        let redecoded = decode_input_image_with_alpha(png_path.to_str().unwrap()).unwrap();
+        let re_alpha = redecoded.alpha.expect("output PNG must retain alpha channel");
+        assert_eq!(re_alpha.dimensions(), (8, 4));
+        assert_eq!(re_alpha.get_pixel(0, 0)[0], up_alpha.get_pixel(0, 0)[0]);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn compute_downscale_target_preserves_slender_aspect_ratio() {
+        // Very slender banner/webtoon strip must not be stretched to 64px minimum width.
+        let (tw, th) = compute_downscale_target(100, 10_000, 1920, 4_000_000).unwrap();
+        assert_eq!(th, 1920);
+        assert_eq!(tw, 19);
+    }
+
+    #[test]
+    fn slender_strip_tile_reflection_and_postprocess_stay_in_bounds() {
+        // Verify narrow strips (< 64px short edge) are handled cleanly across fixed-tile
+        // reflection, grayscale detection, chroma neutralization, and tonal LUT helpers.
+        for pw in [1usize, 19usize, 61usize] {
+            for tx in 0..544usize {
+                let reflected = reflect_tile_index(tx, pw);
+                assert!(reflected < pw, "reflected index {} out of bounds for pw={}", reflected, pw);
+            }
+        }
+        let mut strip = RgbImage::from_pixel(19, 1920, Rgb([128, 128, 128]));
+        assert!(is_grayscale_manga(&strip));
+        neutralize_grayscale_chroma(&mut strip);
+        let out_strip = RgbImage::from_pixel(38, 3840, Rgb([128, 128, 128]));
+        let _ = compute_tonal_lut(&strip, &out_strip, true);
     }
 }

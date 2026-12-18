@@ -66,6 +66,7 @@ object GamangaDatabaseFactory {
         "tag" to setOf("id", "name", "normalizedName", "createdAt"),
         "mangaTag" to setOf("mangaId", "tagId"),
         "smartCollection" to setOf("id", "name", "ruleJson", "pinToBar", "sortOrder", "updatedAt"),
+        "syncTombstone" to setOf("entityType", "entityKey", "state", "updatedAt"),
     )
 
     internal data class SchemaInspection(
@@ -490,6 +491,23 @@ object GamangaDatabaseFactory {
                     "pinToBar INTEGER NOT NULL DEFAULT 1, " +
                     "sortOrder INTEGER NOT NULL DEFAULT 0, " +
                     "updatedAt INTEGER NOT NULL DEFAULT 0)",
+                0
+            )
+        },
+        Step(16) { driver ->
+            driver.execute(
+                null,
+                "CREATE TABLE IF NOT EXISTS syncTombstone (" +
+                    "entityType TEXT NOT NULL, " +
+                    "entityKey TEXT NOT NULL, " +
+                    "state INTEGER NOT NULL DEFAULT 0, " +
+                    "updatedAt INTEGER NOT NULL DEFAULT 0, " +
+                    "PRIMARY KEY (entityType, entityKey))",
+                0
+            )
+            driver.execute(
+                null,
+                "CREATE INDEX IF NOT EXISTS syncTombstone_updatedAt ON syncTombstone(updatedAt)",
                 0
             )
         }

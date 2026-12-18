@@ -273,4 +273,113 @@ class LocalMangaSourceTest {
             dir.toFile().deleteRecursively()
         }
     }
+
+    @Test
+    fun `mixed archive separates root group chapter from subdirectories and keeps legacy id compatible`() = runBlocking {
+        val dir = Files.createTempDirectory("gamanga-local-mixed-zip")
+        try {
+            val cbz = dir.resolve("mixed_book.cbz")
+            val root1 = byteArrayOf(1, 1, 1)
+            val root2 = byteArrayOf(1, 2, 2)
+            val ch1a = byteArrayOf(2, 1, 1)
+            val ch1b = byteArrayOf(2, 2, 2)
+            val ch2a = byteArrayOf(3, 1, 1)
+            createZip(
+                cbz,
+                listOf(
+                    "001.png" to root1,
+                    "002.png" to root2,
+                    "ch1/001.png" to ch1a,
+                    "ch1/002.png" to ch1b,
+                    "ch2/001.png" to ch2a,
+                ),
+            )
+
+            val inspected = LocalMangaSource.inspectPath(cbz)
+            assertNotNull(inspected)
+            val (_, chapters) = inspected
+            assertEquals(3, chapters.size)
+            assertEquals(listOf("mixed_book", "ch1", "ch2"), chapters.map { it.name })
+            assertEquals(listOf(2, 2, 1), chapters.map { it.pageCount })
+            assertTrue(chapters[0].id.startsWith("r_"))
+            assertTrue(chapters[1].id.startsWith("s_"))
+            assertTrue(chapters[2].id.startsWith("s_"))
+
+            // 每章实际读出的页数必须与声明的 pageCount 一致，且根章不重复读出子目录图片
+            val rootPages = LocalMangaSource.pages(chapters[0].id)
+            assertEquals(chapters[0].pageCount, rootPages.size)
+            assertEquals(
+                listOf(root1.toList(), root2.toList()),
+                rootPages.map { LocalArchiveImageReader.readBytes(it.url).toList() },
+            )
+
+            val ch1Pages = LocalMangaSource.pages(chapters[1].id)
+            assertEquals(chapters[1].pageCount, ch1Pages.size)
+            assertEquals(
+                listOf(ch1a.toList(), ch1b.toList()),
+                ch1Pages.map { LocalArchiveImageReader.readBytes(it.url).toList() },
+            )
+
+            val ch2Pages = LocalMangaSource.pages(chapters[2].id)
+            assertEquals(chapters[2].pageCount, ch2Pages.size)
+            assertEquals(
+                listOf(ch2a.toList()),
+                ch2Pages.map { LocalArchiveImageReader.readBytes(it.url).toList() },
+            )
+
+            // 兼容旧版数据库遗留的 z_ 根分组 ID：仅返回根层图片，不重复读出子目录章节
+            val legacyRootId = LocalMangaSource.encodeArchiveChapterId(cbz)
+            assertTrue(legacyRootId.startsWith("z_"))
+            val legacyPages = LocalMangaSource.pages(legacyRootId)
+            assertEquals(2, legacyPages.size)
+            assertEquals(
+                listOf(root1.toList(), root2.toList()),
+                legacyPages.map { LocalArchiveImageReader.readBytes(it.url).toList() },
+            )
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `single group and pure subdirectory archives preserve expected chapter and page counts`() = runBlocking {
+        val dir = Files.createTempDirectory("gamanga-local-archive-groups")
+        try {
+            // 1. 根层 + 仅 1 个子目录：不拆章，整包作为单章
+            val singleGroupCbz = dir.resolve("single_group.cbz")
+            createZip(
+                singleGroupCbz,
+                listOf(
+                    "001.png" to byteArrayOf(10, 1),
+                    "sub/001.png" to byteArrayOf(10, 2),
+                ),
+            )
+            val singleInspected = LocalMangaSource.inspectPath(singleGroupCbz)
+            assertNotNull(singleInspected)
+            assertEquals(1, singleInspected.second.size)
+            assertTrue(singleInspected.second[0].id.startsWith("z_"))
+            assertEquals(2, singleInspected.second[0].pageCount)
+            assertEquals(2, LocalMangaSource.pages(singleInspected.second[0].id).size)
+
+            // 2. 纯子目录多章归档（无根层图片）：各子目录分别拆章，且整包 ID 仍可读全量页
+            val pureSubdirsCbz = dir.resolve("pure_subdirs.cbz")
+            createZip(
+                pureSubdirsCbz,
+                listOf(
+                    "vol1/001.png" to byteArrayOf(20, 1),
+                    "vol1/002.png" to byteArrayOf(20, 2),
+                    "vol2/001.png" to byteArrayOf(21, 1),
+                ),
+            )
+            val pureInspected = LocalMangaSource.inspectPath(pureSubdirsCbz)
+            assertNotNull(pureInspected)
+            assertEquals(listOf("vol1", "vol2"), pureInspected.second.map { it.name })
+            assertEquals(listOf(2, 1), pureInspected.second.map { it.pageCount })
+            assertEquals(2, LocalMangaSource.pages(pureInspected.second[0].id).size)
+            assertEquals(1, LocalMangaSource.pages(pureInspected.second[1].id).size)
+            assertEquals(3, LocalMangaSource.pages(LocalMangaSource.encodeArchiveChapterId(pureSubdirsCbz)).size)
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
+    }
 }

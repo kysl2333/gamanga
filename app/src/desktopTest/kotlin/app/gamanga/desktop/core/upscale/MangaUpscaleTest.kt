@@ -9,6 +9,9 @@ import app.gamanga.desktop.core.translate.PluginDownloadMirror
 import app.gamanga.desktop.core.translate.computeContinuousPrefetchPages
 import app.gamanga.desktop.ui.ImageCache
 import app.gamanga.desktop.ui.reader.paceAutoScrollFrame
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -433,7 +436,7 @@ class MangaUpscaleTest {
     fun computeForceDownscaleTargetHandlesExtremeTallWebtoon() {
         val target = MangaUpscaleService.computeForceDownscaleTarget(800, 25_000)
         assertNotNull(target)
-        assertEquals(64, target.first)
+        assertEquals(61, target.first)
         assertTrue(target.second <= 1920, "超长条漫缩放后长边必须不超过 1920，实际=${target.second}")
     }
 
@@ -558,5 +561,128 @@ class MangaUpscaleTest {
         assertTrue(MangaUpscaleService.updateStatus(sKey, UpscalePageStatus.Applied, expectedCacheGen = freshGen))
         assertEquals(UpscalePageStatus.Applied, MangaUpscaleService.pageStatus.value[sKey])
         MangaUpscaleService.clearCache()
+    }
+
+    @Test
+    fun forceDownscaleTargetPreservesSlenderAspectRatioAndBudgetChecksRejectHugeInputs() {
+        val slender = MangaUpscaleService.computeForceDownscaleTarget(100, 10_000)
+        assertEquals(19 to 1920, slender)
+
+        assertTrue(MangaUpscaleService.isWithinAiDecodeBudget(4096, 4096))
+        assertFalse(MangaUpscaleService.isWithinAiDecodeBudget(20_000, 1000))
+        assertFalse(MangaUpscaleService.isWithinAiDecodeBudget(10_000, 10_000))
+        assertFalse(MangaUpscaleService.isWithinAiDecodeBudget(0, 100))
+    }
+
+    @Test
+    fun shutdownAndWaitBlocksUntilNativeUnloadLatchCompletesAndReportsFailures() = runBlocking {
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val unloadedTarget = java.util.concurrent.atomic.AtomicReference<String?>(null)
+        try {
+            LocalOcrClient.nativeLoadedHookForTest = { true }
+            LocalOcrClient.nativeUnloadHookForTest = { target ->
+                unloadedTarget.set(target)
+                entered.countDown()
+                release.await(3, java.util.concurrent.TimeUnit.SECONDS)
+                true
+            }
+            val job = async(Dispatchers.Default) {
+                LocalOcrClient.shutdownAndWait(target = "upscale", timeoutMs = 3_000L)
+            }
+            assertTrue(entered.await(2, java.util.concurrent.TimeUnit.SECONDS))
+            assertFalse(job.isCompleted, "shutdownAndWait must not return before native unload finishes")
+            release.countDown()
+            assertTrue(job.await())
+            assertEquals("upscale", unloadedTarget.get())
+
+            // Native unload failure must return false instead of reporting fake success.
+            LocalOcrClient.nativeUnloadHookForTest = { false }
+            assertFalse(LocalOcrClient.shutdownAndWait(target = "all", timeoutMs = 1_000L))
+        } finally {
+            release.countDown()
+            LocalOcrClient.nativeLoadedHookForTest = null
+            LocalOcrClient.nativeUnloadHookForTest = null
+        }
+    }
+
+    @Test
+    fun maintenanceGateBlocksNewNativeInferenceUntilMaintenanceCompletes() = runBlocking {
+        val gateEntered = java.util.concurrent.CountDownLatch(1)
+        val releaseGate = java.util.concurrent.CountDownLatch(1)
+        try {
+            LocalOcrClient.nativeLoadedHookForTest = { true }
+            LocalOcrClient.nativeUnloadHookForTest = { true }
+            val maintJob = async(Dispatchers.Default) {
+                LocalOcrClient.withMaintenanceGate(target = "upscale", timeoutMs = 2_000L) { unloaded ->
+                    assertTrue(unloaded)
+                    gateEntered.countDown()
+                    releaseGate.await(3, java.util.concurrent.TimeUnit.SECONDS)
+                    "done"
+                }
+            }
+            assertTrue(gateEntered.await(2, java.util.concurrent.TimeUnit.SECONDS))
+            assertTrue(LocalOcrClient.isMaintenanceGateActive())
+            assertFalse(
+                LocalOcrClient.tryEnterNativeCall(),
+                "new native calls must be rejected while maintenance gate is active",
+            )
+            releaseGate.countDown()
+            assertEquals("done", maintJob.await())
+            assertFalse(LocalOcrClient.isMaintenanceGateActive())
+            assertTrue(LocalOcrClient.tryEnterNativeCall())
+            LocalOcrClient.leaveNativeCallForTest()
+        } finally {
+            releaseGate.countDown()
+            LocalOcrClient.nativeLoadedHookForTest = null
+            LocalOcrClient.nativeUnloadHookForTest = null
+        }
+    }
+
+    @Test
+    fun gpuCrashSentinelDefersVerificationUntilRealInferencePerScope() {
+        val dir = Files.createTempDirectory("gamanga-sentinel-scope-test-").toFile()
+        try {
+            val sentinel = GpuCrashSentinel(dir)
+            assertFalse(sentinel.isCpuSafeMode())
+
+            // Warmup with verifyOnSuccess=false must NOT mark the OCR scope verified.
+            val warmArmed = sentinel.beginGpuCall(useGpu = true, scope = "ocr")
+            assertTrue(warmArmed)
+            sentinel.endGpuCall(armed = warmArmed, usedGpu = true, scope = "ocr", verifyOnSuccess = false)
+            assertFalse(sentinel.isScopeVerified("ocr"))
+
+            // Subsequent real OCR call still arms sentinel and verifies OCR scope on success.
+            val ocrArmed = sentinel.beginGpuCall(useGpu = true, scope = "ocr")
+            assertTrue(ocrArmed)
+            sentinel.endGpuCall(armed = ocrArmed, usedGpu = true, scope = "ocr", verifyOnSuccess = true)
+            assertTrue(sentinel.isScopeVerified("ocr"))
+            assertFalse(sentinel.isScopeVerified("upscale"))
+
+            // Upscale scope remains independent and must still arm sentinel until verified.
+            val upArmed = sentinel.beginGpuCall(useGpu = true, scope = "upscale")
+            assertTrue(upArmed)
+            sentinel.endGpuCall(armed = upArmed, usedGpu = true, scope = "upscale", verifyOnSuccess = true)
+            assertTrue(sentinel.isScopeVerified("upscale"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun nativeBufferBoundsValidationRejectsOutOfRangeOrMismatchedLengths() {
+        val bridge = app.gamanga.desktop.core.translate.LocalOcrNativeBridge
+        assertTrue(bridge.validateNativeBufferBounds(outLen = 1024L, outCap = 2048L, expectedBytes = 1024L))
+        assertFalse(bridge.validateNativeBufferBounds(outLen = 2049L, outCap = 2048L, expectedBytes = 2049L))
+        assertFalse(bridge.validateNativeBufferBounds(outLen = 1024L, outCap = 2048L, expectedBytes = 512L))
+        assertFalse(bridge.validateNativeBufferBounds(outLen = -1L, outCap = 2048L, expectedBytes = -1L))
+        assertFalse(
+            bridge.validateNativeBufferBounds(
+                outLen = 1024L,
+                outCap = 2048L,
+                expectedBytes = 1024L,
+                maxBytes = 512L,
+            ),
+        )
     }
 }

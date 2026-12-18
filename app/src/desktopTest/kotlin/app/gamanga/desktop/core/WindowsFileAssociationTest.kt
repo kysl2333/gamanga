@@ -47,4 +47,40 @@ class WindowsFileAssociationTest {
         assertTrue(resolved != null && resolved.isAbsolute)
         assertTrue(resolved.toString().lowercase().endsWith(".cbr"))
     }
+
+    @Test
+    fun `invokeShellChangeNotify matches void FFM MethodHandle descriptor without type error`() {
+        val captured = mutableListOf<Any?>()
+        val recorder = object {
+            @Suppress("unused")
+            fun record(
+                eventId: Int,
+                flags: Int,
+                item1: java.lang.foreign.MemorySegment,
+                item2: java.lang.foreign.MemorySegment,
+            ) {
+                captured.add(eventId)
+                captured.add(flags)
+                captured.add(item1)
+                captured.add(item2)
+            }
+        }
+        val mt = java.lang.invoke.MethodType.methodType(
+            Void.TYPE,
+            java.lang.Integer.TYPE,
+            java.lang.Integer.TYPE,
+            java.lang.foreign.MemorySegment::class.java,
+            java.lang.foreign.MemorySegment::class.java,
+        )
+        val handle = java.lang.invoke.MethodHandles.lookup()
+            .findVirtual(recorder::class.java, "record", mt)
+            .bindTo(recorder)
+
+        Win32FfmInterop.invokeShellChangeNotify(handle)
+        assertEquals(4, captured.size)
+        assertEquals(0x08000000, captured[0])
+        assertEquals(0x0000, captured[1])
+        assertEquals(java.lang.foreign.MemorySegment.NULL, captured[2])
+        assertEquals(java.lang.foreign.MemorySegment.NULL, captured[3])
+    }
 }

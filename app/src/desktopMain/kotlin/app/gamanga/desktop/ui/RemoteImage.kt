@@ -62,6 +62,8 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -150,18 +152,12 @@ fun RemoteImage(
     var consumedRetryKey by remember(url, headers, mediaAccess, maxDecodeSide, maxDecodePixels, allowVerticalTiling, effectiveGen) { androidx.compose.runtime.mutableIntStateOf(0) }
     var consumedReloadKey by remember(url, headers, mediaAccess, maxDecodeSide, maxDecodePixels, allowVerticalTiling, effectiveGen) { androidx.compose.runtime.mutableIntStateOf(reloadKey) }
     var ratio by remember(url, mediaAccess, effectiveGen) {
-        mutableFloatStateOf(
-            cached?.takeIf { it.totalWidth > 0 && it.totalHeight > 0 }
-                ?.let { it.totalWidth.toFloat() / it.totalHeight }
-                ?: fallbackRatio
-        )
+        mutableFloatStateOf(cached?.fullAspectRatio ?: fallbackRatio)
     }
     fun reportRatio(p: PageBitmapPayload?) {
-        if (p != null && p.totalWidth > 0 && p.totalHeight > 0) {
-            val real = p.totalWidth.toFloat() / p.totalHeight
-            if (dynamicRatio) ratio = real
-            onRatioKnown?.invoke(real)
-        }
+        val real = p?.fullAspectRatio ?: return
+        if (dynamicRatio) ratio = real
+        onRatioKnown?.invoke(real)
     }
     LaunchedEffect(url, headers, mediaAccess, maxDecodeSide, maxDecodePixels, allowVerticalTiling, retryKey, reloadKey, loadEnabled, loadDelayMillis, effectiveGen) {
         if (!loadEnabled) return@LaunchedEffect
@@ -594,6 +590,15 @@ internal class ChapterTicketRefreshGate(
     }
 }
 
+internal fun computeFullPageAspectRatio(totalWidth: Int, totalHeight: Int): Float? =
+    if (totalWidth > 0 && totalHeight > 0) totalWidth.toFloat() / totalHeight.toFloat() else null
+
+internal fun computeTiledFullPageAspectRatio(tileDimensions: List<Pair<Int, Int>>): Float? {
+    val firstWidth = tileDimensions.firstOrNull()?.first ?: return null
+    val summedHeight = tileDimensions.sumOf { it.second }
+    return computeFullPageAspectRatio(firstWidth, summedHeight)
+}
+
 internal data class PageBitmapPayload(
     val tiles: List<ImageBitmap>,
     val cappedByBudget: Boolean = false,
@@ -603,6 +608,7 @@ internal data class PageBitmapPayload(
     val primary: ImageBitmap get() = tiles.first()
     val totalWidth: Int get() = tiles.firstOrNull()?.width ?: 0
     val totalHeight: Int get() = tiles.sumOf { it.height }
+    val fullAspectRatio: Float? get() = computeFullPageAspectRatio(totalWidth, totalHeight)
     val totalBytes: Long get() = tiles.sumOf { it.width.toLong() * it.height.toLong() * 4L }
 }
 
@@ -640,6 +646,7 @@ object ImageCache {
         val entries = object : LinkedHashMap<String, PageBitmapPayload>(64, 0.75f, true) {}
         var cachedBytes = 0L
         var evictedSinceGc = 0L
+        var clearEpoch = 0L
 
         fun trimToLocked(target: Long, keep: String? = null) {
             val safeTarget = target.coerceAtLeast(0L)
@@ -674,6 +681,7 @@ object ImageCache {
             entries.clear()
             cachedBytes = 0L
             evictedSinceGc = 0L
+            clearEpoch++
         }
     }
 
@@ -693,14 +701,79 @@ object ImageCache {
 
     internal fun requestNativeReclaim() = maybeScheduleNativeReclaim()
 
-    /** 请求由所有等待者共同持有：一个页面离开不影响其他页面，最后一个离开才取消。 */
+    /**
+     * 可取消的短期在飞保留租约：将无等待者保留绑定到章节/页表代际；
+     * 离开该代际、关闭阅读窗或清池时释放保留并禁止迟到写入缓存。
+     */
+    class RetainLease internal constructor() {
+        private val activeFlag = java.util.concurrent.atomic.AtomicBoolean(true)
+        internal val isActive: Boolean get() = activeFlag.get()
+
+        fun release() {
+            if (!activeFlag.compareAndSet(true, false)) return
+            releaseRetainLease(this)
+        }
+    }
+
+    fun acquireRetainLease(): RetainLease = RetainLease()
+
+    /** 请求由所有等待者共同持有：一个页面离开不影响其他页面，最后一个离开且无活跃保留租约时才取消。 */
     private class Flight(
+        val pool: Pool,
         val job: Deferred<PageBitmapPayload?>,
         val promoted: java.util.concurrent.atomic.AtomicBoolean = java.util.concurrent.atomic.AtomicBoolean(false),
+        val abandoned: java.util.concurrent.atomic.AtomicBoolean = java.util.concurrent.atomic.AtomicBoolean(false),
         var waiters: Int = 0,
-    )
+        var retainWithoutLease: Boolean = false,
+        val retainLeases: MutableSet<RetainLease> = LinkedHashSet(),
+    ) {
+        fun hasActiveRetain(): Boolean {
+            if (retainWithoutLease) return true
+            retainLeases.removeIf { !it.isActive }
+            return retainLeases.isNotEmpty()
+        }
+    }
     private val inFlight = HashMap<String, Flight>()
     private val failedAt = ConcurrentHashMap<String, Long>()
+
+    private fun releaseRetainLease(lease: RetainLease) {
+        val toCancel = ArrayList<Flight>()
+        synchronized(inFlight) {
+            val it = inFlight.entries.iterator()
+            while (it.hasNext()) {
+                val flight = it.next().value
+                if (flight.retainLeases.remove(lease) &&
+                    flight.waiters == 0 &&
+                    !flight.hasActiveRetain() &&
+                    !flight.job.isCompleted
+                ) {
+                    flight.abandoned.set(true)
+                    it.remove()
+                    toCancel += flight
+                }
+            }
+        }
+        toCancel.forEach { it.job.cancel() }
+    }
+
+    private fun cancelOrphanFlightsForPool(targetPool: Pool?) {
+        val toCancel = ArrayList<Flight>()
+        synchronized(inFlight) {
+            val it = inFlight.entries.iterator()
+            while (it.hasNext()) {
+                val flight = it.next().value
+                if (targetPool != null && flight.pool !== targetPool) continue
+                flight.retainWithoutLease = false
+                flight.retainLeases.clear()
+                if (flight.waiters == 0 && !flight.job.isCompleted) {
+                    flight.abandoned.set(true)
+                    it.remove()
+                    toCancel += flight
+                }
+            }
+        }
+        toCancel.forEach { it.job.cancel() }
+    }
 
     private val decodeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -1016,6 +1089,7 @@ object ImageCache {
             seekThumbPool.clearLocked()
             nonEmpty
         }
+        cancelOrphanFlightsForPool(pagePool)
         if (hadPages || hadSeekThumbs) maybeScheduleNativeReclaim()
     }
 
@@ -1036,6 +1110,7 @@ object ImageCache {
             nonEmpty
         }
         failedAt.clear()
+        cancelOrphanFlightsForPool(null)
         if (hadPages || hadCovers) maybeScheduleNativeReclaim()
     }
 
@@ -1092,6 +1167,7 @@ object ImageCache {
             recentRawTotalBytes = 0L
         }
         failedAt.clear()
+        cancelOrphanFlightsForPool(null)
     }
 
     private const val RECENT_RAW_MAX_ENTRIES = 4
@@ -1151,11 +1227,15 @@ object ImageCache {
                 return diskBytes
             }
         }
+        val startPageEpoch = if (!isCover) synchronized(pagePool) { pagePool.clearEpoch } else -1L
         val flight = synchronized(rawDownloads) {
             val active = rawDownloads[rawKey] ?: RawFlight(
                 decodeScope.async(start = CoroutineStart.LAZY) {
                     val bytes = fetchImageBytes(url, headers, isCover = isCover)
-                    if (!isCover) putRecentRaw(rawKey, bytes)
+                    currentCoroutineContext().ensureActive()
+                    if (!isCover && synchronized(pagePool) { pagePool.clearEpoch } == startPageEpoch) {
+                        putRecentRaw(rawKey, bytes)
+                    }
                     if (allowDisk) {
                         decodeScope.launch { runCatching { PageDiskCache.put(url, headers, bytes, gen) } }
                     }
@@ -1212,33 +1292,78 @@ object ImageCache {
         decodeSkiaImageDownscaled(img, maxSide = maxSide, maxPixels = maxPixels)
     }
 
-    private fun decodeSkiaImageDownscaled(
+    internal fun decodeSkiaImageDownscaled(
         img: org.jetbrains.skia.Image,
         maxSide: Int,
         maxPixels: Long,
+        renderToTarget: (org.jetbrains.skia.Image, Int, Int) -> ImageBitmap = ::renderSkiaDownscaled,
     ): ImageBitmap {
         val target = decodeTargetSize(img.width, img.height, maxSide = maxSide, maxPixels = maxPixels)
         if (target.width == img.width && target.height == img.height) {
             return img.toComposeImageBitmap()
         }
+        // CONSTRAINT: Never fall back to returning the oversized original image when downsampling fails;
+        // propagate OOM and CancellationException to outer recovery/cancellation handlers, and for
+        // transient raster allocation errors retry once at a smaller bounded dimension or fail cleanly.
+        val result = try {
+            renderToTarget(img, target.width, target.height)
+        } catch (e: OutOfMemoryError) {
+            throw e
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (firstErr: Throwable) {
+            val fallbackW = (target.width / 2).coerceAtLeast(1)
+            val fallbackH = (target.height / 2).coerceAtLeast(1)
+            if (fallbackW == target.width && fallbackH == target.height) {
+                throw IllegalStateException(
+                    "Downsample allocation failed for ${img.width}x${img.height} -> ${target.width}x${target.height}",
+                    firstErr,
+                )
+            }
+            try {
+                renderToTarget(img, fallbackW, fallbackH)
+            } catch (e: OutOfMemoryError) {
+                throw e
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (secondErr: Throwable) {
+                secondErr.addSuppressed(firstErr)
+                throw IllegalStateException(
+                    "Downsample allocation failed for ${img.width}x${img.height} -> ${target.width}x${target.height}",
+                    secondErr,
+                )
+            }
+        }
+        val outPixels = result.width.toLong() * result.height.toLong()
+        if ((maxSide > 0 && (result.width > maxSide || result.height > maxSide)) ||
+            (maxPixels > 0L && outPixels > maxPixels)
+        ) {
+            throw IllegalStateException(
+                "Downsampled output ${result.width}x${result.height} exceeds budget (maxSide=$maxSide, maxPixels=$maxPixels)",
+            )
+        }
+        return result
+    }
+
+    private fun renderSkiaDownscaled(
+        img: org.jetbrains.skia.Image,
+        targetW: Int,
+        targetH: Int,
+    ): ImageBitmap {
         val downscaleSampling = org.jetbrains.skia.FilterMipmap(
             org.jetbrains.skia.FilterMode.LINEAR,
             org.jetbrains.skia.MipmapMode.LINEAR,
         )
-        return try {
-            org.jetbrains.skia.Surface.makeRasterN32Premul(target.width, target.height).use { surface ->
-                surface.canvas.drawImageRect(
-                    img,
-                    org.jetbrains.skia.Rect.makeWH(img.width.toFloat(), img.height.toFloat()),
-                    org.jetbrains.skia.Rect.makeWH(target.width.toFloat(), target.height.toFloat()),
-                    downscaleSampling,
-                    null,
-                    true,
-                )
-                surface.makeImageSnapshot().use { it.toComposeImageBitmap() }
-            }
-        } catch (t: Throwable) {
-            img.toComposeImageBitmap()
+        return org.jetbrains.skia.Surface.makeRasterN32Premul(targetW, targetH).use { surface ->
+            surface.canvas.drawImageRect(
+                img,
+                org.jetbrains.skia.Rect.makeWH(img.width.toFloat(), img.height.toFloat()),
+                org.jetbrains.skia.Rect.makeWH(targetW.toFloat(), targetH.toFloat()),
+                downscaleSampling,
+                null,
+                true,
+            )
+            surface.makeImageSnapshot().use { it.toComposeImageBitmap() }
         }
     }
 
@@ -1263,7 +1388,7 @@ object ImageCache {
             width,
             height,
             org.jetbrains.skia.ColorType.RGBA_8888,
-            org.jetbrains.skia.ColorAlphaType.OPAQUE,
+            org.jetbrains.skia.ColorAlphaType.UNPREMUL,
         )
         return org.jetbrains.skia.Image.makeRaster(info, rgbaBytes, rowBytes).use { img ->
             decodeSkiaImageToPayload(img, maxSide, maxPixels, allowVerticalTiling)
@@ -1310,7 +1435,7 @@ object ImageCache {
                             w,
                             h,
                             org.jetbrains.skia.ColorType.RGBA_8888,
-                            org.jetbrains.skia.ColorAlphaType.OPAQUE,
+                            org.jetbrains.skia.ColorAlphaType.UNPREMUL,
                         )
                         grgbResult = org.jetbrains.skia.Image.makeRaster(info, pixels, w * 4).use { img ->
                             decodeSkiaImageToPayload(img, maxSide, maxPixels, allowVerticalTiling)
@@ -1346,14 +1471,32 @@ object ImageCache {
         return w to h
     }
 
+    private const val AI_INPUT_MAX_RAW_BYTES = 64L * 1024L * 1024L
+
     internal suspend fun fetchRawBytesForUpscale(
         url: String,
         headers: Map<String, String>,
         mediaAccess: MediaAccess = MediaAccess.REMOTE_HTTP_ONLY,
     ): ByteArray? = withContext(Dispatchers.IO) {
         try {
-            loadBytesForRoute(url, mediaAccess) { httpUrl ->
+            val bytes = loadBytesForRoute(
+                url = url,
+                mediaAccess = mediaAccess,
+                readLocalFile = { uri ->
+                    val path = java.nio.file.Paths.get(java.net.URI(uri))
+                    val size = java.nio.file.Files.size(path)
+                    if (size <= 0L || size > AI_INPUT_MAX_RAW_BYTES) {
+                        throw IllegalStateException("Local image exceeds AI input byte budget ($size bytes)")
+                    }
+                    java.nio.file.Files.readAllBytes(path)
+                },
+            ) { httpUrl ->
                 fetchImageBytesShared(httpUrl, headers, isCover = false, useDiskCache = true)
+            }
+            if (bytes == null || bytes.isEmpty() || bytes.size.toLong() > AI_INPUT_MAX_RAW_BYTES) {
+                null
+            } else {
+                bytes
             }
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
@@ -1375,7 +1518,7 @@ object ImageCache {
                         w,
                         h,
                         org.jetbrains.skia.ColorType.RGBA_8888,
-                        org.jetbrains.skia.ColorAlphaType.OPAQUE,
+                        org.jetbrains.skia.ColorAlphaType.UNPREMUL,
                     )
                     return org.jetbrains.skia.Data.makeFromBytes(bytes, 16, bytes.size - 16).use { data ->
                         org.jetbrains.skia.Image.makeRaster(info, data, rowBytes)
@@ -1470,6 +1613,7 @@ object ImageCache {
         allowVerticalTiling: Boolean = false,
         cancelOnNoWaiters: Boolean = true,
         mediaAccess: MediaAccess = MediaAccess.REMOTE_HTTP_ONLY,
+        retainLease: RetainLease? = null,
     ): ImageBitmap? = loadTiles(
         url = url,
         headers = headers,
@@ -1480,6 +1624,7 @@ object ImageCache {
         allowVerticalTiling = allowVerticalTiling,
         cancelOnNoWaiters = cancelOnNoWaiters,
         mediaAccess = mediaAccess,
+        retainLease = retainLease,
     )?.primary
 
     internal suspend fun loadTiles(
@@ -1492,6 +1637,7 @@ object ImageCache {
         allowVerticalTiling: Boolean = true,
         cancelOnNoWaiters: Boolean = true,
         mediaAccess: MediaAccess = MediaAccess.REMOTE_HTTP_ONLY,
+        retainLease: RetainLease? = null,
     ): PageBitmapPayload? {
         if (url == null) return null
         if (routeMediaRef(url, mediaAccess) is MediaRoute.Rejected) return null
@@ -1513,17 +1659,32 @@ object ImageCache {
                 }
             }
         }
+        val startPoolEpoch = synchronized(pool) { pool.clearEpoch }
         val flight = synchronized(inFlight) {
             val active = inFlight[flightKey] ?: run {
                 val promoted = java.util.concurrent.atomic.AtomicBoolean(foreground)
+                val abandoned = java.util.concurrent.atomic.AtomicBoolean(false)
                 Flight(
+                    pool = pool,
                     job = decodeScope.async(start = CoroutineStart.LAZY) {
                         peekTiles(url, headers, maxSide, maxPixels, allowVerticalTiling, mediaAccess, gen)
-                            ?: downloadAndDecode(url, headers, baseKey, maxSide, maxPixels, allowVerticalTiling, pool, mediaAccess, gen) {
-                                promoted.get()
-                            }
+                            ?: downloadAndDecode(
+                                url = url,
+                                headers = headers,
+                                baseKey = baseKey,
+                                maxSide = maxSide,
+                                maxPixels = maxPixels,
+                                allowVerticalTiling = allowVerticalTiling,
+                                pool = pool,
+                                startPoolEpoch = startPoolEpoch,
+                                mediaAccess = mediaAccess,
+                                generation = gen,
+                                isForeground = { promoted.get() },
+                                isAbandoned = { abandoned.get() },
+                            )
                     },
                     promoted = promoted,
+                    abandoned = abandoned,
                 ).also { created ->
                     inFlight[flightKey] = created
                     created.job.invokeOnCompletion {
@@ -1532,6 +1693,11 @@ object ImageCache {
                 }
             }
             if (foreground) active.promoted.set(true)
+            if (retainLease != null) {
+                if (retainLease.isActive) active.retainLeases.add(retainLease)
+            } else if (!cancelOnNoWaiters) {
+                active.retainWithoutLease = true
+            }
             active.waiters++
             active
         }
@@ -1546,13 +1712,16 @@ object ImageCache {
             }
         } finally {
             if (trackForeground) foregroundLoads.decrementAndGet()
+            var shouldCancel = false
             synchronized(inFlight) {
                 flight.waiters--
-                if (cancelOnNoWaiters && flight.waiters == 0 && !flight.job.isCompleted) {
+                if (flight.waiters == 0 && !flight.hasActiveRetain() && !flight.job.isCompleted) {
+                    flight.abandoned.set(true)
                     if (inFlight[flightKey] === flight) inFlight.remove(flightKey)
-                    flight.job.cancel()
+                    shouldCancel = true
                 }
             }
+            if (shouldCancel) flight.job.cancel()
         }
     }
 
@@ -1564,9 +1733,11 @@ object ImageCache {
         maxPixels: Long,
         allowVerticalTiling: Boolean,
         pool: Pool,
+        startPoolEpoch: Long,
         mediaAccess: MediaAccess,
         generation: Long,
         isForeground: () -> Boolean = { false },
+        isAbandoned: () -> Boolean = { false },
     ): PageBitmapPayload? {
         return try {
             val route = routeMediaRef(url, mediaAccess)
@@ -1631,10 +1802,20 @@ object ImageCache {
                     is MediaRoute.Rejected -> throw IllegalArgumentException("Rejected media route")
                 }
             }
+            currentCoroutineContext().ensureActive()
             failedAt.remove(baseKey)
             val storageKey = if (payload.tiles.size > 1) tileKeyOf(baseKey) else baseKey
-            val shouldReclaim = synchronized(pool) { pool.putLocked(storageKey, payload) }
-            if (pool === pagePool) _decodeVersion.value = decodeVersionCounter.incrementAndGet()
+            var cached = false
+            // CONSTRAINT: 租约释放、无等待者放弃或期间发生清池/源重建时，严禁迟到结果回填内存池或推进 decodeVersion。
+            val shouldReclaim = synchronized(pool) {
+                if (isAbandoned() || pool.clearEpoch != startPoolEpoch) {
+                    false
+                } else {
+                    cached = true
+                    pool.putLocked(storageKey, payload)
+                }
+            }
+            if (cached && pool === pagePool) _decodeVersion.value = decodeVersionCounter.incrementAndGet()
             if (shouldReclaim) maybeScheduleNativeReclaim()
             payload
         } catch (e: kotlinx.coroutines.CancellationException) {

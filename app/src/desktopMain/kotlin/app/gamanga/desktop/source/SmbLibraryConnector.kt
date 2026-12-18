@@ -15,6 +15,8 @@ import java.nio.file.Path
 import java.nio.file.Paths
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 internal data class SmbShareEntry(
     val name: String,
@@ -26,9 +28,46 @@ internal data class MappedNetworkEntry(
     val remoteUnc: String,
 )
 
+internal class SmbSessionLease internal constructor(
+    val shareRoot: String,
+    val appOwned: Boolean,
+    internal val leaseKey: String,
+    internal val tokenId: Long,
+    val ownerLabel: String,
+) : AutoCloseable {
+    private val released = AtomicBoolean(false)
+
+    val isReleased: Boolean get() = released.get()
+
+    fun handOff(newOwnerLabel: String): SmbSessionLease =
+        SmbLibraryConnector.handOffLease(this, newOwnerLabel)
+
+    internal fun markTransferred(): Boolean = released.compareAndSet(false, true)
+
+    override fun close() {
+        if (released.compareAndSet(false, true)) {
+            SmbLibraryConnector.releaseLeaseToken(leaseKey, tokenId)
+        }
+    }
+}
+
+internal data class SmbVerifiedDirectory(
+    val path: Path,
+    val lease: SmbSessionLease,
+)
+
 internal sealed interface SmbConnectOutcome {
-    data class DirectDirectory(val path: Path) : SmbConnectOutcome
+    data class DirectDirectory(val path: Path, val lease: SmbSessionLease? = null) : SmbConnectOutcome
     data class HostShares(val host: String, val shares: List<SmbShareEntry>) : SmbConnectOutcome
+}
+
+internal interface SmbTransport {
+    fun probePortReachable(host: String, timeoutMs: Int = 3_000): Boolean
+    fun listExistingConnections(): List<MappedNetworkEntry>?
+    fun connectShare(shareRoot: String, username: String?, password: String): Int
+    fun disconnectShare(shareRoot: String): Int
+    fun listHostShares(host: String): Result<List<SmbShareEntry>>
+    fun verifyDirectoryAccessible(uncPath: String): Result<Path>
 }
 
 /**
@@ -41,6 +80,164 @@ internal object SmbLibraryConnector {
     private val HOST_VALID_REGEX = Regex("""^[A-Za-z0-9._-]+(?::\d+)?$""")
     private val NET_VIEW_DISK_REGEX = Regex("""^\s*(.+?)\s+(?:Disk|磁盘)(?:\s+.*)?$""", RegexOption.IGNORE_CASE)
     private val NET_USE_ROW_REGEX = Regex("""^\s*(?:\S+\s+)?([A-Za-z]:)?\s*(\\\\[^\r\n]+?)(?:\s{2,}.*|\s+Microsoft Windows Network.*)?$""")
+
+    private const val WIN32_ERROR_SESSION_CREDENTIAL_CONFLICT = 1219
+    private const val WIN32_ERROR_NOT_CONNECTED = 2250
+
+    private data class ShareLeaseBucket(
+        val canonicalShareRoot: String,
+        val appOwned: Boolean,
+        val borrowers: MutableMap<Long, String>,
+    )
+
+    private val leaseLock = Any()
+    private val nextLeaseTokenId = AtomicLong(0L)
+    private val activeLeases = HashMap<String, ShareLeaseBucket>()
+    private val retainedWatchRootLeases = HashMap<String, SmbSessionLease>()
+
+    @Volatile
+    internal var transport: SmbTransport = DefaultSmbTransport
+
+    internal fun resetForTesting(customTransport: SmbTransport = DefaultSmbTransport) {
+        synchronized(leaseLock) {
+            activeLeases.clear()
+            retainedWatchRootLeases.clear()
+        }
+        transport = customTransport
+    }
+
+    internal fun activeBorrowerCount(shareRoot: String): Int {
+        val key = shareRootLeaseKey(shareRoot) ?: return 0
+        return synchronized(leaseLock) { activeLeases[key]?.borrowers?.size ?: 0 }
+    }
+
+    internal fun isAppOwnedSessionActive(shareRoot: String): Boolean {
+        val key = shareRootLeaseKey(shareRoot) ?: return false
+        return synchronized(leaseLock) {
+            val bucket = activeLeases[key]
+            bucket != null && bucket.appOwned && bucket.borrowers.isNotEmpty()
+        }
+    }
+
+    fun retainLeaseForWatchRoot(shareRoot: String, lease: SmbSessionLease) {
+        val key = shareRootLeaseKey(shareRoot) ?: return
+        val retained = lease.handOff("watch-root:$shareRoot")
+        val previous = synchronized(leaseLock) {
+            retainedWatchRootLeases.put(key, retained)
+        }
+        previous?.close()
+    }
+
+    fun releaseWatchRootLease(shareRoot: String) {
+        val key = shareRootLeaseKey(shareRoot) ?: return
+        val existing = synchronized(leaseLock) {
+            retainedWatchRootLeases.remove(key)
+        }
+        existing?.close()
+    }
+
+    fun releaseAllWatchRootLeases() {
+        val toClose = synchronized(leaseLock) {
+            val copy = retainedWatchRootLeases.values.toList()
+            retainedWatchRootLeases.clear()
+            copy
+        }
+        toClose.forEach { lease ->
+            runCatching { lease.close() }
+        }
+    }
+
+    private fun shareRootLeaseKey(shareRoot: String): String? {
+        val trimmed = shareRoot.trim().trimEnd('\\', '/')
+        if (trimmed.isEmpty()) return null
+        val normalized = normalizeSmbUncPath(trimmed) ?: return null
+        val parts = normalized.substring(2).split('\\').filter { it.isNotEmpty() }
+        if (parts.size < 2) return null
+        return "\\\\${parts[0]}\\${parts[1]}".lowercase(Locale.ROOT)
+    }
+
+    private object DefaultSmbTransport : SmbTransport {
+        override fun probePortReachable(host: String, timeoutMs: Int): Boolean =
+            probeSmbPortReachable(host, timeoutMs)
+
+        override fun listExistingConnections(): List<MappedNetworkEntry>? = runCatching {
+            val nativeMapped = runCatching { NativeArchiveBridge.smbListMapped() }.getOrNull()
+            val netUseResult = runCatching { runProcessWithDrain(listOf("net", "use"), 6L) }.getOrNull()
+            val netUseEntries = netUseResult?.takeIf { (code, _) -> code == 0 }?.let { (_, rawBytes) ->
+                parseNetUseOutput(decodeWindowsCommandOutput(rawBytes), includeIpc = true)
+            }
+            if (nativeMapped == null && netUseEntries == null) {
+                return@runCatching null
+            }
+            val combined = LinkedHashMap<String, MappedNetworkEntry>()
+            (nativeMapped.orEmpty() + netUseEntries.orEmpty()).forEach { entry ->
+                val key = "${entry.localDrive.orEmpty()}|${entry.remoteUnc.trim().trimEnd('\\').lowercase(Locale.ROOT)}"
+                combined.putIfAbsent(key, entry)
+            }
+            combined.values.toList()
+        }.getOrNull()
+
+        override fun connectShare(shareRoot: String, username: String?, password: String): Int {
+            when (val native = NativeArchiveBridge.smbConnectShare(shareRoot, username, password)) {
+                is NativeSmbConnectResult.Connected -> return 0
+                is NativeSmbConnectResult.Failed -> {
+                    AppLog.w("SmbConnector", "native WNetAddConnection2W failed host=$shareRoot win32=${native.win32Error}")
+                    return native.win32Error ?: -1
+                }
+                is NativeSmbConnectResult.Unavailable -> Unit
+            }
+            // CONSTRAINT: 当原生归档引擎不可用时走 Panama FFM 直接调用 System32 mpr.dll!WNetAddConnection2W，
+            // 严禁把用户明文密码拼接进 `net use` 命令行（防命令行明文泄露与 `/` / `*` 开关注入）。
+            val win32Err = app.gamanga.desktop.core.Win32FfmInterop.wnetConnectShare(shareRoot, username, password)
+            if (win32Err != 0) {
+                AppLog.w("SmbConnector", "ffm WNetAddConnection2W failed host=$shareRoot win32=$win32Err")
+            }
+            return win32Err
+        }
+
+        override fun disconnectShare(shareRoot: String): Int =
+            app.gamanga.desktop.core.Win32FfmInterop.wnetDisconnectShare(shareRoot, force = false)
+
+        override fun listHostShares(host: String): Result<List<SmbShareEntry>> = runCatching {
+            when (val native = NativeArchiveBridge.smbListShares(host)) {
+                is NativeSmbSharesResult.Shares -> {
+                    if (native.shares.isEmpty()) {
+                        error("主机 \\\\$host 下未发现可访问的文件夹共享（可尝试直接输入 \\\\$host\\共享文件夹名）")
+                    }
+                    return@runCatching native.shares
+                }
+                is NativeSmbSharesResult.Failed -> {
+                    AppLog.w("SmbConnector", "native NetShareEnum failed host=$host win32=${native.win32Error}")
+                    error("无法读取主机 \\\\$host 共享列表（Win32 错误 ${native.win32Error ?: "未知"}）：请核对网络或输入凭据，也可以直接填写 \\\\$host\\共享名")
+                }
+                is NativeSmbSharesResult.Unavailable -> Unit
+            }
+
+            val (code, rawBytes) = runProcessWithDrain(listOf("net", "view", "\\\\$host", "/all"), 15L)
+                ?: error("扫描主机 \\\\$host 共享超时，请检查局域网连接与 445 端口")
+            val text = decodeWindowsCommandOutput(rawBytes)
+            if (code != 0) {
+                val firstLine = text.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }
+                AppLog.w("SmbConnector", "net view failed host=$host exit=$code")
+                error("无法读取主机 \\\\$host 共享列表：${firstLine ?: "请核对网络或输入凭据，也可以直接填写 \\\\$host\\共享名"}")
+            }
+            val shares = parseNetViewSharesOutput(host, text)
+            if (shares.isEmpty()) {
+                error("主机 \\\\$host 下未发现可访问的文件夹共享（可尝试直接输入 \\\\$host\\共享文件夹名）")
+            }
+            shares
+        }
+
+        override fun verifyDirectoryAccessible(uncPath: String): Result<Path> = runCatching {
+            val target = Paths.get(uncPath).toAbsolutePath().normalize()
+            require(Files.exists(target)) { "访问不到路径 $uncPath，请确认共享已开启且网络畅通" }
+            require(Files.isDirectory(target)) { "SMB 目标不是文件夹：$uncPath" }
+            runCatching { Files.list(target).use { it.findFirst() } }.getOrElse { err ->
+                error("无法读取共享目录内容：${err.message ?: "权限不足或网络中断"}")
+            }
+            target
+        }
+    }
 
     fun isUncPath(path: Path?): Boolean {
         if (path == null) return false
@@ -91,8 +288,8 @@ internal object SmbLibraryConnector {
     ): Result<SmbConnectOutcome> {
         val fullUnc = normalizeSmbUncPath(rawAddress)
         if (fullUnc != null) {
-            return connectAndVerifySmb(fullUnc, username, password).map {
-                SmbConnectOutcome.DirectDirectory(it)
+            return connectAndVerifySmbWithLease(fullUnc, username, password).map { verified ->
+                SmbConnectOutcome.DirectDirectory(path = verified.path, lease = verified.lease)
             }
         }
         val host = normalizeSmbHostOnly(rawAddress)
@@ -110,38 +307,20 @@ internal object SmbLibraryConnector {
         val cleanHost = normalizeSmbHostOnly(host) ?: error("主机地址无效：$host")
         // CONSTRAINT: Win32 NetShareEnum/WNetAddConnection2W are non-interruptible blocking calls;
         // fail fast on unreachable SMB hosts via a 3s TCP 445 probe.
-        if (!probeSmbPortReachable(cleanHost)) {
+        if (!transport.probePortReachable(cleanHost)) {
             error("连接主机 \\\\$cleanHost 超时，请检查局域网连接与 445 端口")
         }
-        authenticateShareIfNeeded("\\\\$cleanHost\\IPC$", username, password)
-
-        when (val native = NativeArchiveBridge.smbListShares(cleanHost)) {
-            is NativeSmbSharesResult.Shares -> {
-                if (native.shares.isEmpty()) {
-                    error("主机 \\\\$cleanHost 下未发现可访问的文件夹共享（可尝试直接输入 \\\\$cleanHost\\共享文件夹名）")
-                }
-                return@runCatching native.shares
-            }
-            is NativeSmbSharesResult.Failed -> {
-                AppLog.w("SmbConnector", "native NetShareEnum failed host=$cleanHost win32=${native.win32Error}")
-                error("无法读取主机 \\\\$cleanHost 共享列表（Win32 错误 ${native.win32Error ?: "未知"}）：请核对网络或输入凭据，也可以直接填写 \\\\$cleanHost\\共享名")
-            }
-            is NativeSmbSharesResult.Unavailable -> Unit
+        val ipcLease = acquireShareLease(
+            shareRoot = "\\\\$cleanHost\\IPC$",
+            username = username,
+            password = password,
+            ownerLabel = "probe-ipc",
+        )
+        try {
+            transport.listHostShares(cleanHost).getOrThrow()
+        } finally {
+            ipcLease.close()
         }
-
-        val (code, rawBytes) = runProcessWithDrain(listOf("net", "view", "\\\\$cleanHost", "/all"), 15L)
-            ?: error("扫描主机 \\\\$cleanHost 共享超时，请检查局域网连接与 445 端口")
-        val text = decodeWindowsCommandOutput(rawBytes)
-        if (code != 0) {
-            val firstLine = text.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }
-            AppLog.w("SmbConnector", "net view failed host=$cleanHost exit=$code")
-            error("无法读取主机 \\\\$cleanHost 共享列表：${firstLine ?: "请核对网络或输入凭据，也可以直接填写 \\\\$cleanHost\\共享名"}")
-        }
-        val shares = parseNetViewSharesOutput(cleanHost, text)
-        if (shares.isEmpty()) {
-            error("主机 \\\\$cleanHost 下未发现可访问的文件夹共享（可尝试直接输入 \\\\$cleanHost\\共享文件夹名）")
-        }
-        shares
     }
 
     internal fun parseNetViewSharesOutput(host: String, output: String): List<SmbShareEntry> {
@@ -157,13 +336,13 @@ internal object SmbLibraryConnector {
         return seen.values.toList()
     }
 
-    internal fun parseNetUseOutput(output: String): List<MappedNetworkEntry> {
+    internal fun parseNetUseOutput(output: String, includeIpc: Boolean = false): List<MappedNetworkEntry> {
         val seen = LinkedHashMap<String, MappedNetworkEntry>()
         output.lineSequence().forEach { line ->
             val match = NET_USE_ROW_REGEX.matchEntire(line) ?: return@forEach
             val drive = match.groupValues[1].trim().takeIf { it.isNotEmpty() }?.uppercase(Locale.ROOT)
             val remote = match.groupValues[2].trim().trimEnd('\\')
-            if (remote.endsWith("\\IPC$", ignoreCase = true)) return@forEach
+            if (!includeIpc && remote.endsWith("\\IPC$", ignoreCase = true)) return@forEach
             val key = "${drive.orEmpty()}|${remote.lowercase(Locale.ROOT)}"
             seen.putIfAbsent(key, MappedNetworkEntry(localDrive = drive, remoteUnc = remote))
         }
@@ -213,25 +392,180 @@ internal object SmbLibraryConnector {
         return proc.exitValue() to outBuf.toByteArray()
     }
 
-    fun connectAndVerifySmb(
+    fun connectAndVerifySmbWithLease(
         rawAddress: String,
         username: String? = null,
         password: String? = null,
-    ): Result<Path> = runCatching {
+    ): Result<SmbVerifiedDirectory> = runCatching {
         val unc = normalizeSmbUncPath(rawAddress)
             ?: error("SMB 共享地址格式无效，请使用 \\\\主机或IP\\共享名 或 smb://主机/共享名")
         val shareRoot = extractSmbShareRoot(unc)
             ?: error("无法解析 SMB 共享根目录")
 
-        authenticateShareIfNeeded(shareRoot, username, password)
-
-        val target = Paths.get(unc).toAbsolutePath().normalize()
-        require(Files.exists(target)) { "访问不到路径 $unc，请确认共享已开启且网络畅通" }
-        require(Files.isDirectory(target)) { "SMB 目标不是文件夹：$unc" }
-        runCatching { Files.list(target).use { it.findFirst() } }.getOrElse { err ->
-            error("无法读取共享目录内容：${err.message ?: "权限不足或网络中断"}")
+        val lease = acquireShareLease(
+            shareRoot = shareRoot,
+            username = username,
+            password = password,
+            ownerLabel = "verify-share",
+        )
+        try {
+            val target = transport.verifyDirectoryAccessible(unc).getOrThrow()
+            SmbVerifiedDirectory(path = target, lease = lease)
+        } catch (t: Throwable) {
+            lease.close()
+            throw t
         }
-        target
+    }
+
+    fun connectAndVerifySmb(
+        rawAddress: String,
+        username: String? = null,
+        password: String? = null,
+    ): Result<Path> = connectAndVerifySmbWithLease(rawAddress, username, password).map { it.path }
+
+    private fun acquireShareLease(
+        shareRoot: String,
+        username: String?,
+        password: String?,
+        ownerLabel: String,
+    ): SmbSessionLease {
+        val canonicalRoot = shareRoot.trim().trimEnd('\\', '/')
+        val key = shareRootLeaseKey(canonicalRoot) ?: canonicalRoot.lowercase(Locale.ROOT)
+        val cleanUser = username?.trim()?.takeIf { it.isNotEmpty() }
+        val rawPass = password.orEmpty()
+
+        synchronized(leaseLock) {
+            val existing = activeLeases[key]
+            if (existing != null) {
+                val tokenId = nextLeaseTokenId.incrementAndGet()
+                existing.borrowers[tokenId] = ownerLabel
+                return SmbSessionLease(
+                    shareRoot = existing.canonicalShareRoot,
+                    appOwned = existing.appOwned,
+                    leaseKey = key,
+                    tokenId = tokenId,
+                    ownerLabel = ownerLabel,
+                )
+            }
+        }
+
+        if (cleanUser == null && rawPass.isEmpty()) {
+            return SmbSessionLease(
+                shareRoot = canonicalRoot,
+                appOwned = false,
+                leaseKey = key,
+                tokenId = 0L,
+                ownerLabel = ownerLabel,
+            )
+        }
+
+        val host = extractHostFromShareRoot(canonicalRoot)
+        if (host != null && !transport.probePortReachable(host)) {
+            error("SMB 连接超时：无法访问主机 \\\\$host 的 445 端口")
+        }
+
+        // CONSTRAINT: 在建立会话前先探测系统已有连接/映射盘；对非应用创建的既有会话或枚举失败归属不明的会话
+        // 保守标记为非应用独占，避免探测结束或取消导入时误断开用户工作盘符。
+        val existingConnections = transport.listExistingConnections()
+        val ownershipKnown = existingConnections != null
+        val preExisting = existingConnections?.any { entry ->
+            val entryKey = shareRootLeaseKey(entry.remoteUnc)
+            entryKey != null && entryKey == key
+        } == true
+        if (preExisting) {
+            val tokenId = nextLeaseTokenId.incrementAndGet()
+            synchronized(leaseLock) {
+                val bucket = activeLeases.getOrPut(key) {
+                    ShareLeaseBucket(
+                        canonicalShareRoot = canonicalRoot,
+                        appOwned = false,
+                        borrowers = LinkedHashMap(),
+                    )
+                }
+                bucket.borrowers[tokenId] = ownerLabel
+                return SmbSessionLease(
+                    shareRoot = bucket.canonicalShareRoot,
+                    appOwned = bucket.appOwned,
+                    leaseKey = key,
+                    tokenId = tokenId,
+                    ownerLabel = ownerLabel,
+                )
+            }
+        }
+
+        val win32Err = transport.connectShare(canonicalRoot, cleanUser, rawPass)
+        if (win32Err != 0) {
+            if (win32Err == WIN32_ERROR_SESSION_CREDENTIAL_CONFLICT) {
+                error("该主机已存在其他 SMB 会话（Win32 错误 1219），请先在系统中断开旧连接后重试")
+            }
+            error("SMB 认证失败（Win32 错误 $win32Err）：请核对用户名与密码")
+        }
+
+        val tokenId = nextLeaseTokenId.incrementAndGet()
+        synchronized(leaseLock) {
+            val bucket = activeLeases.getOrPut(key) {
+                ShareLeaseBucket(
+                    canonicalShareRoot = canonicalRoot,
+                    appOwned = ownershipKnown,
+                    borrowers = LinkedHashMap(),
+                )
+            }
+            bucket.borrowers[tokenId] = ownerLabel
+            return SmbSessionLease(
+                shareRoot = bucket.canonicalShareRoot,
+                appOwned = bucket.appOwned,
+                leaseKey = key,
+                tokenId = tokenId,
+                ownerLabel = ownerLabel,
+            )
+        }
+    }
+
+    internal fun handOffLease(lease: SmbSessionLease, newOwnerLabel: String): SmbSessionLease {
+        synchronized(leaseLock) {
+            check(lease.markTransferred()) { "SMB session lease already released or transferred" }
+            if (lease.tokenId == 0L) {
+                return SmbSessionLease(
+                    shareRoot = lease.shareRoot,
+                    appOwned = false,
+                    leaseKey = lease.leaseKey,
+                    tokenId = 0L,
+                    ownerLabel = newOwnerLabel,
+                )
+            }
+            val bucket = activeLeases[lease.leaseKey]
+                ?: error("SMB session lease bucket no longer active for ${lease.shareRoot}")
+            val newTokenId = nextLeaseTokenId.incrementAndGet()
+            bucket.borrowers[newTokenId] = newOwnerLabel
+            bucket.borrowers.remove(lease.tokenId)
+            return SmbSessionLease(
+                shareRoot = bucket.canonicalShareRoot,
+                appOwned = bucket.appOwned,
+                leaseKey = lease.leaseKey,
+                tokenId = newTokenId,
+                ownerLabel = newOwnerLabel,
+            )
+        }
+    }
+
+    internal fun releaseLeaseToken(leaseKey: String, tokenId: Long) {
+        if (tokenId == 0L) return
+        val shareToDisconnect: String? = synchronized(leaseLock) {
+            val bucket = activeLeases[leaseKey] ?: return@synchronized null
+            bucket.borrowers.remove(tokenId)
+            if (bucket.borrowers.isEmpty()) {
+                activeLeases.remove(leaseKey)
+                if (bucket.appOwned) bucket.canonicalShareRoot else null
+            } else {
+                null
+            }
+        }
+        if (shareToDisconnect != null) {
+            val rc = runCatching { transport.disconnectShare(shareToDisconnect) }.getOrDefault(-1)
+            if (rc != 0 && rc != WIN32_ERROR_NOT_CONNECTED) {
+                AppLog.w("SmbConnector", "disconnect SMB session returned win32=$rc share=$shareToDisconnect")
+            }
+        }
     }
 
     private fun probeSmbPortReachable(host: String, timeoutMs: Int = 3_000): Boolean {
@@ -263,40 +597,6 @@ internal object SmbLibraryConnector {
         val trimmed = shareRoot.trim().removePrefix("\\\\")
         val sep = trimmed.indexOf('\\')
         return (if (sep > 0) trimmed.substring(0, sep) else trimmed).takeIf { it.isNotBlank() }
-    }
-
-    private fun authenticateShareIfNeeded(shareRoot: String, username: String?, password: String?) {
-        val cleanUser = username?.trim()?.takeIf { it.isNotEmpty() }
-        val rawPass = password.orEmpty()
-        if (cleanUser == null && rawPass.isEmpty()) return
-
-        val host = extractHostFromShareRoot(shareRoot)
-        if (host != null && !probeSmbPortReachable(host)) {
-            error("SMB 连接超时：无法访问主机 \\\\$host 的 445 端口")
-        }
-
-        when (val native = NativeArchiveBridge.smbConnectShare(shareRoot, cleanUser, rawPass)) {
-            is NativeSmbConnectResult.Connected -> return
-            is NativeSmbConnectResult.Failed -> {
-                AppLog.w("SmbConnector", "native WNetAddConnection2W failed host=$shareRoot win32=${native.win32Error}")
-                if (native.win32Error == 1219) {
-                    error("该主机已存在其他 SMB 会话（Win32 错误 1219），请先在系统中断开旧连接后重试")
-                }
-                error("SMB 认证失败（Win32 错误 ${native.win32Error ?: "未知"}）：请核对用户名与密码")
-            }
-            is NativeSmbConnectResult.Unavailable -> Unit
-        }
-
-        // CONSTRAINT: 当原生归档引擎不可用时走 Panama FFM 直接调用 System32 mpr.dll!WNetAddConnection2W，
-        // 严禁把用户明文密码拼接进 `net use` 命令行（防命令行明文泄露与 `/` / `*` 开关注入）。
-        val win32Err = app.gamanga.desktop.core.Win32FfmInterop.wnetConnectShare(shareRoot, cleanUser, rawPass)
-        if (win32Err != 0) {
-            AppLog.w("SmbConnector", "ffm WNetAddConnection2W failed host=$shareRoot win32=$win32Err")
-            if (win32Err == 1219) {
-                error("该主机已存在其他 SMB 会话（Win32 错误 1219），请先在系统中断开旧连接后重试")
-            }
-            error("SMB 认证失败（Win32 错误 $win32Err）：请核对用户名与密码")
-        }
     }
 
     internal fun decodeWindowsCommandOutput(bytes: ByteArray): String {

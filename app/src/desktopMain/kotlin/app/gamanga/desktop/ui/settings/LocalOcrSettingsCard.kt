@@ -79,9 +79,6 @@ internal fun LocalOcrSettingsCard(
     val fastDetectorInstalled = remember(refreshTick, downloadStateKey) {
         LocalOcrPluginManager.isPackInstalled(LocalOcrPackId.DETECTOR_FAST)
     }
-    val hayaiInstalled = remember(refreshTick, downloadStateKey) {
-        LocalOcrPluginManager.isPackInstalled(LocalOcrPackId.OCR_HAYAI_V27_QUANT)
-    }
     val inpaintInstalled = remember(refreshTick, downloadStateKey) {
         LocalOcrPluginManager.isPackInstalled(LocalOcrPackId.INPAINT_LAMA_INT8)
     }
@@ -97,8 +94,10 @@ internal fun LocalOcrSettingsCard(
         if (toast != null) say(toast, false)
     }
 
+    val effectiveRecognizerTier = OcrRecognizerTier.normalizeImplemented(ocrSettings.recognizerTier)
+
     val summaryText = when {
-        ocrSettings.enabled -> "${ocrSettings.detectorTier.shortLabel} · ${ocrSettings.recognizerTier.shortLabel}"
+        ocrSettings.enabled -> "${ocrSettings.detectorTier.shortLabel} · ${effectiveRecognizerTier.shortLabel}"
         !aiSettings.isReady -> "未启用（需先配置 AI 翻译）"
         !baseReady -> "未启用（基础包 $baseInstalledCount/$baseTotalCount）"
         else -> "未启用"
@@ -199,22 +198,15 @@ internal fun LocalOcrSettingsCard(
         SettingsDivider()
         SettingsRow(
             title = "文字识别引擎",
-            help = "默认 PP-OCRv6 小型（中英日 50 语，魔搭直连）；重度日漫可下载 Hayai-OCR v2.7 量化版后切换。",
+            help = "当前使用 PP-OCRv6 小型（中英日 50 语，魔搭直连）。",
         ) {
             AppCompactDropdown(
-                selectedLabel = ocrSettings.recognizerTier.shortLabel,
-                options = OcrRecognizerTier.entries.map { tier ->
-                    val available = tier == OcrRecognizerTier.PPOCR_V6_SMALL || hayaiInstalled
+                selectedLabel = effectiveRecognizerTier.shortLabel,
+                options = OcrRecognizerTier.selectableEntries.map { tier ->
                     AppDropdownOption(
-                        label = if (available) tier.label else "${tier.label}（未下载）",
-                        selected = ocrSettings.recognizerTier == tier,
-                        onSelect = {
-                            if (!available) {
-                                say("请先展开下方「模型与扩展包管理」下载「OCR · Hayai-OCR v2.7 量化版」", true)
-                            } else {
-                                updateOcr(ocrSettings.copy(recognizerTier = tier))
-                            }
-                        },
+                        label = tier.label,
+                        selected = effectiveRecognizerTier == tier,
+                        onSelect = { updateOcr(ocrSettings.copy(recognizerTier = tier)) },
                     )
                 },
             )
@@ -354,9 +346,16 @@ internal fun LocalOcrSettingsCard(
                                         onClick = {
                                             confirm("确认移除「${spec.title}」（约 ${DownloadManager.formatBytes(installedBytes)}）？") {
                                                 scope.launch {
-                                                    val freed = LocalOcrPluginManager.uninstallPack(spec.id)
+                                                    val res = LocalOcrPluginManager.uninstallPack(spec.id)
                                                     refreshTick++
-                                                    say("已移除 ${spec.title}（释放 ${DownloadManager.formatBytes(freed)}）", false)
+                                                    res.fold(
+                                                        onSuccess = { freed ->
+                                                            say("已移除 ${spec.title}（释放 ${DownloadManager.formatBytes(freed)}）", false)
+                                                        },
+                                                        onFailure = { err ->
+                                                            say("移除失败：${err.message}", true)
+                                                        },
+                                                    )
                                                 }
                                             }
                                         },

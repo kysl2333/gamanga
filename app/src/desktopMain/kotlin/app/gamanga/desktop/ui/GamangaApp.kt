@@ -104,19 +104,14 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
             ReaderWindows.activateWindow(mainWindow)
         }
     }
-    /** 书架点进来的漫画：切到「浏览」并直接打开它的详细页。 */
-    var browsePrefill by remember { mutableStateOf<Pair<app.gamanga.desktop.model.SourceType, SourceManga>?>(null) }
-    /** 书架顶栏搜索键带过来的词：切到「浏览」并自动搜一次。 */
-    var browseKeyword by remember { mutableStateOf<String?>(null) }
-    var browseAutoSearch by remember { mutableStateOf(false) }
-    /**
-     * dock 里重复点「浏览」的次数。
-     *
-     * 详情是浏览页的二级页，「鼠标点击到一级菜单就把二级菜单收回去」——
-     * 但那时 BROWSE 已经选中，`selected = it` 不产生任何状态变化，页面收不到信号。
-     * 所以这里把「重复点同一个一级菜单项」单独计一次，页面据此关闭二级页。
-     */
-    var browseNavClick by remember { mutableIntStateOf(0) }
+    /** 浏览页一次性导航命令（唯一递增 ID，消费后按 ID 清零，避免切页重建重放旧命令）。 */
+    var nextBrowseCommandId by remember { mutableStateOf(0L) }
+    var pendingBrowseCommand by remember { mutableStateOf<BrowseNavCommand?>(null) }
+    fun issueBrowseCommand(build: (Long) -> BrowseNavCommand) {
+        val nextId = nextBrowseCommandId + 1L
+        nextBrowseCommandId = nextId
+        pendingBrowseCommand = build(nextId)
+    }
     val scope = rememberCoroutineScope()
     val recommendState = remember { app.gamanga.desktop.ui.recommend.RecommendState(scope) }
     var recommendPreview by remember { mutableStateOf<Pair<String, String>?>(null) }
@@ -132,13 +127,25 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
         topHistoryDetail.closeIfOpen()
     }
     var everEnteredNormalMode by remember { mutableStateOf(!appMode.pureLocalMode) }
+    var prevPureLocalMode by remember { mutableStateOf<Boolean?>(null) }
     LaunchedEffect(appMode.pureLocalMode) {
+        val switchedFromPureLocal = prevPureLocalMode == true && !appMode.pureLocalMode
+        prevPureLocalMode = appMode.pureLocalMode
         if (appMode.pureLocalMode) {
-            AppGraph.downloadManager.pauseOnlineInFlight()
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                AppGraph.downloadManager.pauseOnlineInFlight()
+            }
             LocalLibraryWindows.close()
         } else {
-            if (!AppGraph.downloadManager.isPaused()) {
-                AppGraph.downloadManager.resumeInterrupted(onlyLocalOrSelfHosted = false)
+            // CONSTRAINT: 仅在从纯本地模式切回联网模式时恢复未暂停的遗留下载，且必须等待启动冻结完成，
+            // 防止冷启动后台冻结尚未落盘时误触发自动下载。
+            if (switchedFromPureLocal) {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    AppGraph.downloadManager.awaitStartupFreeze()
+                    if (!AppGraph.downloadManager.isPaused()) {
+                        AppGraph.downloadManager.resumeInterrupted(onlyLocalOrSelfHosted = false)
+                    }
+                }
             }
             if (!everEnteredNormalMode) {
                 everEnteredNormalMode = true
@@ -225,10 +232,12 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
      * 每天 / 每七天 = 距上次成功刷新到期才刷；所有自动档均受10分钟尝试间隔保护。
      */
     LaunchedEffect(Unit) {
-        app.gamanga.desktop.data.ChapterRefresh.initialize(repository)
-        if (shouldRunOnlineBackgroundTasks(AppModeStore.current()) &&
-            app.gamanga.desktop.data.ChapterRefresh.dueOnLaunch(repository)
-        ) {
+        val due = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            app.gamanga.desktop.data.ChapterRefresh.initialize(repository)
+            shouldRunOnlineBackgroundTasks(AppModeStore.current()) &&
+                app.gamanga.desktop.data.ChapterRefresh.dueOnLaunch(repository)
+        }
+        if (due) {
             app.gamanga.desktop.core.suspendRunCatching {
                 app.gamanga.desktop.data.ChapterRefresh.run(repository, "启动自动刷新")
             }
@@ -255,8 +264,10 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
         AppShell(
             selected = selected,
             onSelect = { item ->
-                // 重复点「浏览」= 点一级菜单 → 让浏览页收起二级页（详情）；切离或回到「书架」时退出更新流
-                if (item == NavItem.BROWSE && selected == NavItem.BROWSE) browseNavClick++
+                // 重复点「浏览」= 点一级菜单 → 下发一次性收起详情命令；切离或回到「书架」时退出更新流
+                if (item == NavItem.BROWSE && selected == NavItem.BROWSE) {
+                    issueBrowseCommand { id -> BrowseNavCommand.CloseDetail(id) }
+                }
                 if (showUpdateFeed) {
                     showUpdateFeed = false
                 }
@@ -267,9 +278,7 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
             onClose = {
                 if (appMode.searchAsSecondaryPage && selected == NavItem.BROWSE) {
                     clearBrowseSearchSession()
-                    browsePrefill = null
-                    browseKeyword = null
-                    browseAutoSearch = false
+                    pendingBrowseCommand = null
                     selected = NavItem.LIBRARY
                 } else {
                     onClose()
@@ -359,8 +368,15 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
                                 localSearchQuery = q.ifBlank { null }
                                 selected = NavItem.LOCAL_LIBRARY
                             } else {
-                                browseKeyword = q.ifBlank { null }
-                                browsePrefill = null
+                                if (q.isNotBlank()) {
+                                    issueBrowseCommand { id ->
+                                        BrowseNavCommand.SearchKeyword(
+                                            id = id,
+                                            keyword = q,
+                                            autoSubmit = false,
+                                        )
+                                    }
+                                }
                                 selected = NavItem.BROWSE
                             }
                         },
@@ -386,7 +402,13 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
                                 if (appMode.pureLocalMode) {
                                     topHistoryDetail.open(fallbackManga, item.entry.source)
                                 } else {
-                                    browsePrefill = item.entry.source to fallbackManga
+                                    issueBrowseCommand { id ->
+                                        BrowseNavCommand.OpenDetail(
+                                            id = id,
+                                            source = item.entry.source,
+                                            manga = fallbackManga,
+                                        )
+                                    }
                                     selected = NavItem.BROWSE
                                 }
                             } else {
@@ -421,9 +443,13 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
                                         localSearchQuery = title
                                         selected = NavItem.LOCAL_LIBRARY
                                     } else {
-                                        browsePrefill = null
-                                        browseAutoSearch = true
-                                        browseKeyword = title
+                                        issueBrowseCommand { id ->
+                                            BrowseNavCommand.SearchKeyword(
+                                                id = id,
+                                                keyword = title,
+                                                autoSubmit = true,
+                                            )
+                                        }
                                         selected = NavItem.BROWSE
                                     }
                                 },
@@ -435,6 +461,7 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
                                 downloadManager = AppGraph.downloadManager,
                                 onRead = openReader,
                                 onOpenBrowser = { url, domain -> browserTarget = url to domain },
+                                pureLocalMode = appMode.pureLocalMode,
                             )
                             NavItem.LOCAL_LIBRARY -> LocalLibraryScreen(
                                 repository = repository,
@@ -450,14 +477,11 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
                                 repository = repository,
                                 onOpenBrowser = { url, domain -> browserTarget = url to domain },
                                 onRead = openReader,
-                                initialDetail = browsePrefill,
-                                initialKeyword = browseKeyword,
-                                autoSubmitInitialKeyword = browseAutoSearch,
-                                navClickSeq = browseNavClick,
-                                onInitialConsumed = {
-                                    browsePrefill = null
-                                    browseKeyword = null
-                                    browseAutoSearch = false
+                                navCommand = pendingBrowseCommand,
+                                onNavCommandConsumed = { consumedId ->
+                                    if (pendingBrowseCommand?.id == consumedId) {
+                                        pendingBrowseCommand = null
+                                    }
                                 },
                             )
                             NavItem.DOWNLOADS -> DownloadsScreen(

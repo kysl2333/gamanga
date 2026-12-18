@@ -53,6 +53,13 @@ data class BackupSmartCollectionRecord(
     val updatedAt: Long,
 )
 
+data class BackupSyncTombstoneRecord(
+    val entityType: String,
+    val entityKey: String,
+    val state: Int,
+    val updatedAt: Long,
+)
+
 data class BackupChapterRecord(
     val id: String,
     val mangaId: String,
@@ -117,6 +124,7 @@ data class BackupSnapshot(
     val tags: List<BackupTagRecord> = emptyList(),
     val mangaTags: List<BackupMangaTagRecord> = emptyList(),
     val smartCollections: List<BackupSmartCollectionRecord> = emptyList(),
+    val syncTombstones: List<BackupSyncTombstoneRecord> = emptyList(),
     val minCompatibleVersion: Long = BackupCompatibility.MIN_COMPATIBLE_FORMAT_VERSION,
     val compatBaseline: String? = BackupCompatibility.COMPAT_BASELINE,
     val sourceAppVersion: String? = AppVersion.VERSION,
@@ -228,13 +236,45 @@ internal fun isSensitiveOrDeviceLocalPref(key: String, value: String): Boolean {
     return false
 }
 
+internal const val SYNC_TOMBSTONE_TTL_MS: Long = 90L * 24L * 60L * 60L * 1000L
+
+private fun resolveUniqueCanonicalId(
+    preferredId: String,
+    seed: String,
+    usedIds: MutableSet<String>,
+): String {
+    if (usedIds.add(preferredId)) return preferredId
+    var attempt = 0
+    while (true) {
+        val candidate = java.util.UUID.nameUUIDFromBytes("$seed#$attempt".toByteArray(Charsets.UTF_8)).toString()
+        if (usedIds.add(candidate)) return candidate
+        attempt++
+    }
+}
+
+internal fun remapTagOrderPrefValue(
+    raw: String?,
+    tagIdRemap: Map<String, String>,
+    validTagIds: Set<String>,
+): List<String> {
+    if (raw.isNullOrBlank()) return emptyList()
+    return raw.split(',')
+        .asSequence()
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+        .map { tagIdRemap[it] ?: it }
+        .filter { it in validTagIds }
+        .distinct()
+        .toList()
+}
+
 /**
  * 双向合并两份书库快照（纯函数，不碰数据库与网络）：
- * - 书架漫画：按 `id` 求并集，缺失封面/作者字段自动互补；
+ * - 书架漫画：按 `id` 求并集，缺失封面/作者字段自动互补；收藏标记优先按同步墓碑时间戳裁决；
  * - 章节状态：已读取并集（任意一端已读则保持已读），`lastOpenedAt` 与 `pageCount` 取较大值；
  * - 阅读进度：每本漫画按 `updatedAt` 较新者胜（同毫秒时取页码更大者）；
- * - 分类与映射：按分类名去重合并并自动重映射 `mangaCategory` 外键；
- * - 书签：按 `(mangaId, chapterId, page)` 去重合并，保留较新时间戳；
+ * - 分类/标签与映射：分端建立旧 ID 到规范 ID 的独立映射，避免同 ID 异名串挂，并重映射规则与标签次序；
+ * - 书签：按 `(mangaId, chapterId, page)` 哈希去重合并，保留较新时间戳；
  * - 偏好设置：仅同步跨设备偏好，屏蔽本机路径、窗口、代理与登录态。
  */
 internal fun mergeBackupSnapshots(
@@ -242,6 +282,51 @@ internal fun mergeBackupSnapshots(
     remote: BackupSnapshot,
     nowMs: Long = System.currentTimeMillis(),
 ): BackupMergeResult {
+    // 0. 合并双向同步变更与墓碑台账（按 (entityType, entityKey) 取较新时间戳；同毫秒时活跃态优先）
+    data class TombstoneKey(val entityType: String, val entityKey: String)
+    val cutoffMs = if (nowMs > SYNC_TOMBSTONE_TTL_MS) nowMs - SYNC_TOMBSTONE_TTL_MS else 0L
+    fun List<BackupSyncTombstoneRecord>.toActiveMap(): Map<TombstoneKey, BackupSyncTombstoneRecord> {
+        val out = linkedMapOf<TombstoneKey, BackupSyncTombstoneRecord>()
+        for (t in this) {
+            if (cutoffMs > 0L && t.updatedAt in 1L until cutoffMs) continue
+            val k = TombstoneKey(t.entityType, t.entityKey)
+            val prev = out[k]
+            if (prev == null || t.updatedAt > prev.updatedAt || (t.updatedAt == prev.updatedAt && t.state > prev.state)) {
+                out[k] = t
+            }
+        }
+        return out
+    }
+    val localTombMap = local.syncTombstones.toActiveMap()
+    val remoteTombMap = remote.syncTombstones.toActiveMap()
+    val mergedTombMap = linkedMapOf<TombstoneKey, BackupSyncTombstoneRecord>()
+    for (k in localTombMap.keys + remoteTombMap.keys) {
+        val l = localTombMap[k]
+        val r = remoteTombMap[k]
+        mergedTombMap[k] = when {
+            l != null && r == null -> l
+            l == null && r != null -> r
+            l != null && r != null -> {
+                if (r.updatedAt > l.updatedAt || (r.updatedAt == l.updatedAt && r.state > l.state)) r else l
+            }
+            else -> continue
+        }
+    }
+    val tombstonesChangedForLocal = mergedTombMap.any { (k, v) -> localTombMap[k] != v }
+    val tombstonesChangedForRemote = mergedTombMap.any { (k, v) -> remoteTombMap[k] != v }
+    val favoriteTombs = hashMapOf<String, BackupSyncTombstoneRecord>()
+    val tagTombs = hashMapOf<String, BackupSyncTombstoneRecord>()
+    val mangaTagTombs = hashMapOf<String, BackupSyncTombstoneRecord>()
+    val scTombs = hashMapOf<String, BackupSyncTombstoneRecord>()
+    for (t in mergedTombMap.values) {
+        when (t.entityType) {
+            LibraryRepository.SYNC_ENTITY_FAVORITE -> favoriteTombs[t.entityKey] = t
+            LibraryRepository.SYNC_ENTITY_TAG -> tagTombs[t.entityKey] = t
+            LibraryRepository.SYNC_ENTITY_MANGA_TAG -> mangaTagTombs[t.entityKey] = t
+            LibraryRepository.SYNC_ENTITY_SMART_COLLECTION -> scTombs[t.entityKey] = t
+        }
+    }
+
     // 1. 书架按 id 求并集
     val localMangaMap = local.manga.associateBy { it.id }
     val remoteMangaMap = remote.manga.associateBy { it.id }
@@ -256,13 +341,18 @@ internal fun mergeBackupSnapshots(
     for (id in allMangaIds) {
         val l = localMangaMap[id]
         val r = remoteMangaMap[id]
+        val favTomb = favoriteTombs[id]
         when {
             l != null && r == null -> {
-                mergedManga += l
+                val resolvedFav = favTomb?.takeIf { it.updatedAt > 0L }?.let { it.state == 1 } ?: l.isFavorite
+                if (resolvedFav != l.isFavorite) updatedLocalMeta = true
+                mergedManga += if (resolvedFav == l.isFavorite) l else l.copy(isFavorite = resolvedFav)
                 addedRemoteManga++
             }
             l == null && r != null -> {
-                mergedManga += r
+                val resolvedFav = favTomb?.takeIf { it.updatedAt > 0L }?.let { it.state == 1 } ?: r.isFavorite
+                if (resolvedFav != r.isFavorite) updatedRemoteMeta = true
+                mergedManga += if (resolvedFav == r.isFavorite) r else r.copy(isFavorite = resolvedFav)
                 addedLocalManga++
             }
             l != null && r != null -> {
@@ -275,7 +365,8 @@ internal fun mergeBackupSnapshots(
                     else -> r.addedAt
                 }
                 val mergedInLibrary = l.inLibrary || r.inLibrary
-                val mergedIsFavorite = l.isFavorite || r.isFavorite
+                val mergedIsFavorite = favTomb?.takeIf { it.updatedAt > 0L }?.let { it.state == 1 }
+                    ?: (l.isFavorite || r.isFavorite)
                 val mergedBangumiId = l.bangumiSubjectId ?: r.bangumiSubjectId
                 if ((l.coverUrl.isNullOrBlank() && !mergedCoverUrl.isNullOrBlank()) ||
                     (l.coverColorHex.isNullOrBlank() && !mergedCoverColorHex.isNullOrBlank()) ||
@@ -398,37 +489,50 @@ internal fun mergeBackupSnapshots(
         }
     }
 
-    // 4. 分类按 name 去重合并，并将远端分类映射重绑到规范 categoryId
+    // 4. 分类按 name 去重合并，分端建立旧 id -> 规范 id 映射避免同 id 异名串挂（O(N) 哈希查重）
     val canonicalByName = linkedMapOf<String, BackupCategoryRecord>()
-    val idRemap = hashMapOf<String, String>()
+    val localCatIdRemap = hashMapOf<String, String>()
+    val remoteCatIdRemap = hashMapOf<String, String>()
+    val usedCatIds = hashSetOf<String>()
+    val localCatNames = HashSet<String>(local.categories.size)
     for (cat in local.categories) {
         val key = cat.name.trim()
+        if (key.isEmpty()) continue
+        localCatNames += key
         val existing = canonicalByName[key]
         if (existing == null) {
-            canonicalByName[key] = cat
-            idRemap[cat.id] = cat.id
+            val resolvedId = resolveUniqueCanonicalId(cat.id, "cat:$key", usedCatIds)
+            val canonical = if (resolvedId == cat.id) cat else cat.copy(id = resolvedId)
+            canonicalByName[key] = canonical
+            localCatIdRemap[cat.id] = resolvedId
         } else {
-            idRemap[cat.id] = existing.id
+            localCatIdRemap[cat.id] = existing.id
         }
     }
     var addedLocalCategories = 0
     var addedRemoteCategories = 0
+    val remoteCatNames = HashSet<String>(remote.categories.size)
     for (cat in remote.categories) {
         val key = cat.name.trim()
+        if (key.isEmpty()) continue
+        remoteCatNames += key
         val existing = canonicalByName[key]
         if (existing == null) {
-            canonicalByName[key] = cat
-            idRemap[cat.id] = cat.id
+            val resolvedId = resolveUniqueCanonicalId(cat.id, "cat:$key", usedCatIds)
+            val canonical = if (resolvedId == cat.id) cat else cat.copy(id = resolvedId)
+            canonicalByName[key] = canonical
+            remoteCatIdRemap[cat.id] = resolvedId
             addedLocalCategories++
+            if (resolvedId != cat.id) addedRemoteCategories++
         } else {
-            idRemap[cat.id] = existing.id
+            remoteCatIdRemap[cat.id] = existing.id
             if (cat.id != existing.id) {
                 addedRemoteCategories++
             }
         }
     }
-    for (cat in local.categories) {
-        if (remote.categories.none { it.name.trim() == cat.name.trim() }) {
+    for (key in localCatNames) {
+        if (key !in remoteCatNames) {
             addedRemoteCategories++
         }
     }
@@ -437,23 +541,28 @@ internal fun mergeBackupSnapshots(
         .sortedWith(compareBy<BackupCategoryRecord> { it.sortOrder }.thenBy { it.createdAt })
 
     val localCatLinks = local.mangaCategories
-        .map { BackupMangaCategoryRecord(it.mangaId, idRemap[it.categoryId] ?: it.categoryId) }
+        .map { BackupMangaCategoryRecord(it.mangaId, localCatIdRemap[it.categoryId] ?: it.categoryId) }
         .toSet()
     val remoteCatLinks = remote.mangaCategories
-        .map { BackupMangaCategoryRecord(it.mangaId, idRemap[it.categoryId] ?: it.categoryId) }
+        .map { BackupMangaCategoryRecord(it.mangaId, remoteCatIdRemap[it.categoryId] ?: it.categoryId) }
         .toSet()
     val mergedCatLinks = (localCatLinks + remoteCatLinks).toList()
 
-    // 5. 书签按 (mangaId, chapterId, page) 去重保留较新时间戳
+    // 5. 书签按 (mangaId, chapterId, page) O(N) 哈希去重保留较新时间戳
     data class BookmarkKey(val mangaId: String, val chapterId: String, val page: Long)
     val bookmarkMap = linkedMapOf<BookmarkKey, BackupBookmarkRecord>()
+    val localBookmarkKeys = HashSet<BookmarkKey>(local.bookmarks.size)
     for (bm in local.bookmarks) {
-        bookmarkMap[BookmarkKey(bm.mangaId, bm.chapterId, bm.page)] = bm
+        val k = BookmarkKey(bm.mangaId, bm.chapterId, bm.page)
+        localBookmarkKeys += k
+        bookmarkMap[k] = bm
     }
     var addedLocalBookmarks = 0
     var addedRemoteBookmarks = 0
+    val remoteBookmarkKeys = HashSet<BookmarkKey>(remote.bookmarks.size)
     for (bm in remote.bookmarks) {
         val k = BookmarkKey(bm.mangaId, bm.chapterId, bm.page)
+        remoteBookmarkKeys += k
         val existing = bookmarkMap[k]
         if (existing == null) {
             bookmarkMap[k] = bm
@@ -465,9 +574,8 @@ internal fun mergeBackupSnapshots(
             addedRemoteBookmarks++
         }
     }
-    for (bm in local.bookmarks) {
-        val k = BookmarkKey(bm.mangaId, bm.chapterId, bm.page)
-        if (remote.bookmarks.none { BookmarkKey(it.mangaId, it.chapterId, it.page) == k }) {
+    for (k in localBookmarkKeys) {
+        if (k !in remoteBookmarkKeys) {
             addedRemoteBookmarks++
         }
     }
@@ -506,50 +614,94 @@ internal fun mergeBackupSnapshots(
         }
     }
 
-    // 5.6 统一纯粹标签按 normalizedName 去重合并，并重映射 mangaTag
+    // 5.6 统一纯粹标签按 normalizedName 去重合并，分端独立重映射并应用同步墓碑（O(N) 哈希查重）
     val canonicalTagByNorm = linkedMapOf<String, BackupTagRecord>()
-    val tagIdRemap = hashMapOf<String, String>()
+    val localTagIdRemap = hashMapOf<String, String>()
+    val remoteTagIdRemap = hashMapOf<String, String>()
+    val usedTagIds = hashSetOf<String>()
+    val localTagNorms = HashSet<String>(local.tags.size)
     for (tag in local.tags) {
-        val norm = tag.normalizedName.ifBlank { app.gamanga.desktop.data.normalizeTagKey(tag.name) }
+        val cleanName = tag.name.trim()
+        if (cleanName.isEmpty()) continue
+        val norm = tag.normalizedName.ifBlank { app.gamanga.desktop.data.normalizeTagKey(cleanName) }
+        localTagNorms += norm
         val existing = canonicalTagByNorm[norm]
         if (existing == null) {
-            canonicalTagByNorm[norm] = tag.copy(normalizedName = norm)
-            tagIdRemap[tag.id] = tag.id
+            val resolvedId = resolveUniqueCanonicalId(tag.id, "tag:$norm", usedTagIds)
+            canonicalTagByNorm[norm] = tag.copy(id = resolvedId, name = cleanName, normalizedName = norm)
+            localTagIdRemap[tag.id] = resolvedId
         } else {
-            tagIdRemap[tag.id] = existing.id
+            localTagIdRemap[tag.id] = existing.id
         }
     }
     var addedLocalTags = 0
     var addedRemoteTags = 0
+    val remoteTagNorms = HashSet<String>(remote.tags.size)
     for (tag in remote.tags) {
-        val norm = tag.normalizedName.ifBlank { app.gamanga.desktop.data.normalizeTagKey(tag.name) }
+        val cleanName = tag.name.trim()
+        if (cleanName.isEmpty()) continue
+        val norm = tag.normalizedName.ifBlank { app.gamanga.desktop.data.normalizeTagKey(cleanName) }
+        remoteTagNorms += norm
         val existing = canonicalTagByNorm[norm]
         if (existing == null) {
-            canonicalTagByNorm[norm] = tag.copy(normalizedName = norm)
-            tagIdRemap[tag.id] = tag.id
+            val resolvedId = resolveUniqueCanonicalId(tag.id, "tag:$norm", usedTagIds)
+            canonicalTagByNorm[norm] = tag.copy(id = resolvedId, name = cleanName, normalizedName = norm)
+            remoteTagIdRemap[tag.id] = resolvedId
             addedLocalTags++
+            if (resolvedId != tag.id) addedRemoteTags++
         } else {
-            tagIdRemap[tag.id] = existing.id
+            remoteTagIdRemap[tag.id] = existing.id
             if (tag.id != existing.id) addedRemoteTags++
         }
     }
-    for (tag in local.tags) {
-        val norm = tag.normalizedName.ifBlank { app.gamanga.desktop.data.normalizeTagKey(tag.name) }
-        if (remote.tags.none { it.normalizedName.ifBlank { app.gamanga.desktop.data.normalizeTagKey(it.name) } == norm }) {
+    for (norm in localTagNorms) {
+        if (norm !in remoteTagNorms) {
             addedRemoteTags++
         }
     }
-    val mergedTags = canonicalTagByNorm.values.sortedWith(compareBy<BackupTagRecord> { it.createdAt }.thenBy { it.name })
-    val localTagLinks = local.mangaTags.map { BackupMangaTagRecord(it.mangaId, tagIdRemap[it.tagId] ?: it.tagId) }.toSet()
-    val remoteTagLinks = remote.mangaTags.map { BackupMangaTagRecord(it.mangaId, tagIdRemap[it.tagId] ?: it.tagId) }.toSet()
-    val mergedTagLinks = (localTagLinks + remoteTagLinks).toList()
 
-    // 5.7 智能合集按 id 做 LWW（updatedAt 较新者胜），重映射规则中的分类/标签 ID 并按规范名称去重防止 UNIQUE 冲突
-    fun remapSc(sc: BackupSmartCollectionRecord): BackupSmartCollectionRecord {
+    var deletedLocalTags = 0
+    var deletedRemoteTags = 0
+    val survivingTagsByNorm = linkedMapOf<String, BackupTagRecord>()
+    for ((norm, tag) in canonicalTagByNorm) {
+        val tomb = tagTombs[norm]
+        if (tomb != null && tomb.state == 0 && tomb.updatedAt >= tag.createdAt) {
+            if (norm in localTagNorms) deletedLocalTags++
+            if (norm in remoteTagNorms) deletedRemoteTags++
+            continue
+        }
+        survivingTagsByNorm[norm] = tag
+    }
+    val mergedTags = survivingTagsByNorm.values
+        .sortedWith(compareBy<BackupTagRecord> { it.createdAt }.thenBy { it.name })
+    val survivingTagNormById = survivingTagsByNorm.values.associate { it.id to it.normalizedName }
+    val survivingTagIds = survivingTagNormById.keys
+
+    val localTagLinks = local.mangaTags
+        .map { BackupMangaTagRecord(it.mangaId, localTagIdRemap[it.tagId] ?: it.tagId) }
+        .toSet()
+    val remoteTagLinks = remote.mangaTags
+        .map { BackupMangaTagRecord(it.mangaId, remoteTagIdRemap[it.tagId] ?: it.tagId) }
+        .toSet()
+    val mergedTagLinkSet = (localTagLinks + remoteTagLinks).filterTo(linkedSetOf()) { link ->
+        val norm = survivingTagNormById[link.tagId] ?: return@filterTo false
+        val linkTomb = mangaTagTombs[LibraryRepository.mangaTagTombstoneKey(link.mangaId, norm)]
+        !(linkTomb != null && linkTomb.state == 0)
+    }
+    val mergedTagLinks = mergedTagLinkSet.toList()
+    val tagLinksChangedForLocal = mergedTagLinkSet != localTagLinks
+    val tagLinksChangedForRemote = mergedTagLinkSet != remoteTagLinks
+
+    // 5.7 智能合集按 id 做 LWW（updatedAt 较新者胜），分端重映射规则中的分类/标签 ID 并应用删除墓碑
+    fun remapSc(
+        sc: BackupSmartCollectionRecord,
+        catRemap: Map<String, String>,
+        tRemap: Map<String, String>,
+    ): BackupSmartCollectionRecord {
         val remappedRule = app.gamanga.desktop.data.SmartCollectionRule.remapRuleJson(
             raw = sc.ruleJson,
-            categoryIdRemap = idRemap,
-            tagIdRemap = tagIdRemap,
+            categoryIdRemap = catRemap,
+            tagIdRemap = tRemap,
         )
         return if (remappedRule == sc.ruleJson) sc else sc.copy(ruleJson = remappedRule)
     }
@@ -560,8 +712,8 @@ internal fun mergeBackupSnapshots(
     var updatedLocalSc = 0
     var updatedRemoteSc = 0
     for (scId in allScIds) {
-        val l = localScMap[scId]?.let(::remapSc)
-        val r = remoteScMap[scId]?.let(::remapSc)
+        val l = localScMap[scId]?.let { remapSc(it, localCatIdRemap, localTagIdRemap) }
+        val r = remoteScMap[scId]?.let { remapSc(it, remoteCatIdRemap, remoteTagIdRemap) }
         val winner = when {
             l != null && r == null -> {
                 updatedRemoteSc++
@@ -582,6 +734,12 @@ internal fun mergeBackupSnapshots(
             }
             else -> continue
         }
+        val scTomb = scTombs[winner.id]
+        if (scTomb != null && scTomb.state == 0 && scTomb.updatedAt >= winner.updatedAt) {
+            if (l != null) updatedLocalSc++
+            if (r != null) updatedRemoteSc++
+            continue
+        }
         val normName = winner.name.trim()
         if (normName.isEmpty()) continue
         val prev = mergedByName[normName]
@@ -595,13 +753,29 @@ internal fun mergeBackupSnapshots(
     }
     val mergedSmartCollections = mergedByName.values.toList()
 
-    // 6. 跨设备安全偏好合并（本地已有优先于空白，云端补充本地缺失的安全项）
+    // 6. 跨设备安全偏好合并（本地已有优先于空白，云端补充本地缺失的安全项；标签排序经分端 ID 重映射）
     val mergedPrefs = linkedMapOf<String, String>()
     remote.prefs.forEach { (k, v) ->
         if (!isSensitiveOrDeviceLocalPref(k, v)) mergedPrefs[k] = v
     }
     local.prefs.forEach { (k, v) ->
         if (!isSensitiveOrDeviceLocalPref(k, v)) mergedPrefs[k] = v
+    }
+    val tagOrderKey = app.gamanga.desktop.data.PREF_TAG_ORDER
+    val hasLocalTagOrder = local.prefs.containsKey(tagOrderKey)
+    val hasRemoteTagOrder = remote.prefs.containsKey(tagOrderKey)
+    if (hasLocalTagOrder || hasRemoteTagOrder) {
+        val localOrder = remapTagOrderPrefValue(local.prefs[tagOrderKey], localTagIdRemap, survivingTagIds)
+        val remoteOrder = remapTagOrderPrefValue(remote.prefs[tagOrderKey], remoteTagIdRemap, survivingTagIds)
+        val mergedOrderValue = (localOrder + remoteOrder).distinct().joinToString(",")
+        mergedPrefs[tagOrderKey] = mergedOrderValue
+    }
+
+    val prefsChangedForLocal = mergedPrefs.any { (k, v) ->
+        !isSensitiveOrDeviceLocalPref(k, v) && local.prefs[k] != v
+    }
+    val prefsChangedForRemote = mergedPrefs.any { (k, v) ->
+        !isSensitiveOrDeviceLocalPref(k, v) && remote.prefs[k] != v
     }
 
     val needsLocalApply = addedLocalManga > 0 ||
@@ -613,9 +787,11 @@ internal fun mergeBackupSnapshots(
         addedLocalBookmarks > 0 ||
         updatedLocalOverrides > 0 ||
         addedLocalTags > 0 ||
-        (remoteTagLinks - localTagLinks).isNotEmpty() ||
+        deletedLocalTags > 0 ||
+        tagLinksChangedForLocal ||
         updatedLocalSc > 0 ||
-        remote.prefs.any { (k, v) -> !isSensitiveOrDeviceLocalPref(k, v) && !local.prefs.containsKey(k) }
+        tombstonesChangedForLocal ||
+        prefsChangedForLocal
 
     val needsRemotePush = addedRemoteManga > 0 ||
         updatedRemoteProgress > 0 ||
@@ -626,9 +802,11 @@ internal fun mergeBackupSnapshots(
         addedRemoteBookmarks > 0 ||
         updatedRemoteOverrides > 0 ||
         addedRemoteTags > 0 ||
-        (localTagLinks - remoteTagLinks).isNotEmpty() ||
+        deletedRemoteTags > 0 ||
+        tagLinksChangedForRemote ||
         updatedRemoteSc > 0 ||
-        local.prefs.any { (k, v) -> !isSensitiveOrDeviceLocalPref(k, v) && remote.prefs[k] != v }
+        tombstonesChangedForRemote ||
+        prefsChangedForRemote
 
     val mergedVersion = maxOf(local.version, remote.version)
     val mergedMinCompat = maxOf(
@@ -644,6 +822,8 @@ internal fun mergeBackupSnapshots(
         putAll(local.unknownExtensions)
     }
     val mergedPresentSections = local.presentSections + remote.presentSections
+    val mergedTombstones = mergedTombMap.values
+        .sortedWith(compareBy<BackupSyncTombstoneRecord> { it.entityType }.thenBy { it.entityKey })
 
     return BackupMergeResult(
         merged = BackupSnapshot(
@@ -661,6 +841,7 @@ internal fun mergeBackupSnapshots(
             tags = mergedTags,
             mangaTags = mergedTagLinks,
             smartCollections = mergedSmartCollections.sortedWith(compareBy<BackupSmartCollectionRecord> { it.sortOrder }.thenByDescending { it.updatedAt }),
+            syncTombstones = mergedTombstones,
             minCompatibleVersion = mergedMinCompat,
             compatBaseline = mergedCompatBaseline,
             sourceAppVersion = mergedSourceAppVersion,
@@ -701,6 +882,7 @@ private val RESERVED_SNAPSHOT_KEYS = setOf(
     "tags",
     "mangaTags",
     "smartCollections",
+    "syncTombstones",
 )
 
 private val KNOWN_SECTION_KEYS = setOf(
@@ -715,6 +897,7 @@ private val KNOWN_SECTION_KEYS = setOf(
     "tags",
     "mangaTags",
     "smartCollections",
+    "syncTombstones",
 )
 
 internal fun encodeBackupSnapshotJson(snapshot: BackupSnapshot): ByteArray {
@@ -841,6 +1024,16 @@ internal fun encodeBackupSnapshotJson(snapshot: BackupSnapshot): ByteArray {
                     put("pinToBar", sc.pinToBar)
                     put("sortOrder", sc.sortOrder)
                     put("updatedAt", sc.updatedAt)
+                })
+            }
+        }
+        if (snapshot.syncTombstones.isNotEmpty()) {
+            putJsonArray("syncTombstones") {
+                for (t in snapshot.syncTombstones) add(buildJsonObject {
+                    put("entityType", t.entityType)
+                    put("entityKey", t.entityKey)
+                    put("state", t.state)
+                    put("updatedAt", t.updatedAt)
                 })
             }
         }
@@ -1007,6 +1200,19 @@ internal fun parseBackupSnapshotJson(jsonText: String): BackupSnapshot {
             updatedAt = o.long("updatedAt") ?: 0L,
         )
     }
+    val syncTombstones = root.arr("syncTombstones").mapNotNull { el ->
+        val o = el as? JsonObject ?: return@mapNotNull null
+        val entityType = o.str("entityType") ?: return@mapNotNull null
+        val entityKey = o.str("entityKey") ?: return@mapNotNull null
+        val state = o.long("state")?.toInt() ?: 0
+        val updatedAt = o.long("updatedAt") ?: 0L
+        BackupSyncTombstoneRecord(
+            entityType = entityType,
+            entityKey = entityKey,
+            state = state,
+            updatedAt = updatedAt,
+        )
+    }
     return BackupSnapshot(
         format = BackupManager.FORMAT_NAME,
         version = version,
@@ -1022,6 +1228,7 @@ internal fun parseBackupSnapshotJson(jsonText: String): BackupSnapshot {
         tags = tags,
         mangaTags = mangaTags,
         smartCollections = smartCollections,
+        syncTombstones = syncTombstones,
         minCompatibleVersion = minCompatibleVersion,
         compatBaseline = compatBaseline,
         sourceAppVersion = sourceAppVersion,

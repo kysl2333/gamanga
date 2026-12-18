@@ -1,6 +1,47 @@
 package app.gamanga.desktop.data
 
 import app.gamanga.desktop.core.AppLog
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * 预编译的中文/拼音搜索查询对象。
+ *
+ * CONSTRAINT: 批量过滤前通过 [ZhSearch.compile] 一次性完成归一化、分词与拼音目标位掩码构建，
+ * 避免随候选条目数重复分词与分配掩码数组。
+ */
+class CompiledZhQuery internal constructor(
+    val rawQuery: String,
+    internal val tokens: List<CompiledToken>,
+) {
+    internal class CompiledToken(
+        val normWord: String,
+        val pinyinTargetMasks: LongArray?,
+    )
+
+    val isEmpty: Boolean get() = tokens.isEmpty()
+
+    fun matches(title: String, author: String? = null): Boolean {
+        if (tokens.isEmpty()) return true
+        val titleRep = ZhSearch.candidateRepOf(title)
+        val authorRep = author?.takeIf { it.isNotBlank() }?.let(ZhSearch::candidateRepOf)
+        for (i in tokens.indices) {
+            val token = tokens[i]
+            if (titleRep.normalizedLower.contains(token.normWord) ||
+                (authorRep != null && authorRep.normalizedLower.contains(token.normWord))
+            ) {
+                continue
+            }
+            val targetMasks = token.pinyinTargetMasks
+            if (targetMasks != null) {
+                val matchedPinyin = ZhSearch.matchesPinyinTarget(titleRep, targetMasks) ||
+                    (authorRep != null && ZhSearch.matchesPinyinTarget(authorRep, targetMasks))
+                if (matchedPinyin) continue
+            }
+            return false
+        }
+        return true
+    }
+}
 
 /**
  * 中文搜索归一化（简繁互转 + 拼音首字母）。
@@ -54,6 +95,49 @@ object ZhSearch {
     /** 汉字 → 拼音首字母位掩码（bit 0..25 = a..z，bit 26..35 = 0..9）。空数组 = 资源缺失。 */
     private val hanziInitialsMask: LongArray get() = pinyinTable.masks
 
+    internal data class CandidateCacheStats(
+        val hits: Long,
+        val misses: Long,
+        val size: Int,
+        val capacity: Int,
+    )
+
+    internal class CandidateTextRep(
+        val raw: String,
+        val normalizedLower: String,
+    ) {
+        @Volatile
+        private var cachedFullMasks: LongArray? = null
+
+        @Volatile
+        private var cachedWordInitialMasks: LongArray? = null
+
+        fun fullMasks(pinyinMasks: LongArray): LongArray {
+            cachedFullMasks?.let { return it }
+            val built = buildTextMasks(raw, pinyinMasks, wordInitialsOnly = false)
+            cachedFullMasks = built
+            return built
+        }
+
+        fun wordInitialMasks(pinyinMasks: LongArray): LongArray {
+            cachedWordInitialMasks?.let { return it }
+            val built = buildTextMasks(raw, pinyinMasks, wordInitialsOnly = true)
+            cachedWordInitialMasks = built
+            return built
+        }
+    }
+
+    // CONSTRAINT: 候选文本归一化与拼音位掩码按有界 LRU 复用，防止大书架/实时输入持续重复分配且控制内存上限。
+    private const val CANDIDATE_CACHE_MAX_ENTRIES = 2048
+    private val EMPTY_LONG_ARRAY = LongArray(0)
+    private val candidateCacheLock = Any()
+    private val candidateCache = object : LinkedHashMap<String, CandidateTextRep>(256, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CandidateTextRep>?): Boolean =
+            size > CANDIDATE_CACHE_MAX_ENTRIES
+    }
+    private val candidateCacheHits = AtomicLong(0L)
+    private val candidateCacheMisses = AtomicLong(0L)
+
     /** 是否成功加载了字典（设置页/测试可据此判断简繁搜索是否生效）。 */
     val hasDictionary: Boolean get() = tradToSimp.isNotEmpty()
 
@@ -92,6 +176,30 @@ object ZhSearch {
     fun matches(title: String, query: String): Boolean = matches(title, null, query)
 
     /**
+     * 预编译查询词：一次性完成归一化、按空格分词以及 ASCII 字母/数字词的拼音目标位掩码构建。
+     * 批量过滤候选列表时优先复用返回对象，避免每条候选重复分词与分配。
+     */
+    fun compile(query: String): CompiledZhQuery {
+        val q = query.trim()
+        if (q.isEmpty()) return CompiledZhQuery(rawQuery = q, tokens = emptyList())
+        val words = q.split(' ', '\u3000').filter { it.isNotBlank() }
+        if (words.isEmpty()) return CompiledZhQuery(rawQuery = q, tokens = emptyList())
+        val pinyinLoaded = hanziInitialsMask.isNotEmpty()
+        val compiledTokens = ArrayList<CompiledZhQuery.CompiledToken>(words.size)
+        for (word in words) {
+            val normWord = normalize(word).lowercase()
+            val targetMasks = if (pinyinLoaded && word.all(::isAsciiAlnum)) {
+                val masks = LongArray(word.length) { i -> asciiAlnumMask(word[i]) }
+                if (masks.any { it == 0L }) null else masks
+            } else {
+                null
+            }
+            compiledTokens.add(CompiledZhQuery.CompiledToken(normWord = normWord, pinyinTargetMasks = targetMasks))
+        }
+        return CompiledZhQuery(rawQuery = q, tokens = compiledTokens)
+    }
+
+    /**
      * 书架搜索匹配（支持标题 + 作者联合检索、简繁归一化、多音字拼音首字母与中英数字混排）。
      *
      * 规则：
@@ -99,44 +207,80 @@ object ZhSearch {
      * 2. 每个词优先按简繁归一化后的忽略大小写 `contains` 匹配；
      * 3. 若词全由 ASCII 字母/数字组成，则额外尝试标题或作者的连续拼音首字母（含多音字与数字/字母原样保留）匹配。
      */
-    fun matches(title: String, author: String?, query: String): Boolean {
-        val q = query.trim()
-        if (q.isEmpty()) return true
-        val normTitle = normalize(title).lowercase()
-        val normAuthor = author?.takeIf { it.isNotBlank() }?.let { normalize(it).lowercase() }
-        val words = q.split(' ', '\u3000').filter { it.isNotBlank() }
-        if (words.isEmpty()) return true
+    fun matches(title: String, author: String?, query: String): Boolean =
+        compile(query).matches(title, author)
 
-        val pinyinLoaded = hanziInitialsMask.isNotEmpty()
-        return words.all { word ->
-            val normWord = normalize(word).lowercase()
-            if (normTitle.contains(normWord) || (normAuthor != null && normAuthor.contains(normWord))) {
-                return@all true
+    internal fun candidateRepOf(text: String): CandidateTextRep {
+        synchronized(candidateCacheLock) {
+            candidateCache[text]?.let {
+                candidateCacheHits.incrementAndGet()
+                return it
             }
-            if (pinyinLoaded && word.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' }) {
-                return@all matchesPinyinContiguous(title, word, wordInitialsOnly = false) ||
-                    matchesPinyinContiguous(title, word, wordInitialsOnly = true) ||
-                    (author != null && (
-                        matchesPinyinContiguous(author, word, wordInitialsOnly = false) ||
-                            matchesPinyinContiguous(author, word, wordInitialsOnly = true)
-                        ))
+        }
+        val built = CandidateTextRep(
+            raw = text,
+            normalizedLower = normalize(text).lowercase(),
+        )
+        synchronized(candidateCacheLock) {
+            candidateCache[text]?.let {
+                candidateCacheHits.incrementAndGet()
+                return it
             }
-            false
+            candidateCacheMisses.incrementAndGet()
+            candidateCache[text] = built
+            return built
         }
     }
 
-    private fun charMask(c: Char): Long = when {
+    internal fun matchesPinyinTarget(rep: CandidateTextRep, target: LongArray): Boolean {
+        if (target.isEmpty() || rep.raw.isEmpty()) return false
+        val pinyinMasks = hanziInitialsMask
+        if (pinyinMasks.isEmpty()) return false
+        return containsContiguousMasks(rep.fullMasks(pinyinMasks), target) ||
+            containsContiguousMasks(rep.wordInitialMasks(pinyinMasks), target)
+    }
+
+    internal fun clearCandidateCacheForTest() {
+        synchronized(candidateCacheLock) {
+            candidateCache.clear()
+            candidateCacheHits.set(0L)
+            candidateCacheMisses.set(0L)
+        }
+    }
+
+    internal fun candidateCacheStatsForTest(): CandidateCacheStats = synchronized(candidateCacheLock) {
+        CandidateCacheStats(
+            hits = candidateCacheHits.get(),
+            misses = candidateCacheMisses.get(),
+            size = candidateCache.size,
+            capacity = CANDIDATE_CACHE_MAX_ENTRIES,
+        )
+    }
+
+    private fun isAsciiAlnum(c: Char): Boolean =
+        c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9'
+
+    private fun asciiAlnumMask(c: Char): Long = when {
         c in 'a'..'z' -> 1L shl (c - 'a')
         c in 'A'..'Z' -> 1L shl (c - 'A')
         c in '0'..'9' -> 1L shl (26 + (c - '0'))
-        else -> if (hanziInitialsMask.isEmpty()) 0L else hanziInitialsMask[c.code]
+        else -> 0L
     }
 
-    private fun matchesPinyinContiguous(text: String, token: String, wordInitialsOnly: Boolean): Boolean {
-        if (token.isEmpty() || text.isEmpty()) return false
-        val target = LongArray(token.length) { i -> charMask(token[i]) }
-        if (target.any { it == 0L }) return false
-        val textMasks = LongArray(text.length)
+    private fun charMask(c: Char, pinyinMasks: LongArray): Long = when {
+        c in 'a'..'z' -> 1L shl (c - 'a')
+        c in 'A'..'Z' -> 1L shl (c - 'A')
+        c in '0'..'9' -> 1L shl (26 + (c - '0'))
+        else -> if (pinyinMasks.isEmpty()) 0L else pinyinMasks[c.code]
+    }
+
+    private fun buildTextMasks(
+        text: String,
+        pinyinMasks: LongArray,
+        wordInitialsOnly: Boolean,
+    ): LongArray {
+        if (text.isEmpty()) return EMPTY_LONG_ARRAY
+        val buf = LongArray(text.length)
         var count = 0
         var prevAsciiLetter = false
         for (c in text) {
@@ -145,11 +289,19 @@ object ZhSearch {
                 continue
             }
             prevAsciiLetter = isAsciiLetter
-            val m = charMask(c)
-            if (m != 0L) textMasks[count++] = m
+            val m = charMask(c, pinyinMasks)
+            if (m != 0L) buf[count++] = m
         }
-        if (count < target.size) return false
-        val limit = count - target.size
+        return when {
+            count == 0 -> EMPTY_LONG_ARRAY
+            count == buf.size -> buf
+            else -> buf.copyOf(count)
+        }
+    }
+
+    private fun containsContiguousMasks(textMasks: LongArray, target: LongArray): Boolean {
+        if (textMasks.size < target.size) return false
+        val limit = textMasks.size - target.size
         for (start in 0..limit) {
             var matched = true
             for (k in target.indices) {

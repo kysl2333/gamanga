@@ -15,6 +15,7 @@ import app.gamanga.desktop.core.translate.LocalOcrClient
 import app.gamanga.desktop.core.translate.LocalOcrPackId
 import app.gamanga.desktop.core.translate.LocalOcrPluginCatalog
 import app.gamanga.desktop.core.translate.LocalOcrSettings
+import app.gamanga.desktop.core.translate.OcrRecognizerTier
 import app.gamanga.desktop.core.translate.PluginDownloadMirror
 import app.gamanga.desktop.core.translate.TextBoxRect
 import app.gamanga.desktop.core.translate.TranslateTargetLang
@@ -471,10 +472,16 @@ class PluginAndTranslateTest {
         assertEquals(
             setOf(
                 LocalOcrPackId.INPAINT_LAMA_INT8,
-                LocalOcrPackId.OCR_HAYAI_V27_QUANT,
                 LocalOcrPackId.DETECTOR_FAST,
             ),
             optionals,
+        )
+        assertTrue(packs.none { it.id == LocalOcrPackId.OCR_HAYAI_V27_QUANT })
+        assertEquals(listOf(OcrRecognizerTier.PPOCR_V6_SMALL), OcrRecognizerTier.selectableEntries)
+        assertEquals(OcrRecognizerTier.PPOCR_V6_SMALL, OcrRecognizerTier.of(OcrRecognizerTier.HAYAI_V27_QUANT.id))
+        assertEquals(
+            OcrRecognizerTier.PPOCR_V6_SMALL,
+            LocalOcrClient.resolveEffectiveRecognizerTier(LocalOcrSettings(recognizerTier = OcrRecognizerTier.HAYAI_V27_QUANT)),
         )
         assertTrue(packs.none { it.title.contains("manga-ocr", ignoreCase = true) })
 

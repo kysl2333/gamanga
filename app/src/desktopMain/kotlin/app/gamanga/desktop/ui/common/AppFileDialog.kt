@@ -40,18 +40,21 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
@@ -89,12 +92,17 @@ import app.gamanga.desktop.ui.shell.DockIcons
 import app.gamanga.desktop.ui.theme.AppFont
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 
 enum class AppFileDialogMode {
     OPEN_FILE,
@@ -285,7 +293,7 @@ private fun AppFileDialogBody(
     val history = remember(startDir) { mutableStateListOf(startDir) }
     var historyIdx by remember(startDir) { mutableStateOf(0) }
 
-    var selected by remember { mutableStateOf<List<File>>(emptyList()) }
+    var selected by remember { mutableStateOf<List<FileEntrySnapshot>>(emptyList()) }
     var filterQuery by remember { mutableStateOf("") }
     var sortOrder by remember { mutableStateOf(FileSortOrder.NAME_ASC) }
     var viewStyle by remember {
@@ -317,11 +325,45 @@ private fun AppFileDialogBody(
     val normalizedExts = remember(request.extensions) {
         request.extensions.map { it.lowercase(Locale.ROOT).trimStart('.') }.toSet()
     }
-    val rawEntries = remember(dir.absolutePath, dirRefreshSeed) {
-        listDirectoryFiles(dir)
+    var rawEntries by remember { mutableStateOf<List<FileEntrySnapshot>>(emptyList()) }
+    var dirLoading by remember { mutableStateOf(true) }
+    var dirInaccessibleMessage by remember { mutableStateOf<String?>(null) }
+    val dirScope = rememberCoroutineScope()
+    val dirLoader = remember { DirectorySnapshotLoader() }
+    DisposableEffect(dirLoader) {
+        onDispose { dirLoader.cancelActive() }
+    }
+    // CONSTRAINT: 目录枚举与属性采集全部在 IO 一次性快照完成，并以导航代际号隔离迟到结果，
+    // 禁止在组合期或排序比较器中触碰磁盘 stat。
+    LaunchedEffect(dir.absolutePath, dirRefreshSeed) {
+        val targetDir = dir
+        dirLoader.launchLoad(
+            scope = dirScope,
+            dir = targetDir,
+            onLoading = {
+                dirLoading = true
+                dirInaccessibleMessage = null
+            },
+            onResult = { _, result ->
+                when (result) {
+                    is DirectorySnapshotResult.Loaded -> {
+                        rawEntries = result.entries
+                        dirInaccessibleMessage = null
+                        localError = null
+                        AppGraph.libraryRepository.setPrefAsync(lastDirPrefKey(request.scopeKey), targetDir.absolutePath)
+                    }
+                    is DirectorySnapshotResult.Inaccessible -> {
+                        rawEntries = emptyList()
+                        dirInaccessibleMessage = result.message
+                        localError = result.message
+                    }
+                }
+                dirLoading = false
+            },
+        )
     }
     val visibleEntries = remember(rawEntries, request.mode, normalizedExts, filterQuery, sortOrder) {
-        filterAndSortEntries(
+        filterAndSortEntrySnapshots(
             entries = rawEntries,
             directoriesOnly = request.mode == AppFileDialogMode.OPEN_DIRECTORY,
             extensions = normalizedExts,
@@ -330,16 +372,8 @@ private fun AppFileDialogBody(
         )
     }
 
-    LaunchedEffect(dir.absolutePath) {
-        AppGraph.libraryRepository.setPrefAsync(lastDirPrefKey(request.scopeKey), dir.absolutePath)
-    }
-
     fun navigateTo(target: File) {
         val norm = runCatching { target.toPath().toAbsolutePath().normalize().toFile() }.getOrDefault(target)
-        if (!norm.isDirectory) {
-            localError = "无法访问路径：${norm.path}（请确认磁盘或 SMB 网络共享已连接）"
-            return
-        }
         if (norm.absolutePath == dir.absolutePath) return
         while (history.size - 1 > historyIdx) {
             history.removeAt(history.lastIndex)
@@ -376,31 +410,31 @@ private fun AppFileDialogBody(
         dir.parentFile?.let(::navigateTo)
     }
 
-    fun openEntry(f: File) {
-        if (f.isDirectory) {
+    fun openEntry(entry: FileEntrySnapshot) {
+        if (entry.isDirectory) {
             if (request.mode == AppFileDialogMode.OPEN_DIRECTORY) {
-                selected = listOf(f)
+                selected = listOf(entry)
             } else {
-                navigateTo(f)
+                navigateTo(entry.file)
             }
         } else {
-            selected = listOf(f)
+            selected = listOf(entry)
             if (request.mode == AppFileDialogMode.SAVE_FILE) {
-                fileNameInput = f.name
+                fileNameInput = entry.name
             }
         }
         localError = null
     }
 
-    fun confirmEntry(f: File) {
-        if (f.isDirectory) {
-            navigateTo(f)
+    fun confirmEntry(entry: FileEntrySnapshot) {
+        if (entry.isDirectory) {
+            navigateTo(entry.file)
             return
         }
         if (request.mode == AppFileDialogMode.OPEN_FILE || request.mode == AppFileDialogMode.PICK_COVER) {
-            onPickFiles(listOf(f))
+            onPickFiles(listOf(entry.file))
         } else if (request.mode == AppFileDialogMode.SAVE_FILE) {
-            fileNameInput = f.name
+            fileNameInput = entry.name
         }
     }
 
@@ -412,9 +446,10 @@ private fun AppFileDialogBody(
         }
     }
 
-    val dirTarget = remember(dir.absolutePath, selected, request.mode) {
+    val dirTarget = remember(dir.absolutePath, selected, request.mode, dirLoading, dirInaccessibleMessage) {
         if (request.mode == AppFileDialogMode.OPEN_DIRECTORY) {
-            selected.firstOrNull { it.isDirectory } ?: dir
+            selected.firstOrNull { it.isDirectory }?.file
+                ?: dir.takeIf { !dirLoading && dirInaccessibleMessage == null }
         } else {
             null
         }
@@ -423,7 +458,7 @@ private fun AppFileDialogBody(
     val canConfirm = !request.busy && when {
         request.mode == AppFileDialogMode.PICK_COVER && urlMode -> urlInput.isNotBlank()
         request.mode == AppFileDialogMode.SAVE_FILE -> saveTargetFile != null
-        request.mode == AppFileDialogMode.OPEN_DIRECTORY -> dirTarget?.isDirectory == true
+        request.mode == AppFileDialogMode.OPEN_DIRECTORY -> dirTarget != null
         else -> selected.any { it.isFile }
     }
 
@@ -440,7 +475,7 @@ private fun AppFileDialogBody(
                 dirTarget?.let { onPickFiles(listOf(it)) }
             }
             else -> {
-                val files = selected.filter { it.isFile }
+                val files = selected.filter { it.isFile }.map { it.file }
                 if (files.isNotEmpty()) onPickFiles(files)
             }
         }
@@ -646,7 +681,7 @@ private fun AppFileDialogBody(
                                                         navigateTo(target)
                                                     } else if (target.isFile) {
                                                         target.parentFile?.let(::navigateTo)
-                                                        openEntry(target)
+                                                        openEntry(snapshotFileEntry(target))
                                                     } else {
                                                         localError = "找不到路径：$raw"
                                                     }
@@ -841,7 +876,43 @@ private fun AppFileDialogBody(
                             .clip(RoundedCornerShape(Tokens.Radius.Control))
                             .background(Tokens.Color.BgSunken),
                     ) {
-                        if (visibleEntries.isEmpty()) {
+                        if (dirLoading && visibleEntries.isEmpty()) {
+                            Column(
+                                Modifier.align(Alignment.Center).padding(Tokens.Space.Lg),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(20.dp),
+                                    strokeWidth = 2.dp,
+                                    color = Tokens.Color.Indicator,
+                                )
+                                MixText(
+                                    text = "正在读取目录…",
+                                    style = Tokens.Type.Caption.toTextStyle(),
+                                    color = Tokens.Color.TextSecondary,
+                                )
+                            }
+                        } else if (dirInaccessibleMessage != null) {
+                            Column(
+                                Modifier.align(Alignment.Center).padding(Tokens.Space.Lg),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                MixText(
+                                    text = dirInaccessibleMessage ?: "无法访问当前目录",
+                                    style = Tokens.Type.Body.toTextStyle(),
+                                    color = Tokens.Color.Danger,
+                                    textAlign = TextAlign.Center,
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                MixText(
+                                    text = "可在左侧切换位置、返回上级目录，或点右上角「系统框…」",
+                                    style = Tokens.Type.Caption.toTextStyle(),
+                                    color = Tokens.Color.TextTertiary,
+                                    textAlign = TextAlign.Center,
+                                )
+                            }
+                        } else if (visibleEntries.isEmpty()) {
                             Column(
                                 Modifier.align(Alignment.Center).padding(Tokens.Space.Lg),
                                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -869,12 +940,12 @@ private fun AppFileDialogBody(
                                 verticalArrangement = Arrangement.spacedBy(10.dp),
                                 modifier = Modifier.fillMaxSize().padding(end = 10.dp),
                             ) {
-                                items(visibleEntries, key = { it.absolutePath }) { f ->
+                                items(visibleEntries, key = { it.absolutePath }) { entry ->
                                     EntryGridCard(
-                                        file = f,
-                                        selected = selected.any { it.absolutePath == f.absolutePath },
-                                        onOpen = { openEntry(f) },
-                                        onConfirm = { confirmEntry(f) },
+                                        entry = entry,
+                                        selected = selected.any { it.absolutePath == entry.absolutePath },
+                                        onOpen = { openEntry(entry) },
+                                        onConfirm = { confirmEntry(entry) },
                                     )
                                 }
                             }
@@ -889,12 +960,12 @@ private fun AppFileDialogBody(
                                 contentPadding = PaddingValues(6.dp),
                                 modifier = Modifier.fillMaxSize().padding(end = 10.dp),
                             ) {
-                                items(visibleEntries, key = { it.absolutePath }) { f ->
+                                items(visibleEntries, key = { it.absolutePath }) { entry ->
                                     EntryListRow(
-                                        file = f,
-                                        selected = selected.any { it.absolutePath == f.absolutePath },
-                                        onOpen = { openEntry(f) },
-                                        onConfirm = { confirmEntry(f) },
+                                        entry = entry,
+                                        selected = selected.any { it.absolutePath == entry.absolutePath },
+                                        onOpen = { openEntry(entry) },
+                                        onConfirm = { confirmEntry(entry) },
                                     )
                                 }
                             }
@@ -1000,7 +1071,7 @@ private fun AppFileDialogBody(
 @Composable
 private fun PreviewInspectorPane(
     mode: AppFileDialogMode,
-    selected: File?,
+    selected: FileEntrySnapshot?,
     currentDir: File,
     saveTarget: File?,
     dirTarget: File?,
@@ -1011,7 +1082,7 @@ private fun PreviewInspectorPane(
         selected?.absolutePath,
     ) {
         value = PreviewMeta()
-        val f = selected ?: return@produceState
+        val f = selected?.file ?: return@produceState
         value = withContext(Dispatchers.IO) { loadPreviewMeta(f) }
     }
 
@@ -1053,7 +1124,7 @@ private fun PreviewInspectorPane(
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     Icon(
-                        imageVector = iconForFile(selected),
+                        imageVector = iconForEntry(selected),
                         contentDescription = null,
                         tint = Tokens.Color.AccentText,
                         modifier = Modifier.size(34.dp),
@@ -1137,17 +1208,21 @@ private fun PreviewInspectorPane(
 
 @Composable
 private fun EntryGridCard(
-    file: File,
+    entry: FileEntrySnapshot,
     selected: Boolean,
     onOpen: () -> Unit,
     onConfirm: () -> Unit,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    val thumb by produceState<ImageBitmap?>(initialValue = null, file.absolutePath) {
-        value = withContext(Dispatchers.IO) { loadGridThumbnail(file) }
+    val thumb by produceState<ImageBitmap?>(initialValue = null, entry.absolutePath) {
+        value = if (entry.isFile && entry.extensionLower in ImagePreviewExts) {
+            withContext(Dispatchers.IO) { loadGridThumbnail(entry.file) }
+        } else {
+            null
+        }
     }
-    var lastClickAt by remember(file.absolutePath) { mutableStateOf(0L) }
+    var lastClickAt by remember(entry.absolutePath) { mutableStateOf(0L) }
     val shape = RoundedCornerShape(10.dp)
     val bg by animateColorAsState(
         targetValue = when {
@@ -1193,22 +1268,22 @@ private fun EntryGridCard(
             if (thumb != null) {
                 Image(
                     bitmap = thumb!!,
-                    contentDescription = file.name,
+                    contentDescription = entry.name,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize(),
                 )
             } else {
                 Icon(
-                    imageVector = iconForFile(file),
+                    imageVector = iconForEntry(entry),
                     contentDescription = null,
-                    tint = if (file.isDirectory) Tokens.Color.AccentText else Tokens.Color.TextSecondary,
+                    tint = if (entry.isDirectory) Tokens.Color.AccentText else Tokens.Color.TextSecondary,
                     modifier = Modifier.size(28.dp),
                 )
             }
         }
         Spacer(Modifier.height(6.dp))
         MixText(
-            text = file.name,
+            text = entry.name,
             style = Tokens.Type.Micro.toTextStyle().copy(fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal),
             color = if (selected) Tokens.Color.AccentText else Tokens.Color.TextPrimary,
             maxLines = 2,
@@ -1220,7 +1295,7 @@ private fun EntryGridCard(
 
 @Composable
 private fun EntryListRow(
-    file: File,
+    entry: FileEntrySnapshot,
     selected: Boolean,
     onOpen: () -> Unit,
     onConfirm: () -> Unit,
@@ -1236,7 +1311,7 @@ private fun EntryListRow(
         animationSpec = tween(140),
         label = "listRowBg",
     )
-    var lastClickAt by remember(file.absolutePath) { mutableStateOf(0L) }
+    var lastClickAt by remember(entry.absolutePath) { mutableStateOf(0L) }
     val dateFmt = remember { SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.ROOT) }
 
     Row(
@@ -1261,14 +1336,14 @@ private fun EntryListRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(
-            imageVector = iconForFile(file),
+            imageVector = iconForEntry(entry),
             contentDescription = null,
-            tint = if (file.isDirectory) Tokens.Color.AccentText else Tokens.Color.TextTertiary,
+            tint = if (entry.isDirectory) Tokens.Color.AccentText else Tokens.Color.TextTertiary,
             modifier = Modifier.size(15.dp),
         )
         Spacer(Modifier.width(Tokens.Space.Sm))
         MixText(
-            text = file.name,
+            text = entry.name,
             style = Tokens.Type.Caption.toTextStyle(),
             color = if (selected) Tokens.Color.AccentText else Tokens.Color.TextPrimary,
             maxLines = 1,
@@ -1277,14 +1352,14 @@ private fun EntryListRow(
         )
         Spacer(Modifier.width(Tokens.Space.Sm))
         MixText(
-            text = dateFmt.format(Date(file.lastModified())),
+            text = dateFmt.format(Date(entry.lastModified)),
             style = Tokens.Type.Micro.toTextStyle().copy(fontFeatureSettings = "tnum"),
             color = Tokens.Color.TextTertiary,
         )
-        if (file.isFile) {
+        if (entry.isFile) {
             Spacer(Modifier.width(Tokens.Space.Md))
             MixText(
-                text = humanSize(file.length()),
+                text = humanSize(entry.length),
                 style = Tokens.Type.Micro.toTextStyle().copy(fontFeatureSettings = "tnum"),
                 color = Tokens.Color.TextSecondary,
                 modifier = Modifier.width(64.dp),
@@ -1617,33 +1692,154 @@ internal fun splitPathBreadcrumbs(dir: File): List<PathBreadcrumb> {
     return chain.asReversed()
 }
 
-internal fun filterAndSortEntries(
-    entries: List<File>,
+internal data class FileEntrySnapshot(
+    val file: File,
+    val absolutePath: String,
+    val name: String,
+    val extensionLower: String,
+    val isDirectory: Boolean,
+    val isFile: Boolean,
+    val isHidden: Boolean,
+    val lastModified: Long,
+    val length: Long,
+)
+
+internal sealed class DirectorySnapshotResult {
+    data class Loaded(val dir: File, val entries: List<FileEntrySnapshot>) : DirectorySnapshotResult()
+    data class Inaccessible(val dir: File, val message: String) : DirectorySnapshotResult()
+}
+
+internal fun snapshotFileEntry(file: File): FileEntrySnapshot {
+    val isDir = runCatching { file.isDirectory }.getOrDefault(false)
+    val isRegularFile = !isDir && runCatching { file.isFile }.getOrDefault(false)
+    val hidden = runCatching { file.isHidden }.getOrDefault(false)
+    val modified = runCatching { file.lastModified() }.getOrDefault(0L)
+    val size = if (isRegularFile) runCatching { file.length() }.getOrDefault(0L) else 0L
+    return FileEntrySnapshot(
+        file = file,
+        absolutePath = file.absolutePath,
+        name = file.name,
+        extensionLower = file.extension.lowercase(Locale.ROOT),
+        isDirectory = isDir,
+        isFile = isRegularFile,
+        isHidden = hidden,
+        lastModified = modified,
+        length = size,
+    )
+}
+
+internal fun loadDirectorySnapshot(dir: File): DirectorySnapshotResult {
+    val accessibleDir = runCatching { dir.isDirectory }.getOrDefault(false)
+    if (!accessibleDir) {
+        return DirectorySnapshotResult.Inaccessible(
+            dir = dir,
+            message = "无法访问路径：${dir.path}（请确认磁盘或 SMB 网络共享已连接）",
+        )
+    }
+    val raw = runCatching { dir.listFiles() }.getOrNull()
+        ?: return DirectorySnapshotResult.Inaccessible(
+            dir = dir,
+            message = "无法读取目录内容：${dir.path}（请检查访问权限或网络共享连接）",
+        )
+    val snapshots = ArrayList<FileEntrySnapshot>(raw.size)
+    for (child in raw) {
+        snapshots.add(snapshotFileEntry(child))
+    }
+    return DirectorySnapshotResult.Loaded(dir = dir, entries = snapshots)
+}
+
+/**
+ * 异步目录快照加载协调器：每次导航递增代际号并取消前一次在飞加载，隔离迟到结果。
+ */
+internal class DirectorySnapshotLoader(
+    private val loadOnIo: suspend (File) -> DirectorySnapshotResult = { dir ->
+        withContext(Dispatchers.IO) { loadDirectorySnapshot(dir) }
+    },
+) {
+    private val generation = AtomicLong(0L)
+    private val activeJobLock = Any()
+    private var activeJob: Job? = null
+
+    fun currentGeneration(): Long = generation.get()
+
+    fun launchLoad(
+        scope: CoroutineScope,
+        dir: File,
+        onLoading: (gen: Long) -> Unit,
+        onResult: (gen: Long, result: DirectorySnapshotResult) -> Unit,
+    ): Long {
+        val gen = generation.incrementAndGet()
+        synchronized(activeJobLock) {
+            activeJob?.cancel()
+            activeJob = null
+        }
+        onLoading(gen)
+        val job = scope.launch {
+            val result = loadOnIo(dir)
+            if (generation.get() == gen && isActive) {
+                onResult(gen, result)
+            }
+        }
+        synchronized(activeJobLock) {
+            if (generation.get() == gen) {
+                activeJob = job
+            } else {
+                job.cancel()
+            }
+        }
+        return gen
+    }
+
+    fun cancelActive() {
+        generation.incrementAndGet()
+        synchronized(activeJobLock) {
+            activeJob?.cancel()
+            activeJob = null
+        }
+    }
+}
+
+internal fun filterAndSortEntrySnapshots(
+    entries: List<FileEntrySnapshot>,
     directoriesOnly: Boolean,
     extensions: Set<String>,
     query: String,
     sortOrder: FileSortOrder,
-): List<File> {
+): List<FileEntrySnapshot> {
     val q = query.trim()
     val normalized = extensions.map { it.lowercase(Locale.ROOT).trimStart('.') }.toSet()
-    val filtered = entries.filter { f ->
-        if (f.isHidden || f.name.startsWith('.')) return@filter false
-        if (directoriesOnly && !f.isDirectory) return@filter false
-        if (f.isFile && normalized.isNotEmpty() && f.extension.lowercase(Locale.ROOT) !in normalized) return@filter false
-        if (q.isNotEmpty() && !f.name.contains(q, ignoreCase = true)) return@filter false
+    val filtered = entries.filter { entry ->
+        if (entry.isHidden || entry.name.startsWith('.')) return@filter false
+        if (directoriesOnly && !entry.isDirectory) return@filter false
+        if (entry.isFile && normalized.isNotEmpty() && entry.extensionLower !in normalized) return@filter false
+        if (q.isNotEmpty() && !entry.name.contains(q, ignoreCase = true)) return@filter false
         true
     }
     val comparator = when (sortOrder) {
-        FileSortOrder.NAME_ASC -> Comparator<File> { a, b -> naturalCompare(a.name, b.name) }
-        FileSortOrder.MODIFIED_DESC -> Comparator<File> { a, b -> b.lastModified().compareTo(a.lastModified()) }
+        FileSortOrder.NAME_ASC -> Comparator<FileEntrySnapshot> { a, b -> naturalCompare(a.name, b.name) }
+        FileSortOrder.MODIFIED_DESC -> Comparator<FileEntrySnapshot> { a, b -> b.lastModified.compareTo(a.lastModified) }
             .thenComparator { a, b -> naturalCompare(a.name, b.name) }
-        FileSortOrder.SIZE_DESC -> Comparator<File> { a, b -> b.length().compareTo(a.length()) }
+        FileSortOrder.SIZE_DESC -> Comparator<FileEntrySnapshot> { a, b -> b.length.compareTo(a.length) }
             .thenComparator { a, b -> naturalCompare(a.name, b.name) }
     }
     val dirs = filtered.filter { it.isDirectory }.sortedWith(comparator)
     val files = filtered.filter { it.isFile }.sortedWith(comparator)
     return dirs + files
 }
+
+internal fun filterAndSortEntries(
+    entries: List<File>,
+    directoriesOnly: Boolean,
+    extensions: Set<String>,
+    query: String,
+    sortOrder: FileSortOrder,
+): List<File> = filterAndSortEntrySnapshots(
+    entries = entries.map(::snapshotFileEntry),
+    directoriesOnly = directoriesOnly,
+    extensions = extensions,
+    query = query,
+    sortOrder = sortOrder,
+).map { it.file }
 
 internal fun resolveSaveTarget(dir: File, rawName: String, requiredExt: String?): File? {
     val trimmed = rawName.trim()
@@ -1662,15 +1858,12 @@ internal fun resolveSaveTarget(dir: File, rawName: String, requiredExt: String?)
 private val ImagePreviewExts = setOf("jpg", "jpeg", "png", "webp", "bmp", "gif")
 private val ArchivePreviewExts = app.gamanga.desktop.source.SUPPORTED_ARCHIVE_EXTS
 
-private fun iconForFile(file: File): ImageVector = when {
-    file.isDirectory -> DockIcons.Folder
-    file.extension.lowercase(Locale.ROOT) in ImagePreviewExts -> DockIcons.Picture
-    file.extension.lowercase(Locale.ROOT) in ArchivePreviewExts -> DockIcons.Archive
+private fun iconForEntry(entry: FileEntrySnapshot): ImageVector = when {
+    entry.isDirectory -> DockIcons.Folder
+    entry.extensionLower in ImagePreviewExts -> DockIcons.Picture
+    entry.extensionLower in ArchivePreviewExts -> DockIcons.Archive
     else -> DockIcons.Toc
 }
-
-private fun listDirectoryFiles(dir: File): List<File> =
-    runCatching { dir.listFiles()?.toList().orEmpty() }.getOrDefault(emptyList())
 
 private suspend fun loadGridThumbnail(file: File): ImageBitmap? {
     if (!file.isFile) return null

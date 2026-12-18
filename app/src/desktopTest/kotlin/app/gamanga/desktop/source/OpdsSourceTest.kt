@@ -2,7 +2,10 @@ package app.gamanga.desktop.source
 
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.test.assertFailsWith
 
 class OpdsSourceTest {
 
@@ -220,5 +223,116 @@ class OpdsSourceTest {
         assertEquals(null, decodeOpdsChapterRef("urls:file:///C:/secret.png\ncbz://local.cbz!/1.png"))
         assertEquals(null, decodeOpdsChapterRef("pse:2:0:cbz://local.cbz!/{pageNumber}.jpg"))
         assertEquals(null, decodeOpdsChapterRef("pse:2:0:file:///C:/{pageNumber}.jpg"))
+    }
+
+    @Test
+    fun `accepts valid empty atom feeds with standard namespaces and empty opds2 catalog`() {
+        val emptyAtomWithTitle = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <feed xmlns="http://www.w3.org/2005/Atom">
+              <title>Empty Library</title>
+            </feed>
+        """.trimIndent()
+        val parsed1 = parseOpdsFeed(emptyAtomWithTitle, "http://nas.local:8080/opds")
+        assertEquals("Empty Library", parsed1.title)
+        assertTrue(parsed1.entries.isEmpty())
+
+        val bareAtomNs = """<feed xmlns="http://www.w3.org/2005/Atom"/>"""
+        assertTrue(parseOpdsFeed(bareAtomNs, "http://nas.local:8080/opds").entries.isEmpty())
+
+        val noNsAtom = """<feed><title>Legacy Empty</title></feed>"""
+        assertEquals("Legacy Empty", parseOpdsFeed(noNsAtom, "http://nas.local:8080/opds").title)
+
+        val emptyOpds2 = """{"metadata":{"title":"Empty OPDS2"},"publications":[]}"""
+        val parsed2 = parseOpdsFeed(emptyOpds2, "http://nas.local:8080/opds/v2")
+        assertEquals("Empty OPDS2", parsed2.title)
+        assertTrue(parsed2.entries.isEmpty())
+    }
+
+    @Test
+    fun `throws OpdsFormatException on login html, malformed xml, non-opds json, and unexpected root`() {
+        val htmlLogin = "<html><body><h1>Please Sign In</h1></body></html>"
+        assertFailsWith<OpdsFormatException> {
+            parseOpdsFeed(htmlLogin, "http://nas.local:8080/opds")
+        }
+
+        val malformedXml = "<feed xmlns=\"http://www.w3.org/2005/Atom\"><title>Broken"
+        assertFailsWith<OpdsFormatException> {
+            parseOpdsFeed(malformedXml, "http://nas.local:8080/opds")
+        }
+
+        val wrongNsXml = """<feed xmlns="http://www.w3.org/1999/xhtml"><title>XHTML</title></feed>"""
+        assertFailsWith<OpdsFormatException> {
+            parseOpdsFeed(wrongNsXml, "http://nas.local:8080/opds")
+        }
+
+        val plainTextError = "502 Bad Gateway"
+        assertFailsWith<OpdsFormatException> {
+            parseOpdsFeed(plainTextError, "http://nas.local:8080/opds")
+        }
+
+        val arbitraryJson = """{"error":"unauthorized","code":401}"""
+        assertFailsWith<OpdsFormatException> {
+            parseOpdsFeed(arbitraryJson, "http://nas.local:8080/opds/v2")
+        }
+    }
+
+    @Test
+    fun `rejects oversized feed, excessive nesting depth, and over-budget page expansion`(): Unit = runBlocking {
+        val oversizedBody = "<feed xmlns=\"http://www.w3.org/2005/Atom\"><title>" +
+            "a".repeat(OPDS_MAX_FEED_BYTES + 16) + "</title></feed>"
+        assertFailsWith<OpdsFormatException> {
+            parseOpdsFeed(oversizedBody, "http://nas.local:8080/opds")
+        }
+
+        val deepXml = buildString {
+            append("<feed xmlns=\"http://www.w3.org/2005/Atom\"><title>Deep</title>")
+            repeat(OPDS_MAX_NESTING_DEPTH + 2) { append("<a>") }
+            repeat(OPDS_MAX_NESTING_DEPTH + 2) { append("</a>") }
+            append("</feed>")
+        }
+        assertFailsWith<OpdsFormatException> {
+            parseOpdsFeed(deepXml, "http://nas.local:8080/opds")
+        }
+
+        val deepJson = "{".repeat(OPDS_MAX_NESTING_DEPTH + 2) + "}".repeat(OPDS_MAX_NESTING_DEPTH + 2)
+        assertFailsWith<OpdsFormatException> {
+            parseOpdsFeed(deepJson, "http://nas.local:8080/opds/v2")
+        }
+
+        val hugePseXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <feed xmlns="http://www.w3.org/2005/Atom" xmlns:pse="http://vaemendis.net/opds-pse/ns">
+              <title>Huge</title>
+              <entry>
+                <title>Too Many Pages</title>
+                <id>urn:book:huge</id>
+                <link rel="http://vaemendis.net/opds-pse/stream"
+                      type="image/jpeg"
+                      href="/opds/book/huge/page/{pageNumber}"
+                      pse:count="${OPDS_MAX_PAGES_PER_CHAPTER + 1}" />
+              </entry>
+            </feed>
+        """.trimIndent()
+        assertFailsWith<OpdsFormatException> {
+            parseOpdsFeed(hugePseXml, "http://nas.local:8080/opds")
+        }
+
+        val persistedOverBudgetPse = "pse:${OPDS_MAX_PAGES_PER_CHAPTER + 50}:0:http://nas.local:8080/page/{pageNumber}"
+        assertNull(decodeOpdsChapterRef(persistedOverBudgetPse))
+        val source = OpdsSource(
+            baseUrl = "http://nas.local:8080/opds",
+            fetcher = { _, _ -> error("should not fetch network") },
+        )
+        assertFailsWith<OpdsFormatException> {
+            source.pages(persistedOverBudgetPse)
+        }
+
+        val persistedOverBudgetUrls = "urls:" + (1..(OPDS_MAX_PAGES_PER_CHAPTER + 1))
+            .joinToString("\n") { "http://nas.local:8080/p/$it.jpg" }
+        assertNull(decodeOpdsChapterRef(persistedOverBudgetUrls))
+        assertFailsWith<OpdsFormatException> {
+            source.pages(persistedOverBudgetUrls)
+        }
     }
 }

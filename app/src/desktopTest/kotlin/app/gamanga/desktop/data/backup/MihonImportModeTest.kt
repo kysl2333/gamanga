@@ -284,4 +284,115 @@ class MihonImportModeTest {
         assertEquals(2, report.mangaImported, "进度回调抛异常不能让整批导入中断")
         assertEquals(2, db.mangaQueries.selectAllManga().executeAsList().size, "两本书都要真的落库")
     }
+
+    private fun backupBytesWithHistory(lastReadAt: Long?): ByteArray {
+        val c1Url = "https://komiic.cc/comic/42/ch/1"
+        val c1 = Proto()
+            .string(1, c1Url)
+            .string(2, "第1话")
+            .bool(4, true)
+            .long(6, 7L)
+            .string(9, "1")
+            .build()
+        val c2 = Proto()
+            .string(1, "https://komiic.cc/comic/42/ch/2")
+            .string(2, "第2话")
+            .bool(4, false)
+            .string(9, "2")
+            .build()
+        val manga = Proto()
+            .string(2, "https://komiic.cc/comic/42")
+            .string(3, "测试作品")
+            .bytes(16, c1)
+            .bytes(16, c2)
+            .apply {
+                if (lastReadAt != null) {
+                    val hist = Proto()
+                        .string(1, c1Url)
+                        .long(2, lastReadAt)
+                        .build()
+                    bytes(17, hist)
+                }
+            }
+            .bool(100, true)
+            .build()
+        return gzip(Proto().bytes(1, manga).build())
+    }
+
+    @Test
+    fun `default progress policy preserves existing progress when backup lacks newer timestamp`() = runTest {
+        val db = newDb()
+        val repo = LibraryRepository(db)
+        val mgr = manager(db, repo)
+
+        // 先在本地建立已有书目、第 2 话已读、且已有较新进度
+        repo.importFromSource(
+            type = SourceType.KOMIIC,
+            manga = SourceManga("42", "本地作品", null, null),
+            chapters = FakeAdapter().chapters("42"),
+        )
+        db.mangaQueries.markChapterReadAt(5_000L, "komiic:42#42-c2")
+        db.mangaQueries.upsertProgress("komiic:42", "komiic:42#42-c2", 12L, 20L, 5_000L)
+
+        // 1. 备份无历史时间戳 -> 保留本机进度，不覆盖；已有已读保留，第 1 话补标已读
+        mgr.importMihonSelection(
+            bytes = backupBytesWithHistory(lastReadAt = null),
+            choices = listOf(choice()),
+            mode = MihonImportMode.SHELF_ONLY,
+        )
+        val pAfterNoTs = assertNotNull(repo.progressOf("komiic:42"))
+        assertEquals("komiic:42#42-c2", pAfterNoTs.chapterId)
+        assertEquals(12, pAfterNoTs.page)
+        val chs = db.mangaQueries.selectChaptersByManga("komiic:42").executeAsList().associateBy { it.id }
+        assertEquals(1L, chs["komiic:42#42-c1"]?.isRead)
+        assertEquals(1L, chs["komiic:42#42-c2"]?.isRead)
+
+        // 2. 备份时间戳更旧 (2000 < 5000) -> 依然保留本机进度
+        mgr.importMihonSelection(
+            bytes = backupBytesWithHistory(lastReadAt = 2_000L),
+            choices = listOf(choice()),
+            mode = MihonImportMode.SHELF_ONLY,
+        )
+        val pAfterOlderTs = assertNotNull(repo.progressOf("komiic:42"))
+        assertEquals("komiic:42#42-c2", pAfterOlderTs.chapterId)
+        assertEquals(12, pAfterOlderTs.page)
+
+        // 3. 备份时间戳更新 (9000 > 5000) -> 采用备份进度与源时间戳
+        mgr.importMihonSelection(
+            bytes = backupBytesWithHistory(lastReadAt = 9_000L),
+            choices = listOf(choice()),
+            mode = MihonImportMode.SHELF_ONLY,
+        )
+        val pAfterNewerTs = assertNotNull(repo.progressOf("komiic:42"))
+        assertEquals("komiic:42#42-c1", pAfterNewerTs.chapterId)
+        assertEquals(7, pAfterNewerTs.page)
+        assertEquals(9_000L, db.mangaQueries.selectProgressByManga("komiic:42").executeAsOne().updatedAt)
+    }
+
+    @Test
+    fun `explicit overwrite progress policy replaces existing progress while keeping read flags`() = runTest {
+        val db = newDb()
+        val repo = LibraryRepository(db)
+        val mgr = manager(db, repo)
+
+        repo.importFromSource(
+            type = SourceType.KOMIIC,
+            manga = SourceManga("42", "本地作品", null, null),
+            chapters = FakeAdapter().chapters("42"),
+        )
+        db.mangaQueries.markChapterReadAt(5_000L, "komiic:42#42-c2")
+        db.mangaQueries.upsertProgress("komiic:42", "komiic:42#42-c2", 12L, 20L, 5_000L)
+
+        mgr.importMihonSelection(
+            bytes = backupBytesWithHistory(lastReadAt = null),
+            choices = listOf(choice()),
+            mode = MihonImportMode.SHELF_ONLY,
+            progressPolicy = MihonProgressConflictPolicy.OVERWRITE_EXISTING,
+        )
+        val p = assertNotNull(repo.progressOf("komiic:42"))
+        assertEquals("komiic:42#42-c1", p.chapterId)
+        assertEquals(7, p.page)
+        val chs = db.mangaQueries.selectChaptersByManga("komiic:42").executeAsList().associateBy { it.id }
+        assertEquals(1L, chs["komiic:42#42-c2"]?.isRead, "覆盖进度时不得清除已有已读标记")
+    }
 }

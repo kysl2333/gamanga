@@ -247,18 +247,22 @@ internal fun UpscaleSettingsCard(
                                 onClick = {
                                     confirm("卸载「${spec.title}」模型文件？") {
                                         scope.launch {
-                                            val freed = MangaUpscalePluginManager.uninstallModel(spec.id)
+                                            val res = MangaUpscalePluginManager.uninstallModel(spec.id)
                                             refreshTick++
-                                            if (settings.model == spec.id) {
-                                                val fallback = UpscaleModelId.entries.firstOrNull {
-                                                    it != spec.id && MangaUpscalePluginManager.isModelInstalled(it)
+                                            res.onSuccess { freed ->
+                                                if (settings.model == spec.id) {
+                                                    val fallback = UpscaleModelId.entries.firstOrNull {
+                                                        it != spec.id && MangaUpscalePluginManager.isModelInstalled(it)
+                                                    }
+                                                    updateSettings(
+                                                        if (fallback != null) settings.copy(model = fallback)
+                                                        else settings.copy(enabled = false),
+                                                    )
                                                 }
-                                                updateSettings(
-                                                    if (fallback != null) settings.copy(model = fallback)
-                                                    else settings.copy(enabled = false),
-                                                )
+                                                say("已卸载 ${spec.title}（释放 ${DownloadManager.formatBytes(freed)}）", false)
+                                            }.onFailure { err ->
+                                                say("卸载失败：${err.message}", true)
                                             }
-                                            say("已卸载 ${spec.title}（释放 ${DownloadManager.formatBytes(freed)}）", false)
                                         }
                                     }
                                 },

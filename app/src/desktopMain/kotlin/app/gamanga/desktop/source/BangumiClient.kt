@@ -1,7 +1,9 @@
 package app.gamanga.desktop.source
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -64,6 +66,7 @@ object BangumiClient {
         val authPolicy = if (token.isNotBlank()) AuthHeaderPolicy.ExplicitOnly(setOf(base)) else AuthHeaderPolicy.None
         var lastErr: Throwable? = null
         for (attempt in 0..1) {
+            currentCoroutineContext().ensureActive()
             if (attempt > 0) delay(700)
             val response = try {
                 Http.executeRaw(
@@ -74,6 +77,7 @@ object BangumiClient {
                     sourceType = null,
                     timeoutMillis = 20_000L,
                     authPolicy = authPolicy,
+                    maxBodyBytes = 4L * 1024L * 1024L,
                 )
             } catch (e: java.io.IOException) {
                 lastErr = e

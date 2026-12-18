@@ -23,6 +23,7 @@ import app.gamanga.desktop.ui.reader.PageSpread
 import app.gamanga.desktop.ui.reader.readerPageVisible
 import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import java.net.InetSocketAddress
@@ -460,6 +461,119 @@ class ReaderVisibleLoadingTest {
             release.countDown()
             second.join()
             assertEquals(1, requests.get(), "首图探测超时不应掐断在飞下载，后续挂载应无缝复用同一请求")
+        }
+    }
+
+    @Test fun `timed-out probe with retain lease keeps in-flight for same chapter takeover`(): Unit = runBlocking {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val requests = AtomicInteger(0)
+        server { x ->
+            requests.incrementAndGet()
+            entered.countDown()
+            release.await(4, TimeUnit.SECONDS)
+            reply(x)
+        }.use { f ->
+            val url = "${f.base}/probe-lease-takeover"
+            val lease = ImageCache.acquireRetainLease()
+            try {
+                val timedOut = kotlinx.coroutines.withTimeoutOrNull(120) {
+                    ImageCache.load(url, foreground = true, cancelOnNoWaiters = false, retainLease = lease)
+                }
+                assertNull(timedOut)
+                assertTrue(entered.await(3, TimeUnit.SECONDS))
+                val takeover = launch(kotlinx.coroutines.Dispatchers.IO) {
+                    assertNotNull(ImageCache.load(url, foreground = true))
+                }
+                kotlinx.coroutines.delay(60)
+                release.countDown()
+                takeover.join()
+                assertEquals(1, requests.get(), "同章租约存活期间，后续可见页应接管同一在飞请求")
+                assertNotNull(ImageCache.peek(url), "同章接管完成后应正常写入缓存池")
+            } finally {
+                lease.release()
+            }
+        }
+    }
+
+    @Test fun `releasing retain lease after timeout cancels orphan request and prevents late cache backfill`(): Unit = runBlocking {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val requests = AtomicInteger(0)
+        server { x ->
+            requests.incrementAndGet()
+            entered.countDown()
+            release.await(4, TimeUnit.SECONDS)
+            reply(x)
+        }.use { f ->
+            val url = "${f.base}/probe-lease-cancel"
+            val lease = ImageCache.acquireRetainLease()
+            val timedOut = kotlinx.coroutines.withTimeoutOrNull(120) {
+                ImageCache.load(url, foreground = true, cancelOnNoWaiters = false, retainLease = lease)
+            }
+            assertNull(timedOut)
+            assertTrue(entered.await(3, TimeUnit.SECONDS))
+            lease.release()
+            release.countDown()
+            kotlinx.coroutines.delay(150)
+            assertEquals(1, requests.get())
+            assertNull(ImageCache.peek(url), "切章释放租约后，孤儿请求不得把迟到结果回填内存池")
+            assertEquals(0L, ImageCache.pageCachedBytesForTest(), "切章释放租约后不得残留迟到缓存字节")
+        }
+    }
+
+    @Test fun `releasing retain lease keeps request alive when another waiter already joined`(): Unit = runBlocking {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val requests = AtomicInteger(0)
+        server { x ->
+            requests.incrementAndGet()
+            entered.countDown()
+            release.await(4, TimeUnit.SECONDS)
+            reply(x)
+        }.use { f ->
+            val url = "${f.base}/probe-lease-shared-waiter"
+            val lease = ImageCache.acquireRetainLease()
+            val timedOut = kotlinx.coroutines.withTimeoutOrNull(120) {
+                ImageCache.load(url, foreground = true, cancelOnNoWaiters = false, retainLease = lease)
+            }
+            assertNull(timedOut)
+            assertTrue(entered.await(3, TimeUnit.SECONDS))
+            val activeWaiter = async(kotlinx.coroutines.Dispatchers.IO) {
+                ImageCache.load(url, foreground = true)
+            }
+            kotlinx.coroutines.delay(60)
+            lease.release()
+            release.countDown()
+            assertNotNull(activeWaiter.await(), "仍有其他等待者时释放租约不得中断在飞请求")
+            assertEquals(1, requests.get())
+        }
+    }
+
+    @Test fun `trimPagesForIdle cancels retained orphan probe and blocks late cache backfill`(): Unit = runBlocking {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        server { x ->
+            entered.countDown()
+            release.await(4, TimeUnit.SECONDS)
+            reply(x)
+        }.use { f ->
+            val url = "${f.base}/probe-idle-trim"
+            val lease = ImageCache.acquireRetainLease()
+            try {
+                val timedOut = kotlinx.coroutines.withTimeoutOrNull(120) {
+                    ImageCache.load(url, foreground = true, cancelOnNoWaiters = false, retainLease = lease)
+                }
+                assertNull(timedOut)
+                assertTrue(entered.await(3, TimeUnit.SECONDS))
+                ImageCache.trimPagesForIdle()
+                release.countDown()
+                kotlinx.coroutines.delay(150)
+                assertNull(ImageCache.peek(url), "关闭最后阅读窗清池后，迟到探测结果不得回填原图池")
+                assertEquals(0L, ImageCache.pageCachedBytesForTest())
+            } finally {
+                lease.release()
+            }
         }
     }
 }

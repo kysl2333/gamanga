@@ -47,6 +47,74 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
+ * 浏览页一次性导航命令（携带唯一递增 [id]）。
+ *
+ * CONSTRAINT: 所有外部入页意图（带词自动搜、带词仅填框、直达详情、重按当前导航收起详情）
+ * 统一通过带唯一 ID 的一次性命令下发，消费后按 ID 去重并回调上游清零，
+ * 避免组合重建重放历史计数或首帧旧空词 effect 误清场。
+ */
+sealed class BrowseNavCommand {
+    abstract val id: Long
+
+    data class SearchKeyword(
+        override val id: Long,
+        val keyword: String,
+        val autoSubmit: Boolean,
+    ) : BrowseNavCommand()
+
+    data class OpenDetail(
+        override val id: Long,
+        val source: SourceType,
+        val manga: SourceManga,
+    ) : BrowseNavCommand()
+
+    data class CloseDetail(
+        override val id: Long,
+    ) : BrowseNavCommand()
+}
+
+/** 浏览页一次性导航命令的纯函数消费动作（供 UI 与单元测试共用）。 */
+internal sealed class BrowseNavAction {
+    data class FillAndSearch(val keyword: String) : BrowseNavAction()
+    data class FillOnlyAndClearSearch(val keyword: String) : BrowseNavAction()
+    data class OpenDetail(val source: SourceType, val manga: SourceManga) : BrowseNavAction()
+    data object CloseDetail : BrowseNavAction()
+}
+
+/** 浏览页导航命令去重闸门与用户空词清理判定（纯状态机，脱离组合可独立单测）。 */
+internal class BrowseNavCommandGate {
+    var lastConsumedCommandId: Long = 0L
+        private set
+
+    fun consume(command: BrowseNavCommand?): BrowseNavAction? {
+        if (command == null || command.id <= 0L || command.id <= lastConsumedCommandId) {
+            return null
+        }
+        lastConsumedCommandId = command.id
+        return when (command) {
+            is BrowseNavCommand.SearchKeyword -> {
+                if (command.keyword.isBlank()) {
+                    null
+                } else if (command.autoSubmit) {
+                    BrowseNavAction.FillAndSearch(command.keyword)
+                } else {
+                    BrowseNavAction.FillOnlyAndClearSearch(command.keyword)
+                }
+            }
+            is BrowseNavCommand.OpenDetail -> BrowseNavAction.OpenDetail(command.source, command.manga)
+            is BrowseNavCommand.CloseDetail -> BrowseNavAction.CloseDetail
+        }
+    }
+
+    /** 仅响应真实用户输入把搜索框清空，返回 true 时调用方应取消在飞搜索并退回浏览历史。 */
+    fun shouldClearSearchOnUserInput(nextKeyword: String): Boolean = nextKeyword.isBlank()
+
+    fun resetForTest() {
+        lastConsumedCommandId = 0L
+    }
+}
+
+/**
  * 浏览页搜索会话态（进程级保活）。
  *
  * 切去书架/历史/下载等其它导航页再切回浏览页时，`BrowseScreen` 会重新进入组合；
@@ -56,6 +124,7 @@ import kotlinx.coroutines.withContext
  */
 private object BrowseSearchSession {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    val navGate = BrowseNavCommandGate()
     var keyword by mutableStateOf("")
     var sourceStates by mutableStateOf<Map<SourceType, SourceSearchState>>(emptyMap())
     var sourceSearchStarted by mutableStateOf(false)
@@ -99,32 +168,15 @@ fun BrowseScreen(
     repository: LibraryRepository,
     onOpenBrowser: (url: String, domain: String) -> Unit,
     onRead: (ReaderTarget) -> Unit,
-    /** 从书架点进来时直接落到这本漫画的详细页（源类型 + 源站条目）。 */
-    initialDetail: Pair<SourceType, SourceManga>? = null,
-    /** 从书架顶栏搜索键带过来的词：进页面后自动搜一次。 */
-    initialKeyword: String? = null,
-    autoSubmitInitialKeyword: Boolean = false,
+    /** 一次性入页/导航命令（带词搜、直达详情、重按浏览导航收起详情），按唯一 ID 消费。 */
+    navCommand: BrowseNavCommand? = null,
     /** 下载管理器（详情页选章下载 / 「已缓存」标记的数据源）。 */
     downloadManager: DownloadManager = AppGraph.downloadManager,
     /** 浏览历史（首屏内容 + 点击记录）。 */
     historyStore: BrowseHistoryStore = AppGraph.browseHistory,
     searchHistoryStore: SearchHistoryStore = AppGraph.searchHistory,
-    /**
-     * dock 里「浏览」按钮被点了几次（自增计数）。
-     *
-     * 用途：详情是二级页，用户要能「点一级菜单把二级页收回去」。但那时 `NavItem.BROWSE`
-     * 已经是选中态，再点一次状态不变、页面收不到任何信号。壳层因此把「重复点同一个菜单项」
-     * 计成一次自增，页面据此关闭详情。
-     */
-    navClickSeq: Int = 0,
-    /**
-     * `initialDetail` / `initialKeyword` 已被消费。
-     *
-     * 上游必须据此把它们置空：否则切到别的页再切回来，BrowseScreen 是新建实例，
-     * 会拿同一个旧值再开一次详情 —— 就是「点浏览按钮冒出个漫画二级页」那个 bug。
-     * （关键词同理：不置空的话每次回浏览页都会把上次搜的词重新填回输入框。）
-     */
-    onInitialConsumed: () -> Unit = {},
+    /** 导航命令已消费回调：上游仅在当前挂起命令 ID 一致时清零，防止误清后续新命令。 */
+    onNavCommandConsumed: (commandId: Long) -> Unit = {},
 ) {
     // 若本次切页带入了外部初始词（如从书架搜索框跳入），同步写入会话态；
     // 否则保留上次切走前的搜索词与多源结果。
@@ -136,9 +188,10 @@ fun BrowseScreen(
     /** 浏览历史：只在浏览页点过的封面，与阅读进度历史无关。 */
     val browseHistory by historyStore.items.collectAsState()
     val searchHistory by searchHistoryStore.items.collectAsState()
-    val shelfHits = remember(shelfItems, keyword) {
-        if (keyword.isBlank()) emptyList()
-        else shelfItems.filter { ZhSearch.matches(it.entry.title, it.entry.author, keyword) }
+    val compiledKeyword = remember(keyword) { ZhSearch.compile(keyword) }
+    val shelfHits = remember(shelfItems, compiledKeyword) {
+        if (compiledKeyword.isEmpty) emptyList()
+        else shelfItems.filter { compiledKeyword.matches(it.entry.title, it.entry.author) }
     }
     /** 各源搜索状态（key 缺省 = 还没搜）。 */
     val sourceStates = BrowseSearchSession.sourceStates
@@ -192,36 +245,27 @@ fun BrowseScreen(
         detail.close()
     }
 
-    LaunchedEffect(initialKeyword, autoSubmitInitialKeyword) {
-        if (!initialKeyword.isNullOrBlank()) {
-            BrowseSearchSession.keyword = initialKeyword
-            if (autoSubmitInitialKeyword) {
-                search()
-            } else {
+    LaunchedEffect(navCommand?.id) {
+        val cmd = navCommand ?: return@LaunchedEffect
+        val action = BrowseSearchSession.navGate.consume(cmd)
+        when (action) {
+            is BrowseNavAction.FillAndSearch -> {
+                BrowseSearchSession.keyword = action.keyword
+                search(overrideKeyword = action.keyword)
+            }
+            is BrowseNavAction.FillOnlyAndClearSearch -> {
+                BrowseSearchSession.keyword = action.keyword
                 BrowseSearchSession.clearSearch()
             }
-            onInitialConsumed()
+            is BrowseNavAction.OpenDetail -> {
+                detail.open(action.manga, action.source)
+            }
+            BrowseNavAction.CloseDetail -> {
+                detail.closeIfOpen()
+            }
+            null -> Unit
         }
-    }
-
-    // 从书架输入框跳进来：**只填词，不自动搜源**。
-    // 「输入文字后立刻跳转到浏览页，浏览页立即搜索书架是否存在……
-    // 只有在用户点击了搜索键或者回车键后开始进行漫画源的搜索」。
-    // 所以这里刻意不调 search()——书架命中是内存过滤，随 keyword 自动更新。
-
-    /**
-     * 搜索词被**删空** → 退回浏览历史。
-     *
-     * 「搜索后搜索页常驻，直到用户删除全部搜索文字才回到浏览历史」。
-     * 所以这里只在 `keyword` 变空时清场，**不**在每次改字时清——
-     * 改了词但没重新提交时，上一次的源结果仍然留在屏幕上（常驻语义）。
-     *
-     * 同时把 dock 的搜索动效复位（不然被取消的那次搜索会让浏览按钮永远在「搜索中」）。
-     */
-    LaunchedEffect(keyword.isBlank()) {
-        if (keyword.isBlank()) {
-            BrowseSearchSession.clearSearch()
-        }
+        onNavCommandConsumed(cmd.id)
     }
 
     /** 删除/清空浏览历史后，等 6 秒回撤窗口过期再清理不再被引用的本地封面缓存。 */
@@ -231,7 +275,7 @@ fun BrowseScreen(
         BrowseSearchSession.scope.launch {
             delay(6500L)
             withContext(Dispatchers.IO) {
-                val active = CoverCache.collectActiveCoverUrls(repository, historyStore)
+                val active = CoverCache.collectActiveCoverUrls(repository, historyStore, downloadManager)
                 CoverCache.evictIfUnreferenced(urls, active)
             }
         }
@@ -297,20 +341,6 @@ fun BrowseScreen(
         )
     }
 
-    // 书架 / 历史页点进来：直接打开详细页（而不是像以前那样直接进阅读器）。
-    //
-    // 修 bug（用户：「菜单栏点浏览按钮进入的是个漫画的二级菜单，
-    // 书柜页和浏览页来回切换复现 1 次」）：
-    // 根因是 `initialDetail` 由 `GamangaApp` 持有、**消费之后从不清空**。
-    // 切页时 BrowseScreen 离开组合，再切回来是**新建实例**，`LaunchedEffect(initialDetail)`
-    // 用同一个旧值又跑一遍 → 一进浏览页就自动弹出上次那本书的详情。
-    // 现在打开完立刻 `onInitialConsumed()` 让上游置空，第二次进来就不会再弹。
-    LaunchedEffect(initialDetail) {
-        val (type, manga) = initialDetail ?: return@LaunchedEffect
-        detail.open(manga, type)
-        onInitialConsumed()
-    }
-
     // 「点搜索框外面就失焦」：页面根记下自己在窗口里的位置，搜索栏记下自己的矩形，
     // 按下点落在栏外就 clearFocus（「点击其他任意地方无法关闭输入文本的状态」）
     val searchBounds = rememberSearchBarBounds()
@@ -325,7 +355,14 @@ fun BrowseScreen(
         ) {
             SearchTopBar(
                 query = keyword,
-                onQueryChange = { BrowseSearchSession.keyword = it },
+                onQueryChange = { next ->
+                    BrowseSearchSession.keyword = next
+                    // CONSTRAINT: 空词清理仅响应真实用户输入清空，不通过 LaunchedEffect(keyword.isBlank()) 触发，
+                    // 避免首帧捕获旧空词取消刚由一次性导航命令启动的自动搜索。
+                    if (BrowseSearchSession.navGate.shouldClearSearchOnUserInput(next)) {
+                        BrowseSearchSession.clearSearch()
+                    }
+                },
                 onSearch = { search() },
                 // 从书架跳过来要能直接接着打字（「跳转后搜索框就没激活」）
                 autoFocus = true,
@@ -333,8 +370,7 @@ fun BrowseScreen(
                 showEnterAction = keyword.isNotBlank() && !sourceSearchStarted,
                 showClearAction = keyword.isNotBlank() && sourceSearchStarted,
                 onClear = {
-                    BrowseSearchSession.keyword = ""
-                    BrowseSearchSession.clearSearch()
+                    clearBrowseSearchSession()
                 },
                 bounds = searchBounds,
                 // 三页共用一个顶距常量：浏览页 / 书架页 / 推荐页的搜索栏从此落在同一条水平线上
@@ -342,8 +378,6 @@ fun BrowseScreen(
             )
 
             Spacer(Modifier.height(10.dp))
-            // 点 dock 的「浏览」按钮 = 点一级菜单 → 收起二级页
-            LaunchedEffect(navClickSeq) { if (navClickSeq > 0) detail.closeIfOpen() }
 
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 when {

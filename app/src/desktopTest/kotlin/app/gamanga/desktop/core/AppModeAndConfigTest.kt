@@ -12,6 +12,7 @@ import app.gamanga.desktop.data.backup.SettingsSectionDefaults
 import app.gamanga.desktop.model.HistoryEntry
 import app.gamanga.desktop.model.MangaEntry
 import app.gamanga.desktop.model.SourceType
+import app.gamanga.desktop.ui.library.filterFavoriteItems
 import app.gamanga.desktop.ui.shell.NavItem
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -53,9 +54,13 @@ class AppModeAndConfigTest {
         val pureLocal = AppModeSettings(pureLocalMode = true, showRecommend = true)
         assertEquals(NavItem.LIBRARY, sanitizeNavForMode(NavItem.BROWSE, pureLocal))
         assertEquals(NavItem.LIBRARY, sanitizeNavForMode(NavItem.HISTORY, pureLocal))
+        assertEquals(NavItem.FAVORITES, sanitizeNavForMode(NavItem.FAVORITES, pureLocal))
         assertEquals(NavItem.DOWNLOADS, sanitizeNavForMode(NavItem.DOWNLOADS, pureLocal))
         assertEquals(NavItem.LOCAL_LIBRARY, sanitizeNavForMode(NavItem.LOCAL_LIBRARY, pureLocal))
         assertEquals(NavItem.RECOMMEND, sanitizeNavForMode(NavItem.RECOMMEND, pureLocal))
+
+        val noFavorites = AppModeSettings(pureLocalMode = true, showFavorites = false)
+        assertEquals(NavItem.LIBRARY, sanitizeNavForMode(NavItem.FAVORITES, noFavorites))
 
         val normalNoRecommend = AppModeSettings(pureLocalMode = false, showRecommend = false)
         assertEquals(NavItem.LIBRARY, sanitizeNavForMode(NavItem.RECOMMEND, normalNoRecommend))
@@ -117,6 +122,54 @@ class AppModeAndConfigTest {
 
         assertFalse(shouldWarmUpBrowserOnStartup(AppModeSettings(pureLocalMode = true)))
         assertTrue(shouldWarmUpBrowserOnStartup(AppModeSettings(pureLocalMode = false)))
+    }
+
+    @Test
+    fun filterFavoritesIsolatesOnlineInPureLocalModeAndRestoresInNormalMode() {
+        fun favItem(id: String, title: String, source: SourceType) = LibraryRepository.ShelfItem(
+            entry = MangaEntry(
+                id = id,
+                title = title,
+                source = source,
+                sourceMangaId = id,
+                coverUrl = null,
+                author = null,
+            ),
+            unreadCount = 0L,
+            coverColorArgb = 0L,
+            pinned = false,
+            chapterIndex = null,
+            chapterName = null,
+            percent = 0,
+            lastReadAt = 2000L,
+        )
+
+        val favorites = listOf(
+            favItem("local:1", "本地收藏漫画", SourceType.LOCAL),
+            favItem("komga:1", "局域网收藏漫画", SourceType.KOMGA),
+            favItem("kavita:1", "Kavita 收藏", SourceType.KAVITA),
+            favItem("opds:1", "OPDS 收藏", SourceType.OPDS),
+            favItem("komiic:1", "在线收藏漫画", SourceType.KOMIIC),
+            favItem("copymanga:1", "拷贝在线收藏", SourceType.COPYMANGA),
+        )
+
+        // 纯本地模式仅展示本地与局域网自建源，隔离在线作品
+        assertEquals(
+            listOf("local:1", "komga:1", "kavita:1", "opds:1"),
+            filterFavoritesForMode(favorites, pureLocalMode = true).map { it.entry.id },
+        )
+        assertEquals(
+            listOf("local:1", "komga:1"),
+            filterFavoriteItems(favorites, pureLocalMode = true, query = "收藏漫画").map { it.entry.id },
+        )
+        assertTrue(filterFavoriteItems(favorites, pureLocalMode = true, query = "在线").isEmpty())
+
+        // 恢复正常模式后完整展示全部收藏（含在线作品）
+        assertEquals(favorites, filterFavoritesForMode(favorites, pureLocalMode = false))
+        assertEquals(
+            listOf("komiic:1", "copymanga:1"),
+            filterFavoriteItems(favorites, pureLocalMode = false, query = "在线").map { it.entry.id },
+        )
     }
 
     @Test

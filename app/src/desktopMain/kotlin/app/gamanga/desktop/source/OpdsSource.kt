@@ -160,7 +160,12 @@ class OpdsSource(
     }
 
     override suspend fun pages(chapterId: String): List<PageImage> {
-        val ref = chapterRefs[chapterId] ?: decodeOpdsChapterRef(chapterId) ?: return emptyList()
+        val ref = chapterRefs[chapterId] ?: decodeOpdsChapterRefOrThrow(chapterId) ?: return emptyList()
+        // CONSTRAINT: 在展开页列表前强制校验页数预算，防止超大数据在图片请求前造成内存膨胀。
+        if (ref.pageCount > OPDS_MAX_PAGES_PER_CHAPTER || ref.directPageUrls.size > OPDS_MAX_PAGES_PER_CHAPTER) {
+            val actual = maxOf(ref.pageCount, ref.directPageUrls.size)
+            throw OpdsFormatException("OPDS 章节页数超出上限（$actual > $OPDS_MAX_PAGES_PER_CHAPTER）")
+        }
         val h = authHeaders()
         fun pageHeadersFor(url: String): Map<String, String> =
             if (h.isNotEmpty() && isSameOriginUrl(url, cleanBase)) h else emptyMap()
@@ -207,32 +212,123 @@ internal data class OpdsFeed(
     val entries: List<OpdsEntry> = emptyList(),
 )
 
+/** OPDS 响应格式非法或超出安全预算时抛出，确保健康检查与调用方能区分坏响应与合法空书库。 */
+class OpdsFormatException(message: String, cause: Throwable? = null) : IllegalArgumentException(message, cause)
+
+internal const val OPDS_MAX_FEED_BYTES = 4 * 1024 * 1024
+internal const val OPDS_MAX_NESTING_DEPTH = 32
+internal const val OPDS_MAX_ENTRIES = 2_000
+internal const val OPDS_MAX_PAGES_PER_CHAPTER = 2_000
+
 private val opdsJson = Json { ignoreUnknownKeys = true; isLenient = true }
 private const val OPDS_PSE_REL = "http://vaemendis.net/opds-pse/stream"
 private const val OPDS_PSE_NS = "http://vaemendis.net/opds-pse/ns"
+private const val ATOM_NS_2005 = "http://www.w3.org/2005/Atom"
+private const val ATOM_NS_LEGACY = "http://purl.org/atom/ns#"
+private val ATOM_ROOT_MARKERS = setOf("title", "id", "updated", "link", "entry")
+
+private fun checkOpdsBodyBudget(body: String) {
+    if (body.length > OPDS_MAX_FEED_BYTES || body.toByteArray(Charsets.UTF_8).size > OPDS_MAX_FEED_BYTES) {
+        throw OpdsFormatException("OPDS 响应体超出大小上限（>${OPDS_MAX_FEED_BYTES} 字节）")
+    }
+}
+
+private fun checkXmlMaxDepth(root: Element, maxDepth: Int) {
+    val stack = ArrayDeque<Pair<Element, Int>>()
+    stack.addLast(root to 1)
+    while (stack.isNotEmpty()) {
+        val (el, depth) = stack.removeLast()
+        if (depth > maxDepth) {
+            throw OpdsFormatException("OPDS XML 嵌套深度超出上限（>$maxDepth）")
+        }
+        val children = el.childNodes
+        for (i in 0 until children.length) {
+            val child = children.item(i)
+            if (child is Element) {
+                stack.addLast(child to (depth + 1))
+            }
+        }
+    }
+}
+
+private fun checkJsonNestingDepth(jsonText: String, maxDepth: Int) {
+    var depth = 0
+    var inString = false
+    var escaped = false
+    for (ch in jsonText) {
+        if (inString) {
+            if (escaped) {
+                escaped = false
+            } else if (ch == '\\') {
+                escaped = true
+            } else if (ch == '"') {
+                inString = false
+            }
+            continue
+        }
+        when (ch) {
+            '"' -> inString = true
+            '{', '[' -> {
+                depth++
+                if (depth > maxDepth) {
+                    throw OpdsFormatException("OPDS 2.0 JSON 嵌套深度超出上限（>$maxDepth）")
+                }
+            }
+            '}', ']' -> if (depth > 0) depth--
+        }
+    }
+}
 
 internal fun parseOpdsFeed(body: String, baseUrl: String): OpdsFeed {
-    val trimmed = body.trimStart()
-    return if (trimmed.startsWith("{")) {
-        parseOpds2Json(trimmed, baseUrl)
-    } else {
-        parseOpds1AtomXml(trimmed, baseUrl)
+    checkOpdsBodyBudget(body)
+    val trimmed = body.removePrefix("\uFEFF").trimStart()
+    if (trimmed.isEmpty()) {
+        throw OpdsFormatException("OPDS 响应内容为空")
+    }
+    return when {
+        trimmed.startsWith("{") -> parseOpds2Json(trimmed, baseUrl)
+        trimmed.startsWith("<") -> parseOpds1AtomXml(trimmed, baseUrl)
+        else -> throw OpdsFormatException("OPDS 响应格式无效（需为 Atom XML 或 OPDS 2.0 JSON）")
     }
 }
 
 internal fun parseOpds1AtomXml(xml: String, baseUrl: String): OpdsFeed {
-    val doc = runCatching {
+    checkOpdsBodyBudget(xml)
+    val trimmed = xml.removePrefix("\uFEFF").trimStart()
+    if (!trimmed.startsWith("<")) {
+        throw OpdsFormatException("OPDS Atom XML 格式无效")
+    }
+    val doc = try {
         val factory = DocumentBuilderFactory.newInstance().apply {
             isNamespaceAware = true
             // CONSTRAINT: 禁用外部实体与 DTD，防止解析不可信 OPDS XML 时触发 XXE。
+            setFeature(javax.xml.XMLConstants.FEATURE_SECURE_PROCESSING, true)
             setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
             setFeature("http://xml.org/sax/features/external-general-entities", false)
             setFeature("http://xml.org/sax/features/external-parameter-entities", false)
         }
-        factory.newDocumentBuilder().parse(ByteArrayInputStream(xml.toByteArray(Charsets.UTF_8)))
-    }.getOrNull() ?: return OpdsFeed()
+        factory.newDocumentBuilder().parse(ByteArrayInputStream(trimmed.toByteArray(Charsets.UTF_8)))
+    } catch (e: Exception) {
+        throw OpdsFormatException("OPDS Atom XML 解析失败：${e.message ?: e::class.simpleName}", e)
+    }
 
-    val root = doc.documentElement ?: return OpdsFeed()
+    val root = doc.documentElement ?: throw OpdsFormatException("OPDS XML 缺少根元素")
+    val rootLocal = (root.localName ?: root.tagName.substringAfter(':')).trim()
+    if (rootLocal != "feed") {
+        throw OpdsFormatException("OPDS XML 根元素不是 Atom feed（实际为 <$rootLocal>）")
+    }
+    val rootNs = root.namespaceURI?.trim().orEmpty()
+    if (rootNs.isNotEmpty() && rootNs != ATOM_NS_2005 && rootNs != ATOM_NS_LEGACY) {
+        throw OpdsFormatException("OPDS XML 根元素命名空间无效：$rootNs")
+    }
+    if (rootNs.isEmpty()) {
+        val hasAtomChild = ATOM_ROOT_MARKERS.any { directChildren(root, it).isNotEmpty() }
+        if (!hasAtomChild) {
+            throw OpdsFormatException("OPDS XML 缺少 Atom 命名空间与必要子元素")
+        }
+    }
+    checkXmlMaxDepth(root, OPDS_MAX_NESTING_DEPTH)
+
     val feedTitle = firstChildText(root, "title")
     var searchTemplate: String? = null
     for (link in directChildren(root, "link")) {
@@ -247,7 +343,12 @@ internal fun parseOpds1AtomXml(xml: String, baseUrl: String): OpdsFeed {
         }
     }
 
-    val entries = directChildren(root, "entry").mapNotNull { entryEl ->
+    val entryElements = directChildren(root, "entry")
+    if (entryElements.size > OPDS_MAX_ENTRIES) {
+        throw OpdsFormatException("OPDS 目录条目数超出上限（${entryElements.size} > $OPDS_MAX_ENTRIES）")
+    }
+
+    val entries = entryElements.mapNotNull { entryEl ->
         val title = firstChildText(entryEl, "title")?.trim().orEmpty()
         if (title.isEmpty()) return@mapNotNull null
         val summary = firstChildText(entryEl, "summary")?.trim()?.ifBlank { null }
@@ -279,8 +380,17 @@ internal fun parseOpds1AtomXml(xml: String, baseUrl: String): OpdsFeed {
                     streamHref = resolved
                     val countStr = link.getAttributeNS(OPDS_PSE_NS, "count").ifBlank {
                         link.getAttribute("pse:count")
+                    }.trim()
+                    if (countStr.isNotEmpty()) {
+                        val parsedCount = countStr.toIntOrNull()
+                            ?: throw OpdsFormatException("OPDS-PSE 页数格式无效：$countStr")
+                        if (parsedCount < 0 || parsedCount > OPDS_MAX_PAGES_PER_CHAPTER) {
+                            throw OpdsFormatException("OPDS-PSE 页数超出上限（$parsedCount > $OPDS_MAX_PAGES_PER_CHAPTER）")
+                        }
+                        pseCount = parsedCount
+                    } else {
+                        pseCount = 0
                     }
-                    pseCount = countStr.toIntOrNull() ?: 0
                     val zeroStr = link.getAttributeNS(OPDS_PSE_NS, "zeroBased").ifBlank {
                         link.getAttribute("pse:zeroBased")
                     }
@@ -318,9 +428,30 @@ internal fun parseOpds1AtomXml(xml: String, baseUrl: String): OpdsFeed {
 }
 
 internal fun parseOpds2Json(jsonText: String, baseUrl: String): OpdsFeed {
-    val root = runCatching { opdsJson.parseToJsonElement(jsonText).jsonObject }.getOrNull() ?: return OpdsFeed()
+    checkOpdsBodyBudget(jsonText)
+    val trimmed = jsonText.removePrefix("\uFEFF").trimStart()
+    if (!trimmed.startsWith("{")) {
+        throw OpdsFormatException("OPDS 2.0 JSON 根节点必须为对象")
+    }
+    checkJsonNestingDepth(trimmed, OPDS_MAX_NESTING_DEPTH)
+    val root = try {
+        opdsJson.parseToJsonElement(trimmed) as? JsonObject
+            ?: throw OpdsFormatException("OPDS 2.0 JSON 根节点必须为对象")
+    } catch (e: OpdsFormatException) {
+        throw e
+    } catch (e: Exception) {
+        throw OpdsFormatException("OPDS 2.0 JSON 解析失败：${e.message ?: e::class.simpleName}", e)
+    }
     val meta = root["metadata"] as? JsonObject
-    val feedTitle = meta?.get("title")?.jsonPrimitive?.contentOrNull?.trim()
+        ?: throw OpdsFormatException("OPDS 2.0 缺少 metadata 对象")
+    val feedTitle = meta["title"]?.jsonPrimitive?.contentOrNull?.trim()
+    val hasStructuralSection = root["publications"] is JsonArray ||
+        root["navigation"] is JsonArray ||
+        root["groups"] is JsonArray ||
+        root["links"] is JsonArray
+    if (feedTitle.isNullOrBlank() && !hasStructuralSection) {
+        throw OpdsFormatException("OPDS 2.0 缺少有效标题与目录结构")
+    }
 
     var searchTemplate: String? = null
     (root["links"] as? JsonArray)?.forEach { el ->
@@ -333,10 +464,17 @@ internal fun parseOpds2Json(jsonText: String, baseUrl: String): OpdsFeed {
         }
     }
 
+    val rawPublications = root["publications"] as? JsonArray
+    val rawNavigation = root["navigation"] as? JsonArray
+    val totalRawEntries = (rawPublications?.size ?: 0) + (rawNavigation?.size ?: 0)
+    if (totalRawEntries > OPDS_MAX_ENTRIES) {
+        throw OpdsFormatException("OPDS 2.0 目录条目数超出上限（$totalRawEntries > $OPDS_MAX_ENTRIES）")
+    }
+
     val entries = mutableListOf<OpdsEntry>()
 
     // 1. publications (books / chapters)
-    (root["publications"] as? JsonArray)?.forEach { el ->
+    rawPublications?.forEach { el ->
         val pub = el as? JsonObject ?: return@forEach
         val pMeta = pub["metadata"] as? JsonObject ?: return@forEach
         val title = pMeta["title"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
@@ -347,7 +485,11 @@ internal fun parseOpds2Json(jsonText: String, baseUrl: String): OpdsFeed {
             ?.firstOrNull()?.let { (it as? JsonObject)?.get("href")?.jsonPrimitive?.contentOrNull }
             ?.let { resolveOpdsHttpUrl(baseUrl, it) }
 
-        val readingOrderUrls = (pub["readingOrder"] as? JsonArray)
+        val rawReadingOrder = pub["readingOrder"] as? JsonArray
+        if (rawReadingOrder != null && rawReadingOrder.size > OPDS_MAX_PAGES_PER_CHAPTER) {
+            throw OpdsFormatException("OPDS 2.0 章节页数超出上限（${rawReadingOrder.size} > $OPDS_MAX_PAGES_PER_CHAPTER）")
+        }
+        val readingOrderUrls = rawReadingOrder
             ?.mapNotNull { (it as? JsonObject)?.get("href")?.jsonPrimitive?.contentOrNull?.trim() }
             ?.filter { it.isNotEmpty() }
             ?.mapNotNull { resolveOpdsHttpUrl(baseUrl, it) }
@@ -374,7 +516,7 @@ internal fun parseOpds2Json(jsonText: String, baseUrl: String): OpdsFeed {
     }
 
     // 2. navigation / groups (series collections)
-    (root["navigation"] as? JsonArray)?.forEach { el ->
+    rawNavigation?.forEach { el ->
         val nav = el as? JsonObject ?: return@forEach
         val title = nav["title"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
         val href = nav["href"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
@@ -470,18 +612,33 @@ internal fun encodeOpdsChapterRef(ref: OpdsChapterRef): String {
     return "urls:${ref.directPageUrls.joinToString("\n")}"
 }
 
-internal fun decodeOpdsChapterRef(chapterId: String): OpdsChapterRef? {
+internal fun decodeOpdsChapterRefOrThrow(chapterId: String): OpdsChapterRef? {
     if (chapterId.startsWith("pse:")) {
         val parts = chapterId.split(":", limit = 4)
         if (parts.size < 4) return null
         val count = parts[1].toIntOrNull() ?: return null
+        if (count <= 0) return null
+        if (count > OPDS_MAX_PAGES_PER_CHAPTER) {
+            throw OpdsFormatException("OPDS 章节页数超出上限（$count > $OPDS_MAX_PAGES_PER_CHAPTER）")
+        }
         val zero = parts[2] == "1"
         val template = parts[3].trim()
         if (!isOpdsHttpTemplateUrl(template)) return null
         return OpdsChapterRef(streamTemplate = template, pageCount = count, zeroBased = zero)
     }
     if (chapterId.startsWith("urls:")) {
-        val urls = chapterId.removePrefix("urls:")
+        val rawPayload = chapterId.removePrefix("urls:")
+        // CONSTRAINT: 反序列化持久化直链列表前先按换行数校验上限，避免超长 chapterId 在 split 时先展开大列表。
+        var lineCount = 1
+        for (i in rawPayload.indices) {
+            if (rawPayload[i] == '\n') {
+                lineCount++
+                if (lineCount > OPDS_MAX_PAGES_PER_CHAPTER) {
+                    throw OpdsFormatException("OPDS 章节直链页数超出上限（>$OPDS_MAX_PAGES_PER_CHAPTER）")
+                }
+            }
+        }
+        val urls = rawPayload
             .split("\n")
             .map(String::trim)
             .filter(::isHttpOrHttpsUrl)
@@ -490,6 +647,9 @@ internal fun decodeOpdsChapterRef(chapterId: String): OpdsChapterRef? {
     }
     return null
 }
+
+internal fun decodeOpdsChapterRef(chapterId: String): OpdsChapterRef? =
+    runCatching { decodeOpdsChapterRefOrThrow(chapterId) }.getOrNull()
 
 private fun directChildren(parent: Element, localName: String): List<Element> {
     val out = mutableListOf<Element>()

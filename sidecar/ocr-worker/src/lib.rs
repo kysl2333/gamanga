@@ -175,9 +175,12 @@ pub unsafe extern "C" fn gamanga_ai_free_buf(ptr: *mut u8, len: u64, cap: u64) {
 
 fn recover_and_unload_on_panic() {
     let _ = panic::catch_unwind(AssertUnwindSafe(|| {
-        let mut guard = global_state()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mutex = global_state();
+        let mut guard = mutex.lock().unwrap_or_else(|poisoned| {
+            let inner = poisoned.into_inner();
+            mutex.clear_poison();
+            inner
+        });
         guard.unload_all();
     }));
 }
@@ -465,5 +468,26 @@ mod tests {
         assert_eq!(pipeline::estimate_patch_ink_color(&dark), pipeline::LIGHT_INK_ARGB);
         let light = image::RgbImage::from_pixel(32, 32, image::Rgb([240, 240, 240]));
         assert_eq!(pipeline::estimate_patch_ink_color(&light), pipeline::DARK_INK_ARGB);
+    }
+
+    #[test]
+    fn lock_worker_state_clears_poison_once_without_repeated_unloads() {
+        let mutex = std::sync::Arc::new(Mutex::new(WorkerState::default()));
+        let m_clone = std::sync::Arc::clone(&mutex);
+        let handle = std::thread::spawn(move || {
+            let _guard = m_clone.lock().unwrap();
+            panic!("simulated worker panic");
+        });
+        assert!(handle.join().is_err());
+        assert!(mutex.is_poisoned(), "mutex must be poisoned immediately after panic");
+
+        {
+            let _recovered = worker::lock_worker_state(&mutex);
+        }
+        assert!(
+            !mutex.is_poisoned(),
+            "poison flag must be cleared after first recovery so subsequent calls do not re-unload"
+        );
+        assert!(mutex.lock().is_ok());
     }
 }

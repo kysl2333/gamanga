@@ -2,6 +2,11 @@ package app.gamanga.desktop.core.translate
 
 import app.gamanga.desktop.core.AppLog
 import app.gamanga.desktop.core.Win32FfmInterop
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
 import java.lang.foreign.Arena
 import java.lang.foreign.FunctionDescriptor
@@ -66,6 +71,12 @@ class GamangaAiCoreFfm internal constructor(
         "gamanga_ai_free_buf",
         FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG),
     )
+
+    val hasUpscaleMemPair: Boolean
+        get() = upscaleMemHandle != null && freeBufHandle != null
+
+    val hasAnalyzeMem: Boolean
+        get() = analyzeMemHandle != null
 
     fun abiVersion(): Int = abiVersionHandle.invokeExact() as Int
 
@@ -140,7 +151,7 @@ class GpuCrashSentinel(private val baseDir: File) {
 
     @Volatile private var initialized = false
     @Volatile private var safeModeCpuOnly = false
-    @Volatile private var gpuVerifiedThisSession = false
+    private val verifiedScopes = HashSet<String>()
     private var activeArmedCalls = 0
 
     fun checkOnStartup(): Boolean {
@@ -173,12 +184,13 @@ class GpuCrashSentinel(private val baseDir: File) {
     fun effectiveGpu(requestedGpu: Boolean): Boolean = requestedGpu && !isCpuSafeMode()
 
     /**
-     * 仅在本会话首次执行 GPU 推理时布防哨兵文件，验证 GPU 执行提供程序稳定通过后免除后续磁盘 I/O。
+     * 仅在本会话首次执行指定工作负载的真实 GPU 推理时布防哨兵文件，
+     * 直到对应工作负载完成真实推理验证后才免除该工作负载后续磁盘 I/O。
      */
-    fun beginGpuCall(useGpu: Boolean): Boolean {
-        if (!useGpu || gpuVerifiedThisSession || isCpuSafeMode()) return false
+    fun beginGpuCall(useGpu: Boolean, scope: String = "default"): Boolean {
+        if (!useGpu || isCpuSafeMode()) return false
         return synchronized(lock) {
-            if (gpuVerifiedThisSession || safeModeCpuOnly) {
+            if (safeModeCpuOnly || scope in verifiedScopes) {
                 false
             } else {
                 val written = if (activeArmedCalls > 0) {
@@ -196,14 +208,19 @@ class GpuCrashSentinel(private val baseDir: File) {
         }
     }
 
-    fun endGpuCall(armed: Boolean, usedGpu: Boolean) {
-        if (!armed && !usedGpu) return
+    fun endGpuCall(
+        armed: Boolean,
+        usedGpu: Boolean,
+        scope: String = "default",
+        verifyOnSuccess: Boolean = true,
+    ) {
+        if (!armed && !(usedGpu && verifyOnSuccess)) return
         synchronized(lock) {
             if (armed) {
                 activeArmedCalls = (activeArmedCalls - 1).coerceAtLeast(0)
             }
-            if (usedGpu) {
-                gpuVerifiedThisSession = true
+            if (usedGpu && verifyOnSuccess) {
+                verifiedScopes.add(scope)
             }
             // CONSTRAINT: 仅当所有并发布防的 GPU 调用全部安全退出后才移除哨兵文件，避免一个成功调用提前撤防正在崩溃的并行调用。
             if (activeArmedCalls == 0) {
@@ -212,12 +229,14 @@ class GpuCrashSentinel(private val baseDir: File) {
         }
     }
 
+    fun isScopeVerified(scope: String): Boolean = synchronized(lock) { scope in verifiedScopes }
+
     fun resetSafeMode() {
         synchronized(lock) {
             runCatching { inflightFile.delete() }
             runCatching { safeModeFile.delete() }
             safeModeCpuOnly = false
-            gpuVerifiedThisSession = false
+            verifiedScopes.clear()
             activeArmedCalls = 0
             initialized = true
         }
@@ -236,6 +255,9 @@ object LocalOcrNativeBridge {
 
     private const val MIN_ABI_VERSION = 1
     private const val MAX_ABI_VERSION = 2
+    private const val MAX_NATIVE_RGBA_BYTES = 512L * 1024L * 1024L
+    private const val MAX_UPSCALE_OUTPUT_DIM = 32768
+    private val json = Json { ignoreUnknownKeys = true; isLenient = true }
 
     private data class LoadedNativeState(
         val lib: GamangaAiCoreFfm,
@@ -256,7 +278,31 @@ object LocalOcrNativeBridge {
 
     fun isLoaded(): Boolean = loadedState != null
 
-    fun supportsMemoryApi(): Boolean = (loadedState?.abiVersion ?: 0) >= 2
+    fun supportsMemoryApi(): Boolean {
+        val state = loadedState ?: return false
+        return state.abiVersion >= 2 && state.lib.hasUpscaleMemPair && state.lib.hasAnalyzeMem
+    }
+
+    internal fun supportsUpscaleMemoryApi(): Boolean {
+        val state = loadedState ?: return false
+        return state.abiVersion >= 2 && state.lib.hasUpscaleMemPair
+    }
+
+    internal fun supportsAnalyzeMemoryApi(): Boolean {
+        val state = loadedState ?: return false
+        return state.abiVersion >= 2 && state.lib.hasAnalyzeMem
+    }
+
+    internal fun validateNativeBufferBounds(
+        outLen: Long,
+        outCap: Long,
+        expectedBytes: Long,
+        maxBytes: Long = MAX_NATIVE_RGBA_BYTES,
+    ): Boolean {
+        if (outLen < 0L || outCap < 0L || expectedBytes < 0L) return false
+        if (outLen > outCap || outLen > maxBytes || outLen > Int.MAX_VALUE.toLong()) return false
+        return outLen == expectedBytes
+    }
 
     fun lastLoadFailure(): String? = loadFailureReason
 
@@ -332,7 +378,7 @@ object LocalOcrNativeBridge {
         ensureLoaded(binDir)
         val state = loadedState
             ?: throw IllegalStateException("进程内 AI 引擎不可用：${loadFailureReason ?: "缺少 gamanga_ai_core.dll"}")
-        if (state.abiVersion < 2) {
+        if (state.abiVersion < 2 || !state.lib.hasUpscaleMemPair) {
             throw UnsupportedOperationException("当前 gamanga_ai_core.dll 为 ABI v${state.abiVersion}，不支持内存缓冲超分")
         }
         val lib = state.lib
@@ -353,11 +399,25 @@ object LocalOcrNativeBridge {
                     throw IllegalStateException("进程内 AI 引擎 upscale_mem 返回空指针")
                 }
                 val respJson = Win32FfmInterop.readCStringUtf8(respPtr)
-                val rgba = when {
-                    outPtr == MemorySegment.NULL || outLen == 0L -> null
-                    outLen < 0L || outLen > Int.MAX_VALUE.toLong() ->
-                        throw IllegalStateException("进程内 AI 引擎返回异常像素缓冲长度：$outLen")
-                    else -> Win32FfmInterop.readNativeBytes(outPtr, outLen)
+                // CONSTRAINT: Validate JSON status, dimensions, and outLen <= outCap BEFORE
+                // copying native memory into JVM heap.
+                val root = runCatching { json.parseToJsonElement(respJson).jsonObject }.getOrNull()
+                val ok = root?.get("ok")?.jsonPrimitive?.booleanOrNull == true
+                val rgba = if (!ok) {
+                    null
+                } else {
+                    val width = (root["output_width"] ?: root["width"])?.jsonPrimitive?.intOrNull ?: 0
+                    val height = (root["output_height"] ?: root["height"])?.jsonPrimitive?.intOrNull ?: 0
+                    if (width !in 1..MAX_UPSCALE_OUTPUT_DIM || height !in 1..MAX_UPSCALE_OUTPUT_DIM) {
+                        throw IllegalStateException("进程内 AI 引擎返回异常输出尺寸：${width}x$height")
+                    }
+                    val expectedBytes = Math.multiplyExact(Math.multiplyExact(width.toLong(), height.toLong()), 4L)
+                    if (outPtr == MemorySegment.NULL || !validateNativeBufferBounds(outLen, outCap, expectedBytes)) {
+                        throw IllegalStateException(
+                            "进程内 AI 引擎返回异常像素缓冲长度：len=$outLen cap=$outCap expected=$expectedBytes",
+                        )
+                    }
+                    Win32FfmInterop.readNativeBytes(outPtr, outLen)
                 }
                 respJson to rgba
             } finally {
@@ -380,7 +440,7 @@ object LocalOcrNativeBridge {
         ensureLoaded(binDir)
         val state = loadedState
             ?: throw IllegalStateException("进程内 AI 引擎不可用：${loadFailureReason ?: "缺少 gamanga_ai_core.dll"}")
-        if (state.abiVersion < 2) {
+        if (state.abiVersion < 2 || !state.lib.hasAnalyzeMem) {
             throw UnsupportedOperationException("当前 gamanga_ai_core.dll 为 ABI v${state.abiVersion}，不支持内存缓冲 OCR")
         }
         val lib = state.lib
@@ -395,14 +455,34 @@ object LocalOcrNativeBridge {
         }
     }
 
-    fun unloadAllQuietly() {
-        val lib = loadedState?.lib ?: return
-        runCatching {
-            val ptr = lib.call("""{"cmd":"unload","target":"all"}""")
-            if (ptr != MemorySegment.NULL) {
-                lib.freeStr(ptr)
-            }
+    fun unloadSync(target: String = "all"): Boolean {
+        val lib = loadedState?.lib ?: return true
+        val safeTarget = when (target) {
+            "ocr", "upscale", "all" -> target
+            else -> "all"
         }
+        val ptr = try {
+            lib.call("""{"cmd":"unload","target":"$safeTarget"}""")
+        } catch (t: Throwable) {
+            AppLog.w("LocalOcr", "原生模型卸载调用异常：${t.message}")
+            return false
+        }
+        if (ptr == MemorySegment.NULL) return false
+        val raw = try {
+            Win32FfmInterop.readCStringUtf8(ptr)
+        } catch (t: Throwable) {
+            AppLog.w("LocalOcr", "原生模型卸载响应解码异常：${t.message}")
+            return false
+        } finally {
+            runCatching { lib.freeStr(ptr) }
+        }
+        return runCatching {
+            json.parseToJsonElement(raw).jsonObject["ok"]?.jsonPrimitive?.booleanOrNull == true
+        }.getOrDefault(false)
+    }
+
+    fun unloadAllQuietly() {
+        unloadSync("all")
     }
 
     private fun preloadSidecarDependencies(binDir: File) {

@@ -152,4 +152,53 @@ class RecommendRandomTest {
             assertEquals(callsBefore, calls, "重复点击当前已选中标签不应重置刷新")
         } finally { prefs.removeNode() }
     }
+
+    @Test fun `pagination and retry use committed query while draft changes and submit resets offset`() = runTest {
+        val prefs = Preferences.userRoot().node("Gamanga/tests/draft-commit-${UUID.randomUUID()}")
+        val requests = mutableListOf<Triple<String, String, Int>>()
+        var failNext = false
+        val state = RecommendState(backgroundScope, prefs, { keyword, category, _, offset, _ ->
+            requests += Triple(keyword, category, offset)
+            if (failNext) {
+                failNext = false
+                throw IllegalStateException("transient error")
+            }
+            BangumiClient.Page((offset + 1..offset + 30).map(::item), 120)
+        })
+        try {
+            state.keyword = "海贼"
+            state.search()
+            testScheduler.runCurrent()
+            assertEquals("海贼", state.submittedKeyword)
+            assertEquals(Triple("海贼", "全部", 0), requests.last())
+            assertEquals(30, state.items.size)
+
+            // 修改草稿词但不提交，续页必须仍使用已提交的旧查询词
+            state.keyword = "火影"
+            state.search(more = true)
+            testScheduler.runCurrent()
+            assertEquals("海贼", state.submittedKeyword)
+            assertEquals(Triple("海贼", "全部", 30), requests.last())
+            assertEquals(60, state.items.size)
+
+            // 续页失败后再次改草稿词并重试，仍应使用旧已提交查询词与原 offset
+            failNext = true
+            state.search(more = true)
+            testScheduler.runCurrent()
+            assertNotNull(state.error)
+            state.keyword = "进击的巨人"
+            state.retry()
+            testScheduler.runCurrent()
+            assertEquals("海贼", state.submittedKeyword)
+            assertEquals(Triple("海贼", "全部", 60), requests.last())
+            assertEquals(90, state.items.size)
+
+            // 显式提交搜索后，更新已提交查询并将 offset 归零
+            state.search()
+            testScheduler.runCurrent()
+            assertEquals("进击的巨人", state.submittedKeyword)
+            assertEquals(Triple("进击的巨人", "全部", 0), requests.last())
+            assertEquals(30, state.items.size)
+        } finally { prefs.removeNode() }
+    }
 }

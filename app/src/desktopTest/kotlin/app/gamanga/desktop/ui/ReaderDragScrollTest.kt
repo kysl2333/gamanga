@@ -594,4 +594,40 @@ class ReaderDragScrollTest {
             rule.mainClock.autoAdvance = true
         }
     }
+
+    @Test
+    fun `auto scroll parks at bottom while waiting for seamless append and resumes when content arrives`() {
+        emptyFlag = false
+        jumps.clear()
+        var dynamicCount by mutableIntStateOf(3)
+        var endCallbacks = 0
+        rule.setContent {
+            StripBed(
+                smoothWheel = true,
+                itemCount = dynamicCount,
+                suppressNextEdge = true,
+                onAutoScrollReachEnd = {
+                    endCallbacks++
+                    true
+                },
+            )
+        }
+        rule.waitForIdle()
+
+        rule.runOnIdle { controllerRef!!.startAutoScroll(speedPx = 600f) }
+        rule.waitUntil(4_000) { endCallbacks >= 1 }
+        val parkedProgress = progressNow()
+        val callbacksWhileParked = endCallbacks
+        assertTrue(controllerRef!!.autoScrollEnabled, "等待无缝追加期间应保持自动滚动开启并停驻")
+        assertTrue(jumps.isEmpty(), "停驻等待无缝追加时不得触发整章跳转")
+
+        rule.runOnUiThread {
+            dynamicCount = 12
+            controllerRef!!.notifyContentReady()
+        }
+        rule.waitUntil(4_000) { rawProgressNow() > parkedProgress + 100 }
+        assertTrue(rawProgressNow() > parkedProgress + 100, "追加新页并唤醒后应继续向下自动滚动")
+        assertEquals(callbacksWhileParked, endCallbacks, "停驻期间不应空转重复触发触底回调")
+        rule.runOnUiThread { controllerRef!!.stopAutoScroll() }
+    }
 }

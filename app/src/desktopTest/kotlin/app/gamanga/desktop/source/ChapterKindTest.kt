@@ -1,5 +1,10 @@
 package app.gamanga.desktop.source
 
+import app.cash.sqldelight.driver.jdbc.sqlite.JdbcSqliteDriver
+import app.gamanga.desktop.data.LibraryRepository
+import app.gamanga.desktop.db.GamangaDatabase
+import app.gamanga.desktop.ui.reader.adjacentChapterIndex
+import app.gamanga.desktop.ui.reader.groupedChapterPosition
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -158,5 +163,84 @@ class ChapterKindTest {
             SourceChapter("s2", "02", 1, 190),
         )
         assertTrue(resolveChapterKinds(singleSystem).none { it.kind == ChapterKind.VOLUME })
+    }
+
+    @Test
+    fun `显式声明为话的纯数字章节不会被页数启发式提档为卷`() {
+        val raw = listOf(
+            SourceChapter("ch-1", "01", 0, 28, kind = ChapterKind.CHAPTER, kindSource = ChapterKindSource.EXPLICIT),
+            SourceChapter("ch-2", "01", 1, 196, kind = ChapterKind.CHAPTER, kindSource = ChapterKindSource.EXPLICIT),
+            SourceChapter("ch-3", "02", 2, 24, kind = ChapterKind.CHAPTER, kindSource = ChapterKindSource.EXPLICIT),
+            SourceChapter("ch-4", "02", 3, 210, kind = ChapterKind.CHAPTER, kindSource = ChapterKindSource.EXPLICIT),
+        )
+        val resolved = resolveChapterKinds(raw)
+        assertTrue(resolved.all { it.kind == ChapterKind.CHAPTER })
+        assertTrue(resolved.all { it.kindSource == ChapterKindSource.EXPLICIT })
+    }
+
+    @Test
+    fun `显式声明的话可作为页数中位数参考识别未配对高页数条目`() {
+        val raw = listOf(
+            SourceChapter("ch-1", "01", 0, 26, kind = ChapterKind.CHAPTER, kindSource = ChapterKindSource.EXPLICIT),
+            SourceChapter("vol-1", "01", 1, 190, kind = ChapterKind.UNKNOWN, kindSource = ChapterKindSource.UNKNOWN),
+            SourceChapter("ch-2", "02", 2, 24, kind = ChapterKind.CHAPTER, kindSource = ChapterKindSource.EXPLICIT),
+            SourceChapter("vol-2", "02", 3, 192, kind = ChapterKind.UNKNOWN, kindSource = ChapterKindSource.UNKNOWN),
+            SourceChapter("ch-3", "03", 4, 28, kind = ChapterKind.CHAPTER, kindSource = ChapterKindSource.EXPLICIT),
+            SourceChapter("vol-3", "03", 5, 188, kind = ChapterKind.UNKNOWN, kindSource = ChapterKindSource.UNKNOWN),
+            SourceChapter("vol-4", "04", 6, 196, kind = ChapterKind.UNKNOWN, kindSource = ChapterKindSource.UNKNOWN),
+        )
+        val resolved = resolveChapterKinds(raw).associateBy { it.id }
+        assertEquals(ChapterKind.CHAPTER, resolved.getValue("ch-1").kind)
+        assertEquals(ChapterKindSource.EXPLICIT, resolved.getValue("ch-1").kindSource)
+        assertEquals(ChapterKind.VOLUME, resolved.getValue("vol-1").kind)
+        assertEquals(ChapterKind.VOLUME, resolved.getValue("vol-4").kind)
+        assertEquals(ChapterKindSource.INFERRED, resolved.getValue("vol-4").kindSource)
+    }
+
+    @Test
+    fun `持久化三列来源与兼容旧两列迁移后重加载保持分组与翻话一致`() {
+        val driver = JdbcSqliteDriver("jdbc:sqlite::memory:")
+        GamangaDatabase.Schema.create(driver)
+        driver.execute(null, "PRAGMA foreign_keys = ON", 0)
+        val db = GamangaDatabase(driver)
+        val repo = LibraryRepository(db)
+
+        val mangaId = repo.importToLocalLibrary(
+            manga = SourceManga(sourceId = "explicit-ch", title = "显式话测试"),
+            chapters = listOf(
+                SourceChapter("c1", "01", 0, 24, kind = ChapterKind.CHAPTER, kindSource = ChapterKindSource.EXPLICIT),
+                SourceChapter("c2", "01", 1, 198, kind = ChapterKind.CHAPTER, kindSource = ChapterKindSource.EXPLICIT),
+                SourceChapter("v1", "01", 2, 200, kind = ChapterKind.VOLUME, kindSource = ChapterKindSource.EXPLICIT),
+                SourceChapter("c3", "02", 3, 28, kind = ChapterKind.CHAPTER, kindSource = ChapterKindSource.EXPLICIT),
+            ),
+            addToShelf = false,
+        )
+
+        val entries = repo.chapterKindEntriesOf(mangaId)
+        assertEquals(ChapterKindClassification(ChapterKind.CHAPTER, ChapterKindSource.EXPLICIT), entries["c2"])
+        assertEquals(ChapterKindClassification(ChapterKind.VOLUME, ChapterKindSource.EXPLICIT), entries["v1"])
+
+        val reloaded = repo.sourceChaptersOf(mangaId)
+        assertEquals(
+            listOf(ChapterKind.CHAPTER, ChapterKind.CHAPTER, ChapterKind.VOLUME, ChapterKind.CHAPTER),
+            reloaded.map { it.kind },
+        )
+        assertEquals(1, adjacentChapterIndex(reloaded, 0, +1))
+        assertEquals(3, adjacentChapterIndex(reloaded, 1, +1))
+        assertEquals(1 to 3, groupedChapterPosition(reloaded, 1))
+        assertEquals(0 to 1, groupedChapterPosition(reloaded, 2))
+
+        // 模拟历史版本仅写入两列 `id\tkind` 的记录，验证迁移读取后不二次改写
+        db.mangaQueries.upsertPref(
+            "chapterKinds.$mangaId",
+            listOf("c1\tCHAPTER", "c2\tCHAPTER", "v1\tVOLUME", "c3\tCHAPTER").joinToString("\n"),
+        )
+        val migratedEntries = repo.chapterKindEntriesOf(mangaId)
+        assertEquals(ChapterKindClassification(ChapterKind.CHAPTER, ChapterKindSource.EXPLICIT), migratedEntries["c2"])
+        val migratedReloaded = repo.sourceChaptersOf(mangaId)
+        assertEquals(
+            listOf(ChapterKind.CHAPTER, ChapterKind.CHAPTER, ChapterKind.VOLUME, ChapterKind.CHAPTER),
+            migratedReloaded.map { it.kind },
+        )
     }
 }

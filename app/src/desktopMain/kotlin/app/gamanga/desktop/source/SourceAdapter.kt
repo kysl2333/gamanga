@@ -2,6 +2,8 @@ package app.gamanga.desktop.source
 
 import app.gamanga.desktop.core.AppLog
 import app.gamanga.desktop.data.SourceConfig
+import app.gamanga.desktop.data.SourceEndpoint
+import app.gamanga.desktop.data.hostOf
 import app.gamanga.desktop.model.SourceType
 
 /**
@@ -35,6 +37,8 @@ data class SourceChapter(
      * **默认 UNKNOWN 而不是 CHAPTER**：不确定时不要假装确定。
      */
     val kind: ChapterKind = ChapterKind.UNKNOWN,
+    /** [kind] 的判定来源，用于保护源明确声明与标题显式单位不被页数启发式改写。 */
+    val kindSource: ChapterKindSource = ChapterKindSource.UNKNOWN,
 )
 
 /** 一次详情加载的快照；目录不完整时不能用于更新提示或覆盖本地目录。 */
@@ -347,113 +351,154 @@ object Sources {
         )
     }
 
-    // 统一套一层 CachedPages：取图是整条链路里最贵、最容易触发配额的一步。
-    private fun build(generation: Long): List<SourceAdapter> = buildList {
-        val komiicBases = SourceConfig.bases(SourceType.KOMIIC)
-        val komiicDomain = SourceConfig.domain(SourceType.KOMIIC)
+    internal data class AssembledAdapter(
+        val delegate: SourceAdapter,
+        val scopeKeyProvider: () -> String,
+    )
+
+    private fun endpointBases(ep: SourceEndpoint): List<String> =
+        (listOf(ep.baseUrl) + ep.backupBaseUrls).filter { it.isNotBlank() }.distinct()
+
+    private fun endpointApiBases(ep: SourceEndpoint): List<String> =
+        ep.apiBaseUrls.ifEmpty { listOf(ep.baseUrl) }.filter { it.isNotBlank() }
+
+    private fun pathsScopeKey(paths: Map<String, String>): String =
+        paths.entries.sortedBy { it.key }.joinToString("&") { "${it.key}=${it.value}" }
+
+    // CONSTRAINT: 每个源从同一 SourceConfig.effective 快照装配 base/api/domain/paths，确保配置代际与路径模板一致生效。
+    internal fun assembleConfiguredAdapters(): List<AssembledAdapter> = buildList {
+        val komiicEp = SourceConfig.effective(SourceType.KOMIIC)
+        val komiicBases = endpointBases(komiicEp)
+        val komiicDomain = hostOf(komiicEp.baseUrl)
+        val komiicPaths = komiicEp.paths
+        val komiicPathsKey = pathsScopeKey(komiicPaths)
         add(
-            CachedPages(
+            AssembledAdapter(
                 delegate = KomiicSource(
                     siteBases = komiicBases,
                     cookies = { cookieProvider(komiicDomain) },
+                    paths = komiicPaths,
                 ),
-                generation = generation,
                 scopeKeyProvider = {
-                    computeScopeFingerprint(komiicBases.joinToString(","), cookieProvider(komiicDomain))
+                    computeScopeFingerprint(
+                        komiicBases.joinToString(","),
+                        komiicPathsKey,
+                        cookieProvider(komiicDomain),
+                    )
                 },
             )
         )
-        val godaBases = SourceConfig.bases(SourceType.GODA)
-        val godaApis = SourceConfig.apiBaseUrls(SourceType.GODA)
-        val godaDomain = SourceConfig.domain(SourceType.GODA)
+        val godaEp = SourceConfig.effective(SourceType.GODA)
+        val godaBases = endpointBases(godaEp)
+        val godaApis = endpointApiBases(godaEp)
+        val godaDomain = hostOf(godaEp.baseUrl)
+        val godaPaths = godaEp.paths
+        val godaPathsKey = pathsScopeKey(godaPaths)
         add(
-            CachedPages(
+            AssembledAdapter(
                 delegate = GodaSource(
                     siteBases = godaBases,
                     apiBases = godaApis,
                     cookies = { cookieProvider(godaDomain) },
+                    paths = godaPaths,
                 ),
-                generation = generation,
                 scopeKeyProvider = {
                     computeScopeFingerprint(
                         godaBases.joinToString(","),
                         godaApis.joinToString(","),
+                        godaPathsKey,
                         cookieProvider(godaDomain),
                     )
                 },
             )
         )
-        val mangabzBases = SourceConfig.bases(SourceType.MANGABZ)
+        val mangabzEp = SourceConfig.effective(SourceType.MANGABZ)
+        val mangabzBases = endpointBases(mangabzEp)
+        val mangabzPaths = mangabzEp.paths
+        val mangabzPathsKey = pathsScopeKey(mangabzPaths)
         add(
-            CachedPages(
+            AssembledAdapter(
                 delegate = MangabzSource(
                     siteBases = mangabzBases,
-                    paths = SourceConfig.paths(SourceType.MANGABZ),
+                    paths = mangabzPaths,
                 ),
-                generation = generation,
-                scopeKeyProvider = { computeScopeFingerprint(mangabzBases.joinToString(",")) },
+                scopeKeyProvider = {
+                    computeScopeFingerprint(mangabzBases.joinToString(","), mangabzPathsKey)
+                },
             )
         )
-        val copyBase = SourceConfig.baseUrl(SourceType.COPYMANGA)
-        val copyApis = SourceConfig.apiBaseUrls(SourceType.COPYMANGA)
+        val copyEp = SourceConfig.effective(SourceType.COPYMANGA)
+        val copyBase = copyEp.baseUrl
+        val copyApis = endpointApiBases(copyEp)
+        val copyPaths = copyEp.paths
+        val copyPathsKey = pathsScopeKey(copyPaths)
         add(
-            CachedPages(
+            AssembledAdapter(
                 delegate = CopymangaSource(
                     webBase = copyBase,
                     apiBases = copyApis,
+                    paths = copyPaths,
                     nativeApiEnabled = { System.getProperty("gamanga.copy.nativeApi") == "1" },
                     guard = CopyGuard.shared,
                     pacer = CopyPacer.shared,
                 ),
-                generation = generation,
-                scopeKeyProvider = { computeScopeFingerprint(copyBase, copyApis.joinToString(",")) },
+                scopeKeyProvider = {
+                    computeScopeFingerprint(copyBase, copyApis.joinToString(","), copyPathsKey)
+                },
             )
         )
         // 自建书库协议（Komga / Kavita / OPDS）：仅在用户填写服务地址后挂载，未配置时不干扰主界面。
-        val komgaBase = SourceConfig.baseUrl(SourceType.KOMGA)
+        val komgaEp = SourceConfig.effective(SourceType.KOMGA)
+        val komgaBase = komgaEp.baseUrl
         if (komgaBase.isNotBlank()) {
-            val komgaEp = SourceConfig.effective(SourceType.KOMGA)
             val komgaScope = computeScopeFingerprint(komgaBase, komgaEp.username, komgaEp.apiKey, komgaEp.password)
             add(
-                CachedPages(
+                AssembledAdapter(
                     delegate = KomgaSource(
                         baseUrl = komgaBase,
                         authHeaders = { SourceConfig.authHeaders(SourceType.KOMGA) },
                     ),
-                    generation = generation,
                     scopeKeyProvider = { komgaScope },
                 )
             )
         }
-        val kavitaBase = SourceConfig.baseUrl(SourceType.KAVITA)
+        val kavitaEp = SourceConfig.effective(SourceType.KAVITA)
+        val kavitaBase = kavitaEp.baseUrl
         if (kavitaBase.isNotBlank()) {
-            val kavitaEp = SourceConfig.effective(SourceType.KAVITA)
             val kavitaScope = computeScopeFingerprint(kavitaBase, kavitaEp.username, kavitaEp.apiKey, kavitaEp.password)
             add(
-                CachedPages(
+                AssembledAdapter(
                     delegate = KavitaSource(
                         baseUrl = kavitaBase,
                         apiKey = kavitaEp.apiKey,
                     ),
-                    generation = generation,
                     scopeKeyProvider = { kavitaScope },
                 )
             )
         }
-        val opdsBase = SourceConfig.baseUrl(SourceType.OPDS)
+        val opdsEp = SourceConfig.effective(SourceType.OPDS)
+        val opdsBase = opdsEp.baseUrl
         if (opdsBase.isNotBlank()) {
-            val opdsEp = SourceConfig.effective(SourceType.OPDS)
             val opdsScope = computeScopeFingerprint(opdsBase, opdsEp.username, opdsEp.apiKey, opdsEp.password)
             add(
-                CachedPages(
+                AssembledAdapter(
                     delegate = OpdsSource(
                         baseUrl = opdsBase,
                         authHeaders = { SourceConfig.authHeaders(SourceType.OPDS) },
                     ),
-                    generation = generation,
                     scopeKeyProvider = { opdsScope },
                 )
             )
         }
     }
+
+    // 统一套一层 CachedPages：取图是整条链路里最贵、最容易触发配额的一步。
+    private fun build(generation: Long): List<SourceAdapter> =
+        assembleConfiguredAdapters().map { assembled ->
+            CachedPages(
+                delegate = assembled.delegate,
+                generation = generation,
+                scopeKeyProvider = assembled.scopeKeyProvider,
+            )
+        }
 }

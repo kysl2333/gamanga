@@ -111,6 +111,7 @@ import app.gamanga.desktop.ui.shell.WindowDragHandle
 import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.Tokens
 import app.gamanga.desktop.source.ChapterKind
+import app.gamanga.desktop.source.ChapterKindSource
 import app.gamanga.desktop.source.SourceChapter
 import app.gamanga.desktop.source.resolveChapterKinds
 import app.gamanga.desktop.ui.recommend.primaryPress
@@ -546,7 +547,7 @@ internal fun adjacentChapterIndex(
     delta: Int,
 ): Int {
     if (chapters.isEmpty() || delta == 0 || currentIndex !in chapters.indices) return -1
-    val resolved = if (chapters.any { it.kind == ChapterKind.UNKNOWN }) {
+    val resolved = if (chapters.any { it.kind == ChapterKind.UNKNOWN || it.kindSource == ChapterKindSource.INFERRED }) {
         resolveChapterKinds(chapters)
     } else {
         chapters
@@ -575,7 +576,7 @@ internal fun groupedChapterPosition(
     currentIndex: Int,
 ): Pair<Int, Int> {
     if (chapters.isEmpty() || currentIndex !in chapters.indices) return 0 to chapters.size
-    val resolved = if (chapters.any { it.kind == ChapterKind.UNKNOWN }) {
+    val resolved = if (chapters.any { it.kind == ChapterKind.UNKNOWN || it.kindSource == ChapterKindSource.INFERRED }) {
         resolveChapterKinds(chapters)
     } else {
         chapters

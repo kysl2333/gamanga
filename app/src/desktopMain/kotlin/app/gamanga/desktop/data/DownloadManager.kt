@@ -22,6 +22,7 @@ import app.gamanga.desktop.source.isGoneError
 import app.gamanga.desktop.source.isQuotaError
 import app.gamanga.desktop.source.requestHeaders
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -30,7 +31,9 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -237,6 +240,12 @@ class DownloadManager(
     @Volatile
     private var relocating: Boolean = false
 
+    /** 启动冻结协调标志：后台执行未完成下载冻结扫描期间阻止 pump 意外启动遗留任务。 */
+    @Volatile
+    private var startupFreezing: Boolean = false
+    private val startupFreezeScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val startupFreezeDone = kotlinx.coroutines.CompletableDeferred<Unit>()
+
     /**
      * 下载速率采样窗（「每秒下载速度」）。
      * 每写完一页记一条 (时间戳 ms, 字节)；speedBps 按最近 3 秒平均。
@@ -259,6 +268,10 @@ class DownloadManager(
         }
     }
 
+    private val prefsListener = PrefsReloadListener { _, changedKeys ->
+        reconfigureFromPrefs(changedKeys)
+    }
+
     init {
         recoverPendingRelocation()
         reloadFromDb()
@@ -267,6 +280,7 @@ class DownloadManager(
         // 孤儿清理的判据是「**库里还有没有这一行 manga**」，不是「它在不在书架上」。
         // 仅清理已登记归属的漫画缓存目录，绝不用目录差集误删用户旁路子目录。
         libraryRepository?.let { repo ->
+            repo.registerPrefsReloadListener(prefsListener)
             scope.launch {
                 // null = 还没读到库，别动手（否则第一次 collect 的空集合会把缓存全清）
                 repo.allMangaIds.collect { ids -> if (ids != null) cleanupOrphans(ids) }
@@ -401,12 +415,31 @@ class DownloadManager(
     }
 
     /**
+     * 在 IO 调度器上读取已下载章节的本地页面列表（含 SQLite 查询、目录枚举与完整页序校验），
+     * 避免阻塞 UI 线程，并在挂起点前后正确响应协程取消。
+     */
+    suspend fun localPagesOnIo(
+        chapterLocalId: String,
+        dispatcher: CoroutineDispatcher = Dispatchers.IO,
+    ): List<PageImage> = withContext(dispatcher) {
+        currentCoroutineContext().ensureActive()
+        localPages(chapterLocalId).also {
+            currentCoroutineContext().ensureActive()
+        }
+    }
+
+    /**
      * 加入下载队列（幂等）。
      *
      * 已完成 / 在队列中 / 正在下载的章节跳过；FAILED 的重新入队（重试语义）。
      * 调用方需保证 manga 已在书架（FK）——详情页「下载」对未入架漫画会先导入。
      */
     fun enqueue(mangaId: String, chapters: List<SourceChapter>, mangaTitle: String = "") {
+        // CONSTRAINT: 本地源漫画已在本地磁盘，禁止进入离线下载队列。
+        if (sourceTypeOf(mangaId) == SourceType.LOCAL || mangaId.startsWith("local:", ignoreCase = true)) {
+            AppLog.w("Download", "blocked local source enqueue: $mangaId")
+            return
+        }
         if (mangaId.startsWith("copymanga:", ignoreCase = true) &&
             withDb { db.mangaQueries.selectPref(LibraryRepository.PREF_ALLOW_COPYMANGA_DOWNLOAD).executeAsOneOrNull() } != "1"
         ) {
@@ -600,22 +633,48 @@ class DownloadManager(
      * 等待用户手动点击「开始 / 全部开始」。
      */
     fun pauseUnfinishedOnStartup() {
-        val unfinished = withDb { queries.selectUnfinishedDownloads().executeAsList() }
-        if (unfinished.isEmpty()) return
-        // 仅将全部未完成遗留任务写入 _pausedTasks 冻结（不锁死全局 paused），
-        // 既保证启动绝不自动下载，也允许用户后续直接点新章节下载或单话开始。
-        _pausedTasks.update { it + unfinished.map { row -> row.id } }
-        persistPauseState()
-        unfinished.forEach { row ->
-            if (row.status == DownloadStatus.DOWNLOADING.name) {
-                val keptPages = countValidDownloadedPages(chapterDir(row.mangaId, row.chapterId))
-                update(
-                    row.toTask(resolveMangaTitle(row.mangaId, row.id))
-                        .copy(status = DownloadStatus.QUEUED, downloadedPages = keptPages, error = null)
-                )
+        try {
+            val unfinished = withDb { queries.selectUnfinishedDownloads().executeAsList() }
+            if (unfinished.isEmpty()) return
+            // 仅将全部未完成遗留任务写入 _pausedTasks 冻结（不锁死全局 paused），
+            // 既保证启动绝不自动下载，也允许用户后续直接点新章节下载或单话开始。
+            _pausedTasks.update { it + unfinished.map { row -> row.id } }
+            persistPauseState()
+            unfinished.forEach { row ->
+                if (row.status == DownloadStatus.DOWNLOADING.name) {
+                    val keptPages = countValidDownloadedPages(chapterDir(row.mangaId, row.chapterId))
+                    update(
+                        row.toTask(resolveMangaTitle(row.mangaId, row.id))
+                            .copy(status = DownloadStatus.QUEUED, downloadedPages = keptPages, error = null)
+                    )
+                }
             }
+            AppLog.i("Download", "pauseUnfinishedOnStartup: kept ${unfinished.size} unfinished task(s) paused")
+        } finally {
+            startupFreezing = false
+            startupFreezeDone.complete(Unit)
         }
-        AppLog.i("Download", "pauseUnfinishedOnStartup: kept ${unfinished.size} unfinished task(s) paused")
+    }
+
+    /**
+     * 后台启动冻结：避免在首窗创建前同步扫描未完成下载磁盘页数，
+     * 同时通过 [startupFreezing] 门控与 [startupFreezeDone] 协调保证启动期间绝不自动开始下载。
+     */
+    fun pauseUnfinishedOnStartupAsync(dispatcher: CoroutineDispatcher = Dispatchers.IO): Job {
+        if (!startupFreezeScheduled.compareAndSet(false, true)) {
+            return scope.launch(dispatcher) { startupFreezeDone.await() }
+        }
+        startupFreezing = true
+        return scope.launch(dispatcher) {
+            pauseUnfinishedOnStartup()
+        }
+    }
+
+    /** 等待已调度的后台启动冻结完成（未调度异步冻结时立即返回）。 */
+    suspend fun awaitStartupFreeze() {
+        if (startupFreezeScheduled.get()) {
+            startupFreezeDone.await()
+        }
     }
 
     // ---- 并发数设置（下载管理页）----
@@ -634,6 +693,23 @@ class DownloadManager(
     }
 
     fun maxParallelChapters(): Int = synchronized(queue) { maxParallelChapters }
+
+    /**
+     * 按变更偏好键有界重配置下载调度参数（当前支持章节并发数）。
+     *
+     * CONSTRAINT: 仅调整并发上限并触发排队补位，绝不中断或取消已在飞的下载任务。
+     */
+    fun reconfigureFromPrefs(changedKeys: Set<String>? = null) {
+        if (changedKeys != null && LibraryRepository.PREF_DOWNLOAD_CONCURRENCY !in changedKeys) return
+        val raw = libraryRepository?.getPref(LibraryRepository.PREF_DOWNLOAD_CONCURRENCY)
+            ?: withDb { db.mangaQueries.selectPref(LibraryRepository.PREF_DOWNLOAD_CONCURRENCY).executeAsOneOrNull() }
+        val parsed = raw?.trim()?.toIntOrNull()
+        if (parsed != null) {
+            setMaxParallelChapters(parsed)
+        } else if (changedKeys != null) {
+            setMaxParallelChapters(2)
+        }
+    }
 
     // ---- 下载缓存管理（设置页）----
 
@@ -1009,7 +1085,7 @@ class DownloadManager(
         sourceTypeOf(id.substringBefore('#'))?.let(::isLocalOrSelfHostedSource) == true
 
     private fun pump() {
-        if (paused || relocating) return // 全部暂停或目录迁移期间：不启动新章节，排队任务原地等待
+        if (paused || relocating || startupFreezing) return // 全部暂停、目录迁移或启动冻结期间：不启动新章节，排队任务原地等待
         val pureLocal = AppModeStore.isPureLocalMode()
         val toStart = mutableListOf<Job>()
         synchronized(queue) {

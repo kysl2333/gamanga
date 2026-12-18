@@ -56,6 +56,7 @@ import app.gamanga.desktop.data.backup.MihonImportProgress
 import app.gamanga.desktop.data.backup.MihonImportPreview
 import app.gamanga.desktop.data.backup.MihonImportReport
 import app.gamanga.desktop.data.backup.MihonImportRow
+import app.gamanga.desktop.data.backup.MihonProgressConflictPolicy
 import app.gamanga.desktop.data.backup.MihonRowStatus
 import app.gamanga.desktop.data.backup.includes
 import app.gamanga.desktop.data.backup.titleMatchRank
@@ -94,8 +95,8 @@ fun MihonImportDialog(
     progress: MihonImportProgress? = null,
     onDismiss: () -> Unit,
     onSearch: (alias: String, title: String) -> Flow<MihonCandidate>,
-    /** [mode] 由用户在界面上选：只恢复书架 / 书架 + 观看历史。 */
-    onImport: (List<MihonImportChoice>, MihonImportMode) -> Unit,
+    /** [mode] 由用户在界面上选：只恢复书架 / 书架 + 观看历史；[progressPolicy] 控制已有阅读进度冲突策略。 */
+    onImport: (List<MihonImportChoice>, MihonImportMode, MihonProgressConflictPolicy) -> Unit,
     /** 导入进行中点「取消」：掐掉导入作业（已导入的书保留）。 */
     onCancelImport: () -> Unit = {},
 ) {
@@ -117,6 +118,7 @@ fun MihonImportDialog(
     var showOnlyUnresolved by remember { mutableStateOf(false) }
     // 默认「只恢复书架」——说「大多数人一般都是恢复书架的」
     var mode by remember { mutableStateOf(MihonImportMode.SHELF_ONLY) }
+    var progressPolicy by remember { mutableStateOf(MihonProgressConflictPolicy.KEEP_EXISTING_OR_NEWER) }
     // （用户）：「恢复备份还在搜索中时点击导入」会出问题。
     // 每行的搜索是个独立协程，导入开始时它还在往 `state.candidates` 里写；
     // 现在把 job 都留着，点「开始导入」/「取消」时**先全部掐掉**再往下走。
@@ -220,6 +222,34 @@ fun MihonImportDialog(
                                 "只恢复 mihon 书架里的书，连阅读记录一起恢复"
                             MihonImportMode.SHELF_AND_HISTORY ->
                                 "连只有阅读记录（不在书架）的书也列出来，一起恢复"
+                        },
+                        color = Tokens.Color.TextTertiary,
+                        fontSize = Tokens.Type.Micro.size,
+                        style = Tokens.Type.Micro.toTextStyle(),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Spacer(Modifier.height(Tokens.Space.Sm))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    ModeChip(
+                        text = "保留已有进度",
+                        selected = progressPolicy == MihonProgressConflictPolicy.KEEP_EXISTING_OR_NEWER,
+                        enabled = !busy,
+                    ) { progressPolicy = MihonProgressConflictPolicy.KEEP_EXISTING_OR_NEWER }
+                    Spacer(Modifier.width(Tokens.Space.Sm))
+                    ModeChip(
+                        text = "覆盖已有进度",
+                        selected = progressPolicy == MihonProgressConflictPolicy.OVERWRITE_EXISTING,
+                        enabled = !busy,
+                    ) { progressPolicy = MihonProgressConflictPolicy.OVERWRITE_EXISTING }
+                    Spacer(Modifier.width(Tokens.Space.Md))
+                    MixText(
+                        when (progressPolicy) {
+                            MihonProgressConflictPolicy.KEEP_EXISTING_OR_NEWER ->
+                                "默认不覆盖本机已有阅读进度，仅补齐缺失或导入更新的记录"
+                            MihonProgressConflictPolicy.OVERWRITE_EXISTING ->
+                                "用备份里的阅读页码覆盖本机已有进度（已读章节标记仍保留）"
                         },
                         color = Tokens.Color.TextTertiary,
                         fontSize = Tokens.Type.Micro.size,
@@ -364,6 +394,7 @@ fun MihonImportDialog(
                                 )
                             },
                             mode,
+                            progressPolicy,
                         )
                     }
                 }

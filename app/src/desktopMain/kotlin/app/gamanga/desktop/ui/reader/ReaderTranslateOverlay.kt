@@ -10,6 +10,7 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.foundation.VerticalScrollbar
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -2173,9 +2174,24 @@ internal fun PageBubbleOverlay(
     items: List<AiTranslateItem>,
     textDirection: TranslateTextDirection = TranslateTextDirection.AUTO,
     targetLang: TranslateTargetLang = TranslateTargetLang.ZH_CN,
+    crop: CropRect = CropRect.FULL,
+    rotationDegrees: Int = 0,
+    displayedAspectRatio: Float? = null,
+    alignment: Alignment = Alignment.Center,
     modifier: Modifier = Modifier,
 ) {
-    val positioned = remember(items) { items.filter { it.box != null } }
+    val normalizedRotation = ReaderCoordinateTransform.normalizeRotation(rotationDegrees)
+    val positioned = remember(items, crop, normalizedRotation) {
+        items.mapNotNull { item ->
+            val rawBox = item.box ?: return@mapNotNull null
+            val displayBox = ReaderCoordinateTransform.originalRectToDisplay(
+                rect = CropRect(rawBox.left, rawBox.top, rawBox.right, rawBox.bottom),
+                crop = crop,
+                rotationDegrees = normalizedRotation,
+            ) ?: return@mapNotNull null
+            item to displayBox
+        }
+    }
     if (positioned.isEmpty()) return
     var peekingIndex by remember(items) { mutableStateOf<Int?>(null) }
 
@@ -2185,10 +2201,17 @@ internal fun PageBubbleOverlay(
         val pageW = with(density) { maxWidth.toPx() }
         val pageH = with(density) { maxHeight.toPx() }
         if (pageW < 16f || pageH < 16f) return@BoxWithConstraints
+        val contentRect = computeFittedContentRect(
+            boxRect = Rect(0f, 0f, pageW, pageH),
+            displayedAspectRatio = displayedAspectRatio,
+            alignment = alignment,
+        )
+        val contentW = contentRect.width.coerceAtLeast(16f)
+        val contentH = contentRect.height.coerceAtLeast(16f)
 
         var inpaintBitmaps by remember(positioned) { mutableStateOf<Map<Int, ImageBitmap>>(emptyMap()) }
         LaunchedEffect(positioned) {
-            val targets = positioned.mapNotNull { item ->
+            val targets = positioned.mapNotNull { (item, _) ->
                 item.inpaintPatchPath?.let { item.index to it }
             }
             if (targets.isEmpty()) {
@@ -2211,21 +2234,44 @@ internal fun PageBubbleOverlay(
 
         // 第一层：按气泡形态精准贴合抹除原文（非白底优先贴 LaMa 擦除图，封闭白气泡走 drawOval，开放文字走紧凑圆角矩形）
         Canvas(Modifier.fillMaxSize()) {
-            positioned.forEach { item ->
+            val canvasContentRect = computeFittedContentRect(
+                boxRect = Rect(0f, 0f, size.width, size.height),
+                displayedAspectRatio = displayedAspectRatio,
+                alignment = alignment,
+            )
+            val cw = canvasContentRect.width.coerceAtLeast(1f)
+            val ch = canvasContentRect.height.coerceAtLeast(1f)
+            val quarterTurn = normalizedRotation == 90 || normalizedRotation == 270
+            positioned.forEach { (item, b) ->
                 if (peekingIndex == item.index) return@forEach
-                val b = item.box ?: return@forEach
                 val bg = Color(item.bgColorArgb)
-                val x = (b.left * size.width).coerceIn(0f, size.width)
-                val y = (b.top * size.height).coerceIn(0f, size.height)
-                val w = (b.width * size.width).coerceAtLeast(16f).coerceAtMost(size.width - x)
-                val h = (b.height * size.height).coerceAtLeast(14f).coerceAtMost(size.height - y)
+                val x = (canvasContentRect.left + b.left * cw).coerceIn(canvasContentRect.left, canvasContentRect.right)
+                val y = (canvasContentRect.top + b.top * ch).coerceIn(canvasContentRect.top, canvasContentRect.bottom)
+                val w = (b.width * cw).coerceAtLeast(16f).coerceAtMost(canvasContentRect.right - x)
+                val h = (b.height * ch).coerceAtLeast(14f).coerceAtMost(canvasContentRect.bottom - y)
                 val patchBmp = inpaintBitmaps[item.index]
                 if (patchBmp != null) {
-                    drawImage(
-                        image = patchBmp,
-                        dstOffset = IntOffset(x.roundToInt(), y.roundToInt()),
-                        dstSize = IntSize(w.roundToInt().coerceAtLeast(1), h.roundToInt().coerceAtLeast(1)),
-                    )
+                    if (normalizedRotation == 0) {
+                        drawImage(
+                            image = patchBmp,
+                            dstOffset = IntOffset(x.roundToInt(), y.roundToInt()),
+                            dstSize = IntSize(w.roundToInt().coerceAtLeast(1), h.roundToInt().coerceAtLeast(1)),
+                        )
+                    } else {
+                        val drawW = if (quarterTurn) h else w
+                        val drawH = if (quarterTurn) w else h
+                        val cx = x + w / 2f
+                        val cy = y + h / 2f
+                        withTransform({
+                            rotate(normalizedRotation.toFloat(), pivot = Offset(cx, cy))
+                        }) {
+                            drawImage(
+                                image = patchBmp,
+                                dstOffset = IntOffset((cx - drawW / 2f).roundToInt(), (cy - drawH / 2f).roundToInt()),
+                                dstSize = IntSize(drawW.roundToInt().coerceAtLeast(1), drawH.roundToInt().coerceAtLeast(1)),
+                            )
+                        }
+                    }
                 } else if (item.isOval) {
                     drawOval(
                         color = bg,
@@ -2245,13 +2291,14 @@ internal fun PageBubbleOverlay(
         }
 
         // 第二层：原位排版译文（按气泡形态留出内边距，按住左键临时隐藏透视原文）
-        positioned.forEach { item ->
-            val b = item.box ?: return@forEach
+        positioned.forEach { (item, b) ->
             key(item.index, b) {
-                val leftPx = (b.left * pageW).coerceIn(0f, (pageW - 18f).coerceAtLeast(0f))
-                val topPx = (b.top * pageH).coerceIn(0f, (pageH - 16f).coerceAtLeast(0f))
-                val widthPx = (b.width * pageW).coerceAtLeast(22f).coerceAtMost(pageW - leftPx)
-                val heightPx = (b.height * pageH).coerceAtLeast(16f).coerceAtMost(pageH - topPx)
+                val leftPx = (contentRect.left + b.left * contentW)
+                    .coerceIn(contentRect.left, (contentRect.right - 18f).coerceAtLeast(contentRect.left))
+                val topPx = (contentRect.top + b.top * contentH)
+                    .coerceIn(contentRect.top, (contentRect.bottom - 16f).coerceAtLeast(contentRect.top))
+                val widthPx = (b.width * contentW).coerceAtLeast(22f).coerceAtMost(contentRect.right - leftPx)
+                val heightPx = (b.height * contentH).coerceAtLeast(16f).coerceAtMost(contentRect.bottom - topPx)
                 val widthDp = with(density) { widthPx.toDp() }
                 val heightDp = with(density) { heightPx.toDp() }
 
@@ -2524,8 +2571,10 @@ private fun VerticalBubbleText(
  */
 @Composable
 internal fun ReaderRegionSelectOverlay(
-    pageBoundsMap: Map<Int, Rect>,
+    pageBoundsMap: Map<Int, PageCoordinateBounds>,
     fallbackPageIndex: Int,
+    crop: CropRect = CropRect.FULL,
+    rotationDegrees: Int = 0,
     onSelected: (pageIndex: Int, crop: CropRect) -> Unit,
     onCancel: () -> Unit,
     modifier: Modifier = Modifier,
@@ -2540,7 +2589,7 @@ internal fun ReaderRegionSelectOverlay(
             .fillMaxSize()
             .background(Color(0x44000000))
             .pointerHoverIcon(PointerIcon(Cursor.getPredefinedCursor(Cursor.CROSSHAIR_CURSOR)))
-            .pointerInput(pageBoundsMap, fallbackPageIndex) {
+            .pointerInput(pageBoundsMap, fallbackPageIndex, crop, rotationDegrees) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     down.consume()
@@ -2564,25 +2613,16 @@ internal fun ReaderRegionSelectOverlay(
                                 right = maxOf(s.x, e.x),
                                 bottom = maxOf(s.y, e.y),
                             )
-                            val validBounds = pageBoundsMap.entries.filter { it.value.width > 16f && it.value.height > 16f }
-                            val bestEntry = validBounds.maxByOrNull { (_, ref) ->
-                                val ix = (minOf(selRect.right, ref.right) - maxOf(selRect.left, ref.left)).coerceAtLeast(0f)
-                                val iy = (minOf(selRect.bottom, ref.bottom) - maxOf(selRect.top, ref.top)).coerceAtLeast(0f)
-                                ix * iy
-                            }
-                            val targetIdx = bestEntry?.key ?: fallbackPageIndex
-                            val ref = bestEntry?.value
-                                ?: Rect(0f, 0f, size.width.toFloat(), size.height.toFloat())
-                            val selLeft = selRect.left.coerceIn(ref.left, ref.right)
-                            val selTop = selRect.top.coerceIn(ref.top, ref.bottom)
-                            val selRight = selRect.right.coerceIn(ref.left, ref.right)
-                            val selBottom = selRect.bottom.coerceIn(ref.top, ref.bottom)
-                            val normLeft = ((selLeft - ref.left) / ref.width).coerceIn(0f, 0.98f)
-                            val normTop = ((selTop - ref.top) / ref.height).coerceIn(0f, 0.98f)
-                            val normRight = ((selRight - ref.left) / ref.width).coerceIn(normLeft + 0.02f, 1f)
-                            val normBottom = ((selBottom - ref.top) / ref.height).coerceIn(normTop + 0.02f, 1f)
-                            if (selRight - selLeft >= 10f && selBottom - selTop >= 10f) {
-                                onSelected(targetIdx, CropRect(normLeft, normTop, normRight, normBottom))
+                            val resolved = ReaderCoordinateTransform.resolveSelectionToOriginalCrop(
+                                selectionInViewport = selRect,
+                                pageBoundsMap = pageBoundsMap,
+                                fallbackPageIndex = fallbackPageIndex,
+                                viewportSize = Rect(0f, 0f, size.width.toFloat(), size.height.toFloat()),
+                                crop = crop,
+                                rotationDegrees = rotationDegrees,
+                            )
+                            if (resolved != null) {
+                                onSelected(resolved.first, resolved.second)
                             } else {
                                 onCancel()
                             }
@@ -2594,8 +2634,9 @@ internal fun ReaderRegionSelectOverlay(
             },
     ) {
         Canvas(Modifier.fillMaxSize()) {
-            pageBoundsMap.values.forEach { ref ->
-                if (ref.width > 16f && ref.height > 16f) {
+            pageBoundsMap.values.forEach { bounds ->
+                val ref = bounds.visibleRect
+                if (bounds.isValid && ref.width > 16f && ref.height > 16f) {
                     drawRect(
                         color = Color(0x55FFFFFF),
                         topLeft = Offset(ref.left, ref.top),

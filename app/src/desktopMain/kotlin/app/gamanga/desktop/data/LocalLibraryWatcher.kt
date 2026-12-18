@@ -22,7 +22,9 @@ import java.nio.file.StandardOpenOption
 import java.nio.file.StandardWatchEventKinds
 import java.nio.file.WatchService
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import javax.swing.SwingUtilities
 import kotlin.concurrent.thread
 import kotlin.coroutines.coroutineContext
 import kotlin.io.path.extension
@@ -39,6 +41,7 @@ internal data class LocalWatcherStatus(
     val state: LocalWatcherState = LocalWatcherState.STOPPED,
     val watchedRoot: Path? = null,
     val message: String? = null,
+    val initialReconciled: Boolean = false,
 )
 
 internal data class LocalWatcherSyncEvent(
@@ -63,18 +66,46 @@ internal class LocalDirectoryWatcherSession(
     private val retryDelaysMs: List<Long> = DEFAULT_RETRY_DELAYS_MS,
     private val onStatusChanged: (LocalWatcherStatus) -> Unit = {},
     private val onSynced: (LocalWatcherSyncEvent) -> Unit = {},
+    private val generationGuard: () -> Boolean = { true },
+    private val stopDrainTimeoutMs: Long = DEFAULT_STOP_DRAIN_TIMEOUT_MS,
+    private val watchServiceFactory: (Path) -> WatchService = { it.fileSystem.newWatchService() },
+    private val watchRegistrar: (Path, WatchService) -> Unit = { root, service ->
+        root.register(
+            service,
+            arrayOf(
+                StandardWatchEventKinds.ENTRY_CREATE,
+                StandardWatchEventKinds.ENTRY_MODIFY,
+                StandardWatchEventKinds.ENTRY_DELETE,
+            ),
+            ExtendedWatchEventModifier.FILE_TREE,
+        )
+    },
+    private val onBeforeScanTarget: ((Path) -> Unit)? = null,
+    private val onBeforeReconcileRoot: ((Path) -> Unit)? = null,
 ) {
     private val lifecycleLock = Any()
     private val batchLock = Any()
     private val retryLock = Any()
+    private val commitLock = Any()
+    private val drainLock = java.util.concurrent.locks.ReentrantLock()
+    private val drainCondition = drainLock.newCondition()
 
     @Volatile
     private var closed = false
 
     @Volatile
+    private var initialReconciling = false
+
+    @Volatile
+    private var initialReconciled = false
+
+    @Volatile
     private var watchService: WatchService? = null
     private var watchThread: Thread? = null
     private var scope: CoroutineScope? = null
+    private var initialReconcileJob: Job? = null
+
+    private val inFlightTasks = AtomicInteger(0)
 
     private val dirtyTopLevelTargets = LinkedHashSet<Path>()
     private var overflowPending = false
@@ -96,14 +127,56 @@ internal class LocalDirectoryWatcherSession(
     @Volatile
     private var cachedRules: ScanIgnoreRules.CompiledRules = ScanIgnoreRules.defaultCompiled()
 
+    internal val isInitialReconciled: Boolean
+        get() = initialReconciled
+
+    private fun isGenerationActive(): Boolean = !closed && generationGuard()
+
+    private fun emitStatusGated(status: LocalWatcherStatus) {
+        synchronized(commitLock) {
+            if (!isGenerationActive()) return
+            onStatusChanged(status)
+        }
+    }
+
+    private fun signalDrainWaiters() {
+        drainLock.lock()
+        try {
+            drainCondition.signalAll()
+        } finally {
+            drainLock.unlock()
+        }
+    }
+
+    private fun launchTracked(activeScope: CoroutineScope, block: suspend () -> Unit): Job {
+        inFlightTasks.incrementAndGet()
+        val job = try {
+            activeScope.launch {
+                block()
+            }
+        } catch (t: Throwable) {
+            if (inFlightTasks.decrementAndGet() == 0) {
+                signalDrainWaiters()
+            }
+            throw t
+        }
+        job.invokeOnCompletion {
+            if (inFlightTasks.decrementAndGet() == 0) {
+                signalDrainWaiters()
+            }
+        }
+        return job
+    }
+
     fun start() {
         val normRoot = watchedRoot.toAbsolutePath().normalize()
         if (LocalLibraryTransfer.isUncPath(normRoot)) {
-            onStatusChanged(
+            emitStatusGated(
                 LocalWatcherStatus(
                     state = LocalWatcherState.SKIPPED_NETWORK,
                     watchedRoot = normRoot,
                     message = "网络共享路径不启用实时监听，将使用打开时轻量扫描",
+                    initialReconciled = false,
                 )
             )
             return
@@ -116,11 +189,12 @@ internal class LocalDirectoryWatcherSession(
             }
         }
         if (!Files.isDirectory(normRoot)) {
-            onStatusChanged(
+            emitStatusGated(
                 LocalWatcherStatus(
                     state = LocalWatcherState.STOPPED,
                     watchedRoot = normRoot,
                     message = "托管目录尚不存在",
+                    initialReconciled = false,
                 )
             )
             return
@@ -128,25 +202,22 @@ internal class LocalDirectoryWatcherSession(
 
         synchronized(lifecycleLock) {
             if (closed || watchService != null) return
+            // CONSTRAINT: 先注册单根 FILE_TREE 监听再执行首次对账；若注册中途失败必须在同作用域立即关闭已创建的 WatchService，防句柄泄漏。
+            var createdService: WatchService? = null
             val ws = runCatching {
-                val service = normRoot.fileSystem.newWatchService()
-                normRoot.register(
-                    service,
-                    arrayOf(
-                        StandardWatchEventKinds.ENTRY_CREATE,
-                        StandardWatchEventKinds.ENTRY_MODIFY,
-                        StandardWatchEventKinds.ENTRY_DELETE,
-                    ),
-                    ExtendedWatchEventModifier.FILE_TREE,
-                )
+                val service = watchServiceFactory(normRoot)
+                createdService = service
+                watchRegistrar(normRoot, service)
                 service
             }.getOrElse { err ->
+                runCatching { createdService?.close() }
                 AppLog.w("LocalWatcher", "无法开启本机目录实时监听（$normRoot）：${err.message}")
-                onStatusChanged(
+                emitStatusGated(
                     LocalWatcherStatus(
                         state = LocalWatcherState.ERROR,
                         watchedRoot = normRoot,
                         message = err.message ?: "系统不支持子树实时监听",
+                        initialReconciled = false,
                     )
                 )
                 return
@@ -155,10 +226,17 @@ internal class LocalDirectoryWatcherSession(
             watchService = ws
             val coroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
             scope = coroutineScope
-            onStatusChanged(
+            synchronized(batchLock) {
+                initialReconciling = true
+                initialReconciled = false
+            }
+
+            emitStatusGated(
                 LocalWatcherStatus(
                     state = LocalWatcherState.RUNNING,
                     watchedRoot = normRoot,
+                    message = "正在执行首次对账",
+                    initialReconciled = false,
                 )
             )
 
@@ -169,13 +247,18 @@ internal class LocalDirectoryWatcherSession(
             ) {
                 runWatchLoop(ws, normRoot)
             }
+
+            initialReconcileJob = launchTracked(coroutineScope) {
+                runInitialReconcile(normRoot)
+            }
         }
     }
 
-    fun stop() {
+    fun stop(drainTimeoutMs: Long = stopDrainTimeoutMs) {
         val wsToClose: WatchService?
         val threadToJoin: Thread?
         val scopeToCancel: CoroutineScope?
+        val reconcileToCancel: Job?
         synchronized(lifecycleLock) {
             closed = true
             wsToClose = watchService
@@ -184,29 +267,70 @@ internal class LocalDirectoryWatcherSession(
             watchThread = null
             scopeToCancel = scope
             scope = null
+            reconcileToCancel = initialReconcileJob
+            initialReconcileJob = null
         }
+        reconcileToCancel?.cancel()
         synchronized(retryLock) {
             retryStates.values.forEach { it.job?.cancel() }
             retryStates.clear()
         }
         synchronized(batchLock) {
+            initialReconciling = false
             debounceJob?.cancel()
             debounceJob = null
             dirtyTopLevelTargets.clear()
             overflowPending = false
             firstDirtyAtMs = 0L
         }
-        runCatching { wsToClose?.close() }
-        scopeToCancel?.cancel()
-        if (threadToJoin != null && threadToJoin !== Thread.currentThread()) {
-            runCatching { threadToJoin.join(1_500L) }
+
+        val drainAction = {
+            val deadlineNs = System.nanoTime() + drainTimeoutMs.coerceAtLeast(100L) * 1_000_000L
+            runCatching { wsToClose?.close() }
+            scopeToCancel?.cancel()
+            if (threadToJoin != null && threadToJoin !== Thread.currentThread()) {
+                val remMs = ((deadlineNs - System.nanoTime()) / 1_000_000L).coerceAtLeast(50L)
+                runCatching { threadToJoin.join(remMs) }
+            }
+            awaitInFlightDrain(deadlineNs)
         }
-        onStatusChanged(
-            LocalWatcherStatus(
-                state = LocalWatcherState.STOPPED,
-                watchedRoot = watchedRoot.toAbsolutePath().normalize(),
+
+        // CONSTRAINT: 绝不在 Swing EDT 上同步等待阻塞 I/O 或线程排空，避免界面卡死。
+        if (SwingUtilities.isEventDispatchThread()) {
+            scopeToCancel?.cancel()
+            thread(start = true, isDaemon = true, name = "gamanga-local-watcher-drain") {
+                drainAction()
+            }
+        } else {
+            drainAction()
+        }
+
+        if (generationGuard()) {
+            onStatusChanged(
+                LocalWatcherStatus(
+                    state = LocalWatcherState.STOPPED,
+                    watchedRoot = watchedRoot.toAbsolutePath().normalize(),
+                    initialReconciled = false,
+                )
             )
-        )
+        }
+    }
+
+    private fun awaitInFlightDrain(deadlineNs: Long) {
+        drainLock.lock()
+        try {
+            while (inFlightTasks.get() > 0) {
+                val remainingNs = deadlineNs - System.nanoTime()
+                if (remainingNs <= 0L) break
+                runCatching { drainCondition.awaitNanos(remainingNs) }
+            }
+        } finally {
+            drainLock.unlock()
+        }
+    }
+
+    internal fun triggerOverflowForTesting() {
+        enqueueChanges(emptyList(), overflow = true)
     }
 
     fun suppressPath(path: Path, ttlMs: Long = DEFAULT_SUPPRESS_TTL_MS) {
@@ -297,13 +421,14 @@ internal class LocalDirectoryWatcherSession(
 
                 val valid = key.reset()
                 if (!valid) {
-                    if (!closed) {
+                    if (isGenerationActive()) {
                         AppLog.w("LocalWatcher", "监听键已失效，停止监听：$normRoot")
-                        onStatusChanged(
+                        emitStatusGated(
                             LocalWatcherStatus(
                                 state = LocalWatcherState.STOPPED,
                                 watchedRoot = normRoot,
                                 message = "托管目录不可访问或已被移除",
+                                initialReconciled = false,
                             )
                         )
                     }
@@ -311,17 +436,58 @@ internal class LocalDirectoryWatcherSession(
                 }
             }
         } catch (t: Throwable) {
-            if (!closed) {
+            if (isGenerationActive()) {
                 AppLog.w("LocalWatcher", "实时监听循环异常退出：${t.message}")
-                onStatusChanged(
+                emitStatusGated(
                     LocalWatcherStatus(
                         state = LocalWatcherState.ERROR,
                         watchedRoot = normRoot,
                         message = t.message ?: "实时监听异常",
+                        initialReconciled = false,
                     )
                 )
             }
         }
+    }
+
+    private fun runInitialReconcile(normRoot: Path) {
+        if (!isGenerationActive()) return
+        if (Files.isDirectory(normRoot)) {
+            reconcileRootAndCommit(normRoot)
+        }
+        if (!isGenerationActive()) return
+
+        var drainPass = 0
+        while (isGenerationActive() && drainPass < 2) {
+            val hasBuffered = synchronized(batchLock) {
+                dirtyTopLevelTargets.isNotEmpty() || overflowPending
+            }
+            if (!hasBuffered) break
+            flushDirtyBatch()
+            drainPass++
+        }
+
+        if (!isGenerationActive()) return
+        val activeScope = scope
+        synchronized(batchLock) {
+            initialReconciling = false
+            if (!closed && (dirtyTopLevelTargets.isNotEmpty() || overflowPending) && activeScope != null) {
+                debounceJob?.cancel()
+                debounceJob = launchTracked(activeScope) {
+                    delay(debounceMs.coerceAtLeast(40L))
+                    flushDirtyBatch()
+                }
+            }
+        }
+        if (!isGenerationActive()) return
+        initialReconciled = true
+        emitStatusGated(
+            LocalWatcherStatus(
+                state = LocalWatcherState.RUNNING,
+                watchedRoot = normRoot,
+                initialReconciled = true,
+            )
+        )
     }
 
     private fun enqueueChanges(targets: Collection<Path>, overflow: Boolean) {
@@ -336,21 +502,61 @@ internal class LocalDirectoryWatcherSession(
                 overflowPending = true
             }
             dirtyTopLevelTargets.addAll(targets)
+            if (initialReconciling) {
+                return
+            }
 
             val elapsed = (now - firstDirtyAtMs).coerceAtLeast(0L)
             val remainingMax = (maxWaitMs - elapsed).coerceAtLeast(40L)
             val waitMs = minOf(debounceMs, remainingMax)
 
             debounceJob?.cancel()
-            debounceJob = activeScope.launch {
+            debounceJob = launchTracked(activeScope) {
                 delay(waitMs)
                 flushDirtyBatch()
             }
         }
     }
 
+    private fun reconcileRootAndCommit(normRoot: Path) {
+        if (!isGenerationActive()) return
+        onBeforeReconcileRoot?.invoke(normRoot)
+        if (!isGenerationActive()) return
+        val staged = runCatching {
+            LocalLibraryTransfer.prepareSingleLocalRootReconcile(
+                repository = repository,
+                localRoot = normRoot,
+                ignoreRules = currentIgnoreRules(),
+                isSuppressed = { isSuppressed(it) },
+                shouldContinue = { isGenerationActive() },
+            )
+        }.getOrElse { err ->
+            AppLog.w("LocalWatcher", "全量对账准备失败（$normRoot）：${err.message}")
+            return
+        } ?: return
+
+        val outcome = commitStagedGated(staged) ?: return
+        staged.retryTopTargets.forEach { retryTarget ->
+            if (isGenerationActive()) {
+                scheduleRetry(retryTarget)
+            }
+        }
+        emitSyncGated(outcome.addedCount, outcome.updatedCount, outcome.missingHintCount)
+    }
+
+    private fun commitStagedGated(staged: StagedLocalRootReconcile): LocalTargetSyncOutcome? {
+        synchronized(commitLock) {
+            if (!isGenerationActive()) return null
+            return LocalLibraryTransfer.commitStagedLocalReconcile(
+                repository = repository,
+                staged = staged,
+                canCommit = { isGenerationActive() },
+            )
+        }
+    }
+
     private fun flushDirtyBatch() {
-        if (closed) return
+        if (!isGenerationActive()) return
         val targets: List<Path>
         val useFullLocalScan: Boolean
         synchronized(batchLock) {
@@ -366,10 +572,7 @@ internal class LocalDirectoryWatcherSession(
         if (!Files.isDirectory(normRoot)) return
 
         if (useFullLocalScan) {
-            val report = runCatching {
-                LocalLibraryTransfer.scanSingleLocalRootIncrementally(repository, normRoot)
-            }.getOrNull() ?: return
-            emitSyncIfChanged(report.addedCount, report.updatedCount, report.missingCount)
+            reconcileRootAndCommit(normRoot)
             return
         }
 
@@ -379,8 +582,8 @@ internal class LocalDirectoryWatcherSession(
         var totalMissing = 0
 
         targets.forEach { target ->
-            if (closed) return
-            val outcome = syncOneTarget(normRoot, target, ignoreRules)
+            if (!isGenerationActive()) return
+            val outcome = syncOneTarget(normRoot, target, ignoreRules) ?: return
             totalAdded += outcome.addedCount
             totalUpdated += outcome.updatedCount
             totalMissing += outcome.missingHintCount
@@ -392,36 +595,43 @@ internal class LocalDirectoryWatcherSession(
                 }
             }
         }
-        emitSyncIfChanged(totalAdded, totalUpdated, totalMissing)
+        emitSyncGated(totalAdded, totalUpdated, totalMissing)
     }
 
     private fun syncOneTarget(
         normRoot: Path,
         target: Path,
         ignoreRules: ScanIgnoreRules.CompiledRules,
-    ): LocalTargetSyncOutcome {
+    ): LocalTargetSyncOutcome? {
+        if (!isGenerationActive()) return null
         if (isSuppressed(target)) return LocalTargetSyncOutcome()
         if (Files.isRegularFile(target) && isSupportedArchivePath(target) && !isArchiveReadyForInspect(target)) {
             return LocalTargetSyncOutcome(needsRetry = true)
         }
-        return runCatching {
-            LocalLibraryTransfer.syncTopLevelTarget(
+        onBeforeScanTarget?.invoke(target)
+        if (!isGenerationActive()) return null
+        val staged = runCatching {
+            LocalLibraryTransfer.prepareTopLevelTargetSync(
                 repository = repository,
                 localRoot = normRoot,
                 topTarget = target,
                 ignoreRules = ignoreRules,
+                isSuppressed = { isSuppressed(it) },
+                shouldContinue = { isGenerationActive() },
             )
         }.getOrElse { err ->
             AppLog.w("LocalWatcher", "增量同步目标失败（${target.name}）：${err.message}")
-            LocalTargetSyncOutcome()
-        }
+            return LocalTargetSyncOutcome()
+        } ?: return null
+
+        return commitStagedGated(staged)
     }
 
     private fun scheduleRetry(target: Path) {
         val activeScope = scope ?: return
-        if (closed) return
+        if (!isGenerationActive()) return
         synchronized(retryLock) {
-            if (closed) return
+            if (!isGenerationActive()) return
             val prev = retryStates[target]
             val nextAttempt = (prev?.attempt ?: 0) + 1
             if (nextAttempt > retryDelaysMs.size) {
@@ -431,20 +641,20 @@ internal class LocalDirectoryWatcherSession(
             }
             prev?.job?.cancel()
             val delayMs = retryDelaysMs[nextAttempt - 1]
-            val job = activeScope.launch {
+            val job = launchTracked(activeScope) {
                 delay(delayMs)
-                if (closed) return@launch
+                if (!isGenerationActive()) return@launchTracked
                 val currentJob = coroutineContext[Job]
                 val isCurrent = synchronized(retryLock) {
                     retryStates[target]?.job === currentJob
                 }
-                if (!isCurrent) return@launch
+                if (!isCurrent) return@launchTracked
                 val normRoot = watchedRoot.toAbsolutePath().normalize()
-                val outcome = syncOneTarget(normRoot, target, currentIgnoreRules())
+                val outcome = syncOneTarget(normRoot, target, currentIgnoreRules()) ?: return@launchTracked
                 val stillCurrent = synchronized(retryLock) {
                     retryStates[target]?.job === currentJob
                 }
-                if (!stillCurrent) return@launch
+                if (!stillCurrent || !isGenerationActive()) return@launchTracked
                 if (outcome.needsRetry) {
                     scheduleRetry(target)
                 } else {
@@ -453,25 +663,28 @@ internal class LocalDirectoryWatcherSession(
                             retryStates.remove(target)
                         }
                     }
-                    emitSyncIfChanged(outcome.addedCount, outcome.updatedCount, outcome.missingHintCount)
+                    emitSyncGated(outcome.addedCount, outcome.updatedCount, outcome.missingHintCount)
                 }
             }
             retryStates[target] = RetryState(attempt = nextAttempt, job = job)
         }
     }
 
-    private fun emitSyncIfChanged(added: Int, updated: Int, missingHint: Int) {
+    private fun emitSyncGated(added: Int, updated: Int, missingHint: Int) {
         if (added <= 0 && updated <= 0 && missingHint <= 0) return
-        val now = System.currentTimeMillis()
-        onSynced(
-            LocalWatcherSyncEvent(
-                seq = syncSeq.incrementAndGet(),
-                addedCount = added,
-                updatedCount = updated,
-                missingHintCount = missingHint,
-                timestampMs = now,
+        synchronized(commitLock) {
+            if (!isGenerationActive()) return
+            val now = System.currentTimeMillis()
+            onSynced(
+                LocalWatcherSyncEvent(
+                    seq = syncSeq.incrementAndGet(),
+                    addedCount = added,
+                    updatedCount = updated,
+                    missingHintCount = missingHint,
+                    timestampMs = now,
+                )
             )
-        )
+        }
     }
 
     companion object {
@@ -479,6 +692,7 @@ internal class LocalDirectoryWatcherSession(
         private const val DEFAULT_DEBOUNCE_MS = 900L
         private const val DEFAULT_MAX_WAIT_MS = 5_000L
         private const val DEFAULT_SUPPRESS_TTL_MS = 4_000L
+        private const val DEFAULT_STOP_DRAIN_TIMEOUT_MS = 1_500L
         private const val FULL_RESCAN_DIRTY_THRESHOLD = 24
         private val DEFAULT_RETRY_DELAYS_MS = listOf(800L, 2_000L, 4_000L, 8_000L)
 
@@ -541,6 +755,13 @@ internal object LocalLibraryWatcher {
 
     const val PREF_ENABLED = "local.library.watchEnabled"
 
+    val WATCHED_PREF_KEYS: Set<String> = setOf(
+        PREF_ENABLED,
+        LibraryRepository.PREF_LOCAL_LIBRARY_ROOT,
+        ScanIgnoreRules.PREF_SCAN_IGNORE_RULES,
+        ScanIgnoreRules.PREF_SCAN_IGNORE_DEFAULT_ENABLED,
+    )
+
     private val lock = Any()
     private val globalSeq = AtomicLong(0L)
     private val statusGeneration = AtomicLong(0L)
@@ -550,6 +771,9 @@ internal object LocalLibraryWatcher {
 
     @Volatile
     private var activeRepository: LibraryRepository? = null
+
+    private val _enabled = MutableStateFlow(true)
+    val enabled: StateFlow<Boolean> = _enabled.asStateFlow()
 
     private val _status = MutableStateFlow(LocalWatcherStatus())
     val status: StateFlow<LocalWatcherStatus> = _status.asStateFlow()
@@ -566,6 +790,13 @@ internal object LocalLibraryWatcher {
             current.watchedRoot == root.toAbsolutePath().normalize()
     }
 
+    fun isLocalRootSettled(root: Path): Boolean {
+        val current = _status.value
+        return current.state == LocalWatcherState.RUNNING &&
+            current.initialReconciled &&
+            current.watchedRoot == root.toAbsolutePath().normalize()
+    }
+
     fun start(repository: LibraryRepository) {
         val oldSession = synchronized(lock) {
             activeRepository = repository
@@ -579,11 +810,14 @@ internal object LocalLibraryWatcher {
         val (sessionToStart, gen) = synchronized(lock) {
             activeRepository = repository
             val nextGen = statusGeneration.incrementAndGet()
-            if (!isEnabled(repository)) {
+            val enabledNow = isEnabled(repository)
+            _enabled.value = enabledNow
+            if (!enabledNow) {
                 _status.value = LocalWatcherStatus(
                     state = LocalWatcherState.STOPPED,
                     watchedRoot = LocalLibraryTransfer.localLibraryRoot(repository),
                     message = "已关闭",
+                    initialReconciled = false,
                 )
                 return
             }
@@ -597,8 +831,11 @@ internal object LocalLibraryWatcher {
                     }
                 },
                 onSynced = { ev ->
-                    _lastSyncEvent.value = ev.copy(seq = globalSeq.incrementAndGet())
+                    if (statusGeneration.get() == nextGen) {
+                        _lastSyncEvent.value = ev.copy(seq = globalSeq.incrementAndGet())
+                    }
                 },
+                generationGuard = { statusGeneration.get() == nextGen },
             )
             activeSession = session
             session to nextGen
@@ -616,6 +853,7 @@ internal object LocalLibraryWatcher {
             _status.value = LocalWatcherStatus(
                 state = LocalWatcherState.STOPPED,
                 watchedRoot = _status.value.watchedRoot,
+                initialReconciled = false,
             )
             prev
         }
@@ -624,10 +862,47 @@ internal object LocalLibraryWatcher {
 
     fun setEnabled(repository: LibraryRepository, enabled: Boolean) {
         repository.setPref(PREF_ENABLED, if (enabled) "1" else "0")
-        if (enabled) {
-            start(repository)
-        } else {
+        reconfigureFromPrefs(repository, setOf(PREF_ENABLED))
+    }
+
+    /**
+     * 按变更偏好键有界重配置本地书库监听（开关、根目录与扫描忽略规则）。
+     * 停用与切换根目录复用会话代际门禁与非 EDT 阻塞排空机制。
+     */
+    fun reconfigureFromPrefs(repository: LibraryRepository, changedKeys: Set<String>? = null) {
+        if (changedKeys != null && changedKeys.none { it in WATCHED_PREF_KEYS }) return
+        val enabledNow = isEnabled(repository)
+        _enabled.value = enabledNow
+
+        val ignoreChanged = changedKeys == null ||
+            ScanIgnoreRules.PREF_SCAN_IGNORE_RULES in changedKeys ||
+            ScanIgnoreRules.PREF_SCAN_IGNORE_DEFAULT_ENABLED in changedKeys
+        if (ignoreChanged) {
+            notifyIgnoreRulesChanged(repository)
+        }
+
+        val lifecycleChanged = changedKeys == null ||
+            PREF_ENABLED in changedKeys ||
+            LibraryRepository.PREF_LOCAL_LIBRARY_ROOT in changedKeys
+        if (!lifecycleChanged) return
+
+        if (!enabledNow) {
             stop()
+            return
+        }
+
+        val targetRoot = LocalLibraryTransfer.localLibraryRoot(repository).toAbsolutePath().normalize()
+        val (alreadyMatching, hadActiveSession) = synchronized(lock) {
+            val matching = activeSession != null &&
+                activeRepository === repository &&
+                _status.value.state == LocalWatcherState.RUNNING &&
+                _status.value.watchedRoot == targetRoot
+            matching to (activeSession != null)
+        }
+        // CONSTRAINT: 仅在明确变更监听生命周期键或已有活跃会话需要切换根目录时才启动监听，
+        // 避免无关全量刷新在无头环境误拉起默认目录监听。
+        if (!alreadyMatching && (changedKeys != null || hadActiveSession)) {
+            start(repository)
         }
     }
 

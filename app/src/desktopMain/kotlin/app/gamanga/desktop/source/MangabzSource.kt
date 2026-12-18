@@ -462,7 +462,14 @@ internal fun parseMangabzDetail(html: String, mangaId: String): Pair<SourceManga
             .ifEmpty { Regex("""href="/m(\d+)/"[^>]*>([^<]+)""").findAll(html).toList() }
         listItems.mapIndexed { i, m ->
             val name = m.groupValues[2].trim()
-            SourceChapter(id = m.groupValues[1], name = name, index = i, kind = chapterKindOf(name))
+            val classified = chapterKindWithSourceOf(name)
+            SourceChapter(
+                id = m.groupValues[1],
+                name = name,
+                index = i,
+                kind = classified.kind,
+                kindSource = classified.source,
+            )
         }.distinctBy { it.id } // 双保险：同 cid 只留第一个（列表区新话在前）
             .reversed()          // 站点新话在前 → 翻转为阅读顺序（第 1 话在前）
             // **reversed 之后必须重算 index**（实测打开是第 230 话」）：

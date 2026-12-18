@@ -611,6 +611,7 @@ internal fun DetailPanel(
             if (downloadMode) {
                 DownloadToolbar(
                     selectedCount = downloadSelected.size,
+                    showDownload = !isLocal,
                     onSelectAll = { state.selectAll() },
                     onClearSelection = { state.clearSelection() },
                     onSelectAllUncached = { state.selectAllUncached() },

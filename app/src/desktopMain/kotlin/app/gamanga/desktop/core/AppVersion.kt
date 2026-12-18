@@ -11,9 +11,6 @@ object AppVersion {
     const val NAME_EN = "Gamanga"
     const val VERSION = BuildInfo.VERSION
 
-    /** 窗口标题。 */
-    const val TITLE = "$NAME_ZH $VERSION"
-
     /** HTTP User-Agent 的产品标识。 */
     const val UA_PRODUCT = "$NAME_EN/$VERSION"
 }

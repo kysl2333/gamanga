@@ -6,6 +6,7 @@ import app.gamanga.desktop.core.AppMotionStore
 import app.gamanga.desktop.core.AppVersion
 import app.gamanga.desktop.core.BossKeyTray
 import app.gamanga.desktop.core.MotionMode
+import app.gamanga.desktop.core.PluginPaths
 import app.gamanga.desktop.core.RenderBackend
 import app.gamanga.desktop.core.UpdateChecker
 import app.gamanga.desktop.core.translate.AiTranslateSettings
@@ -26,6 +27,7 @@ import app.gamanga.desktop.model.ReaderHudStore
 import app.gamanga.desktop.model.ReaderSettings
 import app.gamanga.desktop.model.ShortcutAction
 import app.gamanga.desktop.model.ShortcutStore
+import app.gamanga.desktop.source.Http
 import app.gamanga.desktop.source.RateLimiterRegistry
 import app.gamanga.desktop.ui.theme.AppAccentPalette
 import app.gamanga.desktop.ui.theme.AppThemeMode
@@ -85,22 +87,18 @@ object SettingsSectionDefaults {
     )
 
     fun resetGeneral(repository: LibraryRepository) {
-        generalDefaults.forEach { (k, v) -> repository.setPref(k, v) }
-        BossKeyTray.setTrayEnabled(false)
-        AppModeStore.loadFrom(repository)
-        AppMotionStore.setMode(MotionMode.SYSTEM, repository)
-        AppThemeStore.loadFrom(repository)
+        val changedKeys = repository.setPrefsBatch(generalDefaults)
+        refreshRuntimeStores(repository, changedKeys)
     }
 
     fun resetStorage(repository: LibraryRepository) {
-        storageDefaults.forEach { (k, v) -> repository.setPref(k, v) }
-        PageDiskCache.setMaxMb(PageDiskCache.DEFAULT_MAX_MB)
-        LocalLibraryWatcher.setEnabled(repository, true)
+        val changedKeys = repository.setPrefsBatch(storageDefaults)
+        refreshRuntimeStores(repository, changedKeys)
     }
 
     fun resetSourceNetwork(repository: LibraryRepository) {
-        sourceNetworkDefaults.forEach { (k, v) -> repository.setPref(k, v) }
-        RateLimiterRegistry.enabled = true
+        val changedKeys = repository.setPrefsBatch(sourceNetworkDefaults)
+        refreshRuntimeStores(repository, changedKeys)
     }
 }
 
@@ -335,11 +333,11 @@ object SettingsConfigCodec {
     fun exportFromRepository(repository: LibraryRepository): String =
         encodeSettingsJson(repository.allPrefs())
 
-    /** 将纯配置 JSON 应用到仓库并刷新全部运行期内存态 Store。 */
+    /** 将纯配置 JSON 事务落库并按变更键派发运行期服务热刷新。 */
     fun importToRepository(repository: LibraryRepository, rawJson: String): SettingsImportReport {
         val plan = decodeSettingsJson(rawJson)
-        plan.accepted.forEach { (k, v) -> repository.setPref(k, v) }
-        refreshRuntimeStores(repository)
+        val changedKeys = repository.setPrefsBatch(plan.accepted)
+        refreshRuntimeStores(repository, changedKeys)
         return SettingsImportReport(
             appliedCount = plan.accepted.size,
             skippedCount = plan.skippedKeys.size,
@@ -348,23 +346,165 @@ object SettingsConfigCodec {
     }
 }
 
-/** 同步刷新运行期内存态 Store，使恢复或导入后的偏好无需重启即可生效。 */
-internal fun refreshRuntimeStores(repository: LibraryRepository) {
-    AppModeStore.loadFrom(repository)
-    AppMotionStore.loadFrom(repository)
-    AppThemeStore.loadFrom(repository)
-    ReaderHudStore.loadFrom(repository)
-    ShortcutStore.loadFrom(repository)
-    AiTranslateStore.loadFrom(repository)
-    LocalOcrStore.loadFrom(repository)
-    MangaUpscaleStore.loadFrom(repository)
-    // CONSTRAINT: 托盘初始化依赖 AWT 桌面环境，需隔离无头单测环境下可能抛出的异常。
-    runCatching {
-        BossKeyTray.setTrayEnabled(repository.getPref(LibraryRepository.PREF_CLOSE_TO_TRAY) == "1")
+/**
+ * 运行期配置副作用订阅项：将「偏好键匹配」与「有界重配置/重载动作」解耦，
+ * 便于按变更键集合精确派发并支持单测独立校验。
+ */
+internal data class RuntimeConfigBinding(
+    val name: String,
+    val matches: (Set<String>?) -> Boolean,
+    val apply: (LibraryRepository, Set<String>?) -> Unit,
+)
+
+private val APP_MODE_KEYS = setOf(
+    AppModeSettings.KEY_PURE_LOCAL_MODE,
+    AppModeSettings.KEY_SHOW_RECOMMEND,
+    AppModeSettings.KEY_SHOW_SHELF_CATEGORIES,
+    AppModeSettings.KEY_SHOW_FAVORITES,
+    AppModeSettings.KEY_SEARCH_AS_SECONDARY_PAGE,
+)
+
+private val APP_MOTION_KEYS = setOf(
+    AppMotionStore.PREF_MOTION_MODE,
+    "reduceMotion",
+)
+
+private val APP_THEME_KEYS = setOf(
+    AppThemeStore.PREF_THEME_MODE,
+    AppThemeStore.PREF_ACCENT_PALETTE,
+)
+
+private val READER_HUD_KEYS = setOf(
+    ReaderHudSettings.KEY_SEEK_BAR,
+    ReaderHudSettings.KEY_SEEK_THUMBNAIL,
+    ReaderHudSettings.KEY_TOOLBAR_ORDER,
+    ReaderHudSettings.KEY_TOOLBAR_HIDDEN,
+)
+
+private val SHORTCUT_KEYS: Set<String> = ShortcutAction.entries.mapTo(LinkedHashSet()) { it.prefKey }
+
+private fun matchesAnyKey(changedKeys: Set<String>?, keys: Set<String>): Boolean =
+    changedKeys == null || changedKeys.any { it in keys }
+
+private fun matchesAnyPrefix(changedKeys: Set<String>?, prefix: String): Boolean =
+    changedKeys == null || changedKeys.any { it.startsWith(prefix) }
+
+internal val defaultRuntimeConfigBindings: List<RuntimeConfigBinding> = listOf(
+    RuntimeConfigBinding(
+        name = "appMode",
+        matches = { matchesAnyKey(it, APP_MODE_KEYS) },
+        apply = { repo, _ -> AppModeStore.loadFrom(repo) },
+    ),
+    RuntimeConfigBinding(
+        name = "appMotion",
+        matches = { matchesAnyKey(it, APP_MOTION_KEYS) },
+        apply = { repo, _ -> AppMotionStore.loadFrom(repo) },
+    ),
+    RuntimeConfigBinding(
+        name = "appTheme",
+        matches = { matchesAnyKey(it, APP_THEME_KEYS) },
+        apply = { repo, _ -> AppThemeStore.loadFrom(repo) },
+    ),
+    RuntimeConfigBinding(
+        name = "readerHud",
+        matches = { matchesAnyKey(it, READER_HUD_KEYS) },
+        apply = { repo, _ -> ReaderHudStore.loadFrom(repo) },
+    ),
+    RuntimeConfigBinding(
+        name = "shortcuts",
+        matches = { matchesAnyKey(it, SHORTCUT_KEYS) },
+        apply = { repo, _ -> ShortcutStore.loadFrom(repo) },
+    ),
+    RuntimeConfigBinding(
+        name = "aiTranslate",
+        matches = { matchesAnyPrefix(it, "plugin.aiTranslate.") },
+        apply = { repo, _ -> AiTranslateStore.loadFrom(repo) },
+    ),
+    RuntimeConfigBinding(
+        name = "localOcr",
+        matches = { matchesAnyPrefix(it, "plugin.localOcr.") },
+        apply = { repo, _ -> LocalOcrStore.loadFrom(repo) },
+    ),
+    RuntimeConfigBinding(
+        name = "mangaUpscale",
+        matches = { matchesAnyPrefix(it, "upscale.") },
+        apply = { repo, _ -> MangaUpscaleStore.loadFrom(repo) },
+    ),
+    RuntimeConfigBinding(
+        name = "pluginPaths",
+        matches = { matchesAnyKey(it, setOf(PluginPaths.PREF_PLUGIN_ROOT)) },
+        apply = { repo, _ -> PluginPaths.loadFrom(repo) },
+    ),
+    RuntimeConfigBinding(
+        name = "bossKeyTray",
+        matches = { matchesAnyKey(it, setOf(LibraryRepository.PREF_CLOSE_TO_TRAY)) },
+        apply = { repo, _ ->
+            // CONSTRAINT: 托盘初始化依赖 AWT 桌面环境，需隔离无头单测环境下可能抛出的异常。
+            runCatching {
+                BossKeyTray.setTrayEnabled(repo.getPref(LibraryRepository.PREF_CLOSE_TO_TRAY) == "1")
+            }
+        },
+    ),
+    RuntimeConfigBinding(
+        name = "rateLimiter",
+        matches = { matchesAnyKey(it, setOf(LibraryRepository.PREF_RATE_LIMIT_ENABLED)) },
+        apply = { repo, _ -> RateLimiterRegistry.enabled = repo.isRateLimitEnabled() },
+    ),
+    RuntimeConfigBinding(
+        name = "pageDiskCache",
+        matches = { matchesAnyKey(it, setOf(PageDiskCache.PREF_MAX_MB)) },
+        apply = { repo, _ ->
+            PageDiskCache.setMaxMb(
+                repo.getPref(PageDiskCache.PREF_MAX_MB)?.toIntOrNull()
+                    ?: PageDiskCache.DEFAULT_MAX_MB
+            )
+        },
+    ),
+    RuntimeConfigBinding(
+        name = "httpProxy",
+        matches = { matchesAnyPrefix(it, "proxy.") },
+        apply = { repo, _ ->
+            Http.configureProxy(
+                enabled = repo.getPref(LibraryRepository.PREF_PROXY_ENABLED) == "1",
+                host = repo.getPref(LibraryRepository.PREF_PROXY_HOST),
+                port = repo.getPref(LibraryRepository.PREF_PROXY_PORT)?.toIntOrNull() ?: 0,
+                protocol = repo.getPref(LibraryRepository.PREF_PROXY_PROTOCOL) ?: "HTTP",
+            )
+            Http.configureSourceProxies(repo.loadSourceProxyOverrides())
+        },
+    ),
+    RuntimeConfigBinding(
+        name = "localLibraryWatcher",
+        matches = { matchesAnyKey(it, LocalLibraryWatcher.WATCHED_PREF_KEYS) },
+        apply = { repo, changedKeys -> LocalLibraryWatcher.reconfigureFromPrefs(repo, changedKeys) },
+    ),
+)
+
+/**
+ * 按变更偏好键集合派发运行期服务热刷新（changedKeys 为 null 表示全量刷新，空集合直接跳过）。
+ * 返回本次实际触发的全局绑定名称列表，便于单测校验键路由与副作用解耦。
+ */
+internal fun applyRuntimeConfigChanges(
+    repository: LibraryRepository,
+    changedKeys: Set<String>? = null,
+    bindings: List<RuntimeConfigBinding> = defaultRuntimeConfigBindings,
+): List<String> {
+    if (changedKeys != null && changedKeys.isEmpty()) return emptyList()
+    val applied = ArrayList<String>(bindings.size)
+    for (binding in bindings) {
+        if (binding.matches(changedKeys)) {
+            binding.apply(repository, changedKeys)
+            applied += binding.name
+        }
     }
-    RateLimiterRegistry.enabled = repository.isRateLimitEnabled()
-    PageDiskCache.setMaxMb(
-        repository.getPref(PageDiskCache.PREF_MAX_MB)?.toIntOrNull()
-            ?: PageDiskCache.DEFAULT_MAX_MB
-    )
+    repository.notifyPrefsReloaded(changedKeys)
+    return applied
+}
+
+/** 同步刷新运行期内存态 Store 与服务，使恢复或导入后的偏好无需重启即可生效。 */
+internal fun refreshRuntimeStores(
+    repository: LibraryRepository,
+    changedKeys: Set<String>? = null,
+) {
+    applyRuntimeConfigChanges(repository, changedKeys)
 }

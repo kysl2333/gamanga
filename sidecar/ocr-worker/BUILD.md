@@ -5,11 +5,11 @@
 ## 前置依赖（Windows x64）
 
 1. **Visual Studio Build Tools（MSVC C++ 工具链）**。
-2. **Rust 工具链**：如未安装 `cargo`，运行以下命令一键安装：
+2. **Rust 工具链（固定版本见 `sidecar/rust-toolchain.toml`，当前为 `1.100.1` + `x86_64-pc-windows-msvc`）**：如未安装 `cargo`，运行以下命令一键安装：
    ```powershell
    winget install --id Rustlang.Rustup -e
    ```
-   安装完成后重开终端验证：`cargo --version`。
+   安装完成后重开终端验证：`cargo --version`（在 `sidecar/` 目录中 `rustup` 会自动读取 `rust-toolchain.toml`）。
 
 ## 运行库 DLL 获取
 
@@ -26,12 +26,14 @@ Expand-Archive "$tmp\ort.zip" "$tmp\extracted" -Force
 
 ## 编译与部署到插件目录
 
+在 `sidecar/` 工作区根目录使用 `--locked` 严格按已审 `Cargo.lock` 构建全部发布产物（`gamanga_ai_core.dll`、`gamanga_archive_core.dll` 与回退可执行文件 `gamanga-ocr-worker.exe`）：
+
 ```powershell
-cd sidecar/ocr-worker
-cargo build --release
+cd sidecar
+cargo build --locked --workspace --release --lib --bin gamanga-ocr-worker
 ```
 
-编译产物 `target/release/gamanga_ai_core.dll`（进程内首选）、可选 `target/release/gamanga-ocr-worker.exe`（兼容回退）与上述 `onnxruntime.dll` / `DirectML.dll` / `onnxruntime_providers_shared.dll` 复制到 Gamanga 统一插件目录：
+编译产物 `sidecar/target/release/gamanga_ai_core.dll`（进程内首选）、`sidecar/target/release/gamanga-ocr-worker.exe`（完整版随包附带的兼容回退与 `--inspect` 工具）与上述 `onnxruntime.dll` / `DirectML.dll` / `onnxruntime_providers_shared.dll` 复制到 Gamanga 统一插件目录：
 
 ```text
 <PluginRoot>\translate\bin\gamanga_ai_core.dll

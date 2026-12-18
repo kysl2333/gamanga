@@ -151,7 +151,11 @@ internal fun CacheSettingsSection(
     var watchLocalEnabled by remember(repository) {
         mutableStateOf(LocalLibraryWatcher.isEnabled(repository))
     }
+    val watcherEnabledState by LocalLibraryWatcher.enabled.collectAsState()
     val watcherStatus by LocalLibraryWatcher.status.collectAsState()
+    LaunchedEffect(watcherEnabledState, watcherStatus) {
+        watchLocalEnabled = LocalLibraryWatcher.isEnabled(repository)
+    }
     var ignoredCount by remember(repository) {
         mutableStateOf(repository.ignoredLocalPaths().size)
     }

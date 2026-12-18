@@ -353,6 +353,19 @@ internal object Win32FfmInterop {
         )
     }
 
+    private val wnetCancelConnection2WHandle: MethodHandle? by lazy {
+        bindOptional(
+            mprLookup,
+            "WNetCancelConnection2W",
+            FunctionDescriptor.of(
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+                ValueLayout.JAVA_INT,
+                ValueLayout.JAVA_INT,
+            ),
+        )
+    }
+
     fun bindRequired(lookup: SymbolLookup, name: String, desc: FunctionDescriptor): MethodHandle {
         val sym = lookup.find(name).orElseThrow { UnsatisfiedLinkError("Missing native symbol: $name") }
         return linker.downcallHandle(sym, desc)
@@ -933,6 +946,20 @@ internal object Win32FfmInterop {
         }
     }
 
+    /**
+     * 通过 System32 `mpr.dll!WNetCancelConnection2W` 释放应用创建的临时 SMB 会话。
+     *
+     * CONSTRAINT: 默认 `force = false`，绝不强制断开仍有打开文件句柄的会话。
+     */
+    fun wnetDisconnectShare(shareRoot: String, force: Boolean = false): Int {
+        if (!isWindows()) return -1
+        val handle = wnetCancelConnection2WHandle ?: return -1
+        return Arena.ofConfined().use { arena ->
+            val remoteSeg = allocUtf16CString(arena, shareRoot)
+            handle.invokeExact(remoteSeg, 0, if (force) 1 else 0) as Int
+        }
+    }
+
     fun readHkcuString(subKey: String, valueName: String? = null): String? {
         if (!isWindows()) return null
         val handle = regGetValueWHandle ?: return null
@@ -1043,11 +1070,19 @@ internal object Win32FfmInterop {
         }
     }
 
+    internal fun invokeShellChangeNotify(handle: MethodHandle) {
+        // CONSTRAINT: SHChangeNotify returns void; invokeExact must be a standalone statement
+        // in a Unit-returning function (never a lambda tail expression returning Object).
+        handle.invokeExact(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, MemorySegment.NULL, MemorySegment.NULL)
+    }
+
     fun notifyShellAssocChanged() {
         if (!isWindows()) return
         val handle = shChangeNotifyHandle ?: return
-        runCatching {
-            handle.invokeExact(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, MemorySegment.NULL, MemorySegment.NULL)
+        try {
+            invokeShellChangeNotify(handle)
+        } catch (t: Throwable) {
+            AppLog.w("Win32Ffm", "SHChangeNotify failed: ${t.javaClass.simpleName}: ${t.message}")
         }
     }
 

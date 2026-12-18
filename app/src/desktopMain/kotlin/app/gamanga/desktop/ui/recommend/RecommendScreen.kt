@@ -184,7 +184,7 @@ fun RecommendScreen(state: RecommendState, onPick: (String) -> Unit, onPreviewIm
                         if (state.mirror.id != BangumiMirrors.OFFICIAL_ID || state.officialUnreachable) {
                             RoundAction(MirrorIcon, "换源 · 当前 ${state.mirror.name}") { mirror = true }
                         }
-                        if (state.tab == "发现") RoundAction(ShuffleIcon, if (state.random) "随机漫画，点击切回推荐" else "推荐漫画，点击切换随机", state.random) { state.setRandomMode(!state.random || state.keyword.isNotBlank()) }
+                        if (state.tab == "发现") RoundAction(ShuffleIcon, if (state.random) "随机漫画，点击切回推荐" else "推荐漫画，点击切换随机", state.random) { state.setRandomMode(!state.random || state.submittedKeyword.isNotBlank() || state.keyword.isNotBlank()) }
                         if (state.tab == "最近浏览") RoundAction(TrashIcon, "清空最近浏览", enabled = state.history.isNotEmpty()) { confirmClear = true }
                          RoundAction(RefreshIcon, if (state.tab == "我的漫画") "同步我的漫画" else "刷新", enabled = !state.loading && !state.syncing) {
                             if (state.tab == "我的漫画") { if (state.token.isBlank()) account = true else state.connect(state.token, false) }

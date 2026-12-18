@@ -8,10 +8,12 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.net.InetSocketAddress
@@ -463,12 +465,13 @@ object Http {
         authPolicy: AuthHeaderPolicy = AuthHeaderPolicy.RuntimeDefault,
         discardBody: Boolean = false,
         followRedirects: Boolean = true,
-    ): RawHttpResponse {
+        maxBodyBytes: Long = Long.MAX_VALUE,
+    ): RawHttpResponse = withTransferDeadline(timeoutMillis) {
         val route = resolveRoute(sourceType, url)
         val allowedOrigins = authorizedOriginsFor(url, sourceType, authPolicy)
         val mergedHeaders = buildMergedHeaders(url, headers, sourceType, authPolicy)
         val wireUrl = attachKavitaMediaAuthIfNeeded(url, mergedHeaders, sourceType, allowedOrigins, authPolicy)
-        return when (route) {
+        when (route) {
             is ResolvedRoute.Socks5Proxy -> executeViaSocks5(
                 endpoint = route.endpoint,
                 method = method,
@@ -479,6 +482,7 @@ object Http {
                 allowedAuthOrigins = allowedOrigins,
                 discardBody = discardBody,
                 followRedirects = followRedirects,
+                maxBodyBytes = maxBodyBytes,
             )
             is ResolvedRoute.Direct, is ResolvedRoute.HttpProxy -> executeViaHttpClient(
                 route = route,
@@ -490,6 +494,7 @@ object Http {
                 allowedAuthOrigins = allowedOrigins,
                 discardBody = discardBody,
                 followRedirects = followRedirects,
+                maxBodyBytes = maxBodyBytes,
             )
         }
     }
@@ -539,6 +544,133 @@ object Http {
         }
     }
 
+    /**
+     * 可取消、带空闲与总耗时看门狗及最大字节预算的阻塞流读取器。
+     *
+     * CONSTRAINT: 通过独立 UNDISPATCHED 子协程在 Cancelling 阶段立刻关闭输入流以唤醒阻塞中的 `read()`，
+     * 同时对空闲停顿、总耗时和最大字节数设限，避免取消或慢响应滞留 IO 线程与并发许可。
+     */
+    internal suspend fun copyStreamCancellable(
+        stream: InputStream,
+        maxBytes: Long = Long.MAX_VALUE,
+        idleTimeoutMs: Long = 30_000L,
+        totalTimeoutMs: Long = 10L * 60_000L,
+        bufferSize: Int = 64 * 1024,
+        onChunk: (ByteArray, Int) -> Unit,
+    ): Long = coroutineScope {
+        val startedMs = System.currentTimeMillis()
+        val lastActivityMs = AtomicLong(startedMs)
+        val timedOut = AtomicBoolean(false)
+        val cancelCloser = launch(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
+            try {
+                awaitCancellation()
+            } finally {
+                runCatching { stream.close() }
+            }
+        }
+        val tickMs = (idleTimeoutMs / 4L).coerceIn(50L, 500L)
+        val watchdog = launch(Dispatchers.Default) {
+            while (true) {
+                delay(tickMs)
+                val now = System.currentTimeMillis()
+                if (now - lastActivityMs.get() >= idleTimeoutMs || now - startedMs >= totalTimeoutMs) {
+                    timedOut.set(true)
+                    runCatching { stream.close() }
+                    break
+                }
+            }
+        }
+        try {
+            val buf = ByteArray(bufferSize.coerceIn(1024, 256 * 1024))
+            var totalRead = 0L
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val n = stream.read(buf)
+                if (n < 0) break
+                lastActivityMs.set(System.currentTimeMillis())
+                totalRead += n.toLong()
+                if (totalRead > maxBytes) {
+                    runCatching { stream.close() }
+                    throw IOException("响应体超过允许上限（>$maxBytes 字节）")
+                }
+                if (n > 0) {
+                    onChunk(buf, n)
+                }
+            }
+            totalRead
+        } catch (t: Throwable) {
+            currentCoroutineContext().ensureActive()
+            if (timedOut.get()) {
+                throw java.net.http.HttpTimeoutException("流式读取超时（空闲或总耗时超限）")
+            }
+            throw t
+        } finally {
+            watchdog.cancel()
+            cancelCloser.cancel()
+        }
+    }
+
+    /**
+     * 以有界字节数与耗时预算读取 UTF-8 文本流（用于非 2xx 错误正文与整包 JSON 响应）。
+     * 达到 [maxBytes] 后立刻停止读取并关闭流，防止异常错误页拖垮内存或阻塞取消。
+     */
+    internal suspend fun readStreamBoundedUtf8(
+        stream: InputStream,
+        maxBytes: Int,
+        idleTimeoutMs: Long = 10_000L,
+        totalTimeoutMs: Long = 15_000L,
+    ): String = coroutineScope {
+        val cap = maxBytes.coerceAtLeast(1)
+        val startedMs = System.currentTimeMillis()
+        val lastActivityMs = AtomicLong(startedMs)
+        val timedOut = AtomicBoolean(false)
+        val cancelCloser = launch(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
+            try {
+                awaitCancellation()
+            } finally {
+                runCatching { stream.close() }
+            }
+        }
+        val tickMs = (idleTimeoutMs / 4L).coerceIn(50L, 500L)
+        val watchdog = launch(Dispatchers.Default) {
+            while (true) {
+                delay(tickMs)
+                val now = System.currentTimeMillis()
+                if (now - lastActivityMs.get() >= idleTimeoutMs || now - startedMs >= totalTimeoutMs) {
+                    timedOut.set(true)
+                    runCatching { stream.close() }
+                    break
+                }
+            }
+        }
+        try {
+            val out = ByteArrayOutputStream(cap.coerceAtMost(8 * 1024))
+            val buf = ByteArray(4 * 1024)
+            var remaining = cap
+            while (remaining > 0) {
+                currentCoroutineContext().ensureActive()
+                val n = stream.read(buf, 0, minOf(buf.size, remaining))
+                if (n < 0) break
+                lastActivityMs.set(System.currentTimeMillis())
+                if (n > 0) {
+                    out.write(buf, 0, n)
+                    remaining -= n
+                }
+            }
+            out.toByteArray().toString(Charsets.UTF_8)
+        } catch (t: Throwable) {
+            currentCoroutineContext().ensureActive()
+            if (timedOut.get()) {
+                throw java.net.http.HttpTimeoutException("响应正文读取超时")
+            }
+            throw t
+        } finally {
+            watchdog.cancel()
+            cancelCloser.cancel()
+            runCatching { stream.close() }
+        }
+    }
+
     private suspend fun executeViaHttpClient(
         route: ResolvedRoute,
         method: String,
@@ -549,6 +681,7 @@ object Http {
         allowedAuthOrigins: Set<String>,
         discardBody: Boolean,
         followRedirects: Boolean,
+        maxBodyBytes: Long = Long.MAX_VALUE,
     ): RawHttpResponse {
         val managed = acquireManagedClient(route)
         try {
@@ -559,7 +692,7 @@ object Http {
             var redirects = 0
             while (true) {
                 val req = buildJdkRequest(currentUrl, currentMethod, currentHeaders, currentBody, Duration.ofMillis(timeoutMillis))
-                val resp = sendAsyncCancellable(managed.client, req, discardBody)
+                val resp = sendAsyncCancellable(managed.client, req, discardBody, maxBodyBytes)
                 val status = resp.status
                 if (followRedirects && redirects < MAX_REDIRECTS) {
                     val loc = resp.firstHeader("Location")
@@ -592,11 +725,13 @@ object Http {
         client: HttpClient,
         req: HttpRequest,
         discardBody: Boolean,
+        maxBodyBytes: Long = Long.MAX_VALUE,
     ): RawHttpResponse = kotlinx.coroutines.suspendCancellableCoroutine { continuation ->
         if (discardBody) {
             val future = client.sendAsync(req, HttpResponse.BodyHandlers.discarding())
             continuation.invokeOnCancellation { future.cancel(true) }
             future.whenComplete { response, error ->
+                if (!continuation.isActive) return@whenComplete
                 if (error != null) {
                     continuation.resumeWith(Result.failure(error.cause ?: error))
                 } else {
@@ -615,18 +750,26 @@ object Http {
             val future = client.sendAsync(req, HttpResponse.BodyHandlers.ofByteArray())
             continuation.invokeOnCancellation { future.cancel(true) }
             future.whenComplete { response, error ->
+                if (!continuation.isActive) return@whenComplete
                 if (error != null) {
                     continuation.resumeWith(Result.failure(error.cause ?: error))
                 } else {
-                    continuation.resumeWith(
-                        Result.success(
-                            RawHttpResponse(
-                                status = response.statusCode(),
-                                body = response.body() ?: ByteArray(0),
-                                headers = response.headers().map(),
+                    val bytes = response.body() ?: ByteArray(0)
+                    if (bytes.size.toLong() > maxBodyBytes) {
+                        continuation.resumeWith(
+                            Result.failure(IOException("响应体超过允许上限（>${maxBodyBytes} 字节）"))
+                        )
+                    } else {
+                        continuation.resumeWith(
+                            Result.success(
+                                RawHttpResponse(
+                                    status = response.statusCode(),
+                                    body = bytes,
+                                    headers = response.headers().map(),
+                                )
                             )
                         )
-                    )
+                    }
                 }
             }
         }
@@ -652,17 +795,34 @@ object Http {
             var redirects = 0
             while (true) {
                 val req = buildJdkRequest(currentUrl, currentMethod, currentHeaders, currentBody, Duration.ofMillis(readTimeoutMillis))
-                val resp = kotlinx.coroutines.suspendCancellableCoroutine<HttpResponse<InputStream>> { continuation ->
-                    val future = managed.client.sendAsync(req, HttpResponse.BodyHandlers.ofInputStream())
-                    continuation.invokeOnCancellation { future.cancel(true) }
-                    future.whenComplete { response, error ->
-                        if (error != null) {
-                            continuation.resumeWith(Result.failure(error.cause ?: error))
-                        } else {
-                            continuation.resumeWith(Result.success(response))
+                val pendingResp = java.util.concurrent.atomic.AtomicReference<HttpResponse<InputStream>?>(null)
+                val resp = try {
+                    kotlinx.coroutines.suspendCancellableCoroutine<HttpResponse<InputStream>> { continuation ->
+                        val future = managed.client.sendAsync(req, HttpResponse.BodyHandlers.ofInputStream())
+                        continuation.invokeOnCancellation {
+                            future.cancel(true)
+                            pendingResp.getAndSet(null)?.let { runCatching { it.body().close() } }
+                        }
+                        future.whenComplete { response, error ->
+                            if (error != null) {
+                                if (continuation.isActive) {
+                                    continuation.resumeWith(Result.failure(error.cause ?: error))
+                                }
+                            } else {
+                                pendingResp.set(response)
+                                if (continuation.isActive) {
+                                    continuation.resumeWith(Result.success(response))
+                                } else {
+                                    pendingResp.getAndSet(null)?.let { runCatching { it.body().close() } }
+                                }
+                            }
                         }
                     }
+                } catch (t: Throwable) {
+                    pendingResp.getAndSet(null)?.let { runCatching { it.body().close() } }
+                    throw t
                 }
+                pendingResp.set(null)
                 val status = resp.statusCode()
                 val headerMap = resp.headers().map()
                 if (followRedirects && redirects < MAX_REDIRECTS) {
@@ -722,6 +882,7 @@ object Http {
         allowedAuthOrigins: Set<String>,
         discardBody: Boolean,
         followRedirects: Boolean,
+        maxBodyBytes: Long = Long.MAX_VALUE,
     ): RawHttpResponse {
         val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress(endpoint.host, endpoint.port))
         return withContext(Dispatchers.IO) {
@@ -768,7 +929,16 @@ object Http {
                                 runCatching { stream?.use { it.transferTo(java.io.OutputStream.nullOutputStream()) } }
                                 ByteArray(0)
                             } else {
-                                stream?.use { it.readBytes() } ?: ByteArray(0)
+                                stream?.use { s ->
+                                    val out = ByteArrayOutputStream()
+                                    copyStreamCancellable(
+                                        stream = s,
+                                        maxBytes = maxBodyBytes,
+                                        idleTimeoutMs = timeoutMillis,
+                                        totalTimeoutMs = timeoutMillis,
+                                    ) { chunk, n -> out.write(chunk, 0, n) }
+                                    out.toByteArray()
+                                } ?: ByteArray(0)
                             }
                             Pair(RawHttpResponse(status, bytes, headerMap), "")
                         }
@@ -870,7 +1040,23 @@ object Http {
                         val rawStream = (if (status in 200..299) conn.inputStream else conn.errorStream)
                             ?: InputStream.nullInputStream()
                         return@withContext rawStream.use { stream ->
-                            onResponse(StreamHttpResponse(status = status, headers = headerMap, body = stream))
+                            coroutineScope {
+                                val streamCloser = launch(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
+                                    try {
+                                        awaitCancellation()
+                                    } finally {
+                                        runCatching { stream.close() }
+                                    }
+                                }
+                                try {
+                                    onResponse(StreamHttpResponse(status = status, headers = headerMap, body = stream))
+                                } catch (e: Throwable) {
+                                    currentCoroutineContext().ensureActive()
+                                    throw e
+                                } finally {
+                                    streamCloser.cancel()
+                                }
+                            }
                         }
                     }
                 } catch (e: Throwable) {
@@ -972,7 +1158,7 @@ object Http {
         "经 SOCKS5 代理连不出去（${describe(e)}）"
     }
 
-    /** HTTP：走 `HttpClient` + `ProxySelector`（JDK 对 HTTP 代理是可靠的）。 */
+    /** HTTP：走 `HttpClient` + `ProxySelector`（异步可中断探测，避免阻塞无法响应取消）。 */
     private fun probeHttp(host: String, port: Int): String? = try {
         HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(8))
@@ -982,14 +1168,24 @@ object Http {
                 val targets = listOf("https://www.google.com/generate_204", "https://api.bgm.tv/")
                 var last: String? = null
                 for (url in targets) {
-                    val resp = client.send(
+                    val future = client.sendAsync(
                         HttpRequest.newBuilder(URI.create(url))
                             .timeout(Duration.ofSeconds(10))
                             .header("User-Agent", UA)
                             .GET()
                             .build(),
-                        HttpResponse.BodyHandlers.ofString()
+                        HttpResponse.BodyHandlers.discarding(),
                     )
+                    val resp = try {
+                        future.get(10, java.util.concurrent.TimeUnit.SECONDS)
+                    } catch (e: InterruptedException) {
+                        future.cancel(true)
+                        Thread.currentThread().interrupt()
+                        throw e
+                    } catch (e: Throwable) {
+                        future.cancel(true)
+                        throw (e.cause ?: e)
+                    }
                     if (resp.statusCode() in 200..299) return null
                     last = "代理返回 HTTP ${resp.statusCode()}（$url）"
                 }
@@ -1025,7 +1221,14 @@ object Http {
     ): ConditionalTextResponse {
         val merged = if (!etag.isNullOrBlank()) headers + ("If-None-Match" to etag.trim()) else headers
         val resolvedType = sourceType ?: inferSourceType(url, merged)
+        if (resolvedType == SourceType.COPYMANGA) {
+            CopyGuard.shared.checkOrThrow()
+        }
         RateLimiterRegistry.acquire(resolvedType)
+        if (resolvedType == SourceType.COPYMANGA) {
+            // CONSTRAINT: 等令牌期间熔断可能已被其他并发请求触发，真正出站前必须复核。
+            CopyGuard.shared.checkOrThrow()
+        }
         return withTransferDeadline(timeoutMillis) {
             val res = executeRaw(
                 method = "GET",
@@ -1057,6 +1260,8 @@ object Http {
     internal suspend fun getCopyApiText(url: String, headers: Map<String, String>): String {
         CopyGuard.shared.checkOrThrow()
         RateLimiterRegistry.acquire(SourceType.COPYMANGA)
+        // CONSTRAINT: 等令牌期间其他并发请求可能已触发熔断，真正出站前复核以保证熔断后零新增发送。
+        CopyGuard.shared.checkOrThrow()
         return withTransferDeadline(8_000L) {
             val res = executeRaw(
                 method = "GET",
@@ -1263,6 +1468,10 @@ object Http {
             isCover -> RateLimiterRegistry.acquireCover(resolvedType)
             isImage -> RateLimiterRegistry.acquireImage(resolvedType)
             else -> RateLimiterRegistry.acquire(resolvedType)
+        }
+        if (resolvedType == SourceType.COPYMANGA) {
+            // CONSTRAINT: 等令牌期间其他并发请求可能已触发熔断，真正出站前复核以保证熔断后零新增发送。
+            CopyGuard.shared.checkOrThrow()
         }
         return withTransferDeadline(timeoutMillis) {
             val res = executeRaw(

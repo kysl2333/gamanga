@@ -36,7 +36,15 @@ class RecommendState(
     }
     private val grids = mutableMapOf<String, LazyGridState>()
     val grid: LazyGridState get() = grids.getOrPut(tab) { LazyGridState() }
+    /** 搜索框草稿词（实时输入，未提交前不影响续页与重试请求）。 */
     var keyword by mutableStateOf("")
+    /** 已提交查询快照：仅在显式提交搜索或切换分类/排序/标签时更新。 */
+    var submittedKeyword by mutableStateOf("")
+        private set
+    var submittedCategory by mutableStateOf("全部")
+        private set
+    var submittedSort by mutableStateOf("rank")
+        private set
     var category by mutableStateOf("全部")
     var collectionType by mutableIntStateOf(0)
     var sort by mutableStateOf("rank")
@@ -48,7 +56,7 @@ class RecommendState(
         if (value) { keyword = ""; category = "全部" }
         search(newRandomBatch = value)
     }
-    val randomBrowse get() = random && keyword.isBlank() && category == "全部"
+    val randomBrowse get() = random && submittedKeyword.isBlank() && submittedCategory == "全部"
     fun nextRandomBatch() {
         if (loading && searchJob?.isActive == true) return
         keyword = ""; category = "全部"
@@ -56,7 +64,7 @@ class RecommendState(
         search(newRandomBatch = true)
     }
     fun selectCategory(value: String) {
-        if (value == category && !randomBrowse) return
+        if (value == category && value == submittedCategory && keyword == submittedKeyword && !randomBrowse) return
         category = value
         if (value != "全部" && random) {
             random = false
@@ -64,7 +72,7 @@ class RecommendState(
         }
         search()
     }
-    fun refresh() { search(forceRefresh = true) }
+    fun refresh() { search(forceRefresh = true, commitDraft = false) }
     fun browseTag(tag: String) {
         val value = tag.trim()
         if (value.isEmpty()) return
@@ -137,7 +145,7 @@ class RecommendState(
         RecommendImageCache.clear()
         message = null
         if (value.id != BangumiMirrors.OFFICIAL_ID) officialUnreachable = true
-        search()
+        search(commitDraft = false)
     }
     /** 用户否掉推荐镜像：不再自动重试，把换源入口留给用户自己点。 */
     fun dismissSuggestedMirror() {
@@ -279,11 +287,24 @@ class RecommendState(
     fun removeHistory(id: Int) { history.remove(id); known.remove(id); persist() }
     fun clearHistory() { history.clear(); known.clear(); persist() }
     fun switchTab(value: String) { tab = value }
-    fun search(more: Boolean = false, forceRefresh: Boolean = false, newRandomBatch: Boolean = false) {
+    fun search(
+        more: Boolean = false,
+        forceRefresh: Boolean = false,
+        newRandomBatch: Boolean = false,
+        commitDraft: Boolean = !more,
+    ) {
+        // CONSTRAINT: 续页与重试必须使用已提交查询快照，禁止读取搜索框未提交草稿词导致分页混入异源结果。
+        if (!more && commitDraft) {
+            submittedKeyword = keyword
+            submittedCategory = category
+            submittedSort = sort
+        }
         if (more && randomBrowse) return
         if (more && (loading || offset >= total || error != null || items.size >= MAX_DISCOVERY_ITEMS)) return
         searchJob?.cancel()
-        val requestKeyword = keyword; val requestCategory = category; val requestSort = sort
+        val requestKeyword = submittedKeyword
+        val requestCategory = submittedCategory
+        val requestSort = submittedSort
         val randomBatch = randomBrowse
         val generation = ++searchGeneration
         val requestGrid = grids.getOrPut("发现") { LazyGridState() }
@@ -439,7 +460,11 @@ class RecommendState(
         val tag = it.trim()
         tag.isNotBlank() && tag !in setOf("漫画", "漫畫", "漫画系列", "漫畫系列", "日本", "中国", "欧美", "书籍", "書籍", "单行本", "コミック", "コミックス", "连载", "连载中", "已完结", "全部", "小说改", "轻小说", "日本漫画") && !tag.matches(YEAR_TAG_RX)
     }
-    fun retry() { error = null; if (randomBrowse) search(forceRefresh = true, newRandomBatch = retryRandomBatch) else search(items.isNotEmpty()) }
+    fun retry() {
+        error = null
+        if (randomBrowse) search(forceRefresh = true, newRandomBatch = retryRandomBatch, commitDraft = false)
+        else search(more = items.isNotEmpty(), commitDraft = false)
+    }
     fun closeDetail() { stack.removeLastOrNull()?.job?.cancel() }
     fun clearDetails() { stack.forEach { it.job?.cancel() }; stack.clear() }
     fun open(item: BangumiClient.Item) {

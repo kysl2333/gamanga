@@ -1,13 +1,11 @@
 package app.gamanga.desktop.data
 
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import app.gamanga.desktop.model.SmartCollection
@@ -33,6 +31,24 @@ enum class ReadStatusFilter {
     READING,
     COMPLETED,
 }
+
+/**
+ * 智能合集规则 JSON 的结构化解码结果，区分可用规则、需升级的高版本规则与损坏/类型不兼容规则。
+ *
+ * CONSTRAINT: 严禁在解码时抛出类型转换异常或把异常规则静默降级为「全部」，
+ * 防止删标签事务回滚、备份合并覆盖未知字段或书架误展示全库。
+ */
+sealed class SmartCollectionRuleDecodeResult {
+    data class Valid(val rule: SmartCollectionRule) : SmartCollectionRuleDecodeResult()
+    data class UnsupportedVersion(val version: Int, val raw: String) : SmartCollectionRuleDecodeResult()
+    data class Invalid(val reason: String, val raw: String) : SmartCollectionRuleDecodeResult()
+}
+
+/** 删标签时的合集规则清理反馈，便于调用方感知被原样保留的不兼容合集。 */
+data class TagDeleteResult(
+    val cleanedSmartCollectionCount: Int = 0,
+    val skippedSmartCollectionNames: List<String> = emptyList(),
+)
 
 /**
  * 智能合集规则模型（自描述 JSON，`"v": 1`）。
@@ -96,46 +112,127 @@ data class SmartCollectionRule(
             return json.encodeToString(JsonObject.serializer(), obj)
         }
 
-        fun decode(raw: String): SmartCollectionRule {
-            val root = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull()
-                ?: return SmartCollectionRule()
-            fun stringSet(key: String): Set<String> =
-                runCatching {
-                    root[key]?.jsonArray
-                        ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.takeIf { s -> s.isNotBlank() } }
-                        ?.toSet()
-                }.getOrNull().orEmpty()
+        fun decodeResult(raw: String): SmartCollectionRuleDecodeResult {
+            if (raw.isBlank()) {
+                return SmartCollectionRuleDecodeResult.Invalid("blank_json", raw)
+            }
+            val element = runCatching { json.parseToJsonElement(raw) }.getOrElse {
+                return SmartCollectionRuleDecodeResult.Invalid("malformed_json", raw)
+            }
+            val root = element as? JsonObject
+                ?: return SmartCollectionRuleDecodeResult.Invalid("root_not_object", raw)
 
-            val version = root["v"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: CURRENT_VERSION
-            val favorite = root["favorite"]?.jsonPrimitive?.contentOrNull
-                ?.let { runCatching { FavoriteFilter.valueOf(it) }.getOrNull() }
-                ?: FavoriteFilter.ALL
-            val readStatus = root["readStatus"]?.jsonPrimitive?.contentOrNull
-                ?.let { runCatching { ReadStatusFilter.valueOf(it) }.getOrNull() }
-                ?: ReadStatusFilter.ALL
-            val localOnly = root["localOnly"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: false
-            return SmartCollectionRule(
-                v = version,
-                favorite = favorite,
-                readStatus = readStatus,
-                includeAnyCategoryIds = stringSet("includeAnyCategoryIds"),
-                includeAllCategoryIds = stringSet("includeAllCategoryIds"),
-                excludeCategoryIds = stringSet("excludeCategoryIds"),
-                includeAnyTagIds = stringSet("includeAnyTagIds"),
-                includeAllTagIds = stringSet("includeAllTagIds"),
-                excludeTagIds = stringSet("excludeTagIds"),
-                localOnly = localOnly,
+            val version = when (val vEl = root["v"]) {
+                null, JsonNull -> CURRENT_VERSION
+                is JsonPrimitive -> {
+                    if (vEl.isString) {
+                        return SmartCollectionRuleDecodeResult.Invalid("invalid_version_type", raw)
+                    }
+                    vEl.content.toIntOrNull()
+                        ?: return SmartCollectionRuleDecodeResult.Invalid("invalid_version", raw)
+                }
+                else -> return SmartCollectionRuleDecodeResult.Invalid("invalid_version_type", raw)
+            }
+            if (version > CURRENT_VERSION) {
+                return SmartCollectionRuleDecodeResult.UnsupportedVersion(version, raw)
+            }
+            if (version < 1) {
+                return SmartCollectionRuleDecodeResult.Invalid("invalid_version_range", raw)
+            }
+
+            val favorite = when (val fEl = root["favorite"]) {
+                null, JsonNull -> FavoriteFilter.ALL
+                is JsonPrimitive -> {
+                    if (!fEl.isString) {
+                        return SmartCollectionRuleDecodeResult.Invalid("invalid_favorite_type", raw)
+                    }
+                    FavoriteFilter.entries.firstOrNull { it.name == fEl.content }
+                        ?: return SmartCollectionRuleDecodeResult.Invalid("unknown_favorite", raw)
+                }
+                else -> return SmartCollectionRuleDecodeResult.Invalid("invalid_favorite_type", raw)
+            }
+
+            val readStatus = when (val rEl = root["readStatus"]) {
+                null, JsonNull -> ReadStatusFilter.ALL
+                is JsonPrimitive -> {
+                    if (!rEl.isString) {
+                        return SmartCollectionRuleDecodeResult.Invalid("invalid_read_status_type", raw)
+                    }
+                    ReadStatusFilter.entries.firstOrNull { it.name == rEl.content }
+                        ?: return SmartCollectionRuleDecodeResult.Invalid("unknown_read_status", raw)
+                }
+                else -> return SmartCollectionRuleDecodeResult.Invalid("invalid_read_status_type", raw)
+            }
+
+            val localOnly = when (val lEl = root["localOnly"]) {
+                null, JsonNull -> false
+                is JsonPrimitive -> {
+                    if (lEl.isString) {
+                        return SmartCollectionRuleDecodeResult.Invalid("invalid_local_only_type", raw)
+                    }
+                    lEl.content.toBooleanStrictOrNull()
+                        ?: return SmartCollectionRuleDecodeResult.Invalid("invalid_local_only", raw)
+                }
+                else -> return SmartCollectionRuleDecodeResult.Invalid("invalid_local_only_type", raw)
+            }
+
+            fun parseStringSet(key: String): Set<String>? {
+                val el = root[key] ?: return emptySet()
+                if (el is JsonNull) return emptySet()
+                val arr = el as? JsonArray ?: return null
+                val out = LinkedHashSet<String>(arr.size)
+                for (item in arr) {
+                    val prim = item as? JsonPrimitive ?: return null
+                    if (!prim.isString) return null
+                    if (prim.content.isNotBlank()) out += prim.content
+                }
+                return out
+            }
+
+            val includeAnyCategoryIds = parseStringSet("includeAnyCategoryIds")
+                ?: return SmartCollectionRuleDecodeResult.Invalid("invalid_includeAnyCategoryIds", raw)
+            val includeAllCategoryIds = parseStringSet("includeAllCategoryIds")
+                ?: return SmartCollectionRuleDecodeResult.Invalid("invalid_includeAllCategoryIds", raw)
+            val excludeCategoryIds = parseStringSet("excludeCategoryIds")
+                ?: return SmartCollectionRuleDecodeResult.Invalid("invalid_excludeCategoryIds", raw)
+            val includeAnyTagIds = parseStringSet("includeAnyTagIds")
+                ?: return SmartCollectionRuleDecodeResult.Invalid("invalid_includeAnyTagIds", raw)
+            val includeAllTagIds = parseStringSet("includeAllTagIds")
+                ?: return SmartCollectionRuleDecodeResult.Invalid("invalid_includeAllTagIds", raw)
+            val excludeTagIds = parseStringSet("excludeTagIds")
+                ?: return SmartCollectionRuleDecodeResult.Invalid("invalid_excludeTagIds", raw)
+
+            return SmartCollectionRuleDecodeResult.Valid(
+                SmartCollectionRule(
+                    v = version,
+                    favorite = favorite,
+                    readStatus = readStatus,
+                    includeAnyCategoryIds = includeAnyCategoryIds,
+                    includeAllCategoryIds = includeAllCategoryIds,
+                    excludeCategoryIds = excludeCategoryIds,
+                    includeAnyTagIds = includeAnyTagIds,
+                    includeAllTagIds = includeAllTagIds,
+                    excludeTagIds = excludeTagIds,
+                    localOnly = localOnly,
+                ),
             )
         }
 
-        /** 按分类与标签 ID 重映射表更新规则 JSON（无变化时原样返回）。 */
+        fun decode(raw: String): SmartCollectionRule =
+            when (val decoded = decodeResult(raw)) {
+                is SmartCollectionRuleDecodeResult.Valid -> decoded.rule
+                is SmartCollectionRuleDecodeResult.UnsupportedVersion,
+                is SmartCollectionRuleDecodeResult.Invalid -> SmartCollectionRule()
+            }
+
+        /** 按分类与标签 ID 重映射表更新规则 JSON（异常/未知版本或无变化时原样返回）。 */
         fun remapRuleJson(
             raw: String,
             categoryIdRemap: Map<String, String> = emptyMap(),
             tagIdRemap: Map<String, String> = emptyMap(),
         ): String {
             if (categoryIdRemap.isEmpty() && tagIdRemap.isEmpty()) return raw
-            val rule = decode(raw)
+            val rule = (decodeResult(raw) as? SmartCollectionRuleDecodeResult.Valid)?.rule ?: return raw
             fun Set<String>.remap(table: Map<String, String>): Set<String> =
                 if (isEmpty() || table.isEmpty()) this else mapTo(LinkedHashSet(size)) { table[it] ?: it }
             val remapped = rule.copy(

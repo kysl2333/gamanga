@@ -7,6 +7,8 @@ import app.gamanga.desktop.source.FolderImportMode
 import app.gamanga.desktop.source.Http
 import app.gamanga.desktop.source.LocalArchiveContainer
 import app.gamanga.desktop.source.LocalMangaSource
+import app.gamanga.desktop.source.SourceChapter
+import app.gamanga.desktop.source.SourceManga
 import app.gamanga.desktop.source.isSupportedArchivePath
 import app.gamanga.desktop.source.sourceNameOf
 import app.gamanga.desktop.ui.ImageCache
@@ -18,7 +20,12 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
 import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.BasicFileAttributes
+import java.security.MessageDigest
+import java.util.Base64
+import java.util.WeakHashMap
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
@@ -49,13 +56,37 @@ internal data class LocalTargetSyncOutcome(
     val needsRetry: Boolean = false,
 )
 
+internal data class StagedLocalImport(
+    val targetPath: Path,
+    val manga: SourceManga,
+    val chapters: List<SourceChapter>,
+    val addToShelf: Boolean,
+    val addedAt: Long? = null,
+    val fingerprint: String? = null,
+    val countAsAdded: Boolean = false,
+    val countAsUpdated: Boolean = false,
+)
+
+internal data class StagedLocalRootReconcile(
+    val normRoot: Path,
+    val imports: List<StagedLocalImport> = emptyList(),
+    val fingerprintUpdates: Map<Path, String> = emptyMap(),
+    val missingHintCount: Int = 0,
+    val retryTopTargets: Set<Path> = emptySet(),
+    val clearSolidCachePaths: Set<Path> = emptySet(),
+)
+
 /**
  * 本地书库目录管理、增量扫描、根目录迁移及下载转存服务。
  */
 internal object LocalLibraryTransfer {
 
     private const val MARKER_NAME = ".gamanga-local-library"
+    private const val PREF_LOCAL_PATH_FINGERPRINTS = "local.library.pathFingerprints"
+    private const val MAX_PERSISTED_FINGERPRINTS = 5_000
     private val scanLock = ReentrantLock()
+    private val repoFingerprintLock = Any()
+    private val repoFingerprints = WeakHashMap<LibraryRepository, ConcurrentHashMap<Path, String>>()
 
     fun defaultLocalLibraryDir(): Path = Paths.get(
         System.getenv("LOCALAPPDATA") ?: System.getProperty("user.home"),
@@ -121,15 +152,154 @@ internal object LocalLibraryTransfer {
             .getOrDefault(false)
     }
 
-    fun scanSingleLocalRootIncrementally(
+    private fun fingerprintMapFor(repository: LibraryRepository): ConcurrentHashMap<Path, String> {
+        synchronized(repoFingerprintLock) {
+            repoFingerprints[repository]?.let { return it }
+        }
+        val loaded = ConcurrentHashMap<Path, String>()
+        val raw = runCatching { repository.getPref(PREF_LOCAL_PATH_FINGERPRINTS) }.getOrNull().orEmpty()
+        if (raw.isNotBlank()) {
+            raw.lineSequence().forEach { line ->
+                val sep = line.indexOf('\t')
+                if (sep <= 0 || sep >= line.length - 1) return@forEach
+                val decodedPath = runCatching {
+                    val bytes = Base64.getUrlDecoder().decode(line.substring(0, sep))
+                    Paths.get(String(bytes, StandardCharsets.UTF_8)).toAbsolutePath().normalize()
+                }.getOrNull() ?: return@forEach
+                val fp = line.substring(sep + 1).trim()
+                if (fp.isNotEmpty()) {
+                    loaded[decodedPath] = fp
+                }
+            }
+        }
+        synchronized(repoFingerprintLock) {
+            return repoFingerprints.getOrPut(repository) { loaded }
+        }
+    }
+
+    private fun persistFingerprints(repository: LibraryRepository, map: Map<Path, String>) {
+        if (map.isEmpty()) return
+        val encoded = map.entries.asSequence()
+            .take(MAX_PERSISTED_FINGERPRINTS)
+            .map { (path, fp) ->
+                val key = Base64.getUrlEncoder().withoutPadding()
+                    .encodeToString(path.toAbsolutePath().normalize().toString().toByteArray(StandardCharsets.UTF_8))
+                "$key\t$fp"
+            }
+            .joinToString("\n")
+        runCatching { repository.setPref(PREF_LOCAL_PATH_FINGERPRINTS, encoded) }
+    }
+
+    internal fun topLevelChildUnder(normRoot: Path, path: Path): Path? {
+        val norm = path.toAbsolutePath().normalize()
+        if (!norm.startsWith(normRoot) || norm == normRoot) return null
+        val rel = normRoot.relativize(norm)
+        if (rel.nameCount == 0) return null
+        return normRoot.resolve(rel.getName(0)).toAbsolutePath().normalize()
+    }
+
+    internal fun computePathFingerprint(
+        path: Path,
+        ignoreRules: ScanIgnoreRules.CompiledRules = ScanIgnoreRules.defaultCompiled(),
+        scanRoot: Path? = null,
+    ): String? {
+        val norm = path.toAbsolutePath().normalize()
+        val attrs = runCatching { Files.readAttributes(norm, BasicFileAttributes::class.java) }.getOrNull()
+            ?: return null
+        val fileKey = attrs.fileKey()?.toString().orEmpty()
+        if (!attrs.isDirectory) {
+            return "F|${attrs.size()}|${attrs.lastModifiedTime().toMillis()}|$fileKey"
+        }
+        val effectiveRoot = scanRoot?.toAbsolutePath()?.normalize() ?: norm
+        val md = MessageDigest.getInstance("SHA-256")
+        fun feed(part: String) {
+            md.update(part.toByteArray(StandardCharsets.UTF_8))
+            md.update(0.toByte())
+        }
+        feed("R|$fileKey")
+        val children = runCatching {
+            Files.list(norm).use { stream -> stream.toList() }
+        }.getOrDefault(emptyList())
+            .filter { sub ->
+                !sub.name.startsWith('.') &&
+                    !runCatching { sub.isHidden() }.getOrDefault(false) &&
+                    !ignoreRules.isIgnored(effectiveRoot, sub)
+            }
+            .sortedBy { it.name }
+
+        var containerCount = 0
+        children.forEach { child ->
+            val cAttrs = runCatching { Files.readAttributes(child, BasicFileAttributes::class.java) }.getOrNull()
+                ?: return@forEach
+            val isContainer = cAttrs.isDirectory || isSupportedArchivePath(child)
+            if (isContainer) containerCount++
+            if (cAttrs.isDirectory) {
+                feed("CD|${child.name}|${cAttrs.fileKey()?.toString().orEmpty()}")
+                val grandChildren = runCatching {
+                    Files.list(child).use { stream -> stream.toList() }
+                }.getOrDefault(emptyList())
+                    .filter { sub ->
+                        !sub.name.startsWith('.') &&
+                            !runCatching { sub.isHidden() }.getOrDefault(false) &&
+                            !ignoreRules.isIgnored(effectiveRoot, sub)
+                    }
+                    .sortedBy { it.name }
+                grandChildren.forEach { sub ->
+                    val sAttrs = runCatching { Files.readAttributes(sub, BasicFileAttributes::class.java) }.getOrNull()
+                        ?: return@forEach
+                    if (sAttrs.isDirectory) {
+                        feed("GD|${sub.name}|${sAttrs.fileKey()?.toString().orEmpty()}")
+                    } else {
+                        feed("GF|${sub.name}|${sAttrs.size()}|${sAttrs.lastModifiedTime().toMillis()}|${sAttrs.fileKey()?.toString().orEmpty()}")
+                    }
+                }
+            } else {
+                feed("CF|${child.name}|${cAttrs.size()}|${cAttrs.lastModifiedTime().toMillis()}|${cAttrs.fileKey()?.toString().orEmpty()}")
+            }
+        }
+        val hex = md.digest().take(16).joinToString("") { "%02x".format(it) }
+        return "D|$containerCount|${children.size}|$hex"
+    }
+
+    private fun hasMeaningfulLibraryChange(
+        repository: LibraryRepository,
+        item: LibraryRepository.LocalLibraryItem,
+        manga: SourceManga,
+        chapters: List<SourceChapter>,
+    ): Boolean {
+        if (item.chapterCount != chapters.size) return true
+        if (item.shelfItem.entry.title != manga.title) return true
+        if (item.shelfItem.entry.coverUrl != manga.coverUrl) return true
+        val existingChapters = repository.chaptersOf(item.shelfItem.entry.id)
+        if (existingChapters.size != chapters.size) return true
+        for (i in chapters.indices) {
+            val prev = existingChapters[i]
+            val next = chapters[i]
+            if (LibraryRepository.sourceChapterIdOf(prev.id) != next.id ||
+                prev.name != next.name ||
+                prev.pageCount != next.pageCount
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    internal fun prepareSingleLocalRootReconcile(
         repository: LibraryRepository,
         localRoot: Path = localLibraryRoot(repository),
-    ): LocalRootScanReport = scanLock.withLock {
+        ignoreRules: ScanIgnoreRules.CompiledRules = ScanIgnoreRules.fromRepository(repository),
+        isSuppressed: (Path) -> Boolean = { false },
+        shouldContinue: () -> Boolean = { true },
+    ): StagedLocalRootReconcile? {
         val normRoot = localRoot.toAbsolutePath().normalize()
         if (isUncPath(normRoot) || !Files.isDirectory(normRoot)) {
-            return@withLock LocalRootScanReport(0, 0, 0)
+            return StagedLocalRootReconcile(normRoot = normRoot)
         }
+        if (!shouldContinue()) return null
+
         val existingItems = repository.localLibraryItemsSnapshot()
+        val fpCache = fingerprintMapFor(repository)
         val knownPaths = HashSet<Path>()
         existingItems.forEach { item ->
             LocalMangaSource.decodePathId(item.shelfItem.entry.sourceMangaId)
@@ -137,18 +307,31 @@ internal object LocalLibraryTransfer {
                 ?.normalize()
                 ?.let { knownPaths.add(it) }
         }
-        val ignoreRules = ScanIgnoreRules.fromRepository(repository)
-        var added = 0
+
+        val imports = mutableListOf<StagedLocalImport>()
+        val fpUpdates = LinkedHashMap<Path, String>()
+        val retryTopTargets = LinkedHashSet<Path>()
+        val clearCachePaths = LinkedHashSet<Path>()
+
         val children = runCatching {
             Files.list(normRoot).use { stream -> stream.toList() }
         }.getOrDefault(emptyList())
 
         children.forEach { raw ->
+            if (!shouldContinue()) return null
             val child = raw.toAbsolutePath().normalize()
-            if (child.name == MARKER_NAME || child.name.startsWith('.') || runCatching { child.isHidden() }.getOrDefault(false)) {
+            if (child.name == MARKER_NAME || child.name.startsWith('.') || child.name.startsWith(".gamanga-move-") ||
+                runCatching { child.isHidden() }.getOrDefault(false)
+            ) {
                 return@forEach
             }
-            if (repository.isLocalPathIgnored(child) || ignoreRules.isIgnored(normRoot, child)) return@forEach
+            if (isSuppressed(child) || repository.isLocalPathIgnored(child) || ignoreRules.isIgnored(normRoot, child)) {
+                return@forEach
+            }
+
+            if (child.isDirectory() && hasUnreadyArchiveChild(child, normRoot, ignoreRules)) {
+                retryTopTargets.add(child)
+            }
 
             val discovered = if (child.isDirectory()) {
                 LocalMangaSource.discoverMangaTargets(
@@ -164,71 +347,135 @@ internal object LocalLibraryTransfer {
             }
 
             discovered.forEach { targetRaw ->
+                if (!shouldContinue()) return null
                 val target = targetRaw.toAbsolutePath().normalize()
-                if (target in knownPaths || repository.isLocalPathIgnored(target) || ignoreRules.isIgnored(normRoot, target)) return@forEach
+                if (target in knownPaths || isSuppressed(target) ||
+                    repository.isLocalPathIgnored(target) || ignoreRules.isIgnored(normRoot, target)
+                ) {
+                    return@forEach
+                }
+                val topTarget = topLevelChildUnder(normRoot, target) ?: child
+                if (Files.isRegularFile(target) && isSupportedArchivePath(target) &&
+                    !LocalDirectoryWatcherSession.isArchiveReadyForInspect(target)
+                ) {
+                    retryTopTargets.add(topTarget)
+                    return@forEach
+                }
+                if (Files.isDirectory(target) && hasUnreadyArchiveChild(target, normRoot, ignoreRules)) {
+                    retryTopTargets.add(topTarget)
+                }
+                val fp = computePathFingerprint(target, ignoreRules, normRoot)
                 val inspected = runCatching {
                     LocalMangaSource.inspectPath(target, forceRefresh = true, ignoreRules = ignoreRules, scanRoot = normRoot)
-                }.getOrNull() ?: return@forEach
-                if (inspected.second.isNotEmpty()) {
-                    repository.importToLocalLibrary(
-                        manga = inspected.first,
-                        chapters = inspected.second,
-                        addToShelf = false,
+                }.getOrNull()
+                if (inspected != null && inspected.second.isNotEmpty()) {
+                    imports.add(
+                        StagedLocalImport(
+                            targetPath = target,
+                            manga = inspected.first,
+                            chapters = inspected.second,
+                            addToShelf = false,
+                            addedAt = null,
+                            fingerprint = fp,
+                            countAsAdded = true,
+                        )
                     )
                     knownPaths.add(target)
-                    added++
+                } else if (Files.isRegularFile(target) && isSupportedArchivePath(target)) {
+                    retryTopTargets.add(topTarget)
                 }
             }
         }
 
-        var updated = 0
         var missing = 0
         existingItems.forEach { item ->
+            if (!shouldContinue()) return null
             val path = LocalMangaSource.decodePathId(item.shelfItem.entry.sourceMangaId)
                 ?.toAbsolutePath()
                 ?.normalize()
                 ?: return@forEach
             if (!path.startsWith(normRoot)) return@forEach
+            val topTarget = topLevelChildUnder(normRoot, path)
+            if (isSuppressed(path) || (topTarget != null && isSuppressed(topTarget))) return@forEach
             if (!Files.exists(path)) {
                 missing++
                 return@forEach
             }
-            if (!needsDeepRescan(path, item.chapterCount, ignoreRules, normRoot)) {
+            val prevFp = fpCache[path]
+            val currentFp = computePathFingerprint(path, ignoreRules, normRoot)
+            if (!needsDeepRescan(path, item.chapterCount, ignoreRules, normRoot, prevFp, currentFp)) {
+                if (prevFp == null && currentFp != null) {
+                    fpUpdates[path] = currentFp
+                }
                 return@forEach
+            }
+            if (Files.isRegularFile(path) && isSupportedArchivePath(path) &&
+                !LocalDirectoryWatcherSession.isArchiveReadyForInspect(path)
+            ) {
+                topTarget?.let { retryTopTargets.add(it) }
+                return@forEach
+            }
+            if (Files.isDirectory(path) && hasUnreadyArchiveChild(path, normRoot, ignoreRules)) {
+                topTarget?.let { retryTopTargets.add(it) }
             }
             val inspected = runCatching {
                 LocalMangaSource.inspectPath(path, forceRefresh = true, ignoreRules = ignoreRules, scanRoot = normRoot)
             }.getOrNull()
             if (inspected != null && inspected.second.isNotEmpty()) {
-                repository.importToLocalLibrary(
-                    manga = inspected.first,
-                    chapters = inspected.second,
-                    addToShelf = item.inShelf,
-                    addedAt = item.addedAt,
-                )
-                updated++
+                val fingerprintChanged = prevFp != null && currentFp != null && prevFp != currentFp
+                val meaningfulChange = fingerprintChanged ||
+                    hasMeaningfulLibraryChange(repository, item, inspected.first, inspected.second)
+                if (meaningfulChange) {
+                    clearCachePaths.add(path)
+                    imports.add(
+                        StagedLocalImport(
+                            targetPath = path,
+                            manga = inspected.first,
+                            chapters = inspected.second,
+                            addToShelf = item.inShelf,
+                            addedAt = item.addedAt,
+                            fingerprint = currentFp,
+                            countAsUpdated = true,
+                        )
+                    )
+                } else if (currentFp != null) {
+                    fpUpdates[path] = currentFp
+                }
+            } else if (Files.isRegularFile(path) && isSupportedArchivePath(path)) {
+                topTarget?.let { retryTopTargets.add(it) }
             } else {
                 missing++
             }
         }
 
-        LocalRootScanReport(addedCount = added, updatedCount = updated, missingCount = missing)
+        if (!shouldContinue()) return null
+        return StagedLocalRootReconcile(
+            normRoot = normRoot,
+            imports = imports,
+            fingerprintUpdates = fpUpdates,
+            missingHintCount = missing,
+            retryTopTargets = retryTopTargets,
+            clearSolidCachePaths = clearCachePaths,
+        )
     }
 
-    fun syncTopLevelTarget(
+    internal fun prepareTopLevelTargetSync(
         repository: LibraryRepository,
         localRoot: Path,
         topTarget: Path,
         ignoreRules: ScanIgnoreRules.CompiledRules = ScanIgnoreRules.fromRepository(repository),
-    ): LocalTargetSyncOutcome = scanLock.withLock {
+        isSuppressed: (Path) -> Boolean = { false },
+        shouldContinue: () -> Boolean = { true },
+    ): StagedLocalRootReconcile? {
         val normRoot = localRoot.toAbsolutePath().normalize()
         val normTarget = topTarget.toAbsolutePath().normalize()
         if (!normTarget.startsWith(normRoot) || normTarget == normRoot) {
-            return@withLock LocalTargetSyncOutcome()
+            return StagedLocalRootReconcile(normRoot = normRoot)
         }
         if (normTarget.name == MARKER_NAME || normTarget.name.startsWith('.') || normTarget.name.startsWith(".gamanga-move-")) {
-            return@withLock LocalTargetSyncOutcome()
+            return StagedLocalRootReconcile(normRoot = normRoot)
         }
+        if (isSuppressed(normTarget) || !shouldContinue()) return null
 
         val existingItems = repository.localLibraryItemsSnapshot()
         val matchedExisting = existingItems.mapNotNull { item ->
@@ -240,23 +487,29 @@ internal object LocalLibraryTransfer {
         }
 
         if (!Files.exists(normTarget)) {
-            LocalArchiveContainer.clearSolidCacheUnderDir(normTarget)
-            return@withLock LocalTargetSyncOutcome(missingHintCount = matchedExisting.size)
+            return StagedLocalRootReconcile(
+                normRoot = normRoot,
+                missingHintCount = matchedExisting.size,
+                clearSolidCachePaths = setOf(normTarget),
+            )
         }
         if (runCatching { normTarget.isHidden() }.getOrDefault(false) ||
             repository.isLocalPathIgnored(normTarget) || ignoreRules.isIgnored(normRoot, normTarget)
         ) {
-            return@withLock LocalTargetSyncOutcome(missingHintCount = matchedExisting.size)
+            return StagedLocalRootReconcile(
+                normRoot = normRoot,
+                missingHintCount = matchedExisting.size,
+            )
         }
 
-        LocalArchiveContainer.clearSolidCacheUnderDir(normTarget)
-
-        var updated = 0
+        val imports = mutableListOf<StagedLocalImport>()
+        val retryTopTargets = LinkedHashSet<Path>()
+        val clearCachePaths = LinkedHashSet<Path>().apply { add(normTarget) }
         var missingHint = 0
-        var needsRetry = false
         val knownPaths = HashSet<Path>()
 
         matchedExisting.forEach { (item, existingPath) ->
+            if (!shouldContinue()) return null
             knownPaths.add(existingPath)
             if (!Files.exists(existingPath)) {
                 missingHint++
@@ -265,12 +518,13 @@ internal object LocalLibraryTransfer {
             if (Files.isRegularFile(existingPath) && isSupportedArchivePath(existingPath) &&
                 !LocalDirectoryWatcherSession.isArchiveReadyForInspect(existingPath)
             ) {
-                needsRetry = true
+                retryTopTargets.add(normTarget)
                 return@forEach
             }
             if (Files.isDirectory(existingPath) && hasUnreadyArchiveChild(existingPath, normRoot, ignoreRules)) {
-                needsRetry = true
+                retryTopTargets.add(normTarget)
             }
+            val currentFp = computePathFingerprint(existingPath, ignoreRules, normRoot)
             val inspected = runCatching {
                 LocalMangaSource.inspectPath(
                     path = existingPath,
@@ -280,15 +534,19 @@ internal object LocalLibraryTransfer {
                 )
             }.getOrNull()
             if (inspected != null && inspected.second.isNotEmpty()) {
-                repository.importToLocalLibrary(
-                    manga = inspected.first,
-                    chapters = inspected.second,
-                    addToShelf = item.inShelf,
-                    addedAt = item.addedAt,
+                imports.add(
+                    StagedLocalImport(
+                        targetPath = existingPath,
+                        manga = inspected.first,
+                        chapters = inspected.second,
+                        addToShelf = item.inShelf,
+                        addedAt = item.addedAt,
+                        fingerprint = currentFp,
+                        countAsUpdated = true,
+                    )
                 )
-                updated++
             } else if (Files.isRegularFile(existingPath) && isSupportedArchivePath(existingPath)) {
-                needsRetry = true
+                retryTopTargets.add(normTarget)
             } else {
                 missingHint++
             }
@@ -298,7 +556,7 @@ internal object LocalLibraryTransfer {
             emptyList()
         } else if (normTarget.isDirectory()) {
             if (hasUnreadyArchiveChild(normTarget, normRoot, ignoreRules)) {
-                needsRetry = true
+                retryTopTargets.add(normTarget)
             }
             LocalMangaSource.discoverMangaTargets(
                 path = normTarget,
@@ -312,18 +570,21 @@ internal object LocalLibraryTransfer {
             emptyList()
         }
 
-        var added = 0
         discovered.forEach { raw ->
+            if (!shouldContinue()) return null
             val target = raw.toAbsolutePath().normalize()
-            if (target in knownPaths || repository.isLocalPathIgnored(target) || ignoreRules.isIgnored(normRoot, target)) {
+            if (target in knownPaths || isSuppressed(target) ||
+                repository.isLocalPathIgnored(target) || ignoreRules.isIgnored(normRoot, target)
+            ) {
                 return@forEach
             }
             if (Files.isRegularFile(target) && isSupportedArchivePath(target) &&
                 !LocalDirectoryWatcherSession.isArchiveReadyForInspect(target)
             ) {
-                needsRetry = true
+                retryTopTargets.add(normTarget)
                 return@forEach
             }
+            val currentFp = computePathFingerprint(target, ignoreRules, normRoot)
             val inspected = runCatching {
                 LocalMangaSource.inspectPath(
                     path = target,
@@ -333,28 +594,111 @@ internal object LocalLibraryTransfer {
                 )
             }.getOrNull()
             if (inspected != null && inspected.second.isNotEmpty()) {
-                repository.importToLocalLibrary(
-                    manga = inspected.first,
-                    chapters = inspected.second,
-                    addToShelf = false,
+                imports.add(
+                    StagedLocalImport(
+                        targetPath = target,
+                        manga = inspected.first,
+                        chapters = inspected.second,
+                        addToShelf = false,
+                        addedAt = null,
+                        fingerprint = currentFp,
+                        countAsAdded = true,
+                    )
                 )
                 knownPaths.add(target)
-                added++
             } else if (Files.isRegularFile(target) && isSupportedArchivePath(target)) {
-                needsRetry = true
+                retryTopTargets.add(normTarget)
             }
         }
 
+        if (!shouldContinue()) return null
+        return StagedLocalRootReconcile(
+            normRoot = normRoot,
+            imports = imports,
+            missingHintCount = missingHint,
+            retryTopTargets = retryTopTargets,
+            clearSolidCachePaths = clearCachePaths,
+        )
+    }
+
+    internal fun commitStagedLocalReconcile(
+        repository: LibraryRepository,
+        staged: StagedLocalRootReconcile,
+        canCommit: () -> Boolean = { true },
+    ): LocalTargetSyncOutcome? = scanLock.withLock {
+        if (!canCommit()) return@withLock null
+        staged.clearSolidCachePaths.forEach { p ->
+            LocalArchiveContainer.clearSolidCacheUnderDir(p)
+        }
+        val fpCache = fingerprintMapFor(repository)
+        var added = 0
+        var updated = 0
+        var fpDirty = false
+
+        for (imp in staged.imports) {
+            if (!canCommit()) return@withLock null
+            if (imp.addedAt != null) {
+                repository.importToLocalLibrary(
+                    manga = imp.manga,
+                    chapters = imp.chapters,
+                    addToShelf = imp.addToShelf,
+                    addedAt = imp.addedAt,
+                )
+            } else {
+                repository.importToLocalLibrary(
+                    manga = imp.manga,
+                    chapters = imp.chapters,
+                    addToShelf = imp.addToShelf,
+                )
+            }
+            imp.fingerprint?.let { fp ->
+                if (fpCache.put(imp.targetPath, fp) != fp) fpDirty = true
+            }
+            if (imp.countAsAdded) added++
+            if (imp.countAsUpdated) updated++
+        }
+
+        staged.fingerprintUpdates.forEach { (path, fp) ->
+            if (fpCache.put(path, fp) != fp) fpDirty = true
+        }
+        if (fpDirty && canCommit()) {
+            persistFingerprints(repository, fpCache)
+        }
         if (added > 0 || updated > 0) {
             ImageCache.clearFailedLocal()
         }
-
         LocalTargetSyncOutcome(
             addedCount = added,
             updatedCount = updated,
-            missingHintCount = missingHint,
-            needsRetry = needsRetry,
+            missingHintCount = staged.missingHintCount,
+            needsRetry = staged.retryTopTargets.isNotEmpty(),
         )
+    }
+
+    fun scanSingleLocalRootIncrementally(
+        repository: LibraryRepository,
+        localRoot: Path = localLibraryRoot(repository),
+    ): LocalRootScanReport {
+        val staged = prepareSingleLocalRootReconcile(repository, localRoot)
+            ?: return LocalRootScanReport(0, 0, 0)
+        val outcome = commitStagedLocalReconcile(repository, staged)
+            ?: return LocalRootScanReport(0, 0, 0)
+        return LocalRootScanReport(
+            addedCount = outcome.addedCount,
+            updatedCount = outcome.updatedCount,
+            missingCount = outcome.missingHintCount,
+        )
+    }
+
+    fun syncTopLevelTarget(
+        repository: LibraryRepository,
+        localRoot: Path,
+        topTarget: Path,
+        ignoreRules: ScanIgnoreRules.CompiledRules = ScanIgnoreRules.fromRepository(repository),
+    ): LocalTargetSyncOutcome {
+        val staged = prepareTopLevelTargetSync(repository, localRoot, topTarget, ignoreRules)
+            ?: return LocalTargetSyncOutcome()
+        return commitStagedLocalReconcile(repository, staged) ?: LocalTargetSyncOutcome()
     }
 
     private fun hasUnreadyArchiveChild(
@@ -399,6 +743,8 @@ internal object LocalLibraryTransfer {
             includeLocalRoot || root.toAbsolutePath().normalize() != normLocalRoot
         }
         val ignoreRules = ScanIgnoreRules.fromRepository(repository)
+        val fpCache = fingerprintMapFor(repository)
+        var fpDirty = false
 
         scanRoots.forEach { scanDir ->
             val reachable = if (lightweightAuto) {
@@ -434,6 +780,7 @@ internal object LocalLibraryTransfer {
                 discovered.forEach { targetRaw ->
                     val target = targetRaw.toAbsolutePath().normalize()
                     if (target in knownPaths || repository.isLocalPathIgnored(target) || ignoreRules.isIgnored(scanDir, target)) return@forEach
+                    val fp = if (!isUncPath(target)) computePathFingerprint(target, ignoreRules, scanDir) else null
                     val inspected = runCatching {
                         LocalMangaSource.inspectPath(target, ignoreRules = ignoreRules, scanRoot = scanDir)
                     }.getOrNull() ?: return@forEach
@@ -443,6 +790,7 @@ internal object LocalLibraryTransfer {
                             chapters = inspected.second,
                             addToShelf = false,
                         )
+                        if (fp != null && fpCache.put(target, fp) != fp) fpDirty = true
                         knownPaths.add(target)
                         added++
                     }
@@ -450,7 +798,7 @@ internal object LocalLibraryTransfer {
             }
         }
 
-        // 再对已有条目做轻量校验：仅缺失章节数或顶层章节数量变化时才做全量重扫
+        // 再对已有条目做增量校验：结合指纹（大小、修改时间、文件身份）与章节容器变化决定是否重扫
         var updated = 0
         var missing = 0
         existingItems.forEach { item ->
@@ -472,35 +820,58 @@ internal object LocalLibraryTransfer {
                 val nr = root.toAbsolutePath().normalize()
                 path.startsWith(nr)
             }
-            if (!needsDeepRescan(path, item.chapterCount, ignoreRules, matchedRoot)) {
+            val prevFp = if (!isUncPath(path)) fpCache[path] else null
+            val currentFp = if (!isUncPath(path)) computePathFingerprint(path, ignoreRules, matchedRoot) else null
+            if (!needsDeepRescan(path, item.chapterCount, ignoreRules, matchedRoot, prevFp, currentFp)) {
+                if (prevFp == null && currentFp != null && fpCache.put(path, currentFp) != currentFp) {
+                    fpDirty = true
+                }
                 return@forEach
             }
             val inspected = runCatching {
-                LocalMangaSource.inspectPath(path, ignoreRules = ignoreRules, scanRoot = matchedRoot)
+                LocalMangaSource.inspectPath(path, forceRefresh = true, ignoreRules = ignoreRules, scanRoot = matchedRoot)
             }.getOrNull()
             if (inspected != null && inspected.second.isNotEmpty()) {
-                repository.importToLocalLibrary(
-                    manga = inspected.first,
-                    chapters = inspected.second,
-                    addToShelf = item.inShelf,
-                    addedAt = item.addedAt,
-                )
-                updated++
+                val fingerprintChanged = prevFp != null && currentFp != null && prevFp != currentFp
+                val meaningfulChange = fingerprintChanged ||
+                    hasMeaningfulLibraryChange(repository, item, inspected.first, inspected.second)
+                if (meaningfulChange) {
+                    LocalArchiveContainer.clearSolidCacheUnderDir(path)
+                    repository.importToLocalLibrary(
+                        manga = inspected.first,
+                        chapters = inspected.second,
+                        addToShelf = item.inShelf,
+                        addedAt = item.addedAt,
+                    )
+                    updated++
+                }
+                if (currentFp != null && fpCache.put(path, currentFp) != currentFp) fpDirty = true
             } else {
                 missing++
             }
         }
 
+        if (fpDirty) {
+            persistFingerprints(repository, fpCache)
+        }
+
         LocalRootScanReport(addedCount = added, updatedCount = updated, missingCount = missing)
     }
 
-    private fun needsDeepRescan(
+    internal fun needsDeepRescan(
         path: Path,
         recordedChapters: Int,
         ignoreRules: ScanIgnoreRules.CompiledRules = ScanIgnoreRules.defaultCompiled(),
         scanRoot: Path? = null,
+        previousFingerprint: String? = null,
+        currentFingerprint: String? = null,
     ): Boolean {
         if (recordedChapters <= 0) return true
+        if (previousFingerprint != null && currentFingerprint != null) {
+            if (previousFingerprint != currentFingerprint) return true
+        } else if (previousFingerprint == null && currentFingerprint != null) {
+            return true
+        }
         if (!Files.isDirectory(path)) return false
         val effectiveRoot = scanRoot?.toAbsolutePath()?.normalize() ?: path
         val childContainerCount = runCatching {

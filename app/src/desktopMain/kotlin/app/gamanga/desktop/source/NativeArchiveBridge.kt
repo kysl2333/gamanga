@@ -114,6 +114,26 @@ internal class GamangaArchiveCoreFfm(
     private val zipPackH = optional("gamanga_archive_zip_pack", descStrToPtr)
     private val imageDecodeRgbaH = optional("gamanga_archive_image_decode_rgba", descBytesOut)
 
+    val hasArchiveSymbols: Boolean
+        get() = zipListH != null &&
+            zipReadH != null &&
+            zipReadOptionalH != null &&
+            sevenZListH != null &&
+            sevenZReadH != null &&
+            sevenZReadOptionalH != null &&
+            evictH != null &&
+            clearAllH != null
+
+    val hasWinInteropSymbols: Boolean
+        get() = smbListSharesH != null &&
+            smbConnectH != null &&
+            smbListMappedH != null &&
+            dpapiProtectH != null &&
+            dpapiUnprotectH != null
+
+    val hasPackAndImageSymbols: Boolean
+        get() = zipPackH != null && imageDecodeRgbaH != null
+
     fun abiVersion(): Int = abiVersionH.invokeExact() as Int
 
     fun initPdfium(pdfiumDllPath: String): Int =
@@ -353,25 +373,46 @@ internal sealed interface NativeDpapiResult {
     data object Unavailable : NativeDpapiResult
 }
 
+internal enum class NativePdfBackendStatus {
+    /** 尚未触发原生归档引擎加载。 */
+    UNLOADED,
+
+    /** 已加载 gamanga_archive_core.dll 且按需部署的 pdfium.dll 初始化成功，PDF 走原生渲染。 */
+    NATIVE_PDFIUM,
+
+    /** 未找到或无法加载 gamanga_archive_core.dll，PDF 回退至 Apache PDFBox 3.x。 */
+    PDFBOX_CORE_MISSING,
+
+    /** 已加载 gamanga_archive_core.dll，但同目录未按需部署 pdfium.dll，PDF 回退至 Apache PDFBox 3.x（放入后需重启生效）。 */
+    PDFBOX_PDFIUM_MISSING,
+
+    /** 检测到 pdfium.dll 但初始化失败，PDF 回退至 Apache PDFBox 3.x。 */
+    PDFBOX_PDFIUM_INIT_FAILED,
+}
+
 /**
  * 进程内 Rust `gamanga_archive_core.dll`（PDFium 光栅化与原生归档引擎）JDK 25 Panama FFM 桥接层。
  *
  * CONSTRAINT:
- * 1. 当 `gamanga_archive_core.dll` 或 `pdfium.dll` 尚未部署时静默返回不可用，
- *    上层 `LocalArchiveContainer` 自动无缝回退至 JVM 后端（PDFBox / ZipFile / SevenZFile），零破坏性。
- * 2. 所有 FFI 调用均显式锁定 UTF-8 编码并在 `Arena.ofConfined()` + `try/finally` 中隔离释放字符串与原生缓冲。
+ * 1. `pdfium.dll` 采用按需部署契约（不随默认完整版打包）：`gamanga_archive_core.dll` 存在并不等同于 PDFium 可用。
+ *    当 `gamanga_archive_core.dll` 或 `pdfium.dll` 尚未部署时静默回退至 JVM 后端（PDFBox / ZipFile / SevenZFile）。
+ * 2. 进程内仅在首次加载时探测一次 `pdfium.dll`，运行期不重复探测；补放或替换 `pdfium.dll` 后需重启应用生效。
+ * 3. 所有 FFI 调用均显式锁定 UTF-8 编码并在 `Arena.ofConfined()` + `try/finally` 中隔离释放字符串与原生缓冲。
  */
 internal object NativeArchiveBridge {
 
     private const val MIN_SUPPORTED_ABI_VERSION = 1
     private const val MAX_SUPPORTED_ABI_VERSION = 4
     private const val MAX_RENDER_DIM = 16384
+    private const val MAX_NATIVE_ENTRY_BYTES = 128L * 1024L * 1024L
+    private const val MAX_NATIVE_RGBA_BYTES = 512L * 1024L * 1024L
     private const val NATIVE_ARCHIVE_IDLE_TTL_MS = 15_000L
 
     private data class LoadedArchiveState(
         val lib: GamangaArchiveCoreFfm,
         val abiVersion: Int,
         val pdfiumReady: Boolean,
+        val pdfBackendStatus: NativePdfBackendStatus,
         val archiveReady: Boolean,
         val winInteropReady: Boolean,
         val packAndImageReady: Boolean,
@@ -387,6 +428,14 @@ internal object NativeArchiveBridge {
 
     @Volatile private var loadedState: LoadedArchiveState? = null
     @Volatile private var loadAttempted = false
+
+    fun pdfBackendStatus(): NativePdfBackendStatus {
+        val state = loadedState
+        if (state != null) return state.pdfBackendStatus
+        return if (loadAttempted) NativePdfBackendStatus.PDFBOX_CORE_MISSING else NativePdfBackendStatus.UNLOADED
+    }
+
+    fun isPdfiumReady(): Boolean = loadedState?.pdfiumReady == true
 
     fun candidateBinDirs(): List<File> = listOf(
         File(PluginPaths.rootDir(), "archive/bin"),
@@ -416,26 +465,36 @@ internal object NativeArchiveBridge {
                         throw IllegalStateException("gamanga_archive_core.dll ABI 不兼容（支持 $MIN_SUPPORTED_ABI_VERSION..$MAX_SUPPORTED_ABI_VERSION，实际 $abi）")
                     }
                     var pdfiumReady = false
-                    if (pdfiumDll.isFile) {
+                    val pdfBackendStatus = if (pdfiumDll.isFile) {
                         val rc = lib.initPdfium(pdfiumDll.absolutePath)
                         pdfiumReady = rc == 0 && lib.pdfiumReady() == 1
-                        if (!pdfiumReady) {
+                        if (pdfiumReady) {
+                            NativePdfBackendStatus.NATIVE_PDFIUM
+                        } else {
                             AppLog.w("ArchiveCore", "pdfium.dll 初始化失败（错误码 $rc），PDF 将自动回退至 PDFBox")
+                            NativePdfBackendStatus.PDFBOX_PDFIUM_INIT_FAILED
                         }
+                    } else {
+                        AppLog.i(
+                            "ArchiveCore",
+                            "未检测到按需部署的 pdfium.dll，PDF 当前回退至 Apache PDFBox 后端（补放 pdfium.dll 后需重启应用生效）",
+                        )
+                        NativePdfBackendStatus.PDFBOX_PDFIUM_MISSING
                     }
-                    val archiveReady = abi >= 2
-                    val winInteropReady = abi >= 3
-                    val packAndImageReady = abi >= 4
+                    val archiveReady = abi >= 2 && lib.hasArchiveSymbols
+                    val winInteropReady = abi >= 3 && lib.hasWinInteropSymbols
+                    val packAndImageReady = abi >= 4 && lib.hasPackAndImageSymbols
                     val state = LoadedArchiveState(
                         lib = lib,
                         abiVersion = abi,
                         pdfiumReady = pdfiumReady,
+                        pdfBackendStatus = pdfBackendStatus,
                         archiveReady = archiveReady,
                         winInteropReady = winInteropReady,
                         packAndImageReady = packAndImageReady,
                     )
                     loadedState = state
-                    AppLog.i("ArchiveCore", "已加载原生归档引擎（Panama FFM，ABI v$abi，pdfium=$pdfiumReady，archive=$archiveReady，winInterop=$winInteropReady，packAndImage=$packAndImageReady）")
+                    AppLog.i("ArchiveCore", "已加载原生归档引擎（Panama FFM，ABI v$abi，pdfBackend=$pdfBackendStatus，archive=$archiveReady，winInterop=$winInteropReady，packAndImage=$packAndImageReady）")
                     state
                 }
             } catch (t: Throwable) {
@@ -513,7 +572,7 @@ internal object NativeArchiveBridge {
                 val height = root["height"]?.jsonPrimitive?.intOrNull ?: 0
                 if (width !in 1..MAX_RENDER_DIM || height !in 1..MAX_RENDER_DIM) return@use null
                 val expectedBytes = Math.multiplyExact(Math.multiplyExact(width.toLong(), height.toLong()), 4L)
-                if (outLen != expectedBytes) return@use null
+                if (outLen != expectedBytes || outLen > outCap || outLen > MAX_NATIVE_RGBA_BYTES) return@use null
                 val lenInt = outLen.toInt()
                 val out = ByteArray(16 + lenInt)
                 out[0] = 'G'.code.toByte()
@@ -633,6 +692,8 @@ internal object NativeArchiveBridge {
             lib.sevenZReadOptional(arena, norm, key, p, l, c)
         }
 
+    internal class ArchiveBudgetExceededException(message: String) : IllegalStateException(message)
+
     private inline fun callArchiveList(
         path: Path,
         touchIdleTimer: Boolean = false,
@@ -658,7 +719,15 @@ internal object NativeArchiveBridge {
         } finally {
             runCatching { lib.freeStr(respPtr) }
         }
-        return runCatching { parseArchiveListJson(rawJson) }.getOrNull()
+        return try {
+            parseArchiveListJson(rawJson)
+        } catch (e: ArchiveBudgetExceededException) {
+            // CONSTRAINT: Never fall back to JVM archive re-parsing when native rejected the
+            // archive for exceeding entry or memory budgets.
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     private inline fun callArchiveRead(
@@ -692,14 +761,31 @@ internal object NativeArchiveBridge {
             try {
                 if (respPtr == MemorySegment.NULL) return@use NativeOptionalReadResult.Unavailable
                 val rawJson = Win32FfmInterop.readCStringUtf8(respPtr)
-                val bytes = when {
-                    outPtr == MemorySegment.NULL && outLen == 0L -> null
-                    outLen < 0L || outLen > Int.MAX_VALUE.toLong() -> return@use NativeOptionalReadResult.Unavailable
-                    outLen == 0L -> ByteArray(0)
-                    outPtr == MemorySegment.NULL -> return@use NativeOptionalReadResult.Unavailable
-                    else -> Win32FfmInterop.readNativeBytes(outPtr, outLen)
+                // CONSTRAINT: Validate JSON status and buffer bounds (outLen <= outCap <= budget)
+                // BEFORE copying native bytes into JVM heap.
+                val root = json.parseToJsonElement(rawJson).jsonObject
+                val ok = root["ok"]?.jsonPrimitive?.booleanOrNull ?: false
+                if (!ok) {
+                    val rejectedLimit = root["rejected_limit"]?.jsonPrimitive?.booleanOrNull ?: false
+                    return@use if (rejectedLimit) {
+                        NativeOptionalReadResult.RejectedLimit
+                    } else {
+                        NativeOptionalReadResult.Unavailable
+                    }
                 }
-                parseArchiveReadJson(rawJson, bytes)
+                val found = root["found"]?.jsonPrimitive?.booleanOrNull ?: false
+                if (!found) return@use NativeOptionalReadResult.NotFound
+                val expectedLen = root["byte_len"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: -1L
+                if (expectedLen < 0L || expectedLen > MAX_NATIVE_ENTRY_BYTES || expectedLen > Int.MAX_VALUE.toLong()) {
+                    return@use NativeOptionalReadResult.Unavailable
+                }
+                if (expectedLen == 0L) {
+                    return@use NativeOptionalReadResult.Found(ByteArray(0))
+                }
+                if (outPtr == MemorySegment.NULL || outLen != expectedLen || outLen > outCap) {
+                    return@use NativeOptionalReadResult.Unavailable
+                }
+                NativeOptionalReadResult.Found(Win32FfmInterop.readNativeBytes(outPtr, outLen))
             } catch (t: Throwable) {
                 AppLog.w("ArchiveCore", "原生归档读取响应解析异常，自动回退 JVM：${t.message}")
                 NativeOptionalReadResult.Unavailable
@@ -832,16 +918,22 @@ internal object NativeArchiveBridge {
                 try {
                     if (respPtr == MemorySegment.NULL) return@use NativeDpapiResult.Unavailable
                     val rawJson = Win32FfmInterop.readCStringUtf8(respPtr)
+                    val root = json.parseToJsonElement(rawJson).jsonObject
+                    val ok = root["ok"]?.jsonPrimitive?.booleanOrNull ?: false
+                    if (!ok) {
+                        return@use NativeDpapiResult.Failed(root["error"]?.jsonPrimitive?.contentOrNull)
+                    }
+                    val expectedLen = root["byte_len"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: -1L
+                    if (expectedLen < 0L || expectedLen > MAX_NATIVE_ENTRY_BYTES || expectedLen > Int.MAX_VALUE.toLong()) {
+                        return@use NativeDpapiResult.Failed("Invalid DPAPI output length")
+                    }
                     val bytes = when {
-                        outPtr == MemorySegment.NULL && outLen == 0L -> null
-                        outLen < 0L || outLen > Int.MAX_VALUE.toLong() ->
-                            return@use NativeDpapiResult.Failed("Invalid DPAPI output length")
-                        outLen == 0L -> ByteArray(0)
-                        outPtr == MemorySegment.NULL ->
-                            return@use NativeDpapiResult.Failed("Null DPAPI output buffer")
+                        expectedLen == 0L -> ByteArray(0)
+                        outPtr == MemorySegment.NULL || outLen != expectedLen || outLen > outCap ->
+                            return@use NativeDpapiResult.Failed("Invalid DPAPI output buffer bounds")
                         else -> Win32FfmInterop.readNativeBytes(outPtr, outLen)
                     }
-                    parseDpapiJson(rawJson, bytes)
+                    NativeDpapiResult.Success(bytes)
                 } catch (t: Throwable) {
                     AppLog.w("ArchiveCore", "原生 DPAPI 桥接异常，自动回退 FFM Crypt32：${t.message}")
                     NativeDpapiResult.Unavailable
@@ -927,7 +1019,14 @@ internal object NativeArchiveBridge {
     internal fun parseArchiveListJson(rawJson: String): List<String>? {
         val root = json.parseToJsonElement(rawJson).jsonObject
         val ok = root["ok"]?.jsonPrimitive?.booleanOrNull ?: false
-        if (!ok) return null
+        if (!ok) {
+            val rejectedLimit = root["rejected_limit"]?.jsonPrimitive?.booleanOrNull ?: false
+            if (rejectedLimit) {
+                val err = root["error"]?.jsonPrimitive?.contentOrNull ?: "Archive exceeds safety budget"
+                throw ArchiveBudgetExceededException(err)
+            }
+            return null
+        }
         val arr = root["entries"]?.jsonArray ?: return null
         return arr.mapNotNull { it.jsonPrimitive.contentOrNull }
     }
@@ -1080,12 +1179,29 @@ internal object NativeArchiveBridge {
             try {
                 if (respPtr == MemorySegment.NULL) return@use null
                 val rawJson = Win32FfmInterop.readCStringUtf8(respPtr)
-                val rgba = when {
-                    outPtr == MemorySegment.NULL || outLen == 0L -> null
-                    outLen < 0L || outLen > Int.MAX_VALUE.toLong() -> null
-                    else -> Win32FfmInterop.readNativeBytes(outPtr, outLen)
+                // CONSTRAINT: Validate JSON status, dimensions, and outLen <= outCap <= budget
+                // BEFORE copying native pixels into JVM heap.
+                val root = json.parseToJsonElement(rawJson).jsonObject
+                if (root["ok"]?.jsonPrimitive?.booleanOrNull != true) return@use null
+                val width = root["width"]?.jsonPrimitive?.intOrNull ?: 0
+                val height = root["height"]?.jsonPrimitive?.intOrNull ?: 0
+                val elapsedMs = root["elapsed_ms"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: 0L
+                if (width !in 1..MAX_RENDER_DIM || height !in 1..MAX_RENDER_DIM) return@use null
+                val expectedBytes = Math.multiplyExact(Math.multiplyExact(width.toLong(), height.toLong()), 4L)
+                if (outPtr == MemorySegment.NULL ||
+                    outLen != expectedBytes ||
+                    outLen > outCap ||
+                    outLen > MAX_NATIVE_RGBA_BYTES ||
+                    outLen > Int.MAX_VALUE.toLong()
+                ) {
+                    return@use null
                 }
-                parseImageDecodeJson(rawJson, rgba)
+                NativeImageDecodeResult(
+                    rgbaBytes = Win32FfmInterop.readNativeBytes(outPtr, outLen),
+                    width = width,
+                    height = height,
+                    elapsedMs = elapsedMs,
+                )
             } catch (t: Throwable) {
                 AppLog.w("ArchiveCore", "原生 JXL 解码失败：${t.message}")
                 null

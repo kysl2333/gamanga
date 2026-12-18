@@ -159,6 +159,15 @@ enum class MihonImportMode {
     SHELF_AND_HISTORY,
 }
 
+/** 导入已有作品时的续读进度冲突策略。 */
+enum class MihonProgressConflictPolicy {
+    /** 默认：仅在本地无进度、或备份带有更晚可靠阅读时间时更新，绝不用导入时间覆盖现有进度。 */
+    KEEP_EXISTING_OR_NEWER,
+
+    /** 显式覆盖：用备份中的候选进度覆盖本机已有续读位置（仍保留已有章节已读标记）。 */
+    OVERWRITE_EXISTING,
+}
+
 /** 这一档要不要列这一行（界面筛选用，导入器也用它兜底）。 */
 fun MihonImportMode.includes(row: MihonImportRow): Boolean = when (this) {
     MihonImportMode.SHELF_ONLY -> row.inLibrary

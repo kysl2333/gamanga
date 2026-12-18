@@ -4,6 +4,7 @@ import app.gamanga.desktop.data.BrowseHistoryEntry
 import app.gamanga.desktop.data.BrowseHistoryStore
 import app.gamanga.desktop.data.DownloadManager
 import app.gamanga.desktop.data.LibraryRepository
+import app.gamanga.desktop.data.RemoteZhCatalogCache
 import app.gamanga.desktop.data.SourceConfig
 import app.gamanga.desktop.data.SourceEndpoint
 import app.gamanga.desktop.data.decodeUpdateFeedJson
@@ -22,6 +23,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.file.Files
+import kotlin.test.assertFailsWith
 
 class KavitaSourceTest {
 
@@ -313,6 +315,106 @@ class KavitaSourceTest {
                 SourceConfig.reset()
             }
             tempFile.delete()
+        }
+    }
+
+    @Test
+    fun `browseLibrary keyword with selected libraryId scopes query to sub-library and supports pinyin fallback`() = runBlocking {
+        val postedBodies = mutableListOf<String>()
+        val source = KavitaSource(
+            baseUrl = "http://nas.local:5000",
+            apiKey = "k-test",
+            fetcher = { url, _ ->
+                error("should not call unscoped global search when all-v2 succeeds: $url")
+            },
+            postFetcher = { url, body, _ ->
+                postedBodies += body
+                when {
+                    // 组合查询：库 2 + 关键词 "芙莉莲"
+                    body.contains("\"field\":19") && body.contains("\"value\":\"2\"") && body.contains("\"field\":1") -> {
+                        if (body.contains("\"value\":\"仅一库有\"")) {
+                            "[]"
+                        } else if (body.contains("\"value\":\"fll\"")) {
+                            "[]"
+                        } else if (url.contains("PageNumber=1")) {
+                            """[{"id":201,"name":"芙莉莲","libraryId":2},{"id":101,"name":"芙莉莲","libraryId":1}]"""
+                        } else {
+                            "[]"
+                        }
+                    }
+                    // 库 2 全量目录（供拼音回补）
+                    body.contains("\"field\":19") && body.contains("\"value\":\"2\"") -> {
+                        """[{"id":201,"name":"葬送的芙莉莲","libraryId":2}]"""
+                    }
+                    else -> "[]"
+                }
+            },
+        )
+
+        // 两库同名书：仅保留子书库 2 条目，过滤掉跨库条目
+        val scoped = source.browseLibrary(libraryId = "2", keyword = "芙莉莲", page = 0, pageSize = 20)
+        assertEquals(listOf("201"), scoped.items.map { it.sourceId })
+        assertEquals(1, scoped.totalCount)
+        assertFalse(scoped.hasMore)
+        assertTrue(postedBodies.first().contains("\"combination\":1"))
+
+        // 仅另一库命中时当前子书库返回 0 条
+        val otherOnly = source.browseLibrary(libraryId = "2", keyword = "仅一库有", page = 0, pageSize = 20)
+        assertTrue(otherOnly.items.isEmpty())
+        assertEquals(0, otherOnly.totalCount)
+
+        // 结合 RemoteZhCatalogCache 拼音回补：只回补当前子书库 2，且 totalCount 准确
+        val cache = RemoteZhCatalogCache()
+        val pinyinPage = cache.browseWithZhFallback(
+            source = SourceType.KAVITA,
+            adapter = source,
+            libraryId = "2",
+            keyword = "fll",
+            page = 0,
+            pageSize = 20,
+        )
+        assertEquals(listOf("201"), pinyinPage.items.map { it.sourceId })
+        assertEquals(1, pinyinPage.totalCount)
+        assertFalse(pinyinPage.hasMore)
+    }
+
+    @Test
+    fun `browseLibrary keyword falls back to filtered search when all-v2 rejects seriesName filter`(): Unit = runBlocking {
+        // 情况 A：/api/Search/search 返回 libraryId，按库过滤并分页
+        val legacyWithLibId = KavitaSource(
+            baseUrl = "http://nas.local:5000",
+            fetcher = { url, _ ->
+                assertTrue(url.contains("/api/Search/search"))
+                """
+                    {
+                      "series": [
+                        { "seriesId": 10, "name": "同名词-库1", "libraryId": 1 },
+                        { "seriesId": 20, "name": "同名词-库2-A", "libraryId": 2 },
+                        { "seriesId": 21, "name": "同名词-库2-B", "libraryId": 2 }
+                      ]
+                    }
+                """.trimIndent()
+            },
+            postFetcher = { url, _, _ -> throw HttpException(url, 400, "unsupported filter field") },
+        )
+        val p0 = legacyWithLibId.browseLibrary(libraryId = "2", keyword = "同名词", page = 0, pageSize = 1)
+        assertEquals(listOf("20"), p0.items.map { it.sourceId })
+        assertEquals(2, p0.totalCount)
+        assertTrue(p0.hasMore)
+
+        val p1 = legacyWithLibId.browseLibrary(libraryId = "2", keyword = "同名词", page = 1, pageSize = 1)
+        assertEquals(listOf("21"), p1.items.map { it.sourceId })
+        assertEquals(2, p1.totalCount)
+        assertFalse(p1.hasMore)
+
+        // 情况 B：/api/Search/search 无 libraryId 且无法查询库成员 -> 显式报错阻止跨库泄露
+        val unverifiable = KavitaSource(
+            baseUrl = "http://nas.local:5000",
+            fetcher = { _, _ -> """{"series":[{"seriesId":10,"name":"同名词"}]}""" },
+            postFetcher = { url, _, _ -> throw HttpException(url, 404, "not found") },
+        )
+        assertFailsWith<IllegalStateException> {
+            unverifiable.browseLibrary(libraryId = "2", keyword = "同名词", page = 0, pageSize = 10)
         }
     }
 }

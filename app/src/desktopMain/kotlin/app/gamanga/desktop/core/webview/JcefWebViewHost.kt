@@ -1,7 +1,13 @@
 package app.gamanga.desktop.core.webview
 
 import app.gamanga.desktop.core.AppLog
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withContext
 import org.cef.CefApp
 import org.cef.CefClient
 import org.cef.browser.CefBrowser
@@ -63,6 +69,119 @@ data class BrowserUiState(
 /** 默认视口：和 [GlCanvasHost] 的初始尺寸一致，保证没人调 resize 时也有一帧能跑。 */
 private const val DEFAULT_VIEWPORT_W = 1280
 private const val DEFAULT_VIEWPORT_H = 720
+private const val MAX_CEF_TITLE_CHARS = 8_192
+
+/** 限制 CEF 标题回调长度，避免恶意或异常页面通过超大标题在状态流中分配大对象。 */
+internal fun sanitizeCefTitle(title: String?): String {
+    if (title.isNullOrEmpty()) return ""
+    return if (title.length <= MAX_CEF_TITLE_CHARS) title else title.substring(0, MAX_CEF_TITLE_CHARS)
+}
+
+/** 宿主异步创建与交接的显式所有权状态。 */
+internal enum class HostLifecycleState {
+    CREATING,
+    CREATED,
+    HANDED_OFF,
+    CLOSED,
+}
+
+/**
+ * 浏览器宿主的「已创建 / 已交接」显式所有权状态机。
+ *
+ * CONSTRAINT: 宿主构造在 IO 线程执行，完成切回调用方调度器交接前可能收到取消或异常；
+ * 任何交接前的取消/失败路径都必须恰好关闭宿主一次，已交接后由接收方负责关闭且不得重复释放。
+ */
+internal class HostCreationHandoff<T : AutoCloseable> {
+    private val lock = Any()
+    private var state: HostLifecycleState = HostLifecycleState.CREATING
+    private var resource: T? = null
+
+    fun currentState(): HostLifecycleState = synchronized(lock) { state }
+
+    /** 标记宿主已创建；若交接器已被关闭（例如取消已先发生），立即释放并返回 false。 */
+    fun onCreated(value: T): Boolean {
+        val shouldCloseImmediately = synchronized(lock) {
+            if (state != HostLifecycleState.CREATING) {
+                true
+            } else {
+                resource = value
+                state = HostLifecycleState.CREATED
+                false
+            }
+        }
+        if (shouldCloseImmediately) {
+            runCatching { value.close() }
+            return false
+        }
+        return true
+    }
+
+    /** 原子将已创建宿主交接给调用方；若 publish 抛异常则立即回滚并关闭宿主一次。 */
+    fun tryHandOff(publish: (T) -> Unit): Boolean {
+        val target = synchronized(lock) {
+            if (state != HostLifecycleState.CREATED) return false
+            val res = resource ?: return false
+            state = HostLifecycleState.HANDED_OFF
+            resource = null
+            res
+        }
+        try {
+            publish(target)
+            return true
+        } catch (t: Throwable) {
+            synchronized(lock) { state = HostLifecycleState.CLOSED }
+            runCatching { target.close() }
+            throw t
+        }
+    }
+
+    /** 交接前发生取消或异常时关闭尚未交接的宿主（严格幂等，最多关闭一次）。 */
+    fun closeIfNotHandedOff() {
+        val toClose = synchronized(lock) {
+            if (state == HostLifecycleState.HANDED_OFF || state == HostLifecycleState.CLOSED) {
+                return
+            }
+            val res = resource
+            resource = null
+            state = HostLifecycleState.CLOSED
+            res
+        }
+        if (toClose != null) {
+            runCatching { toClose.close() }
+        }
+    }
+}
+
+/**
+ * 在后台线程执行耗时宿主构造，并在切回调用方调度器后原子完成所有权交接；
+ * 构造期或切线程窗口内发生取消/异常时保证已建宿主恰好释放一次。
+ */
+internal suspend fun <T : AutoCloseable> createAndHandOffHost(
+    createDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    create: () -> T,
+    handOff: (T) -> Unit,
+): T {
+    val handoff = HostCreationHandoff<T>()
+    try {
+        val created = withContext(createDispatcher) {
+            currentCoroutineContext().ensureActive()
+            val instance = create()
+            if (!handoff.onCreated(instance)) {
+                throw CancellationException("host creation cancelled before handoff")
+            }
+            currentCoroutineContext().ensureActive()
+            instance
+        }
+        currentCoroutineContext().ensureActive()
+        if (!handoff.tryHandOff(handOff)) {
+            throw CancellationException("host handoff aborted")
+        }
+        return created
+    } catch (t: Throwable) {
+        handoff.closeIfNotHandedOff()
+        throw t
+    }
+}
 
 /**
  * @param forceFrames 主动泵帧（每 33ms 一次 `invalidate()`）。
@@ -75,8 +194,10 @@ class JcefWebViewHost(
     initialUrl: String = "about:blank",
     private val forceFrames: Boolean = false,
     /** 启动前导入的 cookie（appPrefs 里存的上次登录态）。见 [importCookies]。 */
-    initialCookies: Map<String, String> = emptyMap()
-) : WebViewHost {
+    initialCookies: Map<String, String> = emptyMap(),
+    /** OSR 帧消费模式：可见覆盖层做合并光栅化，隐藏探针跳过整帧像素拷贝。 */
+    private val renderMode: OsrRenderMode = OsrRenderMode.VISIBLE,
+) : WebViewHost, AutoCloseable {
 
     private val client: CefClient = CefApp.getInstance().createClient()
 
@@ -90,18 +211,38 @@ class JcefWebViewHost(
      * realize JCEF 的隐藏 GLCanvas（OSR paint 帧的前置条件，见 [GlCanvasHost]）。
      * 尺寸固定不再跟随视口——视口由 [resize] 经 `browser_rect_` 单独管理。
      */
+    private val glCanvasLock = Any()
+    @Volatile
     private var glCanvas: GlCanvasHost? = null
 
-    /**
-     * 最新一帧（CEF 线程写入，Compose 侧 collectAsState 订阅）。
-     *
-     * 用 StateFlow 而非「帧序号 + 每帧轮询」：轮询会逼着 Compose 每 vsync 都
-     * 走一遍重组/呈现（240Hz 屏就是 240 次/秒），与 CEF 自己的 paint 节奏互相
-     * 拍频，是 G-Sync/VRR 显示器闪烁与高 CPU 占用的来源。事件驱动则只在真有
-     * 新帧时呈现一次。
-     */
+    /** 宿主关闭幂等守卫：确保 browser/client/GLCanvas/线程池在并发取消或重复释放时恰好关闭一次。 */
+    private val closed = java.util.concurrent.atomic.AtomicBoolean(false)
+
     private val _frame = kotlinx.coroutines.flow.MutableStateFlow<androidx.compose.ui.graphics.ImageBitmap?>(null)
     val frameFlow: kotlinx.coroutines.flow.StateFlow<androidx.compose.ui.graphics.ImageBitmap?> = _frame
+
+    private val _frameMetrics = kotlinx.coroutines.flow.MutableStateFlow(OsrFrameMetrics())
+    val frameMetrics: kotlinx.coroutines.flow.StateFlow<OsrFrameMetrics> = _frameMetrics
+
+    private val paintWorker: java.util.concurrent.ExecutorService? = if (renderMode == OsrRenderMode.VISIBLE) {
+        java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+            Thread(r, "osr-frame-convert").apply { isDaemon = true }
+        }
+    } else {
+        null
+    }
+
+    private val paintDispatcher = OsrPaintDispatcher(
+        mode = renderMode,
+        onFramePublished = { bmp -> _frame.value = bmp },
+        onMetricsUpdated = { metrics -> _frameMetrics.value = metrics },
+        scheduleConvert = { task ->
+            val exec = paintWorker
+            if (exec != null && !exec.isShutdown) {
+                runCatching { exec.execute(task) }
+            }
+        },
+    )
 
     private val _uiState = kotlinx.coroutines.flow.MutableStateFlow(BrowserUiState())
     val uiState: kotlinx.coroutines.flow.StateFlow<BrowserUiState> = _uiState
@@ -183,7 +324,7 @@ class JcefWebViewHost(
             }
 
             override fun onTitleChange(b: CefBrowser?, title: String?) {
-                _uiState.update { it.copy(title = title ?: "") }
+                _uiState.update { it.copy(title = sanitizeCefTitle(title)) }
             }
         })
         // 页面（自动聚焦的输入框等）请求焦点时回灌 setFocus。
@@ -329,17 +470,39 @@ class JcefWebViewHost(
         browser = client.createBrowser(initialUrl, true, false)
         browser.createImmediately()
         browser.renderHandler.setOnPaintListener { event ->
-            if (!event.popup) {
-                // CEF 线程直接写 snapshot state，Compose 侧安全接收（无需切主线程）
-                _frame.value = OsrFrameConverter.convertToImageBitmap(event.renderedFrame, event.width, event.height)
-            }
+            paintDispatcher.onPaint(event.popup, event.renderedFrame, event.width, event.height)
         }
         // 帧率必须显式给：CEF 的 windowless 帧定时器是 rAF 的唯一驱动，
         // 帧率为 0（或从不产帧）时 **requestAnimationFrame 永远不触发**，
         // 依赖客户端渲染的站点（G社章节页）就会永远停在转圈占位。
         runCatching { browser.setWindowlessFrameRate(30) }
         if (forceFrames) startFramePump()
-        glCanvas = browser.uiComponent?.let { GlCanvasHost(it, 1280, 720) }
+        // CONSTRAINT: 仅将必须触碰 Swing JFrame 的 GlCanvasHost 挂载投递到 EDT，
+        // 避免隐藏探针或可见层在同步 JNI 构造期阻塞桌面 EDT；并检查 closed 防止取消后泄漏离屏窗口。
+        browser.uiComponent?.let { component ->
+            val attachCanvas = Runnable {
+                if (closed.get()) return@Runnable
+                val canvasHost = runCatching {
+                    GlCanvasHost(component, DEFAULT_VIEWPORT_W, DEFAULT_VIEWPORT_H)
+                }.getOrNull() ?: return@Runnable
+                var disposeImmediately = false
+                synchronized(glCanvasLock) {
+                    if (closed.get()) {
+                        disposeImmediately = true
+                    } else {
+                        glCanvas = canvasHost
+                    }
+                }
+                if (disposeImmediately) {
+                    runCatching { canvasHost.dispose() }
+                }
+            }
+            if (javax.swing.SwingUtilities.isEventDispatchThread()) {
+                attachCanvas.run()
+            } else {
+                javax.swing.SwingUtilities.invokeLater(attachCanvas)
+            }
+        }
     }
 
     fun frame(): androidx.compose.ui.graphics.ImageBitmap? = _frame.value
@@ -430,9 +593,9 @@ class JcefWebViewHost(
         }
         if (attempt >= RETRY_TIMES || resizeRetry.isShutdown) return
         resizeRetry.schedule({
-            if (viewport != (w to h)) return@schedule // 拖拽连发时丢弃过期目标
-            val f = _frame.value
-            if (f == null || abs(f.width - w) > 2 || abs(f.height - h) > 2) {
+            if (closed.get() || viewport != (w to h)) return@schedule // 拖拽连发或已关闭时丢弃过期目标
+            val m = _frameMetrics.value
+            if (m.frameCount == 0L || abs(m.width - w) > 2 || abs(m.height - h) > 2) {
                 applyViewport(b, w, h, attempt + 1)
             }
         }, RETRY_DELAY_MS, TimeUnit.MILLISECONDS)
@@ -513,11 +676,20 @@ class JcefWebViewHost(
     }
 
     override fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        paintDispatcher.close()
+        runCatching { paintWorker?.shutdownNow() }
         resizeRetry.shutdownNow()
         runCatching { framePump?.shutdownNow() }
+        framePump = null
         runCatching { browser.close(true) }
         runCatching { client.dispose() }
-        glCanvas?.dispose()
+        val canvas = synchronized(glCanvasLock) {
+            val c = glCanvas
+            glCanvas = null
+            c
+        }
+        canvas?.dispose()
     }
 
     // ---- 输入转发 ----

@@ -163,14 +163,17 @@ object SourceHealth {
     }
 
     /** 单源自检（设置页点某个源时用）。 */
-    suspend fun checkOne(type: SourceType): SourceHealthReport? {
-        val adapter = Sources.of(type) ?: return null
+    suspend fun checkOne(
+        type: SourceType,
+        adapter: SourceAdapter? = Sources.of(type),
+    ): SourceHealthReport? {
+        val target = adapter ?: return null
         val started = System.currentTimeMillis()
         val report = suspendRunCatchingAllowTimeout {
-            withTimeout(timeoutFor(type)) { adapter.probe() }
+            withTimeout(timeoutFor(type)) { target.probe() }
         }.fold(
             onSuccess = { n ->
-                report(type, n, System.currentTimeMillis() - started, adapter.probeEmptyIsSuspicious)
+                report(type, n, System.currentTimeMillis() - started, target.probeEmptyIsSuspicious)
             },
             onFailure = { e ->
                 SourceHealthReport(
@@ -179,6 +182,14 @@ object SourceHealth {
                 )
             },
         )
+        if (report.status != SourceStatus.OK) {
+            AppLog.w(
+                "SourceHealth",
+                "${if (report.status == SourceStatus.FAIL) "红灯" else "黄灯"} " +
+                    "$type（${report.latencyMs}ms）：${report.detail}",
+                null,
+            )
+        }
         _reports.value = _reports.value + (type to report)
         return report
     }

@@ -1,20 +1,24 @@
 use anyhow::{anyhow, Result};
 use pdfium_render::prelude::*;
 use serde::Serialize;
+use std::collections::VecDeque;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Instant, UNIX_EPOCH};
 
 const PDF_HANDLE_LRU_MAX: usize = 2;
+const PDF_THUMBNAIL_MAX_SIDE_THRESHOLD: u32 = 512;
+const PDF_THUMBNAIL_QUEUE_MAX: usize = 24;
 
 static INIT_LOCK: Mutex<()> = Mutex::new(());
 static PDFIUM_READY: AtomicBool = AtomicBool::new(false);
 // CONSTRAINT: PDFium C++ internals and pdfium-render's PdfDocument are !Send and
 // require single-thread affinity. All PDFium calls execute on one dedicated worker
-// thread; callers communicate via a Mutex-wrapped mpsc::Sender (Send + Sync).
-static PDFIUM_TX: Mutex<Option<mpsc::Sender<WorkerCmd>>> = Mutex::new(None);
+// thread fed by a priority queue so eviction and foreground page renders preempt
+// background thumbnail bursts without head-of-line blocking.
+static PDFIUM_QUEUE: Mutex<Option<Arc<PdfWorkerQueue>>> = Mutex::new(None);
 
 #[derive(Debug, Serialize)]
 pub struct PdfInspectResponse {
@@ -165,22 +169,149 @@ fn mtime_ms_of(path: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-struct WorkerReadyGuard;
+#[derive(Default)]
+struct PdfQueueState {
+    closed: bool,
+    control: VecDeque<WorkerCmd>,
+    foreground: VecDeque<WorkerCmd>,
+    thumbnail: VecDeque<WorkerCmd>,
+}
+
+struct PdfWorkerQueue {
+    state: Mutex<PdfQueueState>,
+    cv: Condvar,
+}
+
+impl PdfWorkerQueue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(PdfQueueState::default()),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn push(&self, cmd: WorkerCmd) -> Result<()> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.closed {
+            return Err(anyhow!("PDFium worker thread queue closed"));
+        }
+        match &cmd {
+            WorkerCmd::Evict { pdf_path, .. } => {
+                let target_key = cache_path_key(pdf_path);
+                // Purge queued thumbnails for the evicted PDF so they never reopen it.
+                let mut kept = VecDeque::with_capacity(guard.thumbnail.len());
+                while let Some(item) = guard.thumbnail.pop_front() {
+                    let drop_item = matches!(
+                        &item,
+                        WorkerCmd::RenderRgba { pdf_path: p, .. } if cache_path_key(p) == target_key
+                    );
+                    if drop_item {
+                        if let WorkerCmd::RenderRgba { reply, .. } = item {
+                            let _ = reply.send((
+                                PdfRenderResponse::err(None, "PDF thumbnail cancelled by eviction".to_string()),
+                                None,
+                            ));
+                        }
+                    } else {
+                        kept.push_back(item);
+                    }
+                }
+                guard.thumbnail = kept;
+                guard.control.push_back(cmd);
+            }
+            WorkerCmd::ClearAll { .. } => {
+                while let Some(item) = guard.thumbnail.pop_front() {
+                    if let WorkerCmd::RenderRgba { reply, .. } = item {
+                        let _ = reply.send((
+                            PdfRenderResponse::err(None, "PDF thumbnail cancelled by clear_all".to_string()),
+                            None,
+                        ));
+                    }
+                }
+                guard.control.push_back(cmd);
+            }
+            WorkerCmd::Inspect { .. } => {
+                guard.foreground.push_back(cmd);
+            }
+            WorkerCmd::RenderRgba { max_side_px, .. } => {
+                if *max_side_px <= PDF_THUMBNAIL_MAX_SIDE_THRESHOLD {
+                    while guard.thumbnail.len() >= PDF_THUMBNAIL_QUEUE_MAX {
+                        if let Some(WorkerCmd::RenderRgba { reply, .. }) = guard.thumbnail.pop_front() {
+                            let _ = reply.send((
+                                PdfRenderResponse::err(None, "PDF thumbnail dropped due to backlog".to_string()),
+                                None,
+                            ));
+                        }
+                    }
+                    guard.thumbnail.push_back(cmd);
+                } else {
+                    guard.foreground.push_back(cmd);
+                }
+            }
+        }
+        self.cv.notify_one();
+        Ok(())
+    }
+
+    fn pop(&self) -> Option<WorkerCmd> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if let Some(cmd) = guard.control.pop_front() {
+                return Some(cmd);
+            }
+            if let Some(cmd) = guard.foreground.pop_front() {
+                return Some(cmd);
+            }
+            if let Some(cmd) = guard.thumbnail.pop_front() {
+                return Some(cmd);
+            }
+            if guard.closed {
+                return None;
+            }
+            guard = self
+                .cv
+                .wait(guard)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    fn close(&self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.closed = true;
+        self.cv.notify_all();
+    }
+}
+
+struct WorkerReadyGuard {
+    queue: Arc<PdfWorkerQueue>,
+}
 
 impl Drop for WorkerReadyGuard {
     fn drop(&mut self) {
         PDFIUM_READY.store(false, Ordering::Release);
-        let mut slot = PDFIUM_TX
+        self.queue.close();
+        let mut slot = PDFIUM_QUEUE
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *slot = None;
     }
 }
 
-fn run_worker_loop(pdfium: &Pdfium, rx: mpsc::Receiver<WorkerCmd>) {
-    let _ready_guard = WorkerReadyGuard;
+fn run_worker_loop(pdfium: &Pdfium, queue: Arc<PdfWorkerQueue>) {
+    let _ready_guard = WorkerReadyGuard {
+        queue: Arc::clone(&queue),
+    };
     let mut cache = PdfDocCache::default();
-    while let Ok(cmd) = rx.recv() {
+    while let Some(cmd) = queue.pop() {
         match cmd {
             WorkerCmd::Inspect {
                 pdf_path,
@@ -375,7 +506,8 @@ pub fn init_pdfium(pdfium_dll_path: &str) -> Result<()> {
     }
 
     let dll_path_owned = pdfium_dll_path.to_string();
-    let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
+    let queue = Arc::new(PdfWorkerQueue::new());
+    let worker_queue = Arc::clone(&queue);
     let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), String>>(1);
 
     std::thread::Builder::new()
@@ -390,16 +522,16 @@ pub fn init_pdfium(pdfium_dll_path: &str) -> Result<()> {
             };
             let pdfium = Pdfium::new(bindings);
             let _ = init_tx.send(Ok(()));
-            run_worker_loop(&pdfium, cmd_rx);
+            run_worker_loop(&pdfium, worker_queue);
         })
         .map_err(|e| anyhow!("Failed to spawn PDFium worker thread: {}", e))?;
 
     match init_rx.recv() {
         Ok(Ok(())) => {
-            let mut slot = PDFIUM_TX
+            let mut slot = PDFIUM_QUEUE
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *slot = Some(cmd_tx);
+            *slot = Some(queue);
             PDFIUM_READY.store(true, Ordering::Release);
             Ok(())
         }
@@ -412,11 +544,13 @@ pub fn is_pdfium_ready() -> bool {
     PDFIUM_READY.load(Ordering::Acquire)
 }
 
-/// Match Gamanga's PDFBox DPI formula (72..200 DPI capped at `max_side_px`) while
-/// proportionally capping giant pages to avoid aspect distortion or multi-GB RGBA buffers.
+/// Match Gamanga's PDFBox DPI formula (72..200 DPI capped at `max_side_px`) for body pages while
+/// enforcing `max_side_px` as a hard ceiling for thumbnail/preview requests (`max_side_px <= 512`)
+/// and proportionally capping giant pages to avoid aspect distortion or multi-GB RGBA buffers.
 pub fn compute_pdf_render_size(page_w_pt: f32, page_h_pt: f32, max_side_px: u32) -> (i32, i32) {
     const MAX_DIM_PX: f32 = 8192.0;
     const MAX_PIXELS: f32 = 32_000_000.0;
+    const THUMBNAIL_HARD_CAP_THRESHOLD: u32 = 512;
 
     let w_pt = if page_w_pt.is_finite() && page_w_pt > 1.0 {
         page_w_pt
@@ -429,36 +563,67 @@ pub fn compute_pdf_render_size(page_w_pt: f32, page_h_pt: f32, max_side_px: u32)
         1.0
     };
     let max_pt = w_pt.max(h_pt);
-    let target_max_px = max_side_px.clamp(64, 4096) as f32;
-    let dpi = (target_max_px * 72.0 / max_pt).clamp(72.0, 200.0);
+    let is_thumbnail = max_side_px <= THUMBNAIL_HARD_CAP_THRESHOLD;
+    let target_max_px = if is_thumbnail {
+        max_side_px.clamp(32, THUMBNAIL_HARD_CAP_THRESHOLD) as f32
+    } else {
+        max_side_px.clamp(64, 4096) as f32
+    };
+    // CONSTRAINT: Thumbnail/preview requests enforce `target_max_px` as a hard raster ceiling
+    // instead of clamping DPI up to 72, preventing large-format PDFs from allocating full-size bitmaps.
+    let dpi = if is_thumbnail {
+        (target_max_px * 72.0 / max_pt).min(200.0)
+    } else {
+        (target_max_px * 72.0 / max_pt).clamp(72.0, 200.0)
+    };
     let mut fw = w_pt * dpi / 72.0;
     let mut fh = h_pt * dpi / 72.0;
+    let max_allowed_dim = if is_thumbnail {
+        target_max_px
+    } else {
+        MAX_DIM_PX
+    };
+    let max_allowed_pixels = if is_thumbnail {
+        target_max_px * target_max_px
+    } else {
+        MAX_PIXELS
+    };
     let side_max = fw.max(fh);
-    if side_max > MAX_DIM_PX {
-        let scale = MAX_DIM_PX / side_max;
+    if side_max > max_allowed_dim {
+        let scale = max_allowed_dim / side_max;
         fw *= scale;
         fh *= scale;
     }
     let pixels = fw * fh;
-    if pixels > MAX_PIXELS {
-        let scale = (MAX_PIXELS / pixels).sqrt();
+    if pixels > max_allowed_pixels {
+        let scale = (max_allowed_pixels / pixels).sqrt();
         fw *= scale;
         fh *= scale;
     }
-    let tw = (fw.round() as i32).clamp(1, 8192);
-    let th = (fh.round() as i32).clamp(1, 8192);
+    let dim_cap = max_allowed_dim.round() as i32;
+    let tw = (fw.round() as i32).clamp(1, dim_cap);
+    let th = (fh.round() as i32).clamp(1, dim_cap);
     (tw, th)
 }
 
 fn send_cmd(cmd: WorkerCmd) -> Result<()> {
-    let slot = PDFIUM_TX
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let Some(tx) = slot.as_ref() else {
+    let queue = {
+        let slot = PDFIUM_QUEUE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        slot.as_ref().map(Arc::clone)
+    };
+    let Some(queue) = queue else {
         return Err(anyhow!("PDFium runtime not initialized"));
     };
-    tx.send(cmd)
-        .map_err(|_| anyhow!("PDFium worker thread channel closed"))
+    queue.push(cmd)
+}
+
+pub fn is_pdf_path(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
 }
 
 pub fn inspect_pdf(pdf_path: &str) -> PdfInspectResponse {
@@ -588,5 +753,62 @@ mod tests {
         let (w5, h5) = compute_pdf_render_size(10000.0, 10000.0, 2200);
         assert!((w5 as i64) * (h5 as i64) <= 32_100_000);
         assert_eq!(w5, h5);
+
+        // Large-format page 3000x4000 pt with 220px thumbnail cap -> hard-capped at 220px
+        let (tw, th) = compute_pdf_render_size(3000.0, 4000.0, 220);
+        assert_eq!(th, 220);
+        assert_eq!(tw, 165);
+        assert!((tw as i64) * (th as i64) <= 220 * 220);
+    }
+
+    #[test]
+    fn pdf_worker_queue_prioritizes_control_and_foreground_over_thumbnails() {
+        let queue = PdfWorkerQueue::new();
+        let (t_tx, _t_rx) = mpsc::sync_channel(1);
+        let (f_tx, _f_rx) = mpsc::sync_channel(1);
+        let (e_tx, _e_rx) = mpsc::sync_channel(1);
+
+        queue
+            .push(WorkerCmd::RenderRgba {
+                pdf_path: "book.pdf".to_string(),
+                mtime_ms: 1,
+                page_index: 0,
+                max_side_px: 220,
+                reply: t_tx,
+            })
+            .unwrap();
+        queue
+            .push(WorkerCmd::RenderRgba {
+                pdf_path: "book.pdf".to_string(),
+                mtime_ms: 1,
+                page_index: 1,
+                max_side_px: 2200,
+                reply: f_tx,
+            })
+            .unwrap();
+        queue
+            .push(WorkerCmd::Evict {
+                pdf_path: "other.pdf".to_string(),
+                ack: e_tx,
+            })
+            .unwrap();
+
+        assert!(matches!(queue.pop(), Some(WorkerCmd::Evict { .. })));
+        assert!(matches!(
+            queue.pop(),
+            Some(WorkerCmd::RenderRgba { max_side_px: 2200, .. })
+        ));
+        assert!(matches!(
+            queue.pop(),
+            Some(WorkerCmd::RenderRgba { max_side_px: 220, .. })
+        ));
+    }
+
+    #[test]
+    fn is_pdf_path_filters_non_pdf_extensions() {
+        assert!(is_pdf_path("manga/vol1.pdf"));
+        assert!(is_pdf_path("C:\\Books\\VOL2.PDF"));
+        assert!(!is_pdf_path("manga/vol1.cbz"));
+        assert!(!is_pdf_path("manga/vol1.cb7"));
     }
 }

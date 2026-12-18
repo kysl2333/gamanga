@@ -64,7 +64,20 @@ data class BrowseHistoryEntry(
  */
 class BrowseHistoryStore(private val repo: LibraryRepository) {
 
+    private val stateLock = Any()
     private val _items = MutableStateFlow(loadAndSanitizeInitial())
+
+    // CONSTRAINT: 强引用保存在 Store 实例上，避免弱引用监听器被提前回收，
+    // 确保恢复或导入 prefs 后内存副本立即重载，后续写入不会用旧快照回盖。
+    private val prefsListener = PrefsReloadListener { _, changedKeys ->
+        if (changedKeys == null || LibraryRepository.PREF_BROWSE_HISTORY in changedKeys) {
+            reloadFromRepository()
+        }
+    }
+
+    init {
+        repo.registerPrefsReloadListener(prefsListener)
+    }
 
     private fun loadAndSanitizeInitial(): List<BrowseHistoryEntry> {
         val raw = repo.getPref(LibraryRepository.PREF_BROWSE_HISTORY)
@@ -78,13 +91,43 @@ class BrowseHistoryStore(private val repo: LibraryRepository) {
     /** 浏览历史（最近点开的在前）。 */
     val items: StateFlow<List<BrowseHistoryEntry>> = _items.asStateFlow()
 
+    /** 从仓库重新加载并替换内存态（用于备份恢复或外部偏好批量更新后同步）。 */
+    fun reloadFromRepository(): List<BrowseHistoryEntry> = synchronized(stateLock) {
+        val reloaded = loadAndSanitizeInitial()
+        _items.value = reloaded
+        reloaded
+    }
+
+    /** 以规范化后的条目列表整体替换当前浏览历史。 */
+    fun replaceAll(entries: List<BrowseHistoryEntry>, persist: Boolean = true): List<BrowseHistoryEntry> =
+        synchronized(stateLock) {
+            val normalized = normalizeEntries(entries)
+            _items.value = normalized
+            if (persist) {
+                repo.setPref(LibraryRepository.PREF_BROWSE_HISTORY, encode(normalized))
+            }
+            normalized
+        }
+
+    /** 将外部条目与当前浏览历史合并（同 key 取较新的 visitedAt）。 */
+    fun mergeWith(entries: List<BrowseHistoryEntry>, persist: Boolean = true): List<BrowseHistoryEntry> =
+        synchronized(stateLock) {
+            if (entries.isEmpty()) return@synchronized _items.value
+            val normalized = normalizeEntries(_items.value + entries)
+            _items.value = normalized
+            if (persist) {
+                repo.setPref(LibraryRepository.PREF_BROWSE_HISTORY, encode(normalized))
+            }
+            normalized
+        }
+
     /**
      * 记一条：同一本已存在时**只更新时间并提到最前**（不产生重复封面）。
      *
      * @param entry 只需要 `source` / `sourceMangaId` / `title` / `coverUrl` / `author`，
      *              `visitedAt` 由这里盖当前时间。
      */
-    fun record(entry: BrowseHistoryEntry) {
+    fun record(entry: BrowseHistoryEntry) = synchronized(stateLock) {
         val now = System.currentTimeMillis()
         val sanitized = entry.copy(
             coverUrl = entry.coverUrl?.let(Http::stripSensitiveQueryParams),
@@ -102,14 +145,16 @@ class BrowseHistoryStore(private val repo: LibraryRepository) {
 
     /** 批量删（浏览历史多选删除）。一次写盘，不做 N 次 pref 写。 */
     fun removeAll(keys: Collection<String>) {
-        if (keys.isEmpty()) return
-        val drop = keys.toSet()
-        val next = _items.value.filterNot { it.key in drop }
-        if (next.size != _items.value.size) commit(next)
+        synchronized(stateLock) {
+            if (keys.isEmpty()) return
+            val drop = keys.toSet()
+            val next = _items.value.filterNot { it.key in drop }
+            if (next.size != _items.value.size) commit(next)
+        }
     }
 
     /** 清空。 */
-    fun clear() {
+    fun clear() = synchronized(stateLock) {
         if (_items.value.isNotEmpty()) commit(emptyList())
     }
 
@@ -135,11 +180,27 @@ class BrowseHistoryStore(private val repo: LibraryRepository) {
      * 这时再补一条就是重复封面。所以重复点「撤销」不会让列表变长。
      */
     fun restore(entries: List<BrowseHistoryEntry>) {
-        if (entries.isEmpty()) return
-        val existing = _items.value
-        val back = entries.filterNot { e -> existing.any { it.key == e.key } }
-        if (back.isEmpty()) return
-        commit((existing + back).sortedByDescending { it.visitedAt }.take(MAX_ENTRIES))
+        synchronized(stateLock) {
+            if (entries.isEmpty()) return
+            val existing = _items.value
+            val back = entries.filterNot { e -> existing.any { it.key == e.key } }
+            if (back.isEmpty()) return
+            commit((existing + back).sortedByDescending { it.visitedAt }.take(MAX_ENTRIES))
+        }
+    }
+
+    private fun normalizeEntries(entries: List<BrowseHistoryEntry>): List<BrowseHistoryEntry> {
+        val byKey = LinkedHashMap<String, BrowseHistoryEntry>()
+        entries.forEach { raw ->
+            val sanitized = raw.copy(coverUrl = raw.coverUrl?.let(Http::stripSensitiveQueryParams))
+            val prev = byKey[sanitized.key]
+            if (prev == null || sanitized.visitedAt >= prev.visitedAt) {
+                byKey[sanitized.key] = sanitized
+            }
+        }
+        return byKey.values
+            .sortedByDescending { it.visitedAt }
+            .take(MAX_ENTRIES)
     }
 
     private fun commit(next: List<BrowseHistoryEntry>) {

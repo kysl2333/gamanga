@@ -8,9 +8,16 @@ import app.gamanga.desktop.model.ReadingProgress
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.WatchKey
+import java.nio.file.WatchService
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import kotlin.test.AfterTest
@@ -49,12 +56,15 @@ class LocalLibraryWatcherTest {
     private fun samplePng(): ByteArray =
         byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4)
 
-    private fun buildValidCbzBytes(entryName: String = "001.png"): ByteArray {
+    private fun buildValidCbzBytes(vararg entryNames: String): ByteArray {
+        val names = if (entryNames.isEmpty()) arrayOf("001.png") else entryNames
         val baos = ByteArrayOutputStream()
         ZipOutputStream(baos).use { zos ->
-            zos.putNextEntry(ZipEntry(entryName))
-            zos.write(samplePng())
-            zos.closeEntry()
+            names.forEachIndexed { idx, entryName ->
+                zos.putNextEntry(ZipEntry(entryName))
+                zos.write(samplePng() + byteArrayOf(idx.toByte()))
+                zos.closeEntry()
+            }
         }
         return baos.toByteArray()
     }
@@ -303,5 +313,178 @@ class LocalLibraryWatcherTest {
 
         SettingsSectionDefaults.resetStorage(repo)
         assertTrue(LocalLibraryWatcher.isEnabled(repo))
+    }
+
+    @Test
+    fun `watcher reconciles pre-existing books on start and marks root settled`() {
+        val repo = LibraryRepository(db)
+        val root = newTempDir("gamanga-watch-preexisting")
+        repo.setPref(LibraryRepository.PREF_LOCAL_LIBRARY_ROOT, root.toString())
+
+        // Pre-populate a book before watcher starts
+        val preDir = root.resolve("预置作品/第 1 话")
+        Files.createDirectories(preDir)
+        Files.write(preDir.resolve("001.png"), samplePng())
+
+        LocalLibraryWatcher.start(repo)
+        try {
+            awaitCondition(timeoutMs = 5_000L) {
+                LocalLibraryWatcher.isLocalRootSettled(root) &&
+                    repo.localLibraryItems.value.any { it.shelfItem.entry.title == "预置作品" }
+            }
+            assertTrue(LocalLibraryWatcher.isLocalRootSettled(root))
+        } finally {
+            LocalLibraryWatcher.stop()
+        }
+    }
+
+    @Test
+    fun `overflow rescan detects same-count replacements and routes unready writes to retry queue`() {
+        val repo = LibraryRepository(db)
+        val root = newTempDir("gamanga-watch-overflow")
+        repo.setPref(LibraryRepository.PREF_LOCAL_LIBRARY_ROOT, root.toString())
+
+        val archivePath = root.resolve("同数替换单本.cbz")
+        Files.write(archivePath, buildValidCbzBytes("001.png"))
+        val dirManga = root.resolve("同数替换目录")
+        val ch1 = dirManga.resolve("第 1 话")
+        Files.createDirectories(ch1)
+        Files.write(ch1.resolve("001.png"), samplePng())
+
+        val events = CopyOnWriteArrayList<LocalWatcherSyncEvent>()
+        val session = LocalDirectoryWatcherSession(
+            repository = repo,
+            watchedRoot = root,
+            debounceMs = 100L,
+            maxWaitMs = 300L,
+            retryDelaysMs = listOf(120L, 200L, 350L),
+            onSynced = { events += it },
+        )
+        session.start()
+        try {
+            awaitCondition(timeoutMs = 5_000L) {
+                session.isInitialReconciled &&
+                    repo.localLibraryItems.value.size == 2
+            }
+            val archiveItem = repo.localLibraryItems.value.first { it.shelfItem.entry.title == "同数替换单本" }
+            val archiveCh = repo.chaptersOf(archiveItem.shelfItem.entry.id).first()
+            assertEquals(1, archiveCh.pageCount)
+            repo.saveProgress(ReadingProgress(archiveItem.shelfItem.entry.id, archiveCh.id, page = 1, totalPages = 1))
+
+            // Suppress live watch events to simulate missed events before OVERFLOW
+            session.suppressPath(root, ttlMs = 250L)
+            Files.write(archivePath, buildValidCbzBytes("001.png", "002.png"))
+            Files.write(ch1.resolve("002.png"), samplePng())
+            val slowArchive = root.resolve("溢出慢写.cbz")
+            Files.write(slowArchive, ByteArray(16) { 0x50 })
+
+            runBlocking { delay(300L) }
+            val eventsBeforeOverflow = events.size
+            session.triggerOverflowForTesting()
+
+            awaitCondition(timeoutMs = 5_000L) {
+                events.size > eventsBeforeOverflow &&
+                    repo.chaptersOf(archiveItem.shelfItem.entry.id).firstOrNull()?.pageCount == 2 &&
+                    repo.chaptersOf(
+                        repo.localLibraryItems.value.first { it.shelfItem.entry.title == "同数替换目录" }.shelfItem.entry.id
+                    ).firstOrNull()?.pageCount == 2
+            }
+            // Reading progress is preserved across replacement
+            assertEquals(1, repo.progressOf(archiveItem.shelfItem.entry.id)?.page)
+            // Unready archive was not prematurely imported, now finish writing valid bytes
+            assertTrue(repo.localLibraryItems.value.none { it.shelfItem.entry.title == "溢出慢写" })
+            Files.write(slowArchive, buildValidCbzBytes("001.png"))
+
+            awaitCondition(timeoutMs = 5_000L) {
+                repo.localLibraryItems.value.any { it.shelfItem.entry.title == "溢出慢写" }
+            }
+        } finally {
+            session.stop()
+        }
+    }
+
+    @Test
+    fun `stopped or superseded generation blocks late scan from committing or emitting sync events`() {
+        val repo = LibraryRepository(db)
+        val root = newTempDir("gamanga-watch-gen-gate")
+        repo.setPref(LibraryRepository.PREF_LOCAL_LIBRARY_ROOT, root.toString())
+
+        val generation = AtomicLong(1L)
+        val scanEntered = CountDownLatch(1)
+        val releaseScan = CountDownLatch(1)
+        val events = CopyOnWriteArrayList<LocalWatcherSyncEvent>()
+
+        val session = LocalDirectoryWatcherSession(
+            repository = repo,
+            watchedRoot = root,
+            debounceMs = 80L,
+            maxWaitMs = 250L,
+            onSynced = { events += it },
+            generationGuard = { generation.get() == 1L },
+            stopDrainTimeoutMs = 150L,
+            onBeforeScanTarget = { target ->
+                if (target.fileName.toString() == "阻塞作品") {
+                    scanEntered.countDown()
+                    releaseScan.await(5L, TimeUnit.SECONDS)
+                }
+            },
+        )
+        session.start()
+        try {
+            awaitCondition(timeoutMs = 5_000L) { session.isInitialReconciled }
+
+            val blockedDir = root.resolve("阻塞作品/第 1 话")
+            Files.createDirectories(blockedDir)
+            Files.write(blockedDir.resolve("001.png"), samplePng())
+
+            assertTrue(scanEntered.await(5L, TimeUnit.SECONDS), "expected scan task to reach latch")
+
+            // Supersede generation and stop watcher while scan is blocked in Phase 1
+            generation.incrementAndGet()
+            val stopStart = System.currentTimeMillis()
+            session.stop(drainTimeoutMs = 150L)
+            val stopElapsed = System.currentTimeMillis() - stopStart
+            assertTrue(stopElapsed < 1_500L, "stop drain should remain bounded (took ${stopElapsed}ms)")
+
+            // Unblock the stale scan thread and verify no stale DB commit or notification occurs
+            releaseScan.countDown()
+            runBlocking { delay(300L) }
+
+            assertTrue(repo.localLibraryItems.value.none { it.shelfItem.entry.title == "阻塞作品" })
+            assertTrue(events.isEmpty())
+        } finally {
+            releaseScan.countDown()
+            session.stop()
+        }
+    }
+
+    @Test
+    fun `watch service registration failure closes created watch service without leaking handle`() {
+        val repo = LibraryRepository(db)
+        val root = newTempDir("gamanga-watch-reg-fail")
+        val closeCount = AtomicInteger(0)
+        val statuses = CopyOnWriteArrayList<LocalWatcherStatus>()
+
+        val spyWatchService = object : WatchService {
+            override fun close() {
+                closeCount.incrementAndGet()
+            }
+            override fun poll(): WatchKey? = null
+            override fun poll(timeout: Long, unit: TimeUnit): WatchKey? = null
+            override fun take(): WatchKey = throw UnsupportedOperationException()
+        }
+
+        val session = LocalDirectoryWatcherSession(
+            repository = repo,
+            watchedRoot = root,
+            onStatusChanged = { statuses += it },
+            watchServiceFactory = { spyWatchService },
+            watchRegistrar = { _, _ -> throw IOException("simulated register failure") },
+        )
+
+        session.start()
+        assertEquals(1, closeCount.get())
+        assertEquals(LocalWatcherState.ERROR, statuses.last().state)
+        assertFalse(statuses.last().initialReconciled)
     }
 }

@@ -79,16 +79,26 @@ object MangaUpscaleService {
     private val _vramFallbackNotice = MutableStateFlow<UpscaleVramNotice?>(null)
     val vramFallbackNotice: StateFlow<UpscaleVramNotice?> = _vramFallbackNotice.asStateFlow()
 
-    private fun reportVramFallback(model: UpscaleModelId, availableVramMb: Long?) {
-        _vramFallbackNotice.value = UpscaleVramNotice(
-            model = model,
-            availableVramMb = availableVramMb,
-            seq = vramNoticeSeq.incrementAndGet(),
-        )
+    private fun reportVramFallback(
+        model: UpscaleModelId,
+        availableVramMb: Long?,
+        expectedCacheGen: Long? = null,
+    ) {
+        synchronized(cacheLock) {
+            if (expectedCacheGen != null && cacheGeneration.get() != expectedCacheGen) return
+            _vramFallbackNotice.value = UpscaleVramNotice(
+                model = model,
+                availableVramMb = availableVramMb,
+                seq = vramNoticeSeq.incrementAndGet(),
+            )
+        }
     }
 
-    private fun clearVramFallback(model: UpscaleModelId) {
-        _vramFallbackNotice.update { if (it?.model == model) null else it }
+    private fun clearVramFallback(model: UpscaleModelId, expectedCacheGen: Long? = null) {
+        synchronized(cacheLock) {
+            if (expectedCacheGen != null && cacheGeneration.get() != expectedCacheGen) return
+            _vramFallbackNotice.update { if (it?.model == model) null else it }
+        }
     }
 
     private class Flight(
@@ -148,12 +158,12 @@ object MangaUpscaleService {
         if (longSide <= FORCE_INPUT_MAX_LONG_SIDE && pixels <= FORCE_INPUT_MAX_PIXELS) return null
         val scaleBySide = FORCE_INPUT_MAX_LONG_SIDE.toDouble() / longSide.toDouble()
         val scaleByPixels = kotlin.math.sqrt(FORCE_INPUT_MAX_PIXELS.toDouble() / pixels.toDouble())
-        val scale = minOf(scaleBySide, scaleByPixels).coerceIn(0.01, 1.0)
-        var tw = kotlin.math.round(width * scale).toInt().coerceIn(64, FORCE_INPUT_MAX_LONG_SIDE)
-        var th = kotlin.math.round(height * scale).toInt().coerceIn(64, FORCE_INPUT_MAX_LONG_SIDE)
+        val scale = minOf(scaleBySide, scaleByPixels).coerceIn(1e-6, 1.0)
+        var tw = kotlin.math.round(width * scale).toInt().coerceIn(1, FORCE_INPUT_MAX_LONG_SIDE)
+        var th = kotlin.math.round(height * scale).toInt().coerceIn(1, FORCE_INPUT_MAX_LONG_SIDE)
         if (tw.toLong() * th.toLong() > FORCE_INPUT_MAX_PIXELS) {
-            tw = (width * scale).toInt().coerceIn(64, FORCE_INPUT_MAX_LONG_SIDE)
-            th = (height * scale).toInt().coerceIn(64, FORCE_INPUT_MAX_LONG_SIDE)
+            tw = (width * scale).toInt().coerceIn(1, FORCE_INPUT_MAX_LONG_SIDE)
+            th = (height * scale).toInt().coerceIn(1, FORCE_INPUT_MAX_LONG_SIDE)
         }
         return tw to th
     }
@@ -213,8 +223,9 @@ object MangaUpscaleService {
         return "$url|s=${id.scopeDigest}|m=${model.id}"
     }
 
-    private fun clearProcessingStatus(statusKey: String) {
+    private fun clearProcessingStatus(statusKey: String, expectedCacheGen: Long? = null) {
         synchronized(cacheLock) {
+            if (expectedCacheGen != null && cacheGeneration.get() != expectedCacheGen) return
             _pageStatus.update { cur ->
                 if (cur[statusKey] == UpscalePageStatus.Processing) cur - statusKey else cur
             }
@@ -535,10 +546,20 @@ object MangaUpscaleService {
         token: String,
     ): PreparedUpscaleInput {
         val rawBytes = ImageCache.fetchRawBytesForUpscale(url, headers, mediaAccess) ?: return PreparedUpscaleInput.Unavailable
+        if (rawBytes.size > MAX_AI_INPUT_ENCODED_BYTES) {
+            return PreparedUpscaleInput.Unavailable
+        }
+        val detectedExt = detectWorkerImageExt(rawBytes)
+        if (detectedExt != null) {
+            val headerDims = readEncodedHeaderDimensions(rawBytes)
+            if (headerDims != null && !isWithinAiDecodeBudget(headerDims.first, headerDims.second)) {
+                return PreparedUpscaleInput.Unavailable
+            }
+        }
         val (dims, workerBytes, workerExt, downscaledFrom) = runCatching {
             ImageCache.decodeSkiaImage(rawBytes).use { img ->
                 val d = img.width to img.height
-                if (d.first < 64 || d.second < 64) {
+                if (d.first < 64 || d.second < 64 || !isWithinAiDecodeBudget(d.first, d.second)) {
                     return@use null
                 }
                 if (!shouldUpscaleImage(d.first, d.second)) {
@@ -550,9 +571,8 @@ object MangaUpscaleService {
                         return@use Quad(target, resized, "png", d)
                     }
                 }
-                val detected = detectWorkerImageExt(rawBytes)
-                if (detected != null) {
-                    Quad(d, rawBytes, detected, null)
+                if (detectedExt != null) {
+                    Quad(d, rawBytes, detectedExt, null)
                 } else {
                     val png = img.encodeToData(org.jetbrains.skia.EncodedImageFormat.PNG)?.use { it.bytes }
                         ?: return@use null
@@ -675,9 +695,9 @@ object MangaUpscaleService {
             }
             updateStatus(sKey, finalStatus, expectedCacheGen = startCacheGen)
             if (report.vramFallback) {
-                reportVramFallback(model, report.availableVramMb)
+                reportVramFallback(model, report.availableVramMb, expectedCacheGen = startCacheGen)
             } else {
-                clearVramFallback(model)
+                clearVramFallback(model, expectedCacheGen = startCacheGen)
             }
             val sizeDesc = if (downscaledFrom != null) {
                 "downscale=${downscaledFrom.first}x${downscaledFrom.second}->${dims.first}x${dims.second}->${report.width}x${report.height}"
@@ -690,7 +710,7 @@ object MangaUpscaleService {
             )
             decoded
         } catch (e: CancellationException) {
-            clearProcessingStatus(sKey)
+            clearProcessingStatus(sKey, expectedCacheGen = startCacheGen)
             throw e
         } catch (t: Throwable) {
             AppLog.w("Upscale", "超分处理异常 model=${model.id}: ${t.message}")
@@ -718,27 +738,38 @@ object MangaUpscaleService {
         mediaAccess: MediaAccess,
     ): PageBitmapPayload? {
         val rawBytes = ImageCache.fetchRawBytesForUpscale(url, headers, mediaAccess)
-        if (rawBytes == null || rawBytes.isEmpty()) {
+        if (rawBytes == null || rawBytes.isEmpty() || rawBytes.size > MAX_AI_INPUT_ENCODED_BYTES) {
             updateStatus(sKey, UpscalePageStatus.Failed, expectedCacheGen = startCacheGen)
             return null
         }
         val (workerBytes, needsDownscale) = runCatching {
             if (detectWorkerImageExt(rawBytes) != null) {
-                // CONSTRAINT: 仅读取图片头获取宽高，避免为已知格式（PNG/JPEG/WebP）做整图 Skia 解码造成冗余 CPU/堆外内存开销。
-                org.jetbrains.skia.Data.makeFromBytes(rawBytes).use { data ->
-                    org.jetbrains.skia.Codec.makeFromData(data).use { codec ->
-                        val info = codec.imageInfo
-                        if (info.width < 64 || info.height < 64) return@use null
-                        rawBytes to !shouldUpscaleImage(info.width, info.height)
-                    }
+                // CONSTRAINT: Read only the encoded header to check dimensions and safety budgets
+                // before copying bytes across FFM or decoding full pixel buffers in Rust.
+                val dims = readEncodedHeaderDimensions(rawBytes) ?: return@runCatching null
+                if (dims.first < 64 || dims.second < 64 || !isWithinAiDecodeBudget(dims.first, dims.second)) {
+                    return@runCatching null
                 }
+                rawBytes to !shouldUpscaleImage(dims.first, dims.second)
             } else {
                 ImageCache.decodeSkiaImage(rawBytes).use { img ->
-                    if (img.width < 64 || img.height < 64) return@use null
+                    if (img.width < 64 || img.height < 64 || !isWithinAiDecodeBudget(img.width, img.height)) {
+                        return@use null
+                    }
                     val shouldDownscale = !shouldUpscaleImage(img.width, img.height)
-                    val bytes = img.encodeToData(org.jetbrains.skia.EncodedImageFormat.PNG)?.use { it.bytes }
-                        ?: return@use null
-                    bytes to shouldDownscale
+                    // CONSTRAINT: Pre-downscale oversized non-standard inputs (GRGB/JXL/BMP) before
+                    // PNG encoding so full-resolution buffers are never re-encoded across FFM.
+                    val bytes = if (shouldDownscale) {
+                        val target = computeForceDownscaleTarget(img.width, img.height)
+                        if (target != null) {
+                            downscaleImageToPng(img, target.first, target.second)
+                        } else {
+                            img.encodeToData(org.jetbrains.skia.EncodedImageFormat.PNG)?.use { it.bytes }
+                        }
+                    } else {
+                        img.encodeToData(org.jetbrains.skia.EncodedImageFormat.PNG)?.use { it.bytes }
+                    } ?: return@use null
+                    bytes to false
                 }
             }
         }.getOrNull() ?: run {
@@ -784,9 +815,9 @@ object MangaUpscaleService {
             }
             updateStatus(sKey, finalStatus, expectedCacheGen = startCacheGen)
             if (report.vramFallback) {
-                reportVramFallback(model, report.availableVramMb)
+                reportVramFallback(model, report.availableVramMb, expectedCacheGen = startCacheGen)
             } else {
-                clearVramFallback(model)
+                clearVramFallback(model, expectedCacheGen = startCacheGen)
             }
             val sizeDesc = if (downscaledFrom != null) {
                 "downscale=${downscaledFrom.first}x${downscaledFrom.second}->${report.inputWidth}x${report.inputHeight}->${report.width}x${report.height}"
@@ -799,7 +830,7 @@ object MangaUpscaleService {
             )
             decoded
         } catch (e: CancellationException) {
-            clearProcessingStatus(sKey)
+            clearProcessingStatus(sKey, expectedCacheGen = startCacheGen)
             throw e
         } catch (t: Throwable) {
             AppLog.w("Upscale", "超分处理异常 model=${model.id}: ${t.message}")
@@ -807,6 +838,25 @@ object MangaUpscaleService {
             null
         }
     }
+
+    private const val MAX_AI_INPUT_ENCODED_BYTES = 64 * 1024 * 1024
+    private const val MAX_AI_INPUT_DECODE_DIM = 16_384
+    private const val MAX_AI_INPUT_DECODE_PIXELS = 64_000_000L
+
+    internal fun isWithinAiDecodeBudget(width: Int, height: Int): Boolean {
+        if (width <= 0 || height <= 0) return false
+        if (width > MAX_AI_INPUT_DECODE_DIM || height > MAX_AI_INPUT_DECODE_DIM) return false
+        return width.toLong() * height.toLong() <= MAX_AI_INPUT_DECODE_PIXELS
+    }
+
+    private fun readEncodedHeaderDimensions(bytes: ByteArray): Pair<Int, Int>? = runCatching {
+        org.jetbrains.skia.Data.makeFromBytes(bytes).use { data ->
+            org.jetbrains.skia.Codec.makeFromData(data).use { codec ->
+                val info = codec.imageInfo
+                info.width to info.height
+            }
+        }
+    }.getOrNull()
 
     private fun detectWorkerImageExt(bytes: ByteArray): String? {
         if (bytes.size >= 3 &&

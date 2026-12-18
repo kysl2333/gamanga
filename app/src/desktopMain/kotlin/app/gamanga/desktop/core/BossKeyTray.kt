@@ -39,6 +39,21 @@ import javax.swing.JPanel
 import javax.swing.SwingUtilities
 
 /**
+ * 系统托盘图标句柄：用于在移除或清理阶段释放底层托盘图标与弹出菜单窗口。
+ */
+internal interface TrayIconHandle {
+    fun dispose()
+}
+
+/**
+ * 系统托盘适配器：隔离 AWT SystemTray，便于在单元测试中覆盖不支持、注册失败与复用路径。
+ */
+internal interface SystemTrayAdapter {
+    fun isSupported(): Boolean
+    fun addIcon(onRestore: () -> Unit, onExit: () -> Unit): TrayIconHandle
+}
+
+/**
  * 系统托盘与窗口隐藏控制器：隐藏主窗口与所有独立阅读器窗口至系统托盘，支持左键点击或中文弹出菜单恢复/退出。
  */
 object BossKeyTray {
@@ -58,8 +73,10 @@ object BossKeyTray {
 
     @Volatile
     private var disposed: Boolean = false
-    private var trayIcon: TrayIcon? = null
-    private var trayPopupWindow: TrayPopupWindow? = null
+    @Volatile
+    private var adapter: SystemTrayAdapter = AwtSystemTrayAdapter
+    private val trayLock = Any()
+    private var activeHandle: TrayIconHandle? = null
     private var exitHandler: (() -> Unit)? = null
     private var restoreHandler: (() -> Unit)? = null
 
@@ -77,15 +94,21 @@ object BossKeyTray {
         }
     }
 
-    fun canUseTray(): Boolean = runCatching { SystemTray.isSupported() }.getOrDefault(false)
+    fun canUseTray(): Boolean = runCatching { adapter.isSupported() }.getOrDefault(false)
 
     fun hide(onRestore: () -> Unit = {}): Boolean {
-        if (!canUseTray()) return false
+        if (disposed || !canUseTray()) return false
+        val previousRestoreHandler = restoreHandler
         restoreHandler = onRestore
+        // CONSTRAINT: 必须在托盘图标实际注册成功后才将 hidden 置为 true，
+        // 避免托盘注册失败时主窗口已被隐藏且用户无法找回。
+        if (!ensureTrayIcon()) {
+            restoreHandler = previousRestoreHandler
+            return false
+        }
         if (!hidden) {
             hidden = true
         }
-        ensureTrayIcon()
         return true
     }
 
@@ -121,6 +144,16 @@ object BossKeyTray {
         restoreHandler = null
     }
 
+    internal fun resetForTest(customAdapter: SystemTrayAdapter = AwtSystemTrayAdapter) {
+        removeTrayIcon()
+        disposed = false
+        trayEnabled = false
+        hidden = false
+        exitHandler = null
+        restoreHandler = null
+        adapter = customAdapter
+    }
+
     private fun triggerExit() {
         val handler = exitHandler
         // CONSTRAINT: 退出时严禁将 hidden 重置为 false，避免 exitApplication 收尾前主窗口闪现；
@@ -129,56 +162,34 @@ object BossKeyTray {
         runOnEdt { handler?.invoke() }
     }
 
-    private fun ensureTrayIcon() {
-        if (disposed || runCatching { !SystemTray.isSupported() }.getOrDefault(true)) return
-        runOnEdt {
-            if (disposed || trayIcon != null || (!trayEnabled && !hidden)) return@runOnEdt
-            runCatching {
-                val tray = SystemTray.getSystemTray()
-                val rawImg = loadTrayImage() ?: BufferedImage(16, 16, BufferedImage.TYPE_INT_ARGB)
-                val size = tray.trayIconSize
-                val scaled = rawImg.getScaledInstance(
-                    size.width.coerceAtLeast(16),
-                    size.height.coerceAtLeast(16),
-                    Image.SCALE_SMOOTH,
-                )
-
-                val menuFont = resolveTrayMenuFont()
-                val popupWindow = TrayPopupWindow(
-                    menuFont = menuFont,
-                    onShow = { restore() },
-                    onExit = { triggerExit() },
-                )
-
-                val icon = TrayIcon(scaled, AppVersion.NAME_ZH).apply {
-                    isImageAutoSize = true
-                    addMouseListener(
-                        object : MouseAdapter() {
-                            override fun mouseClicked(e: MouseEvent) {
-                                if (e.button == MouseEvent.BUTTON1) {
-                                    restore()
-                                }
-                            }
-
-                            override fun mousePressed(e: MouseEvent) {
-                                if (e.isPopupTrigger || e.button == MouseEvent.BUTTON3) {
-                                    popupWindow.showNearPointer(e.xOnScreen, e.yOnScreen)
-                                }
-                            }
-
-                            override fun mouseReleased(e: MouseEvent) {
-                                if (e.isPopupTrigger || e.button == MouseEvent.BUTTON3) {
-                                    popupWindow.showNearPointer(e.xOnScreen, e.yOnScreen)
-                                }
-                            }
-                        }
-                    )
-                }
-                tray.add(icon)
-                trayIcon = icon
-                trayPopupWindow = popupWindow
-            }.onFailure { AppLog.w("BossKeyTray", "add tray icon failed", it) }
+    internal fun ensureTrayIcon(): Boolean {
+        if (disposed || !canUseTray()) return false
+        synchronized(trayLock) {
+            if (disposed) return false
+            if (activeHandle != null) return true
         }
+        val created = runCatching {
+            adapter.addIcon(
+                onRestore = { restore() },
+                onExit = { triggerExit() },
+            )
+        }.onFailure {
+            AppLog.w("BossKeyTray", "add tray icon failed", it)
+        }.getOrNull() ?: return false
+
+        val shouldKeep = synchronized(trayLock) {
+            if (disposed || activeHandle != null) {
+                false
+            } else {
+                activeHandle = created
+                true
+            }
+        }
+        if (!shouldKeep) {
+            runCatching { created.dispose() }
+            return synchronized(trayLock) { !disposed && activeHandle != null }
+        }
+        return true
     }
 
     private fun resolveTrayMenuFont(): Font {
@@ -191,15 +202,73 @@ object BossKeyTray {
     }
 
     private fun removeTrayIcon() {
-        runOnEdt {
-            val current = trayIcon
-            val popupWin = trayPopupWindow
-            trayIcon = null
-            trayPopupWindow = null
-            runCatching { popupWin?.isVisible = false }
-            runCatching { popupWin?.dispose() }
-            if (current != null) {
-                runCatching { SystemTray.getSystemTray().remove(current) }
+        val current = synchronized(trayLock) {
+            activeHandle.also { activeHandle = null }
+        }
+        if (current != null) {
+            runCatching { current.dispose() }
+        }
+    }
+
+    private object AwtSystemTrayAdapter : SystemTrayAdapter {
+        override fun isSupported(): Boolean = runCatching { SystemTray.isSupported() }.getOrDefault(false)
+
+        override fun addIcon(onRestore: () -> Unit, onExit: () -> Unit): TrayIconHandle = runOnEdtSync {
+            val tray = SystemTray.getSystemTray()
+            val rawImg = loadTrayImage() ?: BufferedImage(16, 16, BufferedImage.TYPE_INT_ARGB)
+            val size = tray.trayIconSize
+            val scaled = rawImg.getScaledInstance(
+                size.width.coerceAtLeast(16),
+                size.height.coerceAtLeast(16),
+                Image.SCALE_SMOOTH,
+            )
+
+            val menuFont = resolveTrayMenuFont()
+            val popupWindow = TrayPopupWindow(
+                menuFont = menuFont,
+                onShow = onRestore,
+                onExit = onExit,
+            )
+
+            val icon = TrayIcon(scaled, AppVersion.NAME_ZH).apply {
+                isImageAutoSize = true
+                addMouseListener(
+                    object : MouseAdapter() {
+                        override fun mouseClicked(e: MouseEvent) {
+                            if (e.button == MouseEvent.BUTTON1) {
+                                onRestore()
+                            }
+                        }
+
+                        override fun mousePressed(e: MouseEvent) {
+                            if (e.isPopupTrigger || e.button == MouseEvent.BUTTON3) {
+                                popupWindow.showNearPointer(e.xOnScreen, e.yOnScreen)
+                            }
+                        }
+
+                        override fun mouseReleased(e: MouseEvent) {
+                            if (e.isPopupTrigger || e.button == MouseEvent.BUTTON3) {
+                                popupWindow.showNearPointer(e.xOnScreen, e.yOnScreen)
+                            }
+                        }
+                    }
+                )
+            }
+            try {
+                tray.add(icon)
+            } catch (t: Throwable) {
+                runCatching { popupWindow.isVisible = false }
+                runCatching { popupWindow.dispose() }
+                throw t
+            }
+            object : TrayIconHandle {
+                override fun dispose() {
+                    runOnEdt {
+                        runCatching { popupWindow.isVisible = false }
+                        runCatching { popupWindow.dispose() }
+                        runCatching { SystemTray.getSystemTray().remove(icon) }
+                    }
+                }
             }
         }
     }
@@ -415,6 +484,15 @@ object BossKeyTray {
 
     private fun runOnEdt(block: () -> Unit) {
         if (SwingUtilities.isEventDispatchThread()) block() else SwingUtilities.invokeLater(block)
+    }
+
+    private fun <T> runOnEdtSync(block: () -> T): T {
+        if (SwingUtilities.isEventDispatchThread()) return block()
+        var result: Result<T>? = null
+        SwingUtilities.invokeAndWait {
+            result = runCatching(block)
+        }
+        return checkNotNull(result).getOrThrow()
     }
 
     private fun loadTrayImage(): Image? = runCatching {

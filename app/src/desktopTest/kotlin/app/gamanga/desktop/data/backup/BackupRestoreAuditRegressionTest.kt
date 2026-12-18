@@ -6,6 +6,7 @@ import app.gamanga.desktop.core.AppModeStore
 import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.data.PageDiskCache
 import app.gamanga.desktop.data.WebDavClient
+import app.gamanga.desktop.data.WebDavException
 import app.gamanga.desktop.data.joinRelativePath
 import app.gamanga.desktop.data.joinUrl
 import app.gamanga.desktop.db.GamangaDatabase
@@ -405,5 +406,100 @@ class BackupRestoreAuditRegressionTest {
             SettingsConfigCodec.decodeSettingsJson(futureJson)
         }
         assertEquals("配置文件版本过新（v99），请先升级应用", ex.message)
+    }
+
+    @Test
+    fun zipDecoder_enforcesCompressedTotalUncompressedAcrossSkippedEntriesAndEntryCountBudgets() {
+        val db = newDb()
+        val repo = LibraryRepository(db)
+        val mgr = BackupManager(db, repo)
+
+        // 1. 压缩体积超限
+        val validZip = java.io.ByteArrayOutputStream().also { baos ->
+            java.util.zip.ZipOutputStream(baos).use { zos ->
+                zos.putNextEntry(java.util.zip.ZipEntry("backup.json"))
+                zos.write("{}".toByteArray())
+                zos.closeEntry()
+            }
+        }.toByteArray()
+        assertFailsWith<BackupFormatException> {
+            mgr.readSingleJson(validZip, maxCompressedBytes = 8L)
+        }
+
+        // 2. 跳过的大条目与 json 条目合计超过总解压上限
+        val multiEntryZip = java.io.ByteArrayOutputStream().also { baos ->
+            java.util.zip.ZipOutputStream(baos).use { zos ->
+                zos.putNextEntry(java.util.zip.ZipEntry("backup.json"))
+                zos.write("{\"ok\":true}".toByteArray())
+                zos.closeEntry()
+                zos.putNextEntry(java.util.zip.ZipEntry("junk.bin"))
+                zos.write(ByteArray(4096) { 0x41 })
+                zos.closeEntry()
+            }
+        }.toByteArray()
+        assertFailsWith<BackupFormatException> {
+            mgr.readSingleJson(
+                multiEntryZip,
+                maxCompressedBytes = 1024 * 1024L,
+                maxTotalUncompressedBytes = 1024L,
+                maxEntryUncompressedBytes = 8192L,
+                maxEntries = 10,
+            )
+        }
+
+        // 3. 条目数超限
+        assertFailsWith<BackupFormatException> {
+            mgr.readSingleJson(
+                multiEntryZip,
+                maxCompressedBytes = 1024 * 1024L,
+                maxTotalUncompressedBytes = 1024 * 1024L,
+                maxEntryUncompressedBytes = 1024 * 1024L,
+                maxEntries = 1,
+            )
+        }
+    }
+
+    @Test
+    fun mihonParser_enforcesCompressedAndUncompressedBudgets() {
+        val payload = gzip(ByteArray(2048) { 0x00 })
+        assertFailsWith<IllegalArgumentException> {
+            parseMihonBackup(payload, maxCompressedBytes = 4L)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            parseMihonBackup(payload, maxCompressedBytes = 1024 * 1024L, maxUncompressedBytes = 512L)
+        }
+    }
+
+    @Test
+    fun readFileBounded_rejectsOversizedFile() {
+        val tmp = java.io.File.createTempFile("gamanga-bounded-", ".bin")
+        try {
+            tmp.writeBytes(ByteArray(2048) { 0x5A })
+            assertFailsWith<BackupFormatException> {
+                BackupManager.readFileBounded(tmp, maxBytes = 1024L, label = "测试备份")
+            }
+            assertEquals(2048, BackupManager.readFileBounded(tmp, maxBytes = 4096L, label = "测试备份").size)
+        } finally {
+            tmp.delete()
+        }
+    }
+
+    @Test
+    fun webDavClient_downloadEnforcesResponseSizeBudget() = runTest {
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/dav/large.zip") { exchange ->
+            val data = ByteArray(4096) { 0x2A }
+            exchange.sendResponseHeaders(200, data.size.toLong())
+            exchange.responseBody.use { it.write(data) }
+        }
+        server.start()
+        try {
+            val client = WebDavClient("http://127.0.0.1:${server.address.port}/dav/", "u", "p", dir = "")
+            assertFailsWith<WebDavException> {
+                client.download("large.zip", maxBytes = 1024L)
+            }
+        } finally {
+            server.stop(0)
+        }
     }
 }

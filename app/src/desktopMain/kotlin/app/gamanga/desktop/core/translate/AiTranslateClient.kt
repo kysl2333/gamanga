@@ -205,6 +205,10 @@ object AiTranslateClient {
     private const val CONNECT_TIMEOUT_SEC = 15L
     private const val REQUEST_TIMEOUT_SEC = 180L
     private const val SSE_IDLE_TIMEOUT_MS = 90_000L
+    private const val ERROR_BODY_MAX_BYTES = 64 * 1024
+    private const val ERROR_BODY_IDLE_TIMEOUT_MS = 10_000L
+    private const val ERROR_BODY_TOTAL_TIMEOUT_MS = 15_000L
+    private const val JSON_BODY_MAX_BYTES = 8 * 1024 * 1024
     private const val TEST_TIMEOUT_SEC = 20L
     private const val MODELS_TIMEOUT_SEC = 20L
     internal const val MAX_OUTPUT_TOKENS = 15_000
@@ -314,6 +318,7 @@ object AiTranslateClient {
                 headers = headers,
                 timeoutMillis = MODELS_TIMEOUT_SEC * 1000L,
                 authPolicy = outboundAuthPolicy(settings),
+                maxBodyBytes = 4L * 1024L * 1024L,
             )
             val bodyText = resp.body.toString(Charsets.UTF_8)
             if (resp.status !in 200..299) {
@@ -392,6 +397,7 @@ object AiTranslateClient {
                 body = payload,
                 timeoutMillis = TEST_TIMEOUT_SEC * 1000L,
                 authPolicy = outboundAuthPolicy(settings),
+                maxBodyBytes = 4L * 1024L * 1024L,
             )
             val bodyText = resp.body.toString(Charsets.UTF_8)
             val elapsed = (System.currentTimeMillis() - started).coerceAtLeast(1L)
@@ -571,7 +577,14 @@ object AiTranslateClient {
                 ) { resp ->
                     val status = resp.status
                     if (status !in 200..299) {
-                        val errBody = resp.body.bufferedReader(Charsets.UTF_8).readText()
+                        // CONSTRAINT: 非 2xx 错误正文必须绑定取消关流、耗时看门狗与字节上限，
+                        // 避免慢响应或异常错误页滞留免费翻译许可与 IO 线程。
+                        val errBody = Http.readStreamBoundedUtf8(
+                            stream = resp.body,
+                            maxBytes = ERROR_BODY_MAX_BYTES,
+                            idleTimeoutMs = ERROR_BODY_IDLE_TIMEOUT_MS,
+                            totalTimeoutMs = ERROR_BODY_TOTAL_TIMEOUT_MS,
+                        )
                         val errLower = errBody.lowercase()
                         if (status == 400 && attempt < 3) {
                             val unknownParam = isUnknownParamError(errLower)
@@ -597,8 +610,13 @@ object AiTranslateClient {
 
                     withCancellableStream(resp.body) { touchActivity ->
                         if (!contentType.contains("event-stream") && contentType.contains("json")) {
-                            // 某些代理忽略 stream=true 直接返回整包 JSON
-                            val fullBody = BufferedReader(InputStreamReader(resp.body, Charsets.UTF_8)).readText()
+                            // 某些代理忽略 stream=true 直接返回整包 JSON（施加字节上限防止异常响应撑爆内存）
+                            val fullBody = Http.readStreamBoundedUtf8(
+                                stream = resp.body,
+                                maxBytes = JSON_BODY_MAX_BYTES,
+                                idleTimeoutMs = SSE_IDLE_TIMEOUT_MS,
+                                totalTimeoutMs = REQUEST_TIMEOUT_SEC * 1000L,
+                            )
                             touchActivity()
                             val parts = extractAssistantResponse(fullBody)
                             rawReasoning.append(parts.reasoning)
@@ -908,7 +926,14 @@ object AiTranslateClient {
                 ) { resp ->
                     val status = resp.status
                     if (status !in 200..299) {
-                        val errBody = resp.body.bufferedReader(Charsets.UTF_8).readText()
+                        // CONSTRAINT: 非 2xx 错误正文必须绑定取消关流、耗时看门狗与字节上限，
+                        // 避免慢响应或异常错误页滞留免费翻译许可与 IO 线程。
+                        val errBody = Http.readStreamBoundedUtf8(
+                            stream = resp.body,
+                            maxBytes = ERROR_BODY_MAX_BYTES,
+                            idleTimeoutMs = ERROR_BODY_IDLE_TIMEOUT_MS,
+                            totalTimeoutMs = ERROR_BODY_TOTAL_TIMEOUT_MS,
+                        )
                         val errLower = errBody.lowercase()
                         if (status == 400 && attempt < 3) {
                             val unknownParam = isUnknownParamError(errLower)
@@ -933,7 +958,12 @@ object AiTranslateClient {
 
                     withCancellableStream(resp.body) { touchActivity ->
                         if (!contentType.contains("event-stream") && contentType.contains("json")) {
-                            val fullBody = BufferedReader(InputStreamReader(resp.body, Charsets.UTF_8)).readText()
+                            val fullBody = Http.readStreamBoundedUtf8(
+                                stream = resp.body,
+                                maxBytes = JSON_BODY_MAX_BYTES,
+                                idleTimeoutMs = SSE_IDLE_TIMEOUT_MS,
+                                totalTimeoutMs = REQUEST_TIMEOUT_SEC * 1000L,
+                            )
                             touchActivity()
                             val parts = extractAssistantResponse(fullBody)
                             rawReasoning.append(parts.reasoning)
@@ -1830,10 +1860,17 @@ object AiTranslateClient {
     ): ByteArray {
         val srcW = bitmap.width.coerceAtLeast(1)
         val srcH = bitmap.height.coerceAtLeast(1)
-        val sx = if (cropNormalized != null) floor(cropNormalized.left * srcW).toInt().coerceIn(0, srcW - 1) else 0
-        val sy = if (cropNormalized != null) floor(cropNormalized.top * srcH).toInt().coerceIn(0, srcH - 1) else 0
-        val ex = if (cropNormalized != null) ceil(cropNormalized.right * srcW).toInt().coerceIn(sx + 1, srcW) else srcW
-        val ey = if (cropNormalized != null) ceil(cropNormalized.bottom * srcH).toInt().coerceIn(sy + 1, srcH) else srcH
+        val normalizedCrop = cropNormalized?.let { raw ->
+            val l = minOf(raw.left, raw.right).coerceIn(0f, 1f)
+            val t = minOf(raw.top, raw.bottom).coerceIn(0f, 1f)
+            val r = maxOf(raw.left, raw.right).coerceIn(0f, 1f)
+            val b = maxOf(raw.top, raw.bottom).coerceIn(0f, 1f)
+            CropRect(l, t, r, b)
+        }
+        val sx = if (normalizedCrop != null) floor(normalizedCrop.left * srcW).toInt().coerceIn(0, srcW - 1) else 0
+        val sy = if (normalizedCrop != null) floor(normalizedCrop.top * srcH).toInt().coerceIn(0, srcH - 1) else 0
+        val ex = if (normalizedCrop != null) ceil(normalizedCrop.right * srcW).toInt().coerceIn(sx + 1, srcW) else srcW
+        val ey = if (normalizedCrop != null) ceil(normalizedCrop.bottom * srcH).toInt().coerceIn(sy + 1, srcH) else srcH
         val cropW = (ex - sx).coerceAtLeast(1)
         val cropH = (ey - sy).coerceAtLeast(1)
 

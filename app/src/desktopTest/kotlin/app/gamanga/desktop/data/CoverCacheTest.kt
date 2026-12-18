@@ -1,11 +1,18 @@
 package app.gamanga.desktop.data
 
+import app.cash.sqldelight.driver.jdbc.sqlite.JdbcSqliteDriver
+import app.gamanga.desktop.db.GamangaDatabase
+import app.gamanga.desktop.model.ReadingProgress
 import app.gamanga.desktop.model.SourceType
 import app.gamanga.desktop.source.LocalArchiveImageReader
+import app.gamanga.desktop.source.SourceManga
 import app.gamanga.desktop.ui.ImageCache
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -103,5 +110,92 @@ class CoverCacheTest {
         assertEquals(1, removed)
         assertNull(CoverCache.localUri(fileUri))
         assertTrue("evictIfUnreferenced 绝不能删除原始本地文件", Files.isRegularFile(srcFile))
+    }
+
+    @Test
+    fun `deleting last history keeps covers referenced by favorites downloads or local library and evicts unreferenced`() = runBlocking {
+        val driver = JdbcSqliteDriver("jdbc:sqlite::memory:")
+        try {
+            GamangaDatabase.Schema.create(driver)
+            val db = GamangaDatabase(driver)
+            val repo = LibraryRepository(db)
+            val browseHistory = BrowseHistoryStore(repo)
+
+            suspend fun createCachedCover(name: String): String {
+                val src = tempDir.resolve(name)
+                Files.write(src, pngBytes(180, 240))
+                val uri = src.toUri().toString()
+                assertNotNull(CoverCache.resolve(uri, SourceType.LOCAL))
+                assertNotNull(CoverCache.localUri(uri))
+                return uri
+            }
+
+            val favUri = createCachedCover("fav-cover.png")
+            val dlUri = createCachedCover("dl-cover.png")
+            val localUri = createCachedCover("local-cover.png")
+            val orphanUri = createCachedCover("orphan-cover.png")
+
+            // 1. 仅收藏（未入书架）+ 阅读历史
+            val favId = "komiic:fav-1"
+            repo.setFavoriteForSourceManga(
+                SourceType.KOMIIC,
+                SourceManga("fav-1", "仅收藏作品", favUri),
+                favorite = true,
+            )
+            repo.ensureReadingRows(favId, "仅收藏作品", SourceType.KOMIIC, "fav-1", favUri, "$favId#c1", "第1话", 0)
+            repo.saveProgress(ReadingProgress(favId, "$favId#c1", 3, 20))
+
+            // 2. 仅有下载记录（未入书架）+ 阅读历史
+            val dlId = "komga:dl-1"
+            repo.ensureReadingRows(dlId, "已下载作品", SourceType.KOMGA, "dl-1", dlUri, "$dlId#c1", "第1话", 0)
+            repo.saveProgress(ReadingProgress(dlId, "$dlId#c1", 2, 18))
+            db.downloadQueries.upsertDownload(
+                id = "$dlId#c1",
+                mangaId = dlId,
+                chapterId = "c1",
+                name = "第1话",
+                pageCount = 18L,
+                downloadedPages = 18L,
+                status = "COMPLETED",
+                error = null,
+                totalBytes = 2048L,
+                updatedAt = 1000L,
+                createdAt = 1000L,
+            )
+
+            // 3. 本地书库（未入书架）+ 阅读历史
+            val localId = "local:local-1"
+            repo.ensureReadingRows(localId, "本地书库作品", SourceType.LOCAL, "local-1", localUri, "$localId#c1", "第1话", 0)
+            repo.saveProgress(ReadingProgress(localId, "$localId#c1", 1, 12))
+
+            // 4. 仅阅读历史（无书架、无收藏、无下载、非本地、无浏览历史）
+            val orphanId = "komiic:orphan-1"
+            repo.ensureReadingRows(orphanId, "孤立试读作品", SourceType.KOMIIC, "orphan-1", orphanUri, "$orphanId#c1", "第1话", 0)
+            repo.saveProgress(ReadingProgress(orphanId, "$orphanId#c1", 0, 10))
+
+            withTimeout(2_000) {
+                repo.favoriteItems.first { items -> items.any { it.entry.id == favId } }
+                repo.mangaMetadata.first { it.size >= 4 }
+            }
+
+            // 删除全部阅读历史后回收无引用封面
+            repo.clearAllProgress()
+            withTimeout(2_000) { repo.history.first { it.isEmpty() } }
+
+            val active = CoverCache.collectActiveCoverUrls(repo, browseHistory)
+            assertTrue("仅收藏作品删除最后一条历史后封面应仍在活跃集合中", favUri in active)
+            assertTrue("有下载记录的作品封面应仍在活跃集合中", dlUri in active)
+            assertTrue("本地书库作品封面应仍在活跃集合中", localUri in active)
+            assertFalse("无任何引用的作品封面不应留在活跃集合中", orphanUri in active)
+
+            val removed = CoverCache.evictIfUnreferenced(listOf(favUri, dlUri, localUri, orphanUri), active)
+            assertEquals(1, removed)
+            assertNotNull("仅收藏作品封面不应被回收", CoverCache.localUri(favUri))
+            assertNotNull("已下载作品封面不应被回收", CoverCache.localUri(dlUri))
+            assertNotNull("本地书库作品封面不应被回收", CoverCache.localUri(localUri))
+            assertNull("无引用的派生封面应被正常回收", CoverCache.localUri(orphanUri))
+        } finally {
+            driver.close()
+        }
     }
 }

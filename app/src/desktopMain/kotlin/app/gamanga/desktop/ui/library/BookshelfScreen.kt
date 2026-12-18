@@ -70,6 +70,7 @@ import app.gamanga.desktop.data.DownloadManager
 import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.data.ShelfCategoryFilter
 import app.gamanga.desktop.data.SmartCollectionRule
+import app.gamanga.desktop.data.SmartCollectionRuleDecodeResult
 import app.gamanga.desktop.data.TagFilterMode
 import app.gamanga.desktop.data.ZhSearch
 import app.gamanga.desktop.data.filterShelfByCategory
@@ -262,24 +263,38 @@ fun BookshelfScreen(
         openDetailByLocalId(targetId, showMigratedHint = true)
     }
 
-    val activeSmartRule = remember(activeSmartCollectionId, smartCollections) {
+    val activeSmartRuleState = remember(activeSmartCollectionId, smartCollections) {
         val sc = smartCollections.firstOrNull { it.id == activeSmartCollectionId } ?: return@remember null
-        SmartCollectionRule.decode(sc.ruleJson)
+        sc to SmartCollectionRule.decodeResult(sc.ruleJson)
+    }
+    LaunchedEffect(activeSmartRuleState) {
+        val (sc, decoded) = activeSmartRuleState ?: return@LaunchedEffect
+        when (decoded) {
+            is SmartCollectionRuleDecodeResult.Valid -> Unit
+            is SmartCollectionRuleDecodeResult.UnsupportedVersion -> {
+                coverHint = "合集「${sc.name}」规则版本（v${decoded.version}）需升级后使用"
+            }
+            is SmartCollectionRuleDecodeResult.Invalid -> {
+                coverHint = "合集「${sc.name}」规则数据异常，未能应用筛选"
+            }
+        }
     }
     // 统一过滤管线：书架主库 → 分类/智能合集 → 标签 AND/OR → ZhSearch 拼音搜索
-    val filtered = remember(all, mangaCategoryMap, selectedCategoryFilter, activeSmartRule, mangaTagMap, selectedTagIds, tagFilterMode, query) {
+    val filtered = remember(all, mangaCategoryMap, selectedCategoryFilter, activeSmartRuleState, mangaTagMap, selectedTagIds, tagFilterMode, query) {
         val scoped = filterShelfByCategory(all, mangaCategoryMap, selectedCategoryFilter)
-        val smartScoped = if (activeSmartRule != null) {
-            scoped.filter { item ->
+        val smartScoped = when (val decoded = activeSmartRuleState?.second) {
+            null -> scoped
+            is SmartCollectionRuleDecodeResult.Valid -> scoped.filter { item ->
                 matchesSmartCollectionRule(
                     item = item,
                     mangaCategoryIds = mangaCategoryMap[item.entry.id].orEmpty(),
                     mangaTagIds = mangaTagMap[item.entry.id].orEmpty(),
-                    rule = activeSmartRule,
+                    rule = decoded.rule,
                 )
             }
-        } else {
-            scoped
+            // CONSTRAINT: 高版本或损坏规则绝不静默降级为「全部」，避免异常合集误显示全库。
+            is SmartCollectionRuleDecodeResult.UnsupportedVersion,
+            is SmartCollectionRuleDecodeResult.Invalid -> emptyList()
         }
         val tagScoped = filterShelfByTags(smartScoped, mangaTagMap, selectedTagIds, tagFilterMode)
         if (query.isBlank()) tagScoped
@@ -590,8 +605,12 @@ fun BookshelfScreen(
                             },
                             onDeleteTag = { id ->
                                 selectedTagIds = selectedTagIds - id
-                                repository.deleteTag(id)
-                                coverHint = "已删除标签"
+                                val result = repository.deleteTag(id)
+                                coverHint = if (result.skippedSmartCollectionNames.isEmpty()) {
+                                    "已删除标签"
+                                } else {
+                                    "已删除标签（${result.skippedSmartCollectionNames.size} 个不兼容合集规则已原样保留）"
+                                }
                             },
                             onReorderTags = { ids ->
                                 repository.reorderTags(ids)

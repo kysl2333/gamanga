@@ -1,5 +1,6 @@
 package app.gamanga.desktop.ui
 
+import androidx.compose.ui.graphics.toComposeImageBitmap
 import app.gamanga.desktop.data.CoverCache
 import app.gamanga.desktop.data.PageDiskCache
 import app.gamanga.desktop.model.SourceType
@@ -393,6 +394,91 @@ class ImageCacheLoadingTest {
             assertEquals(0L, ImageCache.pageCachedBytesForTest())
         } finally {
             server.stop(0)
+        }
+    }
+
+    @Test
+    fun `downscale failure retries once at half bounds and never returns oversized original`() {
+        val rawRgba = ByteArray(400 * 200 * 4) { 255.toByte() }
+        val info = org.jetbrains.skia.ImageInfo(
+            400,
+            200,
+            org.jetbrains.skia.ColorType.RGBA_8888,
+            org.jetbrains.skia.ColorAlphaType.UNPREMUL,
+        )
+        org.jetbrains.skia.Image.makeRaster(info, rawRgba, 400 * 4).use { bigImg ->
+            // 1. Transient first failure retries once at half target dimensions (within budget).
+            val attempts = mutableListOf<Pair<Int, Int>>()
+            val retried = ImageCache.decodeSkiaImageDownscaled(
+                img = bigImg,
+                maxSide = 100,
+                maxPixels = 10_000L,
+            ) { _, w, h ->
+                attempts.add(w to h)
+                if (attempts.size == 1) throw RuntimeException("transient surface alloc failure")
+                org.jetbrains.skia.Surface.makeRasterN32Premul(w, h).use { s ->
+                    s.makeImageSnapshot().use { snap -> snap.toComposeImageBitmap() }
+                }
+            }
+            assertEquals(listOf(100 to 50, 50 to 25), attempts)
+            assertEquals(50, retried.width)
+            assertEquals(25, retried.height)
+
+            // 2. Repeated failure throws cleanly instead of falling back to 400x200 original.
+            assertFailsWith<IllegalStateException> {
+                ImageCache.decodeSkiaImageDownscaled(
+                    img = bigImg,
+                    maxSide = 100,
+                    maxPixels = 10_000L,
+                ) { _, _, _ -> throw RuntimeException("surface alloc failed") }
+            }
+
+            // 3. OutOfMemoryError propagates immediately without retrying.
+            var oomCalls = 0
+            assertFailsWith<OutOfMemoryError> {
+                ImageCache.decodeSkiaImageDownscaled(
+                    img = bigImg,
+                    maxSide = 100,
+                    maxPixels = 10_000L,
+                ) { _, _, _ ->
+                    oomCalls++
+                    throw OutOfMemoryError("simulated oom")
+                }
+            }
+            assertEquals(1, oomCalls)
+        }
+    }
+
+    @Test
+    fun `trimPagesForIdle blocks late cache backfill when in-flight page load finishes after clear`() = runBlocking {
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val executor = Executors.newCachedThreadPool()
+        server.executor = executor
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        server.createContext("/late-after-trim") { e ->
+            entered.countDown()
+            release.await(4, TimeUnit.SECONDS)
+            runCatching {
+                e.sendResponseHeaders(200, png.size.toLong())
+                e.responseBody.use { it.write(png) }
+            }
+            e.close()
+        }
+        server.start()
+        try {
+            val url = "http://127.0.0.1:${server.address.port}/late-after-trim"
+            val inFlightJob = async(Dispatchers.IO) { ImageCache.load(url, foreground = true) }
+            assertTrue(entered.await(3, TimeUnit.SECONDS))
+            ImageCache.trimPagesForIdle()
+            release.countDown()
+            assertNotNull(inFlightJob.await(), "仍有活跃等待者时可正常返回本次解码位图")
+            assertNull(ImageCache.peek(url), "清池前发起的迟到结果不得回填已清空的原图池")
+            assertEquals(0L, ImageCache.pageCachedBytesForTest())
+        } finally {
+            release.countDown()
+            server.stop(0)
+            executor.shutdownNow()
         }
     }
 }

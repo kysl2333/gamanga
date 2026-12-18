@@ -410,30 +410,35 @@ class DetailHostState internal constructor(
         proceed()
     }
 
-    fun enterDownloadMode() = guardCopymangaDownload {
-        val id = localId ?: return@guardCopymangaDownload
-        val manga = selected ?: return@guardCopymangaDownload
-        val type = sourceType ?: return@guardCopymangaDownload
-        val currentChapters = chapters
-        if (repository.libraryItems.value.none { it.entry.id == id }) {
-            // 下载有 manga 外键，没入书架先自动导入（移出书架会连带清掉下载）
-            scope.launch {
-                try {
-                    withContext(Dispatchers.IO) {
-                        repository.importFromSource(type, manga, currentChapters)
-                    }
-                    showHint("已加入书架，进入多选下载：点章节格勾选，『取消』退出")
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (t: Throwable) {
-                    showHint("自动入架失败：${t.message ?: "未知原因"}")
-                }
-            }
-        } else {
+    internal fun seedStateForTest(
+        manga: SourceManga,
+        type: SourceType,
+        chapterList: List<SourceChapter>,
+    ) {
+        openJob?.cancel()
+        openJob = null
+        rawSelected = manga
+        selected = manga
+        sourceType = type
+        chapters = chapterList
+        loading = false
+        downloadMode = false
+        downloadSelected = emptySet()
+        hint = null
+    }
+
+    fun enterDownloadMode() {
+        if (sourceType == SourceType.LOCAL) {
+            showHint("本地漫画无需下载")
+            return
+        }
+        guardCopymangaDownload {
+            if (localId == null || selected == null || sourceType == null) return@guardCopymangaDownload
+            // CONSTRAINT: 进入多选下载时不预先入架，避免用户勾选后取消污染书架；延迟到实际点击下载时按需落库。
+            downloadMode = true
+            downloadSelected = emptySet()
             showHint("已进入多选下载：点章节格勾选，『取消』退出")
         }
-        downloadMode = true
-        downloadSelected = emptySet()
     }
 
     /**
@@ -443,26 +448,18 @@ class DetailHostState internal constructor(
      * [seedChapterId] 为右键点中的章节，进入即默认勾选。
      */
     fun enterMultiSelect(seedChapterId: String? = null) {
-        val id = localId ?: return
+        if (localId == null) return
         val type = sourceType ?: return
-        val currentChapters = chapters
-        if (repository.libraryItems.value.none { it.entry.id == id }) {
-            // 标记已读 / 下载都写库，需要 manga 行存在；没入书架就先入架
-            val manga = selected ?: return
-            scope.launch {
-                try {
-                    withContext(Dispatchers.IO) {
-                        repository.importFromSource(type, manga, currentChapters)
-                    }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Throwable) {
-                }
-            }
-        }
+        // CONSTRAINT: 进入多选模式仅记录选中状态，不预先入架；未入架作品进入多选后取消不会污染书架。
         downloadMode = true
         downloadSelected = seedChapterId?.let { setOf(it) } ?: emptySet()
-        showHint("已进入多选：勾选章节后可下载或标记已读/未读，『取消』退出")
+        showHint(
+            if (type == SourceType.LOCAL) {
+                "已进入多选：勾选章节后可标记已读/未读，『取消』退出"
+            } else {
+                "已进入多选：勾选章节后可下载或标记已读/未读，『取消』退出"
+            }
+        )
     }
 
     fun exitDownloadMode() {
@@ -506,11 +503,15 @@ class DetailHostState internal constructor(
      */
     fun markSelectedRead(read: Boolean) {
         val id = localId ?: return
+        val manga = selected ?: return
+        val type = sourceType ?: return
         if (downloadSelected.isEmpty()) return
         val chosen = chapters.filter { it.id in downloadSelected }
         downloadSelected = emptySet()
         scope.launch {
             val ok = withContext(Dispatchers.IO) {
+                // CONSTRAINT: 实际执行标记持久化时按需确保幽灵 manga 行存在（保持 inLibrary = 0 不污染书架）。
+                repository.ensureGhostMangaRow(type, manga)
                 var count = 0
                 chosen.forEach { ch ->
                     if (repository.setChapterRead("$id#${ch.id}", read, ch.name, ch.index)) count++
@@ -523,49 +524,63 @@ class DetailHostState internal constructor(
         }
     }
 
-    fun startDownload() = guardCopymangaDownload {
-        val id = localId ?: return@guardCopymangaDownload
-        val manga = selected ?: return@guardCopymangaDownload
-        val type = sourceType ?: return@guardCopymangaDownload
-        if (downloadSelected.isEmpty()) return@guardCopymangaDownload
-        val chosen = chapters.filter { it.id in downloadSelected }
-        val allChapters = chapters
-        downloadMode = false
-        downloadSelected = emptySet()
-        scope.launch {
-            // 下载表带 manga 外键：未入架的局域网/网络漫画先确保落库，再入队下载
-            if (repository.allMangaIds.value?.contains(id) != true) {
-                try {
-                    withContext(Dispatchers.IO) {
-                        repository.importFromSource(type, manga, allChapters)
+    fun startDownload() {
+        if (sourceType == SourceType.LOCAL) {
+            downloadMode = false
+            downloadSelected = emptySet()
+            showHint("本地漫画无需下载")
+            return
+        }
+        guardCopymangaDownload {
+            val id = localId ?: return@guardCopymangaDownload
+            val manga = selected ?: return@guardCopymangaDownload
+            val type = sourceType ?: return@guardCopymangaDownload
+            if (downloadSelected.isEmpty()) return@guardCopymangaDownload
+            val chosen = chapters.filter { it.id in downloadSelected }
+            val allChapters = chapters
+            downloadMode = false
+            downloadSelected = emptySet()
+            scope.launch {
+                // 下载表带 manga 外键：实际执行下载时才按需入架落库，再入队下载
+                if (repository.libraryItems.value.none { it.entry.id == id }) {
+                    try {
+                        withContext(Dispatchers.IO) {
+                            repository.importFromSource(type, manga, allChapters)
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
                     }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Throwable) {
                 }
+                downloadManager.enqueue(id, chosen, manga.title)
+                showHint("已加入下载队列（${chosen.size} 话）——底部「下载」页查看进度")
             }
-            downloadManager.enqueue(id, chosen, manga.title)
-            showHint("已加入下载队列（${chosen.size} 话）——底部「下载」页查看进度")
         }
     }
 
-    fun enqueueChapter(chapter: SourceChapter) = guardCopymangaDownload {
-        val id = localId ?: return@guardCopymangaDownload
-        val manga = selected ?: return@guardCopymangaDownload
-        val type = sourceType ?: return@guardCopymangaDownload
-        val allChapters = chapters
-        scope.launch {
-            if (repository.allMangaIds.value?.contains(id) != true) {
-                try {
-                    withContext(Dispatchers.IO) {
-                        repository.importFromSource(type, manga, allChapters)
+    fun enqueueChapter(chapter: SourceChapter) {
+        if (sourceType == SourceType.LOCAL) {
+            showHint("本地漫画无需下载")
+            return
+        }
+        guardCopymangaDownload {
+            val id = localId ?: return@guardCopymangaDownload
+            val manga = selected ?: return@guardCopymangaDownload
+            val type = sourceType ?: return@guardCopymangaDownload
+            val allChapters = chapters
+            scope.launch {
+                if (repository.libraryItems.value.none { it.entry.id == id }) {
+                    try {
+                        withContext(Dispatchers.IO) {
+                            repository.importFromSource(type, manga, allChapters)
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
                     }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Throwable) {
                 }
+                downloadManager.enqueue(id, listOf(chapter), manga.title)
             }
-            downloadManager.enqueue(id, listOf(chapter), manga.title)
         }
     }
 

@@ -88,6 +88,9 @@ object MangaUpscalePluginCatalog {
 
     fun specOf(id: UpscaleModelId): UpscaleModelSpec = specs.first { it.id == id }
 
+    fun isSpecAutoDownloadable(spec: UpscaleModelSpec): Boolean =
+        spec.artifact.isAutoDownloadEligible()
+
     fun resolveDownloadUrls(
         artifact: PluginFileArtifact,
         mirror: PluginDownloadMirror,

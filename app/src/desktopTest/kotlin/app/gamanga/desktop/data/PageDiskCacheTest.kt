@@ -12,6 +12,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.attribute.FileTime
@@ -39,6 +40,7 @@ class PageDiskCacheTest {
 
     @AfterTest
     fun teardown() {
+        PageDiskCache.deleteFileForTest = null
         PageDiskCache.dirOverride = null
         PageDiskCache.setMaxMb(PageDiskCache.DEFAULT_MAX_MB)
         tempDir.toFile().deleteRecursively()
@@ -344,5 +346,85 @@ class PageDiskCacheTest {
             Sources.rebuild()
             cfgFile.delete()
         }
+    }
+
+    @Test
+    fun `clearAll recalculates estimatedBytes on partial delete failure and subsequent writes obey quota`() {
+        PageDiskCache.setMaxBytes(100L)
+        val u1 = "https://example.com/locked-1.jpg"
+        val u2 = "https://example.com/removable-2.jpg"
+        val u3 = "https://example.com/next-3.jpg"
+        val u4 = "https://example.com/next-4.jpg"
+
+        PageDiskCache.put(u1, ByteArray(45) { 1 })
+        val lockedPath = tempDir.resolve(PageDiskCache.keyFileName(u1))
+        Files.setLastModifiedTime(lockedPath, FileTime.fromMillis(1000))
+        PageDiskCache.put(u2, ByteArray(45) { 2 })
+        Files.setLastModifiedTime(tempDir.resolve(PageDiskCache.keyFileName(u2)), FileTime.fromMillis(2000))
+        assertEquals(90L, PageDiskCache.estimatedBytesForTest())
+
+        // 注入首个/指定文件删除抛出异常，其余文件正常删除
+        PageDiskCache.deleteFileForTest = { path ->
+            if (path == lockedPath) throw IOException("simulated lock")
+            Files.deleteIfExists(path)
+        }
+        val (cleared, freed) = PageDiskCache.clearAll()
+        assertEquals(1, cleared)
+        assertEquals(45L, freed)
+        assertEquals(45L, PageDiskCache.estimatedBytesForTest(), "部分删除失败后账本必须重算为磁盘真实剩余字节，不能归零")
+        assertEquals(1 to 45L, PageDiskCache.usage())
+
+        // 恢复删除钩子后继续写入，总字节超过 100L 时应立即触发配额淘汰
+        PageDiskCache.deleteFileForTest = null
+        PageDiskCache.put(u3, ByteArray(40) { 3 })
+        Files.setLastModifiedTime(tempDir.resolve(PageDiskCache.keyFileName(u3)), FileTime.fromMillis(3000))
+        assertEquals(85L, PageDiskCache.estimatedBytesForTest())
+
+        PageDiskCache.put(u4, ByteArray(40) { 4 })
+        assertNull(PageDiskCache.get(u1), "后续写入超限时应淘汰最旧的残留条目")
+        assertContentEquals(ByteArray(40) { 3 }, PageDiskCache.get(u3))
+        assertContentEquals(ByteArray(40) { 4 }, PageDiskCache.get(u4))
+        val (_, totalBytes) = PageDiskCache.usage()
+        assertTrue(totalBytes <= 100L, "磁盘占用应严格服从 100B 配额，实际=$totalBytes")
+        assertEquals(totalBytes, PageDiskCache.estimatedBytesForTest())
+    }
+
+    @Test
+    fun `clearAll resets ledger accurately on full success and missing directory`() {
+        PageDiskCache.setMaxBytes(80L)
+        val u1 = "https://example.com/all-ok-1.jpg"
+        val u2 = "https://example.com/all-ok-2.jpg"
+        PageDiskCache.put(u1, ByteArray(30) { 1 })
+        PageDiskCache.put(u2, ByteArray(30) { 2 })
+        assertEquals(60L, PageDiskCache.estimatedBytesForTest())
+
+        // 全部删除成功 -> 账本准确归零
+        val (cleared, freed) = PageDiskCache.clearAll()
+        assertEquals(2, cleared)
+        assertEquals(60L, freed)
+        assertEquals(0L, PageDiskCache.estimatedBytesForTest())
+        assertEquals(0 to 0L, PageDiskCache.usage())
+
+        // 目录被外部移除后调用 clearAll -> 账本应归零且后续写入重建目录并严格遵守配额
+        PageDiskCache.put(u1, ByteArray(50) { 5 })
+        assertEquals(50L, PageDiskCache.estimatedBytesForTest())
+        tempDir.toFile().deleteRecursively()
+
+        val (missingCleared, missingFreed) = PageDiskCache.clearAll()
+        assertEquals(0, missingCleared)
+        assertEquals(0L, missingFreed)
+        assertEquals(0L, PageDiskCache.estimatedBytesForTest())
+
+        val u3 = "https://example.com/after-missing-1.jpg"
+        val u4 = "https://example.com/after-missing-2.jpg"
+        PageDiskCache.put(u3, ByteArray(50) { 6 })
+        Files.setLastModifiedTime(tempDir.resolve(PageDiskCache.keyFileName(u3)), FileTime.fromMillis(1000))
+        PageDiskCache.put(u4, ByteArray(50) { 7 })
+
+        assertNull(PageDiskCache.get(u3))
+        assertContentEquals(ByteArray(50) { 7 }, PageDiskCache.get(u4))
+        val (_, afterBytes) = PageDiskCache.usage()
+        assertTrue(afterBytes <= 80L)
+        assertEquals(afterBytes, PageDiskCache.estimatedBytesForTest())
     }
 }

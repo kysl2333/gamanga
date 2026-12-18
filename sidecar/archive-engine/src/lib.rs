@@ -10,8 +10,8 @@ use archive_backend::{
 };
 use image_decode::{decode_jxl_rgba, ImageDecodeResponse, MAX_ENCODED_IMAGE_BYTES};
 use pdfium_backend::{
-    clear_all_pdfs, evict_pdf, init_pdfium, inspect_pdf, is_pdfium_ready, render_pdf_page_rgba,
-    PdfInspectResponse, PdfRenderResponse,
+    clear_all_pdfs, evict_pdf, init_pdfium, inspect_pdf, is_pdf_path, is_pdfium_ready,
+    render_pdf_page_rgba, PdfInspectResponse, PdfRenderResponse,
 };
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
@@ -472,7 +472,11 @@ pub unsafe extern "C" fn gamanga_archive_evict(archive_path: *const c_char) -> i
             return -1;
         }
         if let Ok(path_str) = unsafe { CStr::from_ptr(archive_path) }.to_str() {
-            evict_pdf(path_str);
+            // CONSTRAINT: Non-PDF archives (ZIP/CBZ/7z/CB7/EPUB) are never cached in PDFium;
+            // skip PDFium eviction so non-PDF handle release never blocks behind PDF renders.
+            if is_pdf_path(path_str) {
+                evict_pdf(path_str);
+            }
             evict_archive(path_str);
             0
         } else {

@@ -1,6 +1,7 @@
 package app.gamanga.desktop.source
 
 import app.gamanga.desktop.data.normalizeBases
+import app.gamanga.desktop.data.sanitizePaths
 import app.gamanga.desktop.model.SourceType
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -34,7 +35,9 @@ class KomiicSource(
     paths: Map<String, String> = emptyMap(),
 ) : SourceAdapter {
 
-    private val apiPath: String = paths["api"]?.trim()?.ifBlank { null } ?: "/api/query"
+    private val apiPath: String = sanitizePaths(SourceType.KOMIIC, paths)["api"] ?: "/api/query"
+
+    internal fun configuredPaths(): Map<String, String> = mapOf("api" to apiPath)
 
     private val bases: List<String> = normalizeBases(siteBases).ifEmpty { listOf("https://komiic.cc") }
 
@@ -77,16 +80,22 @@ class KomiicSource(
         // （01/01、02/02…），**必须用 `type` 区分**，否则话卷交错。
         val list = data.arr("chaptersByComicId")?.mapNotNull { el ->
             (el as? JsonObject)?.let {
+                val explicitKind = when (it.str("type")?.lowercase()) {
+                    "chapter" -> ChapterKind.CHAPTER
+                    "book", "volume" -> ChapterKind.VOLUME
+                    "special", "extra", "omake", "oneshot" -> ChapterKind.EXTRA
+                    else -> ChapterKind.UNKNOWN
+                }
                 SourceChapter(
                     id = it.str("id") ?: return@mapNotNull null,
                     name = it.str("serial") ?: "第 ? 话",
                     index = 0, // 排完再回填
                     pageCount = it.int("size") ?: 0,
-                    kind = when (it.str("type")?.lowercase()) {
-                        "chapter" -> ChapterKind.CHAPTER
-                        "book", "volume" -> ChapterKind.VOLUME
-                        "special", "extra", "omake", "oneshot" -> ChapterKind.EXTRA
-                        else -> ChapterKind.UNKNOWN
+                    kind = explicitKind,
+                    kindSource = if (explicitKind != ChapterKind.UNKNOWN) {
+                        ChapterKindSource.EXPLICIT
+                    } else {
+                        ChapterKindSource.UNKNOWN
                     },
                 )
             }

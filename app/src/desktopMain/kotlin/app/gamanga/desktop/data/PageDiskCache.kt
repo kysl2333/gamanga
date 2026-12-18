@@ -160,6 +160,32 @@ object PageDiskCache {
     internal var dirOverride: Path? = null
 
     @Volatile
+    internal var deleteFileForTest: ((Path) -> Boolean)? = null
+
+    internal fun estimatedBytesForTest(): Long = synchronized(lock) { estimatedBytes }
+
+    private fun deleteFile(path: Path): Boolean {
+        val hook = deleteFileForTest
+        return if (hook != null) hook(path) else Files.deleteIfExists(path)
+    }
+
+    private fun recalculateBytesLocked(dir: Path) {
+        if (!Files.isDirectory(dir)) {
+            trackedDir = dir
+            estimatedBytes = 0L
+            return
+        }
+        val scanned = runCatching { scanLocked(dir).sumOf { it.size } }.getOrNull()
+        if (scanned != null) {
+            trackedDir = dir
+            estimatedBytes = scanned
+        } else {
+            trackedDir = null
+            estimatedBytes = -1L
+        }
+    }
+
+    @Volatile
     private var maxBytes: Long = DEFAULT_MAX_MB * 1024L * 1024L
 
     fun maxBytes(): Long = maxBytes
@@ -209,7 +235,7 @@ object PageDiskCache {
         if (!Files.isRegularFile(target)) return null
         val bytes = runCatching { Files.readAllBytes(target) }.getOrNull() ?: return null
         if (bytes.isEmpty()) {
-            runCatching { Files.deleteIfExists(target) }
+            runCatching { deleteFile(target) }
             return null
         }
         runCatching {
@@ -286,8 +312,16 @@ object PageDiskCache {
             } else {
                 0L
             }
-            if (runCatching { Files.deleteIfExists(target) }.getOrDefault(false) && trackedDir == dir && estimatedBytes >= 0L) {
-                estimatedBytes = (estimatedBytes - prevSize).coerceAtLeast(0L)
+            val deleted = runCatching { deleteFile(target) }.getOrElse {
+                recalculateBytesLocked(dir)
+                return@synchronized
+            }
+            if (deleted) {
+                if (trackedDir == dir && estimatedBytes >= 0L) {
+                    estimatedBytes = (estimatedBytes - prevSize).coerceAtLeast(0L)
+                }
+            } else if (Files.exists(target)) {
+                recalculateBytesLocked(dir)
             }
         }
     }
@@ -309,27 +343,46 @@ object PageDiskCache {
 
     fun clearAll(): Pair<Int, Long> {
         val dir = rootDir()
-        if (!Files.isDirectory(dir)) return 0 to 0L
         return synchronized(lock) {
+            if (!Files.isDirectory(dir)) {
+                trackedDir = dir
+                estimatedBytes = 0L
+                return@synchronized 0 to 0L
+            }
             if (Files.notExists(dir.resolve(MARKER_NAME))) {
                 AppLog.w("PageDiskCache", "skip clearAll: missing ownership marker in $dir")
                 return@synchronized 0 to 0L
             }
             var count = 0
             var freed = 0L
-            Files.list(dir).use { stream ->
-                stream.forEach { p ->
-                    val name = p.fileName?.toString().orEmpty()
-                    if (Files.isRegularFile(p) && (name.endsWith(IMAGE_EXT) || name.endsWith(".part"))) {
-                        val size = runCatching { Files.size(p) }.getOrDefault(0L)
-                        if (runCatching { Files.deleteIfExists(p) }.getOrDefault(false)) {
-                            if (name.endsWith(IMAGE_EXT)) count++
-                            freed += size
+            var hadDeleteFailure = false
+            val listResult = runCatching {
+                Files.list(dir).use { stream ->
+                    stream.forEach { p ->
+                        val name = p.fileName?.toString().orEmpty()
+                        if (Files.isRegularFile(p) && (name.endsWith(IMAGE_EXT) || name.endsWith(".part"))) {
+                            val size = runCatching { Files.size(p) }.getOrDefault(0L)
+                            val deleted = runCatching { deleteFile(p) }.getOrElse {
+                                hadDeleteFailure = true
+                                false
+                            }
+                            if (deleted) {
+                                if (name.endsWith(IMAGE_EXT)) count++
+                                freed += size
+                            } else if (Files.exists(p)) {
+                                hadDeleteFailure = true
+                            }
                         }
                     }
                 }
             }
-            if (trackedDir == dir) estimatedBytes = 0L
+            // CONSTRAINT: 部分删除失败或目录遍历异常时不得将账本归零，必须在同锁下按磁盘实际剩余文件重算或置脏。
+            if (listResult.isFailure || hadDeleteFailure) {
+                recalculateBytesLocked(dir)
+            } else {
+                trackedDir = dir
+                estimatedBytes = 0L
+            }
             count to freed
         }
     }
@@ -356,18 +409,29 @@ object PageDiskCache {
         val totalBefore = entries.sumOf { it.size }
         val victims = selectEvictions(entries, limit)
         var freed = 0L
+        var hadDeleteFailure = false
         if (victims.isNotEmpty()) {
             val sizeMap = entries.associate { it.name to it.size }
             victims.forEach { name ->
                 val target = dir.resolve(name)
-                if (runCatching { Files.deleteIfExists(target) }.getOrDefault(false)) {
+                val deleted = runCatching { deleteFile(target) }.getOrElse {
+                    hadDeleteFailure = true
+                    false
+                }
+                if (deleted) {
                     freed += sizeMap[name] ?: 0L
+                } else if (Files.exists(target)) {
+                    hadDeleteFailure = true
                 }
             }
         }
-        // CONSTRAINT: 每次驱逐后以实扫总量校准内存账本，避免 trimToLimit() 或外部清理导致 estimatedBytes 永久漂移。
-        trackedDir = dir
-        estimatedBytes = (totalBefore - freed).coerceAtLeast(0L)
+        // CONSTRAINT: 每次驱逐后以实扫总量校准内存账本，删除失败时按磁盘实际剩余文件重算，避免 estimatedBytes 永久漂移。
+        if (hadDeleteFailure) {
+            recalculateBytesLocked(dir)
+        } else {
+            trackedDir = dir
+            estimatedBytes = (totalBefore - freed).coerceAtLeast(0L)
+        }
         return freed
     }
 }

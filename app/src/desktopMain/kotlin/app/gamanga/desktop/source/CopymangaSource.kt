@@ -4,6 +4,7 @@ import app.gamanga.desktop.core.AppLog
 import app.gamanga.desktop.data.hostOf
 import app.gamanga.desktop.data.normalizeBases
 import app.gamanga.desktop.data.renderPath
+import app.gamanga.desktop.data.sanitizePaths
 import app.gamanga.desktop.model.SourceType
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -60,7 +61,11 @@ class CopymangaSource(
     private val pacer: CopyPacer? = null,
 ) : SourceAdapter {
 
-    private val paths: Map<String, String> = COPY_DEFAULT_PATHS + paths
+    private val paths: Map<String, String> = COPY_DEFAULT_PATHS + sanitizePaths(SourceType.COPYMANGA, paths)
+
+    internal fun configuredPaths(): Map<String, String> = paths
+
+    internal fun isNativeApiEnabled(): Boolean = nativeApiEnabled()
 
     private fun path(key: String, vararg vars: Pair<String, String>): String =
         renderPath(paths[key] ?: COPY_DEFAULT_PATHS.getValue(key), vars.toMap())
@@ -85,6 +90,25 @@ class CopymangaSource(
      * 旧响应不能证明本次登录限制按IP绑定或固定一小时解除。
      * UA 本身交给 [Http]（它按源读 `sources.json` 的自定义 UA，默认就是桌面 Chrome）。
      */
+    /** 真正执行浏览器页面导航前的准入：先检熔断、拿限流许可，出站前再复核熔断。 */
+    private suspend fun admitBrowserNavigation() {
+        guard.checkOrThrow()
+        pacer?.acquire()
+        // CONSTRAINT: 等限流许可期间其他请求可能已触发熔断，真正导航前必须再次复核。
+        guard.checkOrThrow()
+    }
+
+    /** 探针调用保护：保留协程取消与拷贝熔断异常，仅吞掉普通抓取失败以走后续回落。 */
+    private suspend fun <T> copyProbeOrNull(block: suspend () -> T): T? = try {
+        block()
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (e: CopyRestrictedException) {
+        throw e
+    } catch (_: Exception) {
+        null
+    }
+
     private fun headers() = mapOf(
         "region" to "1",
         "Referer" to "$webBase/",
@@ -119,6 +143,8 @@ class CopymangaSource(
             }
             return text
         } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: CopyRestrictedException) {
             throw e
         } catch (e: Exception) {
             val failure = when (e) {
@@ -175,6 +201,8 @@ class CopymangaSource(
             val result = try {
                 read()
             } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: CopyRestrictedException) {
                 throw e
             } catch (e: Exception) {
                 restricted = e is CopyApiFailure && e.category == "restricted"
@@ -334,9 +362,7 @@ class CopymangaSource(
                 val json = if (detailReader != null) {
                     sourceOrNull { detailReader.invoke(mangaId) }
                 } else {
-                    pacer?.acquire()
-                    guard.checkOrThrow()
-                    sourceOrNull {
+                    copyProbeOrNull {
                         BrowserProbe.evalJson(
                             url = webBase + path("detail", "id" to pathEncode(mangaId)),
                             expression = COPYMANGA_DETAIL_DOM_JS,
@@ -344,6 +370,7 @@ class CopymangaSource(
                             expectHost = webHost,
                             settleMs = 3_500,
                             stableRoundsRequired = 3,
+                            beforeNavigate = ::admitBrowserNavigation,
                         )
                     }
                 }
@@ -424,9 +451,7 @@ class CopymangaSource(
 
         // **先试直接解密**：页面把整章图片列表放在全局 contentKey 里（AES-CBC），
         // 一次就能拿全，不用滚动、不用等逐张解密。
-        pacer?.acquire()
-        guard.checkOrThrow()
-        val decrypted = sourceOrNull {
+        val decrypted = copyProbeOrNull {
             BrowserProbe.evalJson(
                 url = chapterUrl,
                 expression = COPYMANGA_DECRYPT_JS,
@@ -435,6 +460,7 @@ class CopymangaSource(
                 expectHost = webHost,
                 settleMs = 1_200,
                 lane = 1, // 后台通道：取图/下载不占用交互通道（搜索/详情）
+                beforeNavigate = ::admitBrowserNavigation,
             )
         }
         decrypted?.let(::copyBlockedSignal)?.let { (kind, sec) ->
@@ -449,7 +475,7 @@ class CopymangaSource(
             }
             AppLog.w("Copy", "decrypt returned no urls, shape=${decrypted.take(200)}")
         }
-        val json = sourceOrNull {
+        val json = copyProbeOrNull {
             BrowserProbe.evalJson(
                 url = chapterUrl,
                 expression = COPYMANGA_PAGES_DOM_JS,
@@ -462,6 +488,7 @@ class CopymangaSource(
                 settleMs = 3_000,
                 lane = 1, // 后台通道
                 reusePage = true,
+                beforeNavigate = ::admitBrowserNavigation,
             )
         }
         json?.let(::copyBlockedSignal)?.let { (kind, sec) ->
@@ -498,9 +525,7 @@ class CopymangaSource(
         val json = if (searchReader != null) {
             sourceOrNull { searchReader.invoke(keyword) }
         } else {
-            pacer?.acquire()
-            guard.checkOrThrow()
-            sourceOrNull {
+            copyProbeOrNull {
                 BrowserProbe.evalJson(
                     url = webBase + path("search", "kw" to pathEncode(keyword)),
                     expression = COPYMANGA_SEARCH_DOM_JS,
@@ -514,6 +539,7 @@ class CopymangaSource(
                     // 现在等 1.2s 起评、并且要连续 3 轮一样才收工。
                     settleMs = 1_200,
                     stableRoundsRequired = 3,
+                    beforeNavigate = ::admitBrowserNavigation,
                 )
             }
         }

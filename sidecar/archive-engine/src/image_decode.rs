@@ -1,14 +1,16 @@
 use jxl_oxide::{
-    AllocTracker, EnumColourEncoding, ExtraChannelType, JxlImage, PixelFormat, RenderingIntent,
+    AllocTracker, EnumColourEncoding, ExtraChannelType, InitializeResult, JxlImage, PixelFormat,
+    RenderingIntent,
 };
 use serde::Serialize;
-use std::io::Cursor;
 use std::time::Instant;
 
 pub const MAX_ENCODED_IMAGE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_DECODED_IMAGE_DIM: u32 = 16384;
 const MAX_DECODED_RGBA_BYTES: usize = 256 * 1024 * 1024;
 const MAX_JXL_ALLOC_BYTES: usize = 512 * 1024 * 1024;
+const JXL_HEADER_CHUNK_BYTES: usize = 4096;
+const JXL_STREAM_BATCH_PIXELS: usize = 16_384;
 
 #[derive(Debug, Serialize)]
 pub struct ImageDecodeResponse {
@@ -55,6 +57,14 @@ fn f32_to_u8(v: f32) -> u8 {
 
 /// Decode a JPEG XL (`.jxl`) codestream or ISOBMFF container into tightly packed RGBA8888 bytes.
 pub fn decode_jxl_rgba(input: &[u8]) -> (ImageDecodeResponse, Option<Vec<u8>>) {
+    decode_jxl_rgba_with_budget(input, MAX_JXL_ALLOC_BYTES, MAX_DECODED_RGBA_BYTES)
+}
+
+fn decode_jxl_rgba_with_budget(
+    input: &[u8],
+    max_alloc_bytes: usize,
+    max_rgba_bytes: usize,
+) -> (ImageDecodeResponse, Option<Vec<u8>>) {
     if input.is_empty() {
         return (ImageDecodeResponse::err("Empty JXL input".to_string()), None);
     }
@@ -70,16 +80,40 @@ pub fn decode_jxl_rgba(input: &[u8]) -> (ImageDecodeResponse, Option<Vec<u8>>) {
     }
 
     let started = Instant::now();
-    let mut image = match JxlImage::builder()
-        .alloc_tracker(AllocTracker::with_limit(MAX_JXL_ALLOC_BYTES))
-        .read(Cursor::new(input))
-    {
-        Ok(img) => img,
-        Err(e) => {
-            return (
-                ImageDecodeResponse::err(format!("Failed to parse JXL image: {}", e)),
-                None,
-            );
+    // CONSTRAINT: Parse header incrementally before feeding full frame payload so oversized
+    // dimensions or channel budgets are rejected prior to plane allocation.
+    let mut uninit = JxlImage::builder()
+        .alloc_tracker(AllocTracker::with_limit(max_alloc_bytes))
+        .build_uninit();
+    let mut offset = 0usize;
+    let mut image = loop {
+        let end = (offset + JXL_HEADER_CHUNK_BYTES).min(input.len());
+        if offset < end {
+            if let Err(e) = uninit.feed_bytes(&input[offset..end]) {
+                return (
+                    ImageDecodeResponse::err(format!("Failed to parse JXL image: {}", e)),
+                    None,
+                );
+            }
+            offset = end;
+        }
+        match uninit.try_init() {
+            Ok(InitializeResult::Initialized(img)) => break img,
+            Ok(InitializeResult::NeedMoreData(next)) => {
+                if offset >= input.len() {
+                    return (
+                        ImageDecodeResponse::err("Truncated JXL image header".to_string()),
+                        None,
+                    );
+                }
+                uninit = next;
+            }
+            Err(e) => {
+                return (
+                    ImageDecodeResponse::err(format!("Failed to parse JXL image: {}", e)),
+                    None,
+                );
+            }
         }
     };
 
@@ -99,19 +133,20 @@ pub fn decode_jxl_rgba(input: &[u8]) -> (ImageDecodeResponse, Option<Vec<u8>>) {
         .checked_mul(height as usize)
         .and_then(|px| px.checked_mul(4))
     {
-        Some(len) if len <= MAX_DECODED_RGBA_BYTES => len,
+        Some(len) if len <= max_rgba_bytes => len,
         _ => {
             return (
                 ImageDecodeResponse::err(format!(
                     "JXL decoded RGBA buffer exceeds {} bytes limit ({}x{})",
-                    MAX_DECODED_RGBA_BYTES, width, height
+                    max_rgba_bytes, width, height
                 )),
                 None,
             );
         }
     };
 
-    let ec_count = image.image_header().metadata.ec_info.len();
+    let ec_info = &image.image_header().metadata.ec_info;
+    let ec_count = ec_info.len();
     if ec_count > 16 {
         return (
             ImageDecodeResponse::err(format!(
@@ -123,11 +158,70 @@ pub fn decode_jxl_rgba(input: &[u8]) -> (ImageDecodeResponse, Option<Vec<u8>>) {
     }
 
     let is_cmyk = matches!(image.pixel_format(), PixelFormat::Cmyk | PixelFormat::Cmyka);
+    let is_gray = matches!(image.pixel_format(), PixelFormat::Gray | PixelFormat::Graya);
+    let color_channels = if is_gray { 1usize } else { 3usize };
+    let mut alpha_associated: Option<bool> = None;
+    let mut has_black = false;
+    for ec in ec_info {
+        if alpha_associated.is_none() {
+            if let ExtraChannelType::Alpha {
+                alpha_associated: assoc,
+            } = ec.ty
+            {
+                alpha_associated = Some(assoc);
+            }
+        }
+        if !has_black && is_cmyk && ec.is_black() {
+            has_black = true;
+        }
+    }
+
+    // Account for both the output RGBA buffer and the streaming f32 batch buffer inside max_alloc_bytes.
+    let expected_stream_channels =
+        color_channels + usize::from(has_black) + usize::from(alpha_associated.is_some());
+    let batch_pixels = JXL_STREAM_BATCH_PIXELS.min((width as usize).saturating_mul(height as usize).max(1));
+    let batch_bytes = batch_pixels
+        .saturating_mul(expected_stream_channels)
+        .saturating_mul(std::mem::size_of::<f32>());
+    let total_planes = color_channels.saturating_add(ec_count);
+    let min_plane_bytes = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(total_planes)
+        .saturating_mul(std::mem::size_of::<f32>());
+    if rgba_len
+        .saturating_add(batch_bytes)
+        .saturating_add(min_plane_bytes)
+        > max_alloc_bytes
+    {
+        return (
+            ImageDecodeResponse::err(format!(
+                "JXL working memory exceeds {} bytes budget ({}x{}, {} channels)",
+                max_alloc_bytes, width, height, total_planes
+            )),
+            None,
+        );
+    }
+
     let has_custom_icc = image.original_icc().is_some();
     if !is_cmyk && !has_custom_icc {
         // CONSTRAINT: Request sRGB explicitly for enum-profile images (linear / Display P3 / Rec.2020),
         // but skip when custom ICC is embedded since jxl-oxide without CMS fails conversion on custom ICC profiles.
         image.request_color_encoding(EnumColourEncoding::srgb(RenderingIntent::Relative));
+    }
+
+    if offset < input.len() {
+        if let Err(e) = image.feed_bytes(&input[offset..]) {
+            return (
+                ImageDecodeResponse::err(format!("Failed to parse JXL frame data: {}", e)),
+                None,
+            );
+        }
+    }
+    if let Err(e) = image.finalize() {
+        return (
+            ImageDecodeResponse::err(format!("Failed to finalize JXL stream: {}", e)),
+            None,
+        );
     }
 
     let render = match image.render_frame(0) {
@@ -140,64 +234,94 @@ pub fn decode_jxl_rgba(input: &[u8]) -> (ImageDecodeResponse, Option<Vec<u8>>) {
         }
     };
 
-    let fb = render.image_all_channels();
-    let fb_w = fb.width();
-    let fb_h = fb.height();
-    let channels = fb.channels();
-    let samples = fb.buf();
-    let is_gray = matches!(image.pixel_format(), PixelFormat::Gray | PixelFormat::Graya)
-        || (channels > 0 && channels < 3);
-    let color_channels = if is_gray { 1usize } else { 3usize };
-    let ec_info = &image.image_header().metadata.ec_info;
-    let mut alpha_offset: Option<(usize, bool)> = None;
-    let mut black_offset: Option<usize> = None;
-    for (idx, ec) in ec_info.iter().enumerate() {
-        if alpha_offset.is_none() {
-            if let ExtraChannelType::Alpha { alpha_associated } = ec.ty {
-                alpha_offset = Some((color_channels + idx, alpha_associated));
-            }
-        }
-        if black_offset.is_none() && ec.is_black() {
-            black_offset = Some(color_channels + idx);
-        }
-    }
+    // CONSTRAINT: Stream pixels through a fixed-size batch buffer via `render.stream()` instead of
+    // `render.image_all_channels()` so full-frame f32 interleaving never bypasses the memory budget.
+    let mut stream = render.stream();
+    let stream_w = stream.width();
+    let stream_h = stream.height();
+    let channels = stream.channels() as usize;
+    let black_offset = if is_cmyk && has_black {
+        Some(color_channels)
+    } else {
+        None
+    };
+    let alpha_offset = alpha_associated.map(|assoc| {
+        (
+            color_channels + usize::from(black_offset.is_some()),
+            assoc,
+        )
+    });
 
-    let expected_pixels = fb_w.saturating_mul(fb_h);
-    if fb_w != width as usize || fb_h != height as usize || channels < color_channels {
+    if stream_w != width || stream_h != height || channels < color_channels {
         return (
             ImageDecodeResponse::err(format!(
-                "JXL framebuffer shape mismatch ({}x{}x{} vs {}x{})",
-                fb_w, fb_h, channels, width, height
+                "JXL stream shape mismatch ({}x{}x{} vs {}x{})",
+                stream_w, stream_h, channels, width, height
             )),
             None,
         );
     }
-    if samples.len() < expected_pixels.saturating_mul(channels) {
+
+    let expected_pixels = (width as usize).saturating_mul(height as usize);
+    let mut rgba = vec![255u8; rgba_len];
+    let mut batch = vec![0.0f32; batch_pixels.saturating_mul(channels)];
+    let mut written_pixels = 0usize;
+
+    {
+        let (dst_px, _) = rgba.as_chunks_mut::<4>();
+        while written_pixels < expected_pixels {
+            let samples_written = stream.write_to_buffer(&mut batch);
+            if samples_written == 0 {
+                break;
+            }
+            let px_count = (samples_written / channels).min(expected_pixels - written_pixels);
+            let src_slice = &batch[..px_count * channels];
+            let dst_slice = &mut dst_px[written_pixels..written_pixels + px_count];
+            convert_jxl_batch_to_rgba(
+                src_slice,
+                dst_slice,
+                channels,
+                is_gray,
+                is_cmyk,
+                black_offset,
+                alpha_offset,
+            );
+            written_pixels += px_count;
+        }
+    }
+
+    if written_pixels != expected_pixels {
         return (
-            ImageDecodeResponse::err("JXL framebuffer truncated".to_string()),
+            ImageDecodeResponse::err(format!(
+                "JXL stream truncated ({} of {} pixels)",
+                written_pixels, expected_pixels
+            )),
             None,
         );
     }
 
-    let mut rgba = vec![255u8; rgba_len];
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    (ImageDecodeResponse::ok(width, height, elapsed_ms), Some(rgba))
+}
+
+fn convert_jxl_batch_to_rgba(
+    samples: &[f32],
+    dst_px: &mut [[u8; 4]],
+    channels: usize,
+    is_gray: bool,
+    is_cmyk: bool,
+    black_offset: Option<usize>,
+    alpha_offset: Option<(usize, bool)>,
+) {
     if !is_gray && !is_cmyk && alpha_offset.is_none() {
-        let (dst_px, _) = rgba.as_chunks_mut::<4>();
-        for (px, dst) in samples
-            .chunks_exact(channels)
-            .take(expected_pixels)
-            .zip(dst_px.iter_mut())
-        {
+        for (px, dst) in samples.chunks_exact(channels).zip(dst_px.iter_mut()) {
             dst[0] = f32_to_u8(px[0]);
             dst[1] = f32_to_u8(px[1]);
             dst[2] = f32_to_u8(px[2]);
+            dst[3] = 255;
         }
     } else {
-        let (dst_px, _) = rgba.as_chunks_mut::<4>();
-        for (px, dst) in samples
-            .chunks_exact(channels)
-            .take(expected_pixels)
-            .zip(dst_px.iter_mut())
-        {
+        for (px, dst) in samples.chunks_exact(channels).zip(dst_px.iter_mut()) {
             let (mut r, mut g, mut b) = if is_gray {
                 (px[0], px[0], px[0])
             } else if is_cmyk {
@@ -237,9 +361,6 @@ pub fn decode_jxl_rgba(input: &[u8]) -> (ImageDecodeResponse, Option<Vec<u8>>) {
             dst[3] = a;
         }
     }
-
-    let elapsed_ms = started.elapsed().as_millis() as u64;
-    (ImageDecodeResponse::ok(width, height, elapsed_ms), Some(rgba))
 }
 
 #[cfg(test)]
@@ -263,5 +384,13 @@ mod tests {
         assert_eq!(f32_to_u8(1.0), 255);
         assert_eq!(f32_to_u8(2.0), 255);
         assert_eq!(f32_to_u8(f32::NAN), 0);
+    }
+
+    #[test]
+    fn jxl_decode_rejects_oversized_encoded_input_before_parsing() {
+        let oversized = vec![0u8; MAX_ENCODED_IMAGE_BYTES + 1];
+        let (resp, buf) = decode_jxl_rgba(&oversized);
+        assert!(!resp.ok && buf.is_none());
+        assert!(resp.error.unwrap_or_default().contains("safety limit"));
     }
 }

@@ -253,13 +253,13 @@ fun HistoryScreen(
                 }
             }
         )
-        // 回撤窗口结束后，若该封面不再被书架/阅读历史/浏览历史引用，则清理本地持久化封面文件
+        // 回撤窗口结束后，若该封面不再被任何书目来源引用，则清理本地持久化封面文件
         val coverUrl = entry.coverUrl
         if (!coverUrl.isNullOrBlank()) {
             scope.launch {
                 delay(6500L)
                 withContext(Dispatchers.IO) {
-                    val active = CoverCache.collectActiveCoverUrls(repository)
+                    val active = CoverCache.collectActiveCoverUrls(repository, downloadManager = downloadManager)
                     CoverCache.evictIfUnreferenced(listOf(coverUrl), active)
                 }
             }
@@ -402,7 +402,7 @@ fun HistoryScreen(
                                 if (coverUrls.isNotEmpty()) {
                                     scope.launch {
                                         withContext(Dispatchers.IO) {
-                                            val active = CoverCache.collectActiveCoverUrls(repository)
+                                            val active = CoverCache.collectActiveCoverUrls(repository, downloadManager = downloadManager)
                                             CoverCache.evictIfUnreferenced(coverUrls, active)
                                         }
                                     }

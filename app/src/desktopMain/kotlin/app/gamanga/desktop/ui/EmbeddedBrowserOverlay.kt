@@ -1,6 +1,5 @@
 package app.gamanga.desktop.ui
 
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -44,8 +43,6 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.foundation.focusable
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.painter.BitmapPainter
-import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.isAltPressed
 import androidx.compose.ui.input.pointer.isCtrlPressed
@@ -66,6 +63,7 @@ import app.gamanga.desktop.core.resolveEventWindow
 import app.gamanga.desktop.core.suspendRunCatching
 import app.gamanga.desktop.core.webview.CefRuntime
 import app.gamanga.desktop.core.webview.JcefWebViewHost
+import app.gamanga.desktop.core.webview.createAndHandOffHost
 import app.gamanga.desktop.model.ShortcutAction
 import app.gamanga.desktop.model.ShortcutStore
 import app.gamanga.desktop.ui.shell.LocalComposeWindow
@@ -197,26 +195,28 @@ private fun BrowserContent(
     var buildError by remember(url) { mutableStateOf<String?>(null) }
     var attempt by remember(url) { mutableIntStateOf(0) }
 
+    // CONSTRAINT: 在宿主发布点绑定 DisposableEffect，避免交接完成后尚未进入 BrowserBody 即退出组合时漏关。
+    DisposableEffect(host) {
+        val owned = host
+        onDispose { owned?.close() }
+    }
+
     LaunchedEffect(url, attempt) {
         host = null
         buildError = null
-        // CONSTRAINT: JcefWebViewHost 构造是阻塞 JNI 调用；若在创建期间覆盖层关闭触发协程取消，
-        // 必须在 IO 线程返回时立即 close 释放原生实例，否则会泄漏 CEF 浏览器上下文。
+        // CONSTRAINT: 通过显式「已创建 / 已交接」状态机在 IO 构造并原子交接回主线程；
+        // 构造期或切回主线程窗口内发生取消或异常时，确保宿主恰好释放一次，不泄漏也不重复关闭。
         val built = suspendRunCatching {
-            withContext(Dispatchers.IO) {
-                val created = JcefWebViewHost(url, initialCookies = initialCookies)
-                if (!isActive) {
-                    runCatching { created.close() }
-                    throw CancellationException("browser overlay closed before host ready")
-                }
-                created
-            }
+            createAndHandOffHost(
+                createDispatcher = Dispatchers.IO,
+                create = { JcefWebViewHost(url, initialCookies = initialCookies) },
+                handOff = { created -> host = created },
+            )
         }
-        built.onSuccess { host = it }
-            .onFailure {
-                AppLog.w("Browser", "创建 WebView 失败 url=$url", it)
-                buildError = it.message ?: it::class.simpleName ?: "未知错误"
-            }
+        built.onFailure {
+            AppLog.w("Browser", "创建 WebView 失败 url=$url", it)
+            buildError = it.message ?: it::class.simpleName ?: "未知错误"
+        }
     }
 
     val ready = host
@@ -541,12 +541,9 @@ private fun BrowserCanvas(
     // 早期用「帧序号 + 每 vsync 轮询」，在 240Hz 屏上等于每秒逼出 240 次无意义呈现，
     // 与 CEF 的 paint 节奏拍频，是 G-Sync 闪烁的来源之一。
     val frame by host.frameFlow.collectAsState()
-    val painter: Painter? = frame?.let { remember(it) { BitmapPainter(it) } }
 
-    if (painter != null) {
-        Image(
-            painter = painter,
-            contentDescription = "内嵌浏览器",
+    if (frame != null) {
+        androidx.compose.foundation.Canvas(
             modifier = Modifier
                 .fillMaxSize()
                 .pointerInput(host) {
@@ -558,8 +555,9 @@ private fun BrowserCanvas(
                             // 每次事件取当前帧尺寸：窗口放大/缩小后帧尺寸会变，
                             // 沿用启动时的尺寸会让坐标整体错位（点不到想要的元素）
                             val img = host.frame()
-                            val bw = img?.width ?: 1
-                            val bh = img?.height ?: 1
+                            val metrics = host.frameMetrics.value
+                            val bw = (img?.width ?: metrics.width).coerceAtLeast(1)
+                            val bh = (img?.height ?: metrics.height).coerceAtLeast(1)
                             val bx = (pos.x * bw / size.width).toInt().coerceIn(0, bw - 1)
                             val by = (pos.y * bh / size.height).toInt().coerceIn(0, bh - 1)
                             val modifiers = modifiersOf(event.keyboardModifiers)
@@ -630,7 +628,12 @@ private fun BrowserCanvas(
                         }
                     }
                 }
-        )
+        ) {
+            val current = frame ?: return@Canvas
+            val dstW = size.width.roundToInt().coerceAtLeast(1)
+            val dstH = size.height.roundToInt().coerceAtLeast(1)
+            drawImage(image = current, dstSize = IntSize(dstW, dstH))
+        }
     } else {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             CircularProgressIndicator(Modifier.size(32.dp), color = Tokens.Color.Indicator)

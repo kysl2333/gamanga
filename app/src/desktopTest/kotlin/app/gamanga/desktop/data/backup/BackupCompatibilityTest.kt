@@ -381,4 +381,26 @@ class BackupCompatibilityTest {
             SettingsConfigCodec.decodeSettingsJson(breakingImplicit)
         }
     }
+
+    @Test
+    fun syncTombstonesField_isOptionalForOlderBackupsAndRoundTripsWhenPresent() {
+        val withoutTombstones = BackupSnapshot(
+            manga = listOf(BackupMangaRecord("k:1", "旧版漫画", "KOMIIC", "1", null, null, null, 100L)),
+        )
+        val encodedPlain = encodeBackupSnapshotJson(withoutTombstones).toString(Charsets.UTF_8)
+        assertFalse(encodedPlain.contains("syncTombstones"), "无墓碑时应省略可选字段保持旧版兼容")
+        val decodedPlain = parseBackupSnapshotJson(encodedPlain)
+        assertTrue(decodedPlain.syncTombstones.isEmpty())
+
+        val withTombstones = withoutTombstones.copy(
+            syncTombstones = listOf(
+                BackupSyncTombstoneRecord(LibraryRepository.SYNC_ENTITY_FAVORITE, "k:1", 0, 5_000L),
+                BackupSyncTombstoneRecord(LibraryRepository.SYNC_ENTITY_TAG, "sci-fi", 0, 6_000L),
+            ),
+        )
+        val encodedWith = encodeBackupSnapshotJson(withTombstones).toString(Charsets.UTF_8)
+        val decodedWith = parseBackupSnapshotJson(encodedWith)
+        assertEquals(2, decodedWith.syncTombstones.size)
+        assertEquals(withTombstones.syncTombstones, decodedWith.syncTombstones)
+    }
 }

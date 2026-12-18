@@ -108,6 +108,7 @@ internal fun ChapterSkeleton() {
 @Composable
 internal fun DownloadToolbar(
     selectedCount: Int,
+    showDownload: Boolean = true,
     onSelectAll: () -> Unit,
     onClearSelection: () -> Unit,
     onSelectAllUncached: () -> Unit,
@@ -120,7 +121,9 @@ internal fun DownloadToolbar(
         Row(verticalAlignment = Alignment.CenterVertically) {
             TextAction(text = "全选", onClick = onSelectAll)
             TextAction(text = "取消全选", onClick = onClearSelection)
-            TextAction(text = "全选未缓存", onClick = onSelectAllUncached)
+            if (showDownload) {
+                TextAction(text = "全选未缓存", onClick = onSelectAllUncached)
+            }
             Spacer(Modifier.weight(1f))
             MixText(
                 text = "已选 $selectedCount 话",
@@ -133,7 +136,9 @@ internal fun DownloadToolbar(
             TextAction(text = "取消", onClick = onCancel)
             TextAction(text = "标记未读", onClick = onMarkUnread)
             TextAction(text = "标记已读", onClick = onMarkRead)
-            TextAction(text = "开始下载", onClick = onStart, idleColor = Tokens.Color.AccentText)
+            if (showDownload) {
+                TextAction(text = "开始下载", onClick = onStart, idleColor = Tokens.Color.AccentText)
+            }
         }
     }
 }

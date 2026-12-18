@@ -25,6 +25,7 @@ import kotlin.concurrent.thread
  */
 internal class SingleInstanceGuard(
     private val lockDir: Path = defaultLockDir(),
+    private val workingDir: Path = Paths.get("").toAbsolutePath().normalize(),
 ) {
     private val lockFile: Path = lockDir.resolve("instance.lock")
     private val ipcFile: Path = lockDir.resolve("instance.ipc")
@@ -206,11 +207,14 @@ internal class SingleInstanceGuard(
         val token = raw.substringAfter(':', "")
         if (port !in 1..65535 || token.isBlank()) return false
 
-        val cleanOpenPath = initialOpenPath?.trim()?.takeIf {
-            it.isNotEmpty() && !it.contains('\n') && !it.contains('\r') && !it.contains('\u0000')
-        }
-        val payload = if (cleanOpenPath != null) {
-            "OPEN $token $cleanOpenPath\n"
+        // CONSTRAINT: 第二实例与主实例工作目录可能不同，必须在发送端按自身 workingDir 解析为规范化绝对路径并核验扩展名。
+        val resolvedOpenPath = WindowsFileAssociation.resolveOpenArchivePath(initialOpenPath, workingDir)
+            ?.toString()
+            ?.takeIf {
+                it.isNotEmpty() && !it.contains('\n') && !it.contains('\r') && !it.contains('\u0000')
+            }
+        val payload = if (resolvedOpenPath != null) {
+            "OPEN $token $resolvedOpenPath\n"
         } else {
             "ACTIVATE $token\n"
         }

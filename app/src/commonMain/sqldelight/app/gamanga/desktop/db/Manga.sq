@@ -467,6 +467,9 @@ DELETE FROM appPrefs WHERE key <> 'download.root';
 selectAllManga:
 SELECT * FROM manga WHERE inLibrary = 1 OR isFavorite = 1;
 
+selectAllMangaRows:
+SELECT * FROM manga;
+
 -- 单本是否存在（2026-10-29 R-159：标记已读补行前判断外键目标在不在）
 selectMangaById:
 SELECT * FROM manga WHERE id = ?;
@@ -568,6 +571,14 @@ WHERE m.inLibrary = 1
     OR c.id IN (SELECT chapterId FROM readingProgress)
   );
 
+selectChaptersForBackup:
+SELECT DISTINCT c.id, c.mangaId, c.name, c.chapterIndex, c.isRead, c.lastOpenedAt, c.pageCount
+FROM chapter c
+WHERE c.isRead = 1
+   OR c.lastOpenedAt > 0
+   OR c.id IN (SELECT chapterId FROM readingProgress)
+   OR c.id IN (SELECT chapterId FROM bookmark);
+
 mergeChapterReadState:
 UPDATE chapter
 SET isRead = CASE WHEN :isRead = 1 THEN 1 ELSE isRead END,
@@ -667,6 +678,15 @@ SELECT * FROM tag ORDER BY createdAt ASC, name ASC;
 selectTagByNormalizedName:
 SELECT * FROM tag WHERE normalizedName = ? LIMIT 1;
 
+selectTagById:
+SELECT * FROM tag WHERE id = ? LIMIT 1;
+
+selectMangaTagsWithNormByManga:
+SELECT mt.mangaId, mt.tagId, t.normalizedName
+FROM mangaTag mt
+JOIN tag t ON t.id = mt.tagId
+WHERE mt.mangaId = ?;
+
 insertTagOrIgnore:
 INSERT OR IGNORE INTO tag (id, name, normalizedName, createdAt) VALUES (?, ?, ?, ?);
 
@@ -717,3 +737,29 @@ DELETE FROM smartCollection WHERE id = ?;
 
 clearAllSmartCollections:
 DELETE FROM smartCollection;
+
+-- ---- 双向同步变更与墓碑台账（v16）----
+
+CREATE TABLE syncTombstone (
+  entityType TEXT NOT NULL,
+  entityKey TEXT NOT NULL,
+  state INTEGER NOT NULL DEFAULT 0,
+  updatedAt INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (entityType, entityKey)
+);
+CREATE INDEX syncTombstone_updatedAt ON syncTombstone(updatedAt);
+
+selectAllSyncTombstones:
+SELECT entityType, entityKey, state, updatedAt FROM syncTombstone;
+
+selectSyncTombstone:
+SELECT entityType, entityKey, state, updatedAt FROM syncTombstone WHERE entityType = ? AND entityKey = ? LIMIT 1;
+
+upsertSyncTombstone:
+INSERT OR REPLACE INTO syncTombstone (entityType, entityKey, state, updatedAt) VALUES (?, ?, ?, ?);
+
+deleteSyncTombstonesOlderThan:
+DELETE FROM syncTombstone WHERE updatedAt > 0 AND updatedAt < ?;
+
+clearAllSyncTombstones:
+DELETE FROM syncTombstone;

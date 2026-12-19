@@ -7,13 +7,13 @@
 **面向 Windows 的现代化桌面漫画阅读器 · Rust 双核驱动 · JDK 25 零 JNA · 全链路 GPU 加速**
 
 <p>
-  <a href="https://github.com/kysl2333/gamanga/releases/tag/v1.5.0"><img src="https://img.shields.io/github/v/release/kysl2333/gamanga?label=Release&color=0A84FF&style=for-the-badge" alt="Release" /></a>
-  <a href="https://github.com/kysl2333/gamanga/releases/tag/v1.5.0"><img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D6?style=for-the-badge&logo=windows" alt="Windows x64" /></a>
+  <a href="https://github.com/kysl2333/gamanga/releases/tag/v1.6.0"><img src="https://img.shields.io/github/v/release/kysl2333/gamanga?label=Release&color=0A84FF&style=for-the-badge" alt="Release" /></a>
+  <a href="https://github.com/kysl2333/gamanga/releases/tag/v1.6.0"><img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D6?style=for-the-badge&logo=windows" alt="Windows x64" /></a>
   <a href="#从源码构建"><img src="https://img.shields.io/badge/Kotlin%20%2B%20Compose%20%2B%20Rust-JDK%2025-7F52FF?style=for-the-badge&logo=kotlin" alt="Tech Stack" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-34C759?style=for-the-badge" alt="License" /></a>
 </p>
 
-[立即下载 v1.5.0](https://github.com/kysl2333/gamanga/releases/tag/v1.5.0) · [效果预览](#界面与效果预览) · [核心功能](#核心功能) · [发行包对比](#下载与运行) · [更新日志](CHANGELOG.md) · [从源码构建](#从源码构建)
+[立即下载](https://github.com/kysl2333/gamanga/releases/tag/v1.5.0) · [效果预览](#界面与效果预览) · [核心功能](#核心功能) · [发行包对比](#下载与运行) · [更新日志](CHANGELOG.md) · [从源码构建](#从源码构建)
 
 </div>
 

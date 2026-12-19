@@ -3049,6 +3049,11 @@ class LibraryRepository(private val db: GamangaDatabase) {
         writeScope.launch { queries.upsertPref(key, value) }
     }
 
+    /** 阻塞等待单线程异步写队列中的前置任务全部落盘（用于配置导出或测试一致性）。 */
+    fun flushAsyncWrites() {
+        runCatching { writeExecutor.submit {}.get(5, java.util.concurrent.TimeUnit.SECONDS) }
+    }
+
     fun isCopymangaDownloadAllowed(): Boolean = getPref(PREF_ALLOW_COPYMANGA_DOWNLOAD) == "1"
 
     fun setCopymangaDownloadAllowed(allow: Boolean) {

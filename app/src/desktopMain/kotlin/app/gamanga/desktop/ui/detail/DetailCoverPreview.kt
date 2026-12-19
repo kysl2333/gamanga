@@ -59,6 +59,8 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -650,6 +652,7 @@ fun DetailCoverPreview(
                 .align(Alignment.TopEnd)
                 .padding(20.dp)
                 .size(36.dp)
+                .semantics { contentDescription = "关闭图片预览" }
                 .pressScale(closeInteraction, reduced)
                 .shadow(4.dp, CircleShape)
                 .clip(CircleShape)

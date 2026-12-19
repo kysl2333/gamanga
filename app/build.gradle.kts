@@ -105,7 +105,7 @@ sqldelight {
 }
 
 // CONSTRAINT: 测试 JVM 必须与 application.jvmArgs 保持相同的 --add-opens，
-// 否则 JCEF OSR 反射 sun.awt 完成 WGL 像素格式匹配会失败；CEF 首次初始化较慢，需保留 5 分钟超时。
+// 否则 JCEF OSR 反射 sun.awt 完成 WGL 像素格式匹配会失败；全量单测近千项且含 Compose 渲染，预留 10 分钟超时。
 tasks.withType<Test>().configureEach {
     jvmArgs(
         "-XX:+UseCompactObjectHeaders",
@@ -113,7 +113,7 @@ tasks.withType<Test>().configureEach {
         "--add-opens=java.desktop/sun.awt=ALL-UNNAMED",
         "--add-opens=java.desktop/sun.awt.windows=ALL-UNNAMED",
     )
-    timeout.set(Duration.ofMinutes(5))
+    timeout.set(Duration.ofMinutes(10))
     System.getProperty("gamanga.adblock")?.let { systemProperty("gamanga.adblock", it) }
     System.getProperty("gamanga.contract")?.let { systemProperty("gamanga.contract", it) }
     System.getProperty("gamanga.network")?.let { systemProperty("gamanga.network", it) }

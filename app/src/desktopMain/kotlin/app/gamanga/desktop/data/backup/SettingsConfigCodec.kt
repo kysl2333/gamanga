@@ -339,8 +339,10 @@ object SettingsConfigCodec {
     }
 
     /** 从仓库导出纯配置 JSON。 */
-    fun exportFromRepository(repository: LibraryRepository): String =
-        encodeSettingsJson(repository.allPrefs())
+    fun exportFromRepository(repository: LibraryRepository): String {
+        repository.flushAsyncWrites()
+        return encodeSettingsJson(repository.allPrefs())
+    }
 
     /** 将纯配置 JSON 事务落库并按变更键派发运行期服务热刷新。 */
     fun importToRepository(repository: LibraryRepository, rawJson: String): SettingsImportReport {

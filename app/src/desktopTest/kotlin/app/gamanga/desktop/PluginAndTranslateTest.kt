@@ -473,6 +473,7 @@ class PluginAndTranslateTest {
             setOf(
                 LocalOcrPackId.INPAINT_LAMA_INT8,
                 LocalOcrPackId.DETECTOR_FAST,
+                LocalOcrPackId.PANEL_DETECTOR,
             ),
             optionals,
         )

@@ -53,9 +53,15 @@ class RecommendUiTest {
                 }
             }
         } }
+        val visibleItems = app.gamanga.desktop.core.visibleDockItemsFor(app.gamanga.desktop.core.AppModeSettings())
+        assertTrue(visibleItems.size >= 2)
+        val firstBounds = rule.onNodeWithContentDescription(visibleItems[0].label).fetchSemanticsNode().boundsInRoot
+        val secondBounds = rule.onNodeWithContentDescription(visibleItems[1].label).fetchSemanticsNode().boundsInRoot
+        // CONSTRAINT: 通过前两颗按钮的实际语义中心动态计算 6dp 空隙中点，避免 Dock 项数变化后坐标落到非激活按钮上触发无限悬停水波动画导致 runOnIdle 挂起。
+        val gapCenterX = (firstBounds.center.x + secondBounds.center.x) / 2f
+        val gapCenterY = (firstBounds.center.y + secondBounds.center.y) / 2f
         rule.onNodeWithTag("shell-test").performMouseInput {
-            // 底部栏对称居中（6 项时胶囊宽 8*2+44*6+6*5=310dp），800dp 窗口下胶囊左边缘 245dp，首个 44dp 按钮后 6dp 空隙中心在 300dp。
-            click(androidx.compose.ui.geometry.Offset(300.dp.toPx(), 548.dp.toPx()))
+            click(androidx.compose.ui.geometry.Offset(gapCenterX, gapCenterY))
         }
         rule.runOnIdle { assertEquals(0, clicks) }
     }

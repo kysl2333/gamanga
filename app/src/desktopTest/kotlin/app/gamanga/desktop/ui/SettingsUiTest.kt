@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.CompositionLocalProvider
@@ -140,7 +141,7 @@ class SettingsUiTest {
         val leftDp = with(rule.density) {
             rule.onNodeWithText("内容").fetchSemanticsNode().boundsInRoot.left.toDp().value
         }
-        val expected = 24f + ((rootWidthDp - 48f - 760f) / 2f)
+        val expected = 36f + ((rootWidthDp - 72f - 840f).coerceAtLeast(0f) / 2f)
         assertEquals(expected, leftDp, 2f)
     }
 
@@ -211,7 +212,7 @@ class SettingsUiTest {
             rule.setContent {
                 MaterialTheme {
                     Box(Modifier.size(900.dp, 720.dp)) {
-                        Column {
+                        Column(Modifier.verticalScroll(rememberScrollState())) {
                             GeneralSettingsSection(repository = repo, say = { _, _ -> })
                         }
                     }
@@ -219,11 +220,11 @@ class SettingsUiTest {
             }
             rule.onNodeWithText("搜索页作为二级页返回主页").assertExists()
             rule.onNodeWithText("常驻系统托盘").assertExists()
-            rule.onAllNodes(isToggleable()).onLast().performClick()
+            rule.onAllNodes(isToggleable()).onLast().performScrollTo().performClick()
             rule.waitForIdle()
             assertTrue(BossKeyTray.closeToTray)
             rule.waitUntil(2_000) { repo.getPref(LibraryRepository.PREF_CLOSE_TO_TRAY) == "1" }
-            rule.onAllNodes(isToggleable()).onLast().performClick()
+            rule.onAllNodes(isToggleable()).onLast().performScrollTo().performClick()
             rule.waitForIdle()
             assertFalse(BossKeyTray.closeToTray)
             rule.waitUntil(2_000) { repo.getPref(LibraryRepository.PREF_CLOSE_TO_TRAY) == "0" }

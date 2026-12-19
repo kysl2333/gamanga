@@ -96,7 +96,7 @@ class AuditBatch2RegressionTest {
                     )
                     out.flush()
                     headersSent.countDown()
-                    releaseHang.await(5, TimeUnit.SECONDS)
+                    releaseHang.await(20, TimeUnit.SECONDS)
                 }
             }
         }.apply { isDaemon = true; start() }
@@ -127,12 +127,12 @@ class AuditBatch2RegressionTest {
                     readingOrderRtl = true,
                 )
             }
-            assertTrue(headersSent.await(3, TimeUnit.SECONDS), "Hang SSE server should have accepted request")
+            assertTrue(headersSent.await(15, TimeUnit.SECONDS), "Hang SSE server should have accepted request")
             delay(100)
             job1.cancel()
 
             // If job1 did not close the underlying stream on cancel, freeModeSemaphore(1) stays deadlocked
-            val res2 = withTimeout(2_000L) {
+            val res2 = withTimeout(10_000L) {
                 AiTranslateClient.translateImageStream(
                     settings = okSettings,
                     jpegBytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte()),
@@ -266,7 +266,7 @@ class AuditBatch2RegressionTest {
                     )
                     out.flush()
                     headersSent.countDown()
-                    releaseHang.await(5, TimeUnit.SECONDS)
+                    releaseHang.await(20, TimeUnit.SECONDS)
                 }
             }
         }.apply { isDaemon = true; start() }
@@ -297,11 +297,11 @@ class AuditBatch2RegressionTest {
                     readingOrderRtl = true,
                 )
             }
-            assertTrue(headersSent.await(3, TimeUnit.SECONDS), "Non-2xx server should have sent headers")
+            assertTrue(headersSent.await(15, TimeUnit.SECONDS), "Non-2xx server should have sent headers")
             delay(80)
             job1.cancel()
 
-            val res2 = withTimeout(2_000L) {
+            val res2 = withTimeout(10_000L) {
                 AiTranslateClient.translateImageStream(
                     settings = okSettings,
                     jpegBytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte()),

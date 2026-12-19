@@ -3,6 +3,7 @@ package app.gamanga.desktop.source
 import app.gamanga.desktop.core.AppLog
 import app.gamanga.desktop.data.normalizeBases
 import app.gamanga.desktop.data.renderPath
+import app.gamanga.desktop.data.sanitizePaths
 import app.gamanga.desktop.model.SourceType
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -48,7 +49,7 @@ class MangabzSource(
     /** 「的」在 MangaBZ 有结果（实测 12 条），「测试」不一定。 */
     override val probeKeyword: String = "的"
 
-    private val paths: Map<String, String> = MANGABZ_DEFAULT_PATHS + paths
+    private val paths: Map<String, String> = MANGABZ_DEFAULT_PATHS + sanitizePaths(SourceType.MANGABZ, paths)
 
     /** 渲染一条路径模板（`{kw}`/`{id}`）。 */
     private fun pathOf(key: String, vararg vars: Pair<String, String>): String =
@@ -433,8 +434,7 @@ internal fun parseMangabzSearch(html: String): List<SourceManga> {
  * 详情页 → 漫画信息 + 章节列表。
  *
  * 真实结构（实测 `/157bz/`）：
- * - 标题：`class="detail-info-title"` 里是干净书名（`<title>` 是 SEO 串
- * 「黑執事漫畫_230已更新_黑執事漫畫在線閱讀」，不能直接用—— *   用户实测「名字叫黑执事，详情页显示一堆无关文字」）
+ * - 标题：`class="detail-info-title"` 里是干净书名（`<title>` 含 SEO 拼接串，不能直接作为书名）
  * - 封面：`img.detail-info-cover`（页面里第一个 img 是网站 logo，不能取首个）
  * - 章节：每话两个链接（「开始阅读」按钮区 `detail-info-btn-1` + 章节
  *   列表区 `detail-list-form-item`，232 话全量在 HTML）——限定列表区匹配

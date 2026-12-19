@@ -4,8 +4,7 @@ package app.gamanga.desktop.model
 enum class ReaderMode(val label: String) {
     /**
      * 竖向连续滚动（默认，适合条漫与常规页漫）。
-     * 实测改叫「条漫模式」；又要求去掉「模式」两字
-     * （按钮上就写「条漫」）。内部枚举名保持 VERTICAL 不动（prefs 里存的是 name）。
+     * CONSTRAINT: 内部枚举名保持 VERTICAL 不变以兼容既有偏好持久化值。
      */
     VERTICAL("条漫"),
 
@@ -30,6 +29,29 @@ enum class ReaderDirection(val label: String) {
     }
 }
 
+/** AI 分镜阅读顺序（独立于翻译与超分，可覆盖阅读器翻页方向）。 */
+enum class GuidedDirectionMode(val label: String, val shortLabel: String) {
+    FOLLOW_READER("跟随阅读器", "跟随"),
+    RTL("日漫 右→左", "右→左"),
+    LTR("美漫 左→右", "左→右");
+
+    companion object {
+        fun of(value: String?): GuidedDirectionMode =
+            entries.firstOrNull { it.name == value } ?: FOLLOW_READER
+    }
+}
+
+/** 分镜开启时的鼠标滚轮行为，独立于阅读器默认翻页设置。 */
+enum class GuidedWheelMode(val label: String) {
+    STEP_PANEL("切分镜"),
+    FLIP_PAGE("直接翻页");
+
+    companion object {
+        fun of(value: String?): GuidedWheelMode =
+            entries.firstOrNull { it.name == value } ?: STEP_PANEL
+    }
+}
+
 /**
  * 阅读器显示设置。
  *
@@ -44,6 +66,7 @@ data class ReaderSettings(
     val coverOffset: Boolean = false,
     val doublePageGapDp: Int = DEFAULT_DOUBLE_PAGE_GAP_DP,
     val antiMoire: Boolean = true,
+    val guidedView: Boolean = false,
 ) {
     fun zoomIn() = copy(zoom = (zoom + ZOOM_STEP).coerceAtMost(ZOOM_MAX))
     fun zoomOut() = copy(zoom = (zoom - ZOOM_STEP).coerceAtLeast(ZOOM_MIN))
@@ -66,6 +89,12 @@ data class ReaderSettings(
         const val KEY_MANGA_DOUBLE_PAGE_GAP_PREFIX = "reader.mangaDoublePageGap."
         const val KEY_ANTI_MOIRE = "reader.antiMoire"
         const val KEY_MANGA_ANTI_MOIRE_PREFIX = "reader.mangaAntiMoire."
+        const val KEY_GUIDED_VIEW = "reader.guidedView"
+        const val KEY_MANGA_GUIDED_VIEW_PREFIX = "reader.mangaGuidedView."
+        const val KEY_GUIDED_DIRECTION = "reader.guidedDirection"
+        const val KEY_GUIDED_WHEEL_MODE = "reader.guidedWheelMode"
+        const val KEY_GUIDED_DIM_MASK = "reader.guidedDimMask"
+        const val KEY_GUIDED_FULL_PAGE_FIRST = "reader.guidedFullPageFirst"
 
         fun normalizeDoublePageGap(dp: Int): Int =
             dp.coerceIn(DOUBLE_PAGE_GAP_MIN_DP, DOUBLE_PAGE_GAP_MAX_DP)

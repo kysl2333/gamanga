@@ -67,6 +67,12 @@ object GamangaDatabaseFactory {
         "mangaTag" to setOf("mangaId", "tagId"),
         "smartCollection" to setOf("id", "name", "ruleJson", "pinToBar", "sortOrder", "updatedAt"),
         "syncTombstone" to setOf("entityType", "entityKey", "state", "updatedAt"),
+        "dailyReadingLog" to setOf(
+            "day", "mangaId", "seconds", "pagesRead", "chaptersCompleted", "lastReadAt", "updatedAt",
+        ),
+        "localAggregateBook" to setOf(
+            "mangaId", "title", "volumeSourcesJson", "updatedAt",
+        ),
     )
 
     internal data class SchemaInspection(
@@ -508,6 +514,43 @@ object GamangaDatabaseFactory {
             driver.execute(
                 null,
                 "CREATE INDEX IF NOT EXISTS syncTombstone_updatedAt ON syncTombstone(updatedAt)",
+                0
+            )
+        },
+        Step(17) { driver ->
+            driver.execute(
+                null,
+                "CREATE TABLE IF NOT EXISTS dailyReadingLog (" +
+                    "day TEXT NOT NULL, " +
+                    "mangaId TEXT NOT NULL, " +
+                    "seconds INTEGER NOT NULL DEFAULT 0, " +
+                    "pagesRead INTEGER NOT NULL DEFAULT 0, " +
+                    "chaptersCompleted INTEGER NOT NULL DEFAULT 0, " +
+                    "lastReadAt INTEGER NOT NULL DEFAULT 0, " +
+                    "updatedAt INTEGER NOT NULL DEFAULT 0, " +
+                    "PRIMARY KEY (day, mangaId))",
+                0
+            )
+            driver.execute(
+                null,
+                "CREATE INDEX IF NOT EXISTS dailyReadingLog_day ON dailyReadingLog(day)",
+                0
+            )
+            driver.execute(
+                null,
+                "CREATE INDEX IF NOT EXISTS dailyReadingLog_mangaId_day ON dailyReadingLog(mangaId, day)",
+                0
+            )
+        },
+        Step(18) { driver ->
+            driver.execute(
+                null,
+                "CREATE TABLE IF NOT EXISTS localAggregateBook (" +
+                    "mangaId TEXT NOT NULL PRIMARY KEY, " +
+                    "title TEXT NOT NULL, " +
+                    "volumeSourcesJson TEXT NOT NULL, " +
+                    "updatedAt INTEGER NOT NULL DEFAULT 0, " +
+                    "FOREIGN KEY (mangaId) REFERENCES manga(id) ON DELETE CASCADE)",
                 0
             )
         }

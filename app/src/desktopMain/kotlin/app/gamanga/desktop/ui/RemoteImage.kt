@@ -820,7 +820,7 @@ object ImageCache {
         if (url.isNullOrBlank()) return false
         return when (routeMediaRef(url, mediaAccess)) {
             is MediaRoute.LocalFile, is MediaRoute.LocalArchive -> true
-            is MediaRoute.HttpUrl, is MediaRoute.Rejected -> false
+            is MediaRoute.WebDavMedia, is MediaRoute.HttpUrl, is MediaRoute.Rejected -> false
         }
     }
 
@@ -859,7 +859,7 @@ object ImageCache {
                             }
                             is MediaRoute.LocalArchive ->
                                 app.gamanga.desktop.source.LocalArchiveImageReader.readBytesForThumbnail(route.uri, SEEK_THUMB_MAX_SIDE)
-                            is MediaRoute.HttpUrl, is MediaRoute.Rejected -> null
+                            is MediaRoute.WebDavMedia, is MediaRoute.HttpUrl, is MediaRoute.Rejected -> null
                         } ?: return@withContext null
                         val bmp = decodeSeekThumbnail(bytes, SEEK_THUMB_MAX_SIDE)
                         val payload = PageBitmapPayload(listOf(bmp), cappedByBudget = false)
@@ -1090,6 +1090,7 @@ object ImageCache {
             nonEmpty
         }
         cancelOrphanFlightsForPool(pagePool)
+        app.gamanga.desktop.ui.reader.GuidedViewService.clearCache()
         if (hadPages || hadSeekThumbs) maybeScheduleNativeReclaim()
     }
 
@@ -1111,6 +1112,7 @@ object ImageCache {
         }
         failedAt.clear()
         cancelOrphanFlightsForPool(null)
+        app.gamanga.desktop.ui.reader.GuidedViewService.clearCache()
         if (hadPages || hadCovers) maybeScheduleNativeReclaim()
     }
 
@@ -1121,7 +1123,9 @@ object ImageCache {
     /** 清除全部本地/SMB 图片失败记录（用于 SMB 重连或手动刷新后立即恢复加载）。 */
     fun clearFailedLocal() {
         failedAt.keys.removeIf { key ->
-            key.startsWith("file:", ignoreCase = true) || key.startsWith("cbz://")
+            key.startsWith("file:", ignoreCase = true) ||
+                key.startsWith("cbz://") ||
+                key.startsWith(app.gamanga.desktop.source.WebDavMediaReader.SCHEME_PREFIX, ignoreCase = true)
         }
     }
 
@@ -1138,7 +1142,7 @@ object ImageCache {
     private fun isLocalRoute(url: String, mediaAccess: MediaAccess): Boolean =
         when (routeMediaRef(url, mediaAccess)) {
             is MediaRoute.LocalFile, is MediaRoute.LocalArchive -> true
-            is MediaRoute.HttpUrl, is MediaRoute.Rejected -> false
+            is MediaRoute.WebDavMedia, is MediaRoute.HttpUrl, is MediaRoute.Rejected -> false
         }
 
     internal suspend fun loadBytesForRoute(
@@ -1150,10 +1154,14 @@ object ImageCache {
         readLocalArchive: suspend (String) -> ByteArray = { uri ->
             app.gamanga.desktop.source.LocalArchiveImageReader.readBytes(uri)
         },
+        readWebDavMedia: suspend (String) -> ByteArray = { uri ->
+            app.gamanga.desktop.source.WebDavMediaReader.readBytes(uri)
+        },
         fetchHttp: suspend (String) -> ByteArray,
     ): ByteArray? = when (val route = routeMediaRef(url, mediaAccess)) {
         is MediaRoute.LocalFile -> readLocalFile(route.uri)
         is MediaRoute.LocalArchive -> readLocalArchive(route.uri)
+        is MediaRoute.WebDavMedia -> readWebDavMedia(route.uri)
         is MediaRoute.HttpUrl -> fetchHttp(route.url)
         is MediaRoute.Rejected -> null
     }
@@ -1750,6 +1758,10 @@ object ImageCache {
                     }
                     is MediaRoute.LocalArchive -> {
                         val bytes = app.gamanga.desktop.source.LocalArchiveImageReader.readBytes(route.uri)
+                        decodeGuarded(bytes, maxSide, maxPixels, allowVerticalTiling, pool, isForeground)
+                    }
+                    is MediaRoute.WebDavMedia -> {
+                        val bytes = app.gamanga.desktop.source.WebDavMediaReader.readBytes(route.uri)
                         decodeGuarded(bytes, maxSide, maxPixels, allowVerticalTiling, pool, isForeground)
                     }
                     is MediaRoute.HttpUrl -> {

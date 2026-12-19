@@ -15,6 +15,7 @@ import app.gamanga.desktop.core.AppVersion
 object BangumiClient {
     class AuthException(val statusCode: Int, message: String) : IllegalStateException(message)
     class NetworkException(message: String, cause: Throwable? = null) : java.io.IOException(message, cause)
+    class CommentsUnsupportedException(message: String) : IllegalStateException(message)
 
     data class Item(
         val id: Int, val title: String, val coverUrl: String?, val score: Double?, val rank: Int?,
@@ -26,6 +27,18 @@ object BangumiClient {
     data class Page(val items: List<Item>, val total: Int)
     data class Person(val id: Int, val name: String, val image: String?, val role: String, val character: Boolean)
     data class Collection(val item: Item, val type: Int, val rate: Int, val episodes: Int, val volumes: Int)
+    data class Comment(
+        val id: Long,
+        val username: String,
+        val nickname: String,
+        val avatar: String?,
+        val rate: Int,
+        val type: Int,
+        val comment: String,
+        val updatedAt: Long,
+        val reactionsCount: Int = 0,
+    )
+    data class CommentPage(val items: List<Comment>, val total: Int)
     /**
      * 接口根地址。官方 `api.bgm.tv` 在部分网络下不可达，由 [BangumiMirror] 在启动与切换线路时改写。
      * 图片域名不在这里——见 `RecommendImageRouting`。
@@ -156,6 +169,130 @@ object BangumiClient {
     suspend fun save(id: Int, type: Int, rate: Int, episodes: Int, volumes: Int, token: String) {
         val body = buildJsonObject { put("type", type); put("rate", rate); put("ep_status", episodes); put("vol_status", volumes) }
         request("/v0/users/-/collections/$id", body.toString(), token, "POST")
+    }
+    suspend fun comments(subjectId: Int, limit: Int = 20, offset: Int = 0, token: String = ""): CommentPage = withContext(Dispatchers.IO) {
+        val currentBase = base
+        // CONSTRAINT: 官方主站评论接口位于 next.bgm.tv；镜像线路沿用当前镜像根地址。
+        val commentBase = if (currentBase.equals(BangumiMirrors.Official.api, ignoreCase = true) ||
+            currentBase.equals("https://api.bgm.tv", ignoreCase = true)
+        ) "https://next.bgm.tv" else currentBase
+        val path = "/p1/subjects/$subjectId/comments?limit=$limit&offset=$offset"
+        val cacheable = token.isBlank()
+        val cacheKey = "comments:$commentBase$path"
+        if (cacheable) {
+            cache[cacheKey]?.takeIf { System.currentTimeMillis() - it.first < 300_000L }?.let {
+                return@withContext parseComments(it.second)
+            }
+        }
+        gate.withLock {
+            delay((500 - (System.nanoTime() - lastRequest) / 1_000_000).coerceAtLeast(0))
+            lastRequest = System.nanoTime()
+        }
+        val headers = buildMap {
+            put("User-Agent", "${AppVersion.UA_PRODUCT} (personal desktop comic reader)")
+            put("Accept", "application/json")
+            if (token.isNotBlank()) put("Authorization", "Bearer $token")
+        }
+        val authPolicy = if (token.isNotBlank()) AuthHeaderPolicy.ExplicitOnly(setOf(commentBase)) else AuthHeaderPolicy.None
+        var lastErr: Throwable? = null
+        for (attempt in 0..1) {
+            currentCoroutineContext().ensureActive()
+            if (attempt > 0) delay(700)
+            val response = try {
+                Http.executeRaw(
+                    method = "GET",
+                    url = commentBase + path,
+                    headers = headers,
+                    body = null,
+                    sourceType = null,
+                    timeoutMillis = 20_000L,
+                    authPolicy = authPolicy,
+                    maxBodyBytes = 4L * 1024L * 1024L,
+                )
+            } catch (e: java.io.IOException) {
+                lastErr = e
+                continue
+            }
+            val code = response.status
+            if (code in 200..299) {
+                val payload = response.body.toString(Charsets.UTF_8)
+                if (cacheable) {
+                    if (cache.size >= 128) cache.clear()
+                    cache[cacheKey] = System.currentTimeMillis() to payload
+                }
+                return@withContext parseComments(payload)
+            }
+            if (code == 401 || code == 403) {
+                throw AuthException(code, "Bangumi 鉴权失败（HTTP $code），请检查 Access Token 或权限")
+            }
+            if (code == 404) {
+                throw CommentsUnsupportedException("当前线路暂不支持获取评论")
+            }
+            if (code in setOf(502, 503, 504) && attempt == 0) {
+                lastErr = NetworkException("Bangumi 服务暂时不可用（HTTP $code）")
+                continue
+            }
+            error("Bangumi HTTP $code")
+        }
+        val err = lastErr
+        if (err is java.io.IOException && err !is NetworkException) {
+            throw NetworkException("无法连接 Bangumi（${err.message ?: err::class.simpleName}）", err)
+        }
+        throw (err ?: IllegalStateException("Bangumi comments request failed"))
+    }
+    fun parseComments(body: String): CommentPage {
+        val root = json.parseToJsonElement(body).jsonObject
+        val total = root.number("total")
+        val items = (root["data"] as? JsonArray).orEmpty().mapNotNull { el ->
+            val obj = el as? JsonObject ?: return@mapNotNull null
+            val id = (obj["id"] as? JsonPrimitive)?.longOrNull ?: return@mapNotNull null
+            val text = obj.text("comment").trim()
+            if (text.isEmpty()) return@mapNotNull null
+            val user = obj["user"] as? JsonObject
+            val username = user?.text("username")?.trim().orEmpty()
+            val nickname = user?.text("nickname")?.trim().orEmpty().ifBlank { username }
+            val avatar = parseAvatarUrl(user?.get("avatar"))
+            val updatedAt = parseTimestampSeconds(obj["updatedAt"] ?: obj["updated_at"])
+            val reactionsCount = parseReactionsCount(obj["reactions"])
+            Comment(
+                id = id,
+                username = username,
+                nickname = nickname,
+                avatar = avatar,
+                rate = obj.number("rate"),
+                type = obj.number("type"),
+                comment = text,
+                updatedAt = updatedAt,
+                reactionsCount = reactionsCount,
+            )
+        }
+        return CommentPage(items, total)
+    }
+    private fun parseReactionsCount(element: JsonElement?): Int = when (element) {
+        is JsonArray -> element.sumOf { item ->
+            val obj = item as? JsonObject ?: return@sumOf 0
+            val users = obj["users"] as? JsonArray
+            when {
+                users != null -> users.size
+                else -> obj.number("count").takeIf { it > 0 } ?: obj.number("total")
+            }.coerceAtLeast(0)
+        }
+        is JsonPrimitive -> element.intOrNull?.coerceAtLeast(0) ?: 0
+        else -> 0
+    }
+    private fun parseAvatarUrl(element: JsonElement?): String? = when (element) {
+        is JsonObject -> element.text("medium").ifBlank { element.text("small") }.ifBlank { element.text("large") }.ifBlank { null }
+        is JsonPrimitive -> element.contentOrNull?.trim()?.ifBlank { null }
+        else -> null
+    }
+    private fun parseTimestampSeconds(element: JsonElement?): Long {
+        val prim = element as? JsonPrimitive ?: return 0L
+        prim.longOrNull?.let { raw ->
+            return if (raw >= 100_000_000_000L) raw / 1000L else raw.coerceAtLeast(0L)
+        }
+        val text = prim.contentOrNull?.trim().orEmpty()
+        if (text.isEmpty()) return 0L
+        return runCatching { java.time.Instant.parse(text).epochSecond.coerceAtLeast(0L) }.getOrDefault(0L)
     }
     fun parseRanking(body: String): List<Item> {
         val root = json.parseToJsonElement(body)

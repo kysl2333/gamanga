@@ -28,6 +28,7 @@ import app.gamanga.desktop.core.upscale.UpscaleModelId
 import app.gamanga.desktop.model.ReaderMode
 import app.gamanga.desktop.ui.theme.AppTheme
 import app.gamanga.desktop.ui.theme.GamangaPalettes
+import kotlin.test.assertFalse
 import app.gamanga.desktop.ui.theme.LocalGamangaColors
 import org.junit.Rule
 import org.junit.Test
@@ -388,5 +389,42 @@ class ReaderTranslatePanelTest {
 
         rule.onNodeWithTag("reader-translate-popover-items-card").assertExists()
         rule.onNodeWithText("重试").assertExists()
+    }
+
+    @Test
+    fun resolveAiPopoverOpenAboveRespectsSpaceAndHysteresis() {
+        // 靠下位置：下方空间不足且上方空间更大 -> 向上展开
+        assertTrue(
+            resolveAiPopoverOpenAbove(
+                spaceAbovePx = 500f,
+                spaceBelowPx = 120f,
+                estimatedPopoverPx = 220f,
+                popoverGapPx = 8f,
+                currentlyAbove = false,
+                hysteresisPx = 24f,
+            ),
+        )
+        // 靠上位置：下方空间充足 -> 向下展开
+        assertFalse(
+            resolveAiPopoverOpenAbove(
+                spaceAbovePx = 80f,
+                spaceBelowPx = 500f,
+                estimatedPopoverPx = 220f,
+                popoverGapPx = 8f,
+                currentlyAbove = false,
+                hysteresisPx = 24f,
+            ),
+        )
+        // 边界滞回：已向上展开且位于临界区附近时不立刻翻回下方
+        assertTrue(
+            resolveAiPopoverOpenAbove(
+                spaceAbovePx = 300f,
+                spaceBelowPx = 230f,
+                estimatedPopoverPx = 220f,
+                popoverGapPx = 8f,
+                currentlyAbove = true,
+                hysteresisPx = 24f,
+            ),
+        )
     }
 }

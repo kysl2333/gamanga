@@ -26,27 +26,57 @@ class AppModeAndConfigTest {
     fun dockItemsSlimOnlyInPureLocalMode() {
         val normal = visibleDockItemsFor(AppModeSettings(pureLocalMode = false))
         assertEquals(
-            listOf(NavItem.LIBRARY, NavItem.FAVORITES, NavItem.BROWSE, NavItem.HISTORY, NavItem.DOWNLOADS, NavItem.SETTINGS),
+            listOf(NavItem.LIBRARY, NavItem.FAVORITES, NavItem.BROWSE, NavItem.HISTORY, NavItem.DOWNLOADS, NavItem.STATS, NavItem.SETTINGS),
             normal,
         )
 
         val normalNoFav = visibleDockItemsFor(AppModeSettings(pureLocalMode = false, showFavorites = false))
         assertEquals(
-            listOf(NavItem.LIBRARY, NavItem.BROWSE, NavItem.HISTORY, NavItem.DOWNLOADS, NavItem.SETTINGS),
+            listOf(NavItem.LIBRARY, NavItem.BROWSE, NavItem.HISTORY, NavItem.DOWNLOADS, NavItem.STATS, NavItem.SETTINGS),
             normalNoFav,
         )
 
         val local = visibleDockItemsFor(AppModeSettings(pureLocalMode = true))
         assertEquals(
-            listOf(NavItem.LIBRARY, NavItem.FAVORITES, NavItem.LOCAL_LIBRARY, NavItem.DOWNLOADS, NavItem.SETTINGS),
+            listOf(NavItem.LIBRARY, NavItem.FAVORITES, NavItem.LOCAL_LIBRARY, NavItem.DOWNLOADS, NavItem.STATS, NavItem.SETTINGS),
             local,
         )
 
         val localNoFav = visibleDockItemsFor(AppModeSettings(pureLocalMode = true, showFavorites = false))
         assertEquals(
-            listOf(NavItem.LIBRARY, NavItem.LOCAL_LIBRARY, NavItem.DOWNLOADS, NavItem.SETTINGS),
+            listOf(NavItem.LIBRARY, NavItem.LOCAL_LIBRARY, NavItem.DOWNLOADS, NavItem.STATS, NavItem.SETTINGS),
             localNoFav,
         )
+    }
+
+    @Test
+    fun dockCustomizationSupportsVisibilityLockAndOrder() {
+        val customHidden = AppModeSettings(
+            pureLocalMode = true,
+            dockHiddenItems = setOf(
+                NavItem.LIBRARY.name,
+                NavItem.SETTINGS.name,
+                NavItem.LOCAL_LIBRARY.name,
+                NavItem.STATS.name,
+                NavItem.DOWNLOADS.name,
+            ),
+            dockOrder = listOf(NavItem.SETTINGS.name, NavItem.FAVORITES.name, NavItem.LIBRARY.name),
+        )
+        // LIBRARY 与 SETTINGS 始终不可隐藏，LOCAL_LIBRARY 与 STATS 可隐藏，排序生效
+        assertEquals(
+            listOf(NavItem.SETTINGS, NavItem.FAVORITES, NavItem.LIBRARY),
+            visibleDockItemsFor(customHidden),
+        )
+        // 正常模式下右侧独立本地书库按钮也受 dockHiddenItems 控制
+        val normalHiddenLocal = AppModeSettings(
+            pureLocalMode = false,
+            dockHiddenItems = setOf(NavItem.LOCAL_LIBRARY.name),
+        )
+        assertFalse(isLocalLibraryDockButtonVisible(normalHiddenLocal))
+        assertTrue(isLocalLibraryDockButtonVisible(AppModeSettings(pureLocalMode = false)))
+
+        // 即使 STATS 在 Dock 中被隐藏，通过书架小框跳转仍可留在 STATS 页
+        assertEquals(NavItem.STATS, sanitizeNavForMode(NavItem.STATS, customHidden))
     }
 
     @Test

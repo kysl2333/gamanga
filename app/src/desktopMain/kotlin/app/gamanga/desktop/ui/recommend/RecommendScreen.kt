@@ -57,7 +57,7 @@ internal object RecommendTokens {
     val Ground = GamangaPalettes.SkyBlueLight.bgBase
     val Ink = GamangaPalettes.SkyBlueLight.textPrimary
     val Muted = GamangaPalettes.SkyBlueLight.textSecondary
-    val Pad = 28.dp
+    val Pad = 40.dp
     val Gap = 12.dp
     val Shape = RoundedCornerShape(16.dp)
     val Button = RoundedCornerShape(50)
@@ -101,14 +101,54 @@ internal fun Copy(text: String, modifier: Modifier = Modifier, strong: Boolean =
     MixText(text, modifier = modifier, color = color, fontSize = role.size, style = role.copy(weight = if (strong) FontWeight.SemiBold else FontWeight.Normal).toTextStyle(), maxLines = maxLines, overflow = TextOverflow.Ellipsis)
 }
 @Composable
-internal fun Chip(text: String, selected: Boolean = false, enabled: Boolean = true, onClick: () -> Unit) {
+internal fun Chip(
+    text: String,
+    selected: Boolean = false,
+    enabled: Boolean = true,
+    neutral: Boolean = false,
+    compact: Boolean = false,
+    onClick: () -> Unit,
+) {
     val interaction = remember { MutableInteractionSource() }; val hover by interaction.collectIsHoveredAsState()
     val reduced = LocalReduceMotion.current
-    val bg by animateColorAsState(if (selected) RecommendTokens.Pink else if (hover) RecommendTokens.Soft else RecommendTokens.Pale, Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced))
+    val bg by animateColorAsState(
+        when {
+            selected -> RecommendTokens.Pink
+            neutral -> if (hover && enabled) Tokens.Color.HoverNeutral else Color.White
+            else -> if (hover && enabled) RecommendTokens.Soft else RecommendTokens.Pale
+        },
+        Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
+    )
+    val borderColor by animateColorAsState(
+        when {
+            !neutral -> Color.Transparent
+            selected -> RecommendTokens.Pink
+            hover && enabled -> Color(0xFFD1D1D6)
+            else -> Tokens.Color.BorderHairline
+        },
+        Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
+    )
     val lift by animateFloatAsState(if (hover && enabled && !reduced) -1f else 0f, Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced))
-    Box(Modifier.graphicsLayer { translationY = lift }.clip(RecommendTokens.Button).background(bg).hoverable(interaction).then(if (enabled) Modifier.primaryPress(onClick) else Modifier)
-        .semantics(mergeDescendants = true) { this.selected = selected; if (!enabled) disabled() }
-        .padding(horizontal = 16.dp, vertical = 9.dp)) { Copy(text, strong = selected, color = if (!enabled) RecommendTokens.Muted else if (selected) Color.White else RecommendTokens.Pink) }
+    val textColor = when {
+        !enabled -> RecommendTokens.Muted
+        selected -> Color.White
+        neutral -> RecommendTokens.Ink
+        else -> RecommendTokens.Pink
+    }
+    Box(
+        Modifier
+            .graphicsLayer { translationY = lift }
+            .clip(RecommendTokens.Button)
+            .background(bg)
+            .then(if (neutral) Modifier.border(1.dp, borderColor, RecommendTokens.Button) else Modifier)
+            .hoverable(interaction)
+            .then(if (enabled) Modifier.primaryPress(onClick) else Modifier)
+            .semantics(mergeDescendants = true) { this.selected = selected; if (!enabled) disabled() }
+            .padding(
+                horizontal = if (compact) 11.dp else 16.dp,
+                vertical = if (compact) 5.dp else 9.dp,
+            ),
+    ) { Copy(text, strong = selected, small = compact, color = textColor) }
 }
 @Composable
 internal fun RoundAction(icon: ImageVector, label: String, selected: Boolean = false, enabled: Boolean = true, onClick: () -> Unit) {
@@ -151,26 +191,32 @@ fun RecommendScreen(state: RecommendState, onPick: (String) -> Unit, onPreviewIm
                  if (state.tab == "发现" && !state.randomBrowse && state.stack.isEmpty() && !busy && state.error == null && count > 0 && last >= count - 3 && state.offset < state.total) state.search(true)
             }
     }
+    LaunchedEffect(grid, state.tab) {
+        snapshotFlow {
+            val last = grid.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+            val list = visible
+            if (last < 0 || list.isEmpty() || state.stack.isNotEmpty()) emptyList()
+            else list.subList((last + 1).coerceAtMost(list.size), (last + 9).coerceAtMost(list.size)).mapNotNull { it.coverUrl }
+        }
+            .distinctUntilChanged()
+            .collect { upcoming ->
+                if (upcoming.isNotEmpty()) RecommendImageCache.prefetch(upcoming, this)
+            }
+    }
     val reduced = LocalReduceMotion.current
     // CONSTRAINT: 推荐页及其二级详情/弹窗固定使用亮色 + 独立粉色外观，不受主应用主题色与深色模式影响。
     CompositionLocalProvider(LocalGamangaColors provides GamangaPalettes.SkyBlueLight) {
         MaterialTheme(colorScheme = lightColorScheme(primary = RecommendTokens.Pink, secondary = RecommendTokens.Bright, surface = Color.White)) {
             Box(Modifier.fillMaxSize().background(RecommendTokens.Ground)) {
                 Column(Modifier.fillMaxSize()) {
-                    Box(Modifier.fillMaxWidth()) {
-                        SearchTopBar(
-                            state.keyword,
-                            { state.keyword = it },
-                            { if (state.tab == "发现") state.search() },
-                            accent = RecommendTokens.Pink,
-                            // 与浏览页 / 书架页同一个顶距常量（三页对齐）
-                            modifier = Modifier.padding(top = SearchBarTopInset),
-                        )
-                        Box(Modifier.align(Alignment.CenterEnd).padding(end = RecommendTokens.Pad)) {
-                            if (state.avatar != null) Box(Modifier.size(36.dp).clip(CircleShape).background(RecommendTokens.Soft).primaryPress { account = true }.semantics { contentDescription = "Bangumi 已连接，管理账号" }, contentAlignment = Alignment.Center) { Icon(UserIcon, null, Modifier.size(18.dp), tint = RecommendTokens.Pink); RecommendImage(state.avatar!!, "账号头像", Modifier.fillMaxSize()) }
-                            else RoundAction(UserIcon, if (state.username.isBlank()) "连接 Bangumi 账号" else "Bangumi 已连接，管理账号", state.token.isNotBlank()) { account = true }
-                        }
-                    }
+                    SearchTopBar(
+                        state.keyword,
+                        { state.keyword = it },
+                        { if (state.tab == "发现") state.search() },
+                        accent = RecommendTokens.Pink,
+                        // 与浏览页 / 书架页同一个顶距常量（三页对齐）
+                        modifier = Modifier.padding(top = SearchBarTopInset),
+                    )
                     Row(Modifier.fillMaxWidth().padding(horizontal = RecommendTokens.Pad, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         // 三个标签自己一组：底部对齐（28sp 与 15sp 混排时按中心对齐会让小字浮在半空），
                         // 彼此间距 12dp，和右侧圆形按钮组的 6dp 分开算。
@@ -186,10 +232,23 @@ fun RecommendScreen(state: RecommendState, onPick: (String) -> Unit, onPreviewIm
                         }
                         if (state.tab == "发现") RoundAction(ShuffleIcon, if (state.random) "随机漫画，点击切回推荐" else "推荐漫画，点击切换随机", state.random) { state.setRandomMode(!state.random || state.submittedKeyword.isNotBlank() || state.keyword.isNotBlank()) }
                         if (state.tab == "最近浏览") RoundAction(TrashIcon, "清空最近浏览", enabled = state.history.isNotEmpty()) { confirmClear = true }
-                         RoundAction(RefreshIcon, if (state.tab == "我的漫画") "同步我的漫画" else "刷新", enabled = !state.loading && !state.syncing) {
+                        RoundAction(RefreshIcon, if (state.tab == "我的漫画") "同步我的漫画" else "刷新", enabled = !state.loading && !state.syncing) {
                             if (state.tab == "我的漫画") { if (state.token.isBlank()) account = true else state.connect(state.token, false) }
-                             else if (state.tab == "发现") state.refresh()
+                            else if (state.tab == "发现") state.refresh()
                         }
+                        Box(
+                            Modifier
+                                .padding(horizontal = 4.dp)
+                                .width(1.dp)
+                                .height(18.dp)
+                                .background(Tokens.Color.BorderHairline)
+                        )
+                        AccountEntryPill(
+                            username = state.username,
+                            avatar = state.avatar,
+                            connected = state.username.isNotBlank() || state.token.isNotBlank(),
+                            onClick = { account = true },
+                        )
                     }
                     if (state.tab != "最近浏览") Row(Modifier.fillMaxWidth().padding(horizontal = RecommendTokens.Pad).horizontalScroll(rememberScrollState()).padding(bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                         if (state.tab == "发现") {
@@ -207,7 +266,7 @@ fun RecommendScreen(state: RecommendState, onPick: (String) -> Unit, onPreviewIm
                     if ((state.loading && !state.loadingMore) || state.showSyncProgress) LinearProgressIndicator(Modifier.fillMaxWidth(), color = RecommendTokens.Bright, trackColor = RecommendTokens.Soft)
                     if (visible.isEmpty() && !state.loading) Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                         Copy(when(state.tab) { "我的漫画" -> if (state.showSyncProgress) "正在同步账号漫画…" else if (state.token.isBlank()) "连接 Bangumi 账号，查看我的漫画" else "这个收藏状态下暂无漫画"; "最近浏览" -> "最近浏览会显示在这里"; else -> "没有找到漫画，试试其他分类或关键词" }, color = RecommendTokens.Muted)
-                    } else LazyVerticalGrid(GridCells.Adaptive(135.dp), state = grid, modifier = Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(20.dp), verticalArrangement = Arrangement.spacedBy(22.dp), contentPadding = PaddingValues(start = RecommendTokens.Pad, end = RecommendTokens.Pad, top = 12.dp, bottom = RecommendTokens.Bottom)) {
+                    } else LazyVerticalGrid(GridCells.Adaptive(156.dp), state = grid, modifier = Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(20.dp), verticalArrangement = Arrangement.spacedBy(22.dp), contentPadding = PaddingValues(start = RecommendTokens.Pad, end = RecommendTokens.Pad, top = 12.dp, bottom = RecommendTokens.Bottom)) {
                          items(visible, key = { it.id }) { item ->
                              CoverCard(item, onDelete = if (state.tab == "最近浏览") ({ state.removeHistory(item.id) }) else null) { state.open(item) }
                          }
@@ -229,6 +288,7 @@ fun RecommendScreen(state: RecommendState, onPick: (String) -> Unit, onPreviewIm
                             onPreviewImage = { url, title ->
                                 if (onPreviewImage != null) onPreviewImage(url, title) else previewImage = url to title
                             },
+                            onOpenAccount = { account = true },
                             onPick = onPick,
                         )
                     }
@@ -379,7 +439,85 @@ internal fun RatingBlock(item: BangumiClient.Item, modifier: Modifier = Modifier
     }
 }
 @Composable
-internal fun DetailPanel(state: RecommendState, entry: RecommendState.Detail, onPreviewImage: (url: String, title: String) -> Unit = { _, _ -> }, onPick: (String) -> Unit) {
+internal fun AccountEntryPill(
+    username: String,
+    avatar: String?,
+    connected: Boolean,
+    onClick: () -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val hover by interaction.collectIsHoveredAsState()
+    val reduced = LocalReduceMotion.current
+    if (connected) {
+        val bg by animateColorAsState(
+            if (hover) RecommendTokens.Soft else Color.White,
+            Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
+        )
+        Row(
+            Modifier
+                .clip(RecommendTokens.Button)
+                .background(bg)
+                .border(1.dp, Tokens.Color.BorderHairline, RecommendTokens.Button)
+                .hoverable(interaction)
+                .primaryPress(onClick)
+                .semantics(mergeDescendants = true) { contentDescription = "Bangumi 已连接，管理账号" }
+                .padding(start = 5.dp, end = 12.dp, top = 5.dp, bottom = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(
+                Modifier.size(26.dp).clip(CircleShape).background(RecommendTokens.Soft),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(UserIcon, null, Modifier.size(15.dp), tint = RecommendTokens.Pink)
+                avatar?.let { RecommendImage(it, "账号头像", Modifier.fillMaxSize()) }
+            }
+            Copy(
+                username.ifBlank { "已连接" },
+                modifier = Modifier.widthIn(max = 120.dp),
+                strong = true,
+                small = true,
+                maxLines = 1,
+            )
+        }
+    } else {
+        val bg by animateColorAsState(
+            if (hover) Color(0xFFFFDCE8) else RecommendTokens.Soft,
+            Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
+        )
+        Row(
+            Modifier
+                .clip(RecommendTokens.Button)
+                .background(bg)
+                .hoverable(interaction)
+                .primaryPress(onClick)
+                .semantics(mergeDescendants = true) { contentDescription = "连接 Bangumi 账号" }
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(UserIcon, null, Modifier.size(16.dp), tint = RecommendTokens.Pink)
+            Copy("连接账号", strong = true, small = true, color = RecommendTokens.Pink, maxLines = 1)
+        }
+    }
+}
+
+private val CommentDateFormatter = java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd")
+private fun formatCommentDate(epochSeconds: Long): String = runCatching {
+    java.time.Instant.ofEpochSecond(epochSeconds)
+        .atZone(java.time.ZoneId.systemDefault())
+        .toLocalDate()
+        .format(CommentDateFormatter)
+}.getOrDefault("")
+
+@Composable
+internal fun DetailPanel(
+    state: RecommendState,
+    entry: RecommendState.Detail,
+    onPreviewImage: (url: String, title: String) -> Unit = { _, _ -> },
+    onOpenAccount: () -> Unit = {},
+    onPick: (String) -> Unit,
+) {
     val item = entry.content; val scope = rememberCoroutineScope(); val record = state.records[item.id] ?: RecommendState.Record()
     CompositionLocalProvider(LocalRecommendImageMenu provides true) {
     Box(Modifier.fillMaxWidth(RecommendTokens.DetailWidth).fillMaxHeight(.96f).shadow(18.dp, RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)).clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)).background(Color.White)) {
@@ -409,7 +547,7 @@ internal fun DetailPanel(state: RecommendState, entry: RecommendState.Detail, on
                                 buttonSize = 24.dp,
                                 iconSize = 13.dp,
                             )
-                            item.tags.take(6).forEach { tag -> Chip(tag) { state.browseTag(tag) } }
+                            item.tags.take(6).forEach { tag -> Chip(tag, neutral = true) { state.browseTag(tag) } }
                         }
                         if (item.original != item.title) Copy(item.original, small = true, color = RecommendTokens.Muted)
                         RatingBlock(item, Modifier.fillMaxWidth().testTag("recommend-rating"))
@@ -418,30 +556,197 @@ internal fun DetailPanel(state: RecommendState, entry: RecommendState.Detail, on
                 Copy("作品介绍", strong = true)
                 Copy(item.summary.ifBlank { if (entry.loading) "正在加载简介…" else "暂无简介" })
                 if (entry.loading) LinearProgressIndicator(Modifier.fillMaxWidth(), color = RecommendTokens.Bright)
-                entry.error?.let { text -> Chip(text) { state.load(entry) } }
+                entry.error?.let { text -> Chip(text, neutral = true) { state.load(entry) } }
                 state.message?.let { Copy(it, small = true, color = RecommendTokens.Pink) }
                 Copy("我的漫画", strong = true)
                 if (state.token.isBlank()) Copy("连接 Bangumi 账号后可标记收藏与评分", small = true, color = RecommendTokens.Muted)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    labels.forEachIndexed { i, label -> Chip(label, record.type == i + 1, enabled = state.token.isNotBlank() && !state.saving && !state.syncing) { state.record(item, record.copy(type = i + 1)) } }
+                    labels.forEachIndexed { i, label -> Chip(label, record.type == i + 1, enabled = state.token.isNotBlank() && !state.saving && !state.syncing, neutral = true) { state.record(item, record.copy(type = i + 1)) } }
                 }
                 if (state.savingId == item.id) Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) { CircularProgressIndicator(Modifier.size(16.dp), color = RecommendTokens.Pink, strokeWidth = 2.dp); Copy("正在同步收藏与评分…", small = true) }
                 if (state.token.isNotBlank()) Copy("我的评分 · ${if (record.rate > 0) "${record.rate} 分" else "尚未评分"}（1 分最低，10 分最高；再点已选分数可清除）", small = true, color = RecommendTokens.Muted)
                 if (state.token.isNotBlank()) FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    (1..10).forEach { n -> Chip("$n 分", record.rate == n, enabled = !state.saving && !state.syncing) { state.record(item, record.copy(type = record.type.takeIf { it > 0 } ?: 3, rate = if (record.rate == n) 0 else n)) } }
+                    (1..10).forEach { n -> Chip("$n 分", record.rate == n, enabled = !state.saving && !state.syncing, neutral = true) { state.record(item, record.copy(type = record.type.takeIf { it > 0 } ?: 3, rate = if (record.rate == n) 0 else n)) } }
                 }
                 item.info.forEach { (key,value) -> Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) { Copy(key, Modifier.width(90.dp), small = true, color = RecommendTokens.Muted); Copy(value, Modifier.weight(1f), small = true) } }
-                if (entry.related.isNotEmpty()) { Copy("关联作品", strong = true); MiniRow(entry.related.take(6)) { state.open(it) } }
-                Copy("同标签发现", strong = true)
-                if (entry.similar.isEmpty()) Copy("暂无同标签漫画", small = true, color = RecommendTokens.Muted) else MiniRow(entry.similar.take(6)) { state.open(it) }
+                if (entry.related.isNotEmpty()) {
+                    CollapsibleDetailSection(
+                        title = "关联作品",
+                        items = entry.related,
+                        keyOf = { "rel-${it.id}" },
+                        aspectRatio = 3f / 4f,
+                    ) { relatedItem -> CoverCard(relatedItem, true) { state.open(relatedItem) } }
+                }
+                if (entry.similar.isEmpty()) {
+                    Copy("同标签发现", strong = true)
+                    Copy("暂无同标签漫画", small = true, color = RecommendTokens.Muted)
+                } else {
+                    CollapsibleDetailSection(
+                        title = "同标签发现",
+                        items = entry.similar,
+                        keyOf = { "sim-${it.id}" },
+                        aspectRatio = 3f / 4f,
+                    ) { simItem -> CoverCard(simItem, true) { state.open(simItem) } }
+                }
                 if (entry.people.isNotEmpty()) {
-                    Copy("创作人员与角色", strong = true)
-                    entry.people.chunked(6).forEach { row -> Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        row.forEach { person -> Column(Modifier.weight(1f).primaryPress { external("https://bgm.tv/${if (person.character) "character" else "person"}/${person.id}", state) }) {
-                            Box(Modifier.fillMaxWidth().aspectRatio(1f).clip(RecommendTokens.Shape).background(Tokens.Color.BgSunken)) { person.image?.let { RecommendImage(it, person.name, Modifier.fillMaxSize(), alignment = Alignment.TopCenter) } }
-                            Copy(person.name, small = true, maxLines = 2); Copy(person.role, small = true, color = RecommendTokens.Muted)
-                        } }; repeat(6 - row.size) { Spacer(Modifier.weight(1f)) }
-                    } }
+                    CollapsibleDetailSection(
+                        title = "创作人员与角色",
+                        items = entry.people,
+                        keyOf = { "${if (it.character) "char" else "person"}-${it.id}-${it.role}" },
+                        aspectRatio = 1f,
+                    ) { person ->
+                        Column(Modifier.primaryPress { external("https://bgm.tv/${if (person.character) "character" else "person"}/${person.id}", state) }) {
+                            Box(Modifier.fillMaxWidth().aspectRatio(1f).clip(RecommendTokens.Shape).background(Tokens.Color.BgSunken)) {
+                                person.image?.let { RecommendImage(it, person.name, Modifier.fillMaxSize(), alignment = Alignment.TopCenter) }
+                            }
+                            Copy(person.name, small = true, maxLines = 2)
+                            Copy(person.role, small = true, color = RecommendTokens.Muted)
+                        }
+                    }
+                }
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Copy("条目评论", strong = true)
+                    if (entry.commentsTotal > 0) {
+                        Copy("${entry.commentsTotal}", small = true, color = RecommendTokens.Muted)
+                    }
+                    if (entry.comments.isNotEmpty()) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            RecommendState.CommentSort.entries.forEach { sortOption ->
+                                Chip(
+                                    text = sortOption.label,
+                                    selected = entry.commentSort == sortOption,
+                                    neutral = true,
+                                    compact = true,
+                                ) { state.setCommentSort(entry, sortOption) }
+                            }
+                        }
+                    }
+                    Spacer(Modifier.weight(1f))
+                    RoundAction(
+                        RefreshIcon,
+                        "刷新评论",
+                        enabled = !entry.commentsLoading && !entry.commentsLoadingMore,
+                    ) { state.loadComments(entry, reset = true) }
+                }
+                when {
+                    entry.commentsRequiresAuth -> {
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(RecommendTokens.Pale)
+                                .padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Copy("查看 Bangumi 条目评论需要登录账号", strong = true)
+                            Copy("连接账号后可直接在详情页浏览社区短评，或前往网页查看。", small = true, color = RecommendTokens.Muted)
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Chip("连接 Bangumi 账号", selected = true, neutral = true) { onOpenAccount() }
+                                Chip("前往网页查看", neutral = true) { external("https://bgm.tv/subject/${item.id}/comments", state) }
+                            }
+                        }
+                    }
+                    entry.commentsLoading && entry.comments.isEmpty() -> {
+                        LinearProgressIndicator(Modifier.fillMaxWidth(), color = RecommendTokens.Bright, trackColor = RecommendTokens.Soft)
+                    }
+                    entry.commentsError != null && entry.comments.isEmpty() -> {
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(RecommendTokens.Pale)
+                                .padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Copy(entry.commentsError.orEmpty(), small = true, color = RecommendTokens.Muted)
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Chip("重试", neutral = true) { state.loadComments(entry, reset = true) }
+                                Chip("前往网页查看", neutral = true) { external("https://bgm.tv/subject/${item.id}/comments", state) }
+                            }
+                        }
+                    }
+                    entry.comments.isEmpty() -> {
+                        Copy("暂无评论", small = true, color = RecommendTokens.Muted)
+                    }
+                    else -> {
+                        val displayedComments = remember(entry.comments, entry.commentSort) {
+                            sortRecommendComments(entry.comments, entry.commentSort)
+                        }
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            displayedComments.forEach { comment ->
+                                Column(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(RecommendTokens.Pale)
+                                        .padding(14.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Row(
+                                        Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Box(
+                                            Modifier.size(28.dp).clip(CircleShape).background(RecommendTokens.Soft),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Icon(UserIcon, null, Modifier.size(15.dp), tint = RecommendTokens.Pink)
+                                            comment.avatar?.let { RecommendImage(it, comment.nickname, Modifier.fillMaxSize()) }
+                                        }
+                                        Copy(comment.nickname.ifBlank { "匿名用户" }, Modifier.weight(1f, fill = false), strong = true, small = true, maxLines = 1)
+                                        if (comment.type in 1..labels.size) {
+                                            Box(
+                                                Modifier
+                                                    .clip(RecommendTokens.Button)
+                                                    .background(RecommendTokens.Soft)
+                                                    .padding(horizontal = 8.dp, vertical = 2.dp),
+                                            ) {
+                                                Copy(labels[comment.type - 1], small = true, color = RecommendTokens.Pink)
+                                            }
+                                        }
+                                        if (comment.rate > 0) {
+                                            Copy("★ ${comment.rate}", strong = true, small = true, color = RecommendTokens.Pink)
+                                        }
+                                        if (comment.reactionsCount > 0) {
+                                            Copy("♥ ${comment.reactionsCount}", small = true, color = RecommendTokens.Pink)
+                                        }
+                                        Spacer(Modifier.weight(1f))
+                                        if (comment.updatedAt > 0L) {
+                                            val dateText = formatCommentDate(comment.updatedAt)
+                                            if (dateText.isNotEmpty()) {
+                                                Copy(dateText, small = true, color = RecommendTokens.Muted)
+                                            }
+                                        }
+                                    }
+                                    Copy(comment.comment)
+                                }
+                            }
+                            entry.commentsError?.let { err ->
+                                Row(
+                                    Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Copy(err, Modifier.weight(1f), small = true, color = RecommendTokens.Muted)
+                                    Chip("重试", neutral = true) { state.loadComments(entry, reset = false) }
+                                }
+                            }
+                            if (entry.comments.size < entry.commentsTotal) {
+                                Box(Modifier.fillMaxWidth().padding(top = 4.dp), contentAlignment = Alignment.Center) {
+                                    Chip(
+                                        if (entry.commentsLoadingMore) "正在加载更多…" else "加载更多评论",
+                                        enabled = !entry.commentsLoadingMore && !entry.commentsLoading,
+                                        neutral = true,
+                                    ) { state.loadComments(entry, reset = false) }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -464,6 +769,178 @@ internal fun DetailPanel(state: RecommendState, entry: RecommendState.Detail, on
     }
     }
 }
+/** 详情页网格折叠上限：默认最多展示 2 排（12 格），超出时末格切换为「+N 展开」堆叠卡片。 */
+internal const val DetailFoldSlotLimit = 12
+
+internal data class DetailFoldResult<T>(
+    val visible: List<T>,
+    val hiddenCount: Int,
+    val isFolded: Boolean,
+)
+
+internal fun <T> foldDetailGridItems(
+    items: List<T>,
+    expanded: Boolean,
+    maxSlots: Int = DetailFoldSlotLimit,
+): DetailFoldResult<T> {
+    if (expanded || items.size <= maxSlots || maxSlots <= 1) {
+        return DetailFoldResult(visible = items, hiddenCount = 0, isFolded = false)
+    }
+    val visibleCount = maxSlots - 1
+    return DetailFoldResult(
+        visible = items.take(visibleCount),
+        hiddenCount = items.size - visibleCount,
+        isFolded = true,
+    )
+}
+
+@Composable
+private fun <T> CollapsibleDetailSection(
+    title: String,
+    items: List<T>,
+    keyOf: (T) -> String,
+    aspectRatio: Float,
+    columns: Int = RecommendTokens.RelatedColumns,
+    maxSlots: Int = DetailFoldSlotLimit,
+    card: @Composable (T) -> Unit,
+) {
+    var expanded by remember(items) { mutableStateOf(false) }
+    val folded = foldDetailGridItems(items, expanded = expanded, maxSlots = maxSlots)
+    val canCollapse = expanded && items.size > maxSlots
+
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Copy(title, strong = true)
+            if (items.size > maxSlots) {
+                Copy("${items.size}", small = true, color = RecommendTokens.Muted)
+            }
+            Spacer(Modifier.weight(1f))
+            if (canCollapse) {
+                Chip("收起", neutral = true, compact = true) { expanded = false }
+            }
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(RecommendTokens.Gap)) {
+            var index = 0
+            while (index < folded.visible.size) {
+                val rowCount = minOf(columns, folded.visible.size - index)
+                val showExpandInRow = folded.isFolded && index + rowCount == folded.visible.size && rowCount < columns
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(RecommendTokens.Gap),
+                ) {
+                    repeat(rowCount) { i ->
+                        val item = folded.visible[index + i]
+                        key(keyOf(item)) {
+                            Box(Modifier.weight(1f)) { card(item) }
+                        }
+                    }
+                    if (showExpandInRow) {
+                        Box(Modifier.weight(1f)) {
+                            DetailStackedExpandCard(
+                                hiddenCount = folded.hiddenCount,
+                                aspectRatio = aspectRatio,
+                                onClick = { expanded = true },
+                            )
+                        }
+                    }
+                    repeat((columns - rowCount - if (showExpandInRow) 1 else 0).coerceAtLeast(0)) {
+                        Spacer(Modifier.weight(1f))
+                    }
+                }
+                index += rowCount
+            }
+            if (folded.isFolded && folded.visible.size % columns == 0) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(RecommendTokens.Gap),
+                ) {
+                    Box(Modifier.weight(1f)) {
+                        DetailStackedExpandCard(
+                            hiddenCount = folded.hiddenCount,
+                            aspectRatio = aspectRatio,
+                            onClick = { expanded = true },
+                        )
+                    }
+                    repeat((columns - 1).coerceAtLeast(0)) { Spacer(Modifier.weight(1f)) }
+                }
+            }
+        }
+    }
+}
+
+/** 「+N 展开」堆叠卡片：对齐搜索页折叠卡布局，叠加双层卡片背板强化堆叠观感，点开就地展开。 */
+@Composable
+private fun DetailStackedExpandCard(
+    hiddenCount: Int,
+    aspectRatio: Float,
+    onClick: () -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val reduced = LocalReduceMotion.current
+    val bg by animateColorAsState(
+        if (hovered) Tokens.Color.HoverNeutral else Color.White,
+        Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
+    )
+    val lift by animateFloatAsState(
+        if (hovered && !reduced) -2f else 0f,
+        Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
+    )
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .aspectRatio(aspectRatio)
+            .hoverable(interaction)
+            .primaryPress(onClick)
+            .semantics(mergeDescendants = true) { contentDescription = "展开其余 $hiddenCount 项" },
+    ) {
+        // 底层叠卡背板：微微偏移露边，呈现堆叠卡片视觉
+        Box(
+            Modifier
+                .fillMaxSize()
+                .padding(start = 6.dp, bottom = 6.dp)
+                .clip(RecommendTokens.Shape)
+                .background(Color(0xFFF4F4F6))
+                .border(1.dp, Tokens.Color.BorderHairline, RecommendTokens.Shape),
+        )
+        Box(
+            Modifier
+                .fillMaxSize()
+                .padding(start = 3.dp, top = 3.dp, end = 3.dp, bottom = 3.dp)
+                .clip(RecommendTokens.Shape)
+                .background(Color(0xFFFAFAFC))
+                .border(1.dp, Tokens.Color.BorderHairline, RecommendTokens.Shape),
+        )
+        // 顶层主卡
+        Box(
+            Modifier
+                .fillMaxSize()
+                .padding(end = 6.dp, top = 6.dp)
+                .graphicsLayer { translationY = lift }
+                .clip(RecommendTokens.Shape)
+                .background(bg)
+                .border(1.dp, Tokens.Color.BorderHairline, RecommendTokens.Shape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                MixText(
+                    text = "+$hiddenCount",
+                    color = RecommendTokens.Pink,
+                    fontSize = Tokens.Type.Subtitle.size,
+                    style = Tokens.Type.Subtitle.copy(weight = FontWeight.SemiBold).toTextStyle()
+                        .copy(fontFeatureSettings = "tnum"),
+                )
+                Spacer(Modifier.height(2.dp))
+                Copy("展开", small = true, color = RecommendTokens.Muted)
+            }
+        }
+    }
+}
+
 @Composable
 internal fun MiniRow(items: List<BangumiClient.Item>, onPick: (BangumiClient.Item) -> Unit) {
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(RecommendTokens.Gap)) {

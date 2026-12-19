@@ -15,11 +15,10 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 
 /**
- * Komiic 源适配（M3）。
+ * Komiic 源适配。
  *
- * 走站点自己的 GraphQL 接口 `POST https://komiic.cc/api/query`（前端 SPA 用的同一个），
- * 免登录即可取公开内容；登录态只在成人内容 / 收藏夹时才需要，届时把 M2 导出的
- * cookie 串挂到 [cookies] 上即可。
+ * 走站点 GraphQL 接口 `POST https://komiic.cc/api/query`，
+ * 免登录即可取公开内容；登录态仅在受限内容或收藏夹时需要，通过导出的 cookie 串挂到 [cookies]。
  *
  * 图片是**防盗链**的：`imagesByChapterId` 只给 kid，必须换 [PageImage.ticket]，
  * 下载时放进 `X-Image-Ticket` 请求头（票据 10 分钟过期，403 即需重取）。
@@ -29,7 +28,7 @@ class KomiicSource(
     /** 站点候选（主站在前，连不上换下一个）；接口固定在 `<base>/api/query`。 */
     // 与 SourceConfig.DEFAULTS 保持一致（正常启动由 Sources 显式传值）
     siteBases: List<String> = listOf("https://komiic.cc"),
-    /** 借会话（M2 的 cookie 导出通道）；默认无登录态。 */
+    /** 借会话（内嵌浏览器导出的 cookie 通道）；默认无登录态。 */
     private val cookies: () -> String? = { null },
     /** 路径模板：`api` = GraphQL 端点路径；空 = 内置默认。 */
     paths: Map<String, String> = emptyMap(),

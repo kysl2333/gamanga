@@ -24,10 +24,10 @@
 ## 核心功能
 
 - **AI 漫画翻译（免费 + 多模型 API + 专业竖排排版）**：支持免 Key 的 **B 站免费翻译** 与 **OpenAI / Gemini / DeepSeek / MiMo / 通义千问 / 硅基流动 / 自定义 API**；提供整页/双页当前页优先同译、自动竖排/横排排版（竖排标点/避头点/纵中横）、思考强度切换、框选翻译、持续翻译、提前预译下一屏与左键按住透视原文。
-- **Rust 双核引擎 + JDK 25 Panama FFM（零 JNA）**：进程内 `gamanga_ai_core.dll`（ABI v2 零磁盘直传、DirectML / WebGPU / NV TensorRT RTX GPU 探测与安全熔断）与 `gamanga_archive_core.dll`（ABI v4 原生 PDFium、ZIP/CBZ/EPUB/7z 流式归档与 CBZ 打包、纯 Rust JPEG XL 解码、Win32 原生 SMB/DPAPI），彻底告别外部子进程与 JNA 开销。
+- **Rust 双核引擎 + JDK 25 Panama FFM（零 JNA）**：进程内 `gamanga_ai_core.dll`（ABI v3 零磁盘直传、AI 分格导览检测、DirectML / WebGPU / NV TensorRT RTX GPU 探测与安全熔断）与 `gamanga_archive_core.dll`（ABI v4 原生 PDFium、ZIP/CBZ/EPUB/7z 流式归档与 CBZ 打包、纯 Rust JPEG XL 解码、Win32 原生 SMB/DPAPI），彻底告别外部子进程与 JNA 开销。
 - **2× 双模型漫画超分辨率**：内置 **轻量（SPAN 2×）** 与 **高精度（Real-CUGAN v3 2×）**，支持 GPU 512 大切块流水线并行与零解码直出；原图零等待展示、后台渐进式 2× 无缝替换，跨本记忆档位并支持高分辨率原图自动预降采样直开超分。
-- **沉浸式多开阅读器**：支持条漫 / 单页 / 双页无隙拼接、四向旋转（`R`）、手动四向切白边、纸质纤维护眼滤镜、右键 2.2× 放大镜、恒速自动滚动、页内书签与一键无损截图。
-- **本地 8 格式、纯本地模式 & 自建书库**：支持一键切换「纯本地看书模式」（彻底隔离在线项、零预热轻量启动）；独立「书库浏览器」流式直读文件夹 / `.cbz` / `.zip` / `.cbr` / `.rar`（含 RAR5）/ `.cb7` / `.7z` / `.pdf` / `.epub` 与 SMB 共享，接入 **Komga / Kavita / OPDS** 远端书库与统一离线下载，支持无损导出 `.cbz`。
+- **沉浸式多开阅读器**：支持条漫 / 单页 / 双页无隙拼接、**AI 分格导览（Guided View）**逐格平滑聚焦、四向旋转（`R`）、手动四向切白边、纸质纤维护眼滤镜、右键 2.2× 放大镜、恒速自动滚动、页内书签与一键无损截图。
+- **本地 8 格式、纯本地模式 & 自建书库**：支持一键切换「纯本地看书模式」（彻底隔离在线项、零预热轻量启动）；独立「书库浏览器」流式直读文件夹 / `.cbz` / `.zip` / `.cbr` / `.rar`（含 RAR5）/ `.cb7` / `.7z` / `.pdf` / `.epub`（支持 2 层嵌套归档与目录穿透）与 SMB 共享，支持 **WebDAV 独立书库挂载**（三态目录池勾选与按需同步）、**本地多单行本聚合为单部合订本**，并接入 **Komga / Kavita / OPDS** 远端书库与统一离线下载，支持无损导出 `.cbz`。
 - **书架与桌面体验**：堆叠动效多维分类、更新流时间线、多源并行搜索、Bangumi 推荐联动、WebDAV 双向合并同步、Mihon `.tachibk` 备份导入、常驻系统托盘与 Windows DPAPI 凭据加密。
 
 ---

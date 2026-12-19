@@ -27,7 +27,6 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -44,7 +43,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.isPrimaryPressed
 import androidx.compose.ui.input.pointer.isSecondaryPressed
@@ -71,9 +69,12 @@ import app.gamanga.desktop.ui.ReaderTarget
 import app.gamanga.desktop.ui.RemoteImage
 import app.gamanga.desktop.ui.detail.DetailHost
 import app.gamanga.desktop.ui.detail.rememberDetailHostState
+import app.gamanga.desktop.ui.search.SearchBarTopInset
+import app.gamanga.desktop.ui.search.SearchTopBar
+import app.gamanga.desktop.ui.search.dismissSearchFocusOnOutsidePress
+import app.gamanga.desktop.ui.search.rememberSearchBarBounds
 import app.gamanga.desktop.ui.shell.DockIcons
 import app.gamanga.desktop.ui.shell.DockMetrics
-import app.gamanga.desktop.ui.shell.DragStripHeight
 import app.gamanga.desktop.ui.shell.FavoriteActiveTint
 import app.gamanga.desktop.ui.shell.MultiActionItem
 import app.gamanga.desktop.ui.shell.MultiSelectActionBar
@@ -171,20 +172,37 @@ internal fun FavoritesScreen(
         )
     }
 
+    val searchBounds = rememberSearchBarBounds()
     Box(Modifier.fillMaxSize()) {
         Column(
             Modifier
                 .fillMaxSize()
-                .padding(horizontal = Tokens.Grid.ContentPaddingH),
+                .dismissSearchFocusOnOutsidePress(searchBounds),
         ) {
+            SearchTopBar(
+                query = query,
+                onQueryChange = { query = it },
+                onSearch = {},
+                showClearAction = query.isNotBlank(),
+                onClear = { query = "" },
+                bounds = searchBounds,
+                deferWhileComposing = true,
+                modifier = Modifier.padding(top = SearchBarTopInset),
+            )
+
+            Spacer(Modifier.height(10.dp))
+
             Row(
-                Modifier.fillMaxWidth().padding(top = DragStripHeight + Tokens.Space.Lg, bottom = Tokens.Space.Md),
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = Tokens.Grid.ContentPaddingH)
+                    .padding(bottom = Tokens.Space.Md),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 MixText(
                     text = "收藏",
-                    style = Tokens.Type.Title.toTextStyle(),
+                    style = Tokens.Type.Subtitle.toTextStyle().copy(fontWeight = FontWeight.SemiBold),
                     color = Tokens.Color.TextPrimary,
                 )
                 MixText(
@@ -199,14 +217,10 @@ internal fun FavoritesScreen(
                         tooltip = if (multiSelect.active) "退出多选" else "多选管理",
                         active = multiSelect.active,
                         onClick = { multiSelect.toggleMode() },
-                        size = 34.dp,
+                        size = 32.dp,
                         iconSize = 15.dp,
                     )
                 }
-                FavoriteSearchField(
-                    query = query,
-                    onQueryChange = { query = it },
-                )
             }
 
             if (favoriteItems.isEmpty()) {
@@ -243,11 +257,17 @@ internal fun FavoritesScreen(
                 }
             } else {
                 BoxWithConstraints(Modifier.fillMaxSize()) {
-                    val columns = Tokens.Grid.columnsFor(maxWidth)
+                    val available = maxWidth - Tokens.Grid.ContentPaddingH * 2
+                    val columns = Tokens.Grid.columnsFor(available)
                     LazyVerticalGrid(
                         columns = GridCells.Fixed(columns),
                         modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(bottom = 104.dp, top = 4.dp),
+                        contentPadding = PaddingValues(
+                            start = Tokens.Grid.ContentPaddingH,
+                            end = Tokens.Grid.ContentPaddingH,
+                            top = 4.dp,
+                            bottom = 104.dp,
+                        ),
                         horizontalArrangement = Arrangement.spacedBy(Tokens.Grid.CoverGapH),
                         verticalArrangement = Arrangement.spacedBy(Tokens.Grid.CoverGapV),
                     ) {
@@ -447,57 +467,6 @@ internal fun FavoritesScreen(
             onRead = onRead,
             onOpenBrowser = onOpenBrowser,
         )
-    }
-}
-
-@Composable
-private fun FavoriteSearchField(
-    query: String,
-    onQueryChange: (String) -> Unit,
-) {
-    val shape = RoundedCornerShape(Tokens.Radius.Capsule)
-    Row(
-        Modifier
-            .width(220.dp)
-            .height(34.dp)
-            .clip(shape)
-            .background(Tokens.Color.PanelCard)
-            .padding(horizontal = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        Icon(
-            imageVector = DockIcons.Browse,
-            contentDescription = null,
-            tint = Tokens.Color.TextTertiary,
-            modifier = Modifier.size(14.dp),
-        )
-        Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-            if (query.isEmpty()) {
-                MixText(
-                    text = "搜索收藏（支持拼音）",
-                    style = Tokens.Type.Caption.toTextStyle(),
-                    color = Tokens.Color.TextTertiary,
-                    maxLines = 1,
-                )
-            }
-            BasicTextField(
-                value = query,
-                onValueChange = onQueryChange,
-                singleLine = true,
-                textStyle = Tokens.Type.Caption.toTextStyle().copy(color = Tokens.Color.TextPrimary),
-                cursorBrush = SolidColor(Tokens.Color.AccentText),
-                modifier = Modifier.fillMaxWidth(),
-            )
-        }
-        if (query.isNotEmpty()) {
-            Icon(
-                imageVector = DockIcons.Close,
-                contentDescription = "清空",
-                tint = Tokens.Color.TextTertiary,
-                modifier = Modifier.size(13.dp).clickable { onQueryChange("") },
-            )
-        }
     }
 }
 

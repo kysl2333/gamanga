@@ -4,6 +4,7 @@ import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
@@ -26,6 +27,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
@@ -35,12 +37,16 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.isPrimaryPressed
 import androidx.compose.ui.input.pointer.isSecondaryPressed
 import androidx.compose.ui.input.pointer.onPointerEvent
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -85,11 +91,17 @@ internal fun ShelfCard(
     onClick: () -> Unit,
     /** 右键：上报按下点的**窗口**绝对坐标，由页面统一弹菜单。 */
     onContextMenu: (Offset) -> Unit,
+    dragEnabled: Boolean = false,
+    onDragStart: ((ShelfDragPayload, Offset) -> Unit)? = null,
+    onDragMove: ((Offset) -> Unit)? = null,
+    onDragEnd: (() -> Unit)? = null,
+    onDragCancel: (() -> Unit)? = null,
+    isBeingDragged: Boolean = false,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    // 多选态下不做 hover 抬升：那时用户要的是「点选」，抬升会让人以为已经选中
-    val lifted = hovered && (!multi || picked)
+    // 多选态与拖拽占位态下不做 hover 抬升
+    val lifted = hovered && !isBeingDragged && (!multi || picked)
     val lift by animateDpAsState(
         targetValue = if (lifted) 3.dp else 0.dp,
         animationSpec = tween(170),
@@ -101,11 +113,38 @@ internal fun ShelfCard(
         label = "shelfElevation",
     )
 
+    val cover = rememberMangaCoverUri(
+        mangaId = item.entry.id,
+        remoteCoverUrl = item.entry.coverUrl,
+        source = item.entry.source,
+    )
     val originInWindow = remember { IntArray(2) }
+    // CONSTRAINT: 用数组引用缓存 LayoutCoordinates，避免 onGloballyPositioned 写入快照状态触发额外重组。
+    val cardCoordsRef = remember { arrayOfNulls<LayoutCoordinates>(1) }
+    val density = LocalDensity.current
+    val dragThresholdPx = remember(density) { with(density) { 10.dp.toPx() } }
+    val currentOnClick by rememberUpdatedState(onClick)
+    val currentOnDragStart by rememberUpdatedState(onDragStart)
+    val currentOnDragMove by rememberUpdatedState(onDragMove)
+    val currentOnDragEnd by rememberUpdatedState(onDragEnd)
+    val currentOnDragCancel by rememberUpdatedState(onDragCancel)
+    val currentPayload by rememberUpdatedState(
+        ShelfDragPayload(
+            mangaId = item.entry.id,
+            title = item.entry.title,
+            coverUri = cover,
+            source = item.entry.source,
+            coverColorArgb = item.coverColorArgb,
+            isFavorite = item.isFavorite,
+        )
+    )
+    val canDrag = dragEnabled && onDragStart != null
 
     Column(
         Modifier
+            .graphicsLayer { alpha = if (isBeingDragged) 0.38f else 1f }
             .onGloballyPositioned { coords ->
+                cardCoordsRef[0] = coords
                 // 1.12 起没有 positionInWindow()，用 localToWindow(零点) 拿窗口坐标
                 val o = coords.localToWindow(Offset.Zero)
                 originInWindow[0] = o.x.roundToInt()
@@ -125,7 +164,68 @@ internal fun ShelfCard(
                 }
             }
             .hoverable(interaction)
-            .shelfClickable { onClick() }
+            .then(
+                if (!canDrag) {
+                    Modifier.shelfClickable { onClick() }
+                } else {
+                    // CONSTRAINT: 使用 localToRoot 坐标追踪拖拽位移，避免网格滚动或重排导致坐标漂移；
+                    // 仅识别主键且未超阈值松手时触发 onClick，不干扰右键菜单与滚轮滚动。
+                    Modifier.pointerInput(item.entry.id, dragThresholdPx) {
+                        awaitEachGesture {
+                            val downEvent = awaitPointerEvent(PointerEventPass.Main)
+                            if (downEvent.type != PointerEventType.Press) return@awaitEachGesture
+                            if (!downEvent.buttons.isPrimaryPressed || downEvent.buttons.isSecondaryPressed) {
+                                return@awaitEachGesture
+                            }
+                            val down = downEvent.changes.firstOrNull() ?: return@awaitEachGesture
+                            if (down.isConsumed || !down.pressed) return@awaitEachGesture
+                            val pointerId = down.id
+                            val startRoot = cardCoordsRef[0]
+                                ?.takeIf { it.isAttached }
+                                ?.localToRoot(down.position)
+                                ?: down.position
+                            var dragging = false
+                            var finished = false
+                            try {
+                                while (true) {
+                                    val event = awaitPointerEvent(PointerEventPass.Main)
+                                    val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                                    if (!change.pressed) {
+                                        if (dragging) {
+                                            change.consume()
+                                            finished = true
+                                            currentOnDragEnd?.invoke()
+                                        } else if (!change.isConsumed) {
+                                            change.consume()
+                                            currentOnClick()
+                                        }
+                                        break
+                                    }
+                                    val currentRoot = cardCoordsRef[0]
+                                        ?.takeIf { it.isAttached }
+                                        ?.localToRoot(change.position)
+                                        ?: change.position
+                                    if (!dragging) {
+                                        if (change.isConsumed) break
+                                        if (shouldStartShelfDrag(currentRoot - startRoot, dragThresholdPx)) {
+                                            dragging = true
+                                            change.consume()
+                                            currentOnDragStart?.invoke(currentPayload, currentRoot)
+                                        }
+                                    } else {
+                                        change.consume()
+                                        currentOnDragMove?.invoke(currentRoot)
+                                    }
+                                }
+                            } finally {
+                                if (dragging && !finished) {
+                                    currentOnDragCancel?.invoke()
+                                }
+                            }
+                        }
+                    }
+                }
+            )
     ) {
         Box(
             Modifier
@@ -148,11 +248,6 @@ internal fun ShelfCard(
                 )
                 .background(Color(item.coverColorArgb))
         ) {
-            val cover = rememberMangaCoverUri(
-                mangaId = item.entry.id,
-                remoteCoverUrl = item.entry.coverUrl,
-                source = item.entry.source,
-            )
             if (cover != null) {
                 RemoteImage(
                     url = cover,
@@ -281,7 +376,7 @@ internal fun ShelfCard(
                     text = "${item.percent}%",
                     color = Tokens.Color.TextTertiary,
                     fontSize = Tokens.Type.Caption.size,
-                    // 百分比会变，用等宽数字（UI-SPEC 4.3 硬约束）
+                    // 百分比会变，使用等宽数字避免抖动
                     style = Tokens.Type.Caption.toTextStyle()
                         .copy(fontFeatureSettings = "tnum"),
                     maxLines = 1,

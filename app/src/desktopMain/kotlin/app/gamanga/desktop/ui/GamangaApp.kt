@@ -33,6 +33,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.text.font.FontWeight
+import kotlinx.coroutines.launch
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.gamanga.desktop.core.AppModeStore
@@ -55,6 +56,9 @@ import app.gamanga.desktop.ui.detail.DetailHost
 import app.gamanga.desktop.ui.detail.LocalCoverPreview
 import app.gamanga.desktop.ui.detail.rememberDetailHostState
 import app.gamanga.desktop.ui.library.BookshelfScreen
+import app.gamanga.desktop.ui.library.LocalShelfDragDrop
+import app.gamanga.desktop.ui.library.ShelfDragDropController
+import app.gamanga.desktop.ui.library.ShelfDragGhostOverlay
 import app.gamanga.desktop.ui.local.LocalLibraryScreen
 import app.gamanga.desktop.ui.local.LocalLibraryWindows
 import app.gamanga.desktop.ui.reader.ReaderWindows
@@ -117,14 +121,36 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
     var recommendPreview by remember { mutableStateOf<Pair<String, String>?>(null) }
     var detailCoverPreview by remember { mutableStateOf<CoverPreviewRequest?>(null) }
     /** 换源完成后切回主书架并自动弹出的新源漫画本地 id。 */
+    var openingResumeId by remember { mutableStateOf<String?>(null) }
     var pendingBookshelfDetailId by remember { mutableStateOf<String?>(null) }
     val topHistoryDetail = rememberDetailHostState(repository, AppGraph.downloadManager)
+    val shelfDragController = remember { ShelfDragDropController() }
+    var updateFeedReturnNav by remember { mutableStateOf<NavItem?>(null) }
+    fun openUpdateFeed() {
+        if (!(selected == NavItem.LIBRARY && showUpdateFeed)) {
+            updateFeedReturnNav = selected
+            selected = NavItem.LIBRARY
+            showUpdateFeed = true
+        }
+    }
+    fun closeUpdateFeed(restorePrevious: Boolean) {
+        showUpdateFeed = false
+        val target = updateFeedReturnNav
+        updateFeedReturnNav = null
+        if (restorePrevious && target != null) {
+            selected = target
+        }
+    }
     LaunchedEffect(selected, recommendState.stack.size) {
         if (selected != NavItem.RECOMMEND || recommendState.stack.isEmpty()) recommendPreview = null
     }
     LaunchedEffect(selected) {
         detailCoverPreview = null
         topHistoryDetail.closeIfOpen()
+        if (selected != NavItem.LIBRARY) {
+            shelfDragController.cancelDrag()
+            shelfDragController.unregisterAllCategoryTargets()
+        }
     }
     var everEnteredNormalMode by remember { mutableStateOf(!appMode.pureLocalMode) }
     var prevPureLocalMode by remember { mutableStateOf<Boolean?>(null) }
@@ -247,6 +273,7 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
     CompositionLocalProvider(
         LocalFileDialogState provides fileDialogState,
         LocalCoverPreview provides { detailCoverPreview = it },
+        LocalShelfDragDrop provides shelfDragController,
         app.gamanga.desktop.ui.detail.LocalOnMangaMigrated provides { newLocalId ->
             selected = NavItem.LIBRARY
             pendingBookshelfDetailId = newLocalId
@@ -269,7 +296,7 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
                     issueBrowseCommand { id -> BrowseNavCommand.CloseDetail(id) }
                 }
                 if (showUpdateFeed) {
-                    showUpdateFeed = false
+                    closeUpdateFeed(restorePrevious = false)
                 }
                 selected = item
             },
@@ -310,10 +337,9 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
                         hasUnreadUpdates = chapterUpdates.isNotEmpty(),
                         onClick = {
                             if (selected == NavItem.LIBRARY && showUpdateFeed) {
-                                showUpdateFeed = false
+                                closeUpdateFeed(restorePrevious = true)
                             } else {
-                                selected = NavItem.LIBRARY
-                                showUpdateFeed = true
+                                openUpdateFeed()
                             }
                         },
                     )
@@ -331,8 +357,9 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
             // 一旦某一层调整（比如取消白带那次），两者就错开。现在两边走同一套。
             // 推荐页也加入沉浸式——它的搜索栏改由自己让位（SearchBarTopInset），
             // 外层再让一次拖拽带就叠成两份，和浏览页 / 书架页永远差 20dp。
-            val immersive = selected == NavItem.LIBRARY || selected == NavItem.BROWSE ||
-                selected == NavItem.RECOMMEND
+            val immersive = selected == NavItem.LIBRARY || selected == NavItem.FAVORITES ||
+                selected == NavItem.BROWSE || selected == NavItem.RECOMMEND ||
+                selected == NavItem.LOCAL_LIBRARY
             val pageTop = if (immersive) 0.dp else app.gamanga.desktop.ui.shell.DragStripHeight
             Box(Modifier.fillMaxSize()) {
                 // 主页（书架）常驻挂载：切到其他一级页再切回时保留滚动位置、筛选与已打开的漫画详情页
@@ -384,49 +411,64 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
                         showRecommend = appMode.showRecommend,
                         pureLocalMode = appMode.pureLocalMode,
                         showUpdateFeed = showUpdateFeed,
-                        onShowUpdateFeedChange = { showUpdateFeed = it },
+                        onShowUpdateFeedChange = { show ->
+                            if (show) openUpdateFeed() else closeUpdateFeed(restorePrevious = true)
+                        },
+                        onOpenStats = { selected = NavItem.STATS },
                         onOpenLocalLibrary = {
                             if (appMode.pureLocalMode) selected = NavItem.LOCAL_LIBRARY
                             else LocalLibraryWindows.open()
                         },
                         onResume = { item ->
                             val localId = item.entry.id
-                            val chapters = repository.sourceChaptersOf(localId)
-                            if (chapters.isEmpty()) {
-                                val fallbackManga = SourceManga(
-                                    sourceId = item.entry.sourceMangaId,
-                                    title = item.entry.title,
-                                    coverUrl = item.entry.coverUrl,
-                                    author = item.entry.author,
-                                )
-                                if (appMode.pureLocalMode) {
-                                    topHistoryDetail.open(fallbackManga, item.entry.source)
-                                } else {
-                                    issueBrowseCommand { id ->
-                                        BrowseNavCommand.OpenDetail(
-                                            id = id,
-                                            source = item.entry.source,
-                                            manga = fallbackManga,
-                                        )
+                            if (openingResumeId == null) {
+                                openingResumeId = localId
+                                scope.launch {
+                                    try {
+                                        val (chapters, progress) = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                            val ch = repository.sourceChaptersOf(localId)
+                                            val pr = if (ch.isNotEmpty()) repository.progressOf(localId) else null
+                                            ch to pr
+                                        }
+                                        if (chapters.isEmpty()) {
+                                            val fallbackManga = SourceManga(
+                                                sourceId = item.entry.sourceMangaId,
+                                                title = item.entry.title,
+                                                coverUrl = item.entry.coverUrl,
+                                                author = item.entry.author,
+                                            )
+                                            if (appMode.pureLocalMode) {
+                                                topHistoryDetail.open(fallbackManga, item.entry.source)
+                                            } else {
+                                                issueBrowseCommand { id ->
+                                                    BrowseNavCommand.OpenDetail(
+                                                        id = id,
+                                                        source = item.entry.source,
+                                                        manga = fallbackManga,
+                                                    )
+                                                }
+                                                selected = NavItem.BROWSE
+                                            }
+                                        } else {
+                                            val idx = progress?.let { pr ->
+                                                chapters.indexOfFirst { "$localId#${it.id}" == pr.chapterId }
+                                            } ?: -1
+                                            openReader(
+                                                ReaderTarget(
+                                                    type = item.entry.source,
+                                                    sourceMangaId = item.entry.sourceMangaId,
+                                                    title = item.entry.title,
+                                                    chapters = chapters,
+                                                    startIndex = if (idx >= 0) idx else 0,
+                                                    localMangaId = localId,
+                                                    coverUrl = item.entry.coverUrl,
+                                                )
+                                            )
+                                        }
+                                    } finally {
+                                        if (openingResumeId == localId) openingResumeId = null
                                     }
-                                    selected = NavItem.BROWSE
                                 }
-                            } else {
-                                val progress = repository.progressOf(localId)
-                                val idx = progress?.let { pr ->
-                                    chapters.indexOfFirst { "$localId#${it.id}" == pr.chapterId }
-                                } ?: -1
-                                openReader(
-                                    ReaderTarget(
-                                        type = item.entry.source,
-                                        sourceMangaId = item.entry.sourceMangaId,
-                                        title = item.entry.title,
-                                        chapters = chapters,
-                                        startIndex = if (idx >= 0) idx else 0,
-                                        localMangaId = localId,
-                                        coverUrl = item.entry.coverUrl,
-                                    )
-                                )
                             }
                         },
                     )
@@ -493,6 +535,12 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
                                     if (appMode.pureLocalMode) selected = NavItem.LOCAL_LIBRARY
                                     else LocalLibraryWindows.open()
                                 },
+                            )
+                            NavItem.STATS -> app.gamanga.desktop.ui.stats.StatsScreen(
+                                repository = repository,
+                                downloadManager = AppGraph.downloadManager,
+                                onRead = openReader,
+                                onOpenBrowser = { url, domain -> browserTarget = url to domain },
                             )
                             NavItem.SETTINGS -> SettingsScreen(
                                 repository = repository,
@@ -640,6 +688,7 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
             }
         }
         SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).padding(16.dp))
+        ShelfDragGhostOverlay(shelfDragController)
     }
     }
 }

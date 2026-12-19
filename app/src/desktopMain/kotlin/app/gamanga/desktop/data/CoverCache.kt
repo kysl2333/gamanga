@@ -199,6 +199,10 @@ object CoverCache {
                 LocalArchiveImageReader.readBytes(route.uri)
             }.getOrNull()
 
+            is MediaRoute.WebDavMedia -> runCatching {
+                app.gamanga.desktop.source.WebDavMediaReader.readBytes(route.uri)
+            }.getOrNull()
+
             is MediaRoute.HttpUrl -> {
                 val headers = if (sourceType == SourceType.COPYMANGA) {
                     mapOf("Referer" to "${SourceConfig.baseUrl(SourceType.COPYMANGA).trimEnd('/')}/")

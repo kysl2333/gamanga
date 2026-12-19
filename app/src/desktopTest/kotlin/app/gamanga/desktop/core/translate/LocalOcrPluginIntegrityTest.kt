@@ -196,4 +196,19 @@ class LocalOcrPluginIntegrityTest {
         assertTrue(NativePdfBackendStatus.PDFBOX_PDFIUM_MISSING in statuses)
         assertTrue(NativePdfBackendStatus.PDFBOX_PDFIUM_INIT_FAILED in statuses)
     }
+
+    @Test
+    fun panelDetectorUnloadTargetsPanelInsteadOfOcr() {
+        assertEquals("all", LocalOcrPluginManager.unloadTargetForPack(LocalOcrPackId.BASE_RUNTIME))
+        assertEquals("panel", LocalOcrPluginManager.unloadTargetForPack(LocalOcrPackId.PANEL_DETECTOR))
+        assertEquals("ocr", LocalOcrPluginManager.unloadTargetForPack(LocalOcrPackId.PPOCR_V6_SMALL))
+        assertEquals("ocr", LocalOcrPluginManager.unloadTargetForPack(LocalOcrPackId.INPAINT_LAMA_INT8))
+
+        assertEquals("all", LocalOcrPluginManager.unloadTargetForArtifactFile(File("bin/gamanga_ai_core.dll")))
+        assertEquals("panel", LocalOcrPluginManager.unloadTargetForArtifactFile(File("translate/models/panel/panel_detector.onnx")))
+        assertEquals("panel", LocalOcrPluginManager.unloadTargetForArtifactFile(File("models/panel/alt_panel.onnx")))
+        assertEquals("panel", LocalOcrPluginManager.unloadTargetForArtifactFile(File("translate\\models\\panel\\alt_panel.onnx")))
+        assertEquals("panel", LocalOcrPluginManager.unloadTargetForArtifactFile(File("panel_detector.onnx")))
+        assertEquals("ocr", LocalOcrPluginManager.unloadTargetForArtifactFile(File("translate/models/ppocr-v6/PP-OCRv6_det_small.onnx")))
+    }
 }

@@ -102,6 +102,8 @@ import app.gamanga.desktop.core.translate.AiTranslateStore
 import app.gamanga.desktop.core.translate.LocalOcrClient
 import app.gamanga.desktop.core.translate.LocalOcrStore
 import app.gamanga.desktop.core.upscale.MangaUpscalePluginManager
+import app.gamanga.desktop.core.translate.LocalOcrPackId
+import app.gamanga.desktop.core.translate.LocalOcrPluginManager
 import app.gamanga.desktop.core.upscale.MangaUpscaleService
 import app.gamanga.desktop.core.upscale.MangaUpscaleStore
 import app.gamanga.desktop.core.upscale.UpscalePageStatus
@@ -112,6 +114,8 @@ import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.model.ChapterEdge
 import app.gamanga.desktop.model.CropMode
 import app.gamanga.desktop.model.CropRect
+import app.gamanga.desktop.model.GuidedDirectionMode
+import app.gamanga.desktop.model.GuidedWheelMode
 import app.gamanga.desktop.model.KeyStrokeSpec
 import app.gamanga.desktop.model.ReaderBgPreset
 import app.gamanga.desktop.model.ReaderCropSettings
@@ -177,6 +181,11 @@ import app.gamanga.desktop.ui.reader.groupedChapterPosition
 import app.gamanga.desktop.ui.reader.ReaderChromeAnimMs
 import app.gamanga.desktop.ui.reader.ReaderChromeEasing
 import app.gamanga.desktop.ui.reader.ReaderChromeExitMs
+import app.gamanga.desktop.ui.reader.GuidedPanel
+import app.gamanga.desktop.ui.reader.GuidedStepResult
+import app.gamanga.desktop.ui.reader.GuidedViewService
+import app.gamanga.desktop.ui.reader.buildGuidedSequence
+import app.gamanga.desktop.ui.reader.stepGuidedPanel
 import app.gamanga.desktop.ui.reader.ReaderCornerInset
 import app.gamanga.desktop.ui.reader.ReaderFullscreen
 import app.gamanga.desktop.ui.reader.ReaderFullscreenButton
@@ -348,6 +357,7 @@ fun ReaderScreen(
         doublePageGapDp = repository.getPref(ReaderSettings.KEY_DOUBLE_PAGE_GAP)?.toIntOrNull()
             ?.let(ReaderSettings::normalizeDoublePageGap) ?: ReaderSettings.DEFAULT_DOUBLE_PAGE_GAP_DP,
         antiMoire = repository.getPref(ReaderSettings.KEY_ANTI_MOIRE) != "0",
+        guidedView = repository.getPref(ReaderSettings.KEY_GUIDED_VIEW) == "1",
     )
     var perManga by remember(mangaPrefKey) { mutableStateOf(repository.readerPrefOf(mangaPrefKey) != null) }
     var settings by remember(mangaPrefKey) {
@@ -419,6 +429,12 @@ fun ReaderScreen(
             repository.setPrefAsync(
                 ReaderSettings.KEY_ANTI_MOIRE,
                 if (next.antiMoire) "1" else "0",
+            )
+        }
+        if (next.guidedView != prev.guidedView) {
+            repository.setPrefAsync(
+                ReaderSettings.KEY_GUIDED_VIEW,
+                if (next.guidedView) "1" else "0",
             )
         }
         if (next.zoom != prev.zoom) {
@@ -717,6 +733,7 @@ fun ReaderScreen(
                     maxSide = READER_DISPLAY_MAX_SIDE,
                     maxPixels = READER_DISPLAY_MAX_PIXELS,
                     allowVerticalTiling = settings.mode == ReaderMode.VERTICAL,
+                    mediaAccess = targetPage.mediaAccess,
                 )?.takeIf { it.tiles.size == 1 }
                 val payload = reuseDisplayed ?: withContext(Dispatchers.IO) {
                     ImageCache.loadTiles(
@@ -726,6 +743,7 @@ fun ReaderScreen(
                         maxSide = READER_DISPLAY_MAX_SIDE,
                         maxPixels = READER_DISPLAY_MAX_PIXELS,
                         allowVerticalTiling = false,
+                        mediaAccess = targetPage.mediaAccess,
                     )
                 }
                 val bmp = payload?.primary
@@ -1380,6 +1398,24 @@ fun ReaderScreen(
         CoverCache.localUri(remote) ?: remote
     }
 
+    val statsMangaId = remember(target.localMangaId, target.type, target.sourceMangaId) {
+        target.localMangaId ?: "${target.type.name.lowercase()}:${target.sourceMangaId}"
+    }
+    val sessionTracker = remember(statsMangaId) {
+        app.gamanga.desktop.core.stats.ReadingSessionTracker(
+            onFlush = { delta ->
+                repository.recordReadingActivityAsync(
+                    mangaId = delta.mangaId,
+                    seconds = delta.seconds,
+                    pagesRead = delta.pagesRead,
+                    chaptersCompleted = delta.chaptersCompleted,
+                    day = delta.day,
+                    nowMs = delta.recordedAtMs,
+                )
+            },
+        )
+    }
+
     fun jumpChapter(
         delta: Int,
         edge: ChapterEdge,
@@ -1398,7 +1434,6 @@ fun ReaderScreen(
         val localId = target.localMangaId
         val currentCh = chapter
         if (
-            localId != null &&
             currentCh != null &&
             chapterLoadState.canPersistProgress(currentCh.id, pages.size) &&
             shouldMarkReadOnJump(
@@ -1409,10 +1444,13 @@ fun ReaderScreen(
                 tailTolerance = READ_DONE_TAIL,
             )
         ) {
-            repository.saveProgressAsync(
-                ReadingProgress(localId, "$localId#${currentCh.id}", pages.lastIndex, pages.size),
-                markChapterRead = true,
-            )
+            if (localId != null) {
+                repository.saveProgressAsync(
+                    ReadingProgress(localId, "$localId#${currentCh.id}", pages.lastIndex, pages.size),
+                    markChapterRead = true,
+                )
+            }
+            sessionTracker.onChapterCompletedNaturally(currentCh.id)
         }
         index = next
         pageIndex = 0
@@ -1698,21 +1736,57 @@ fun ReaderScreen(
         }
     }
 
-    LaunchedEffect(chapter?.id, currentPage) {
-        var counted = 0
-        var pending = 0
-        try {
-            while (counted < READING_SECONDS_PER_PAGE) {
-                delay(1_000)
-                counted++
-                pending++
-                if (pending >= 10) {
-                    repository.addReadingSecondsAsync(pending)
-                    pending = 0
-                }
+    fun isCurrentReaderWindowFocused(expected: java.awt.Window?): Boolean {
+        val active = java.awt.KeyboardFocusManager.getCurrentKeyboardFocusManager().activeWindow
+            ?: return false
+        if (expected != null && active !== expected && active.owner !== expected) return false
+        if (!active.isShowing || !active.isActive) return false
+        if (active is java.awt.Frame && (active.extendedState and java.awt.Frame.ICONIFIED) != 0) {
+            return false
+        }
+        return true
+    }
+
+    DisposableEffect(sessionTracker, composeWindow) {
+        sessionTracker.onWindowFocusChanged(isCurrentReaderWindowFocused(composeWindow))
+        val kfm = java.awt.KeyboardFocusManager.getCurrentKeyboardFocusManager()
+        val listener = java.beans.PropertyChangeListener { evt ->
+            if (evt.propertyName == "activeWindow") {
+                sessionTracker.onWindowFocusChanged(isCurrentReaderWindowFocused(composeWindow))
             }
-        } finally {
-            if (pending > 0) repository.addReadingSecondsAsync(pending)
+        }
+        kfm.addPropertyChangeListener("activeWindow", listener)
+        onDispose {
+            kfm.removePropertyChangeListener("activeWindow", listener)
+            sessionTracker.flush()
+        }
+    }
+
+    LaunchedEffect(sessionTracker, statsMangaId, chapter?.id) {
+        val chId = chapter?.id ?: return@LaunchedEffect
+        sessionTracker.onChapterEntered(statsMangaId, chId, currentPage)
+    }
+
+    LaunchedEffect(sessionTracker, currentPage) {
+        sessionTracker.onPageChanged(currentPage)
+    }
+
+    LaunchedEffect(sessionTracker, settings.mode, listState) {
+        if (settings.mode != ReaderMode.VERTICAL) return@LaunchedEffect
+        snapshotFlow { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
+            .distinctUntilChanged()
+            .collect { sessionTracker.onUserInteraction() }
+    }
+
+    LaunchedEffect(sessionTracker, composeWindow) {
+        while (true) {
+            delay(1_000)
+            val active = isCurrentReaderWindowFocused(composeWindow)
+            sessionTracker.onWindowFocusChanged(active)
+            if (active && scrollController.autoScrollEnabled && !scrollController.autoScrollPaused) {
+                sessionTracker.onUserInteraction()
+            }
+            sessionTracker.tick()
         }
     }
 
@@ -1824,11 +1898,17 @@ fun ReaderScreen(
             }
             currentPage = clampedPage
             observedMaxPageByChapter[chIdx] = maxOf(observedMaxPageByChapter[chIdx] ?: -1, clampedPage)
-            if (localId != null && ch != null) {
-                repository.saveProgressAsync(
-                    ReadingProgress(localId, "$localId#${ch.id}", clampedPage, chPages.size),
-                    markChapterRead = clampedPage >= maxOf(0, chPages.size - READ_DONE_TAIL),
-                )
+            if (ch != null) {
+                val reachedTail = clampedPage >= maxOf(0, chPages.size - READ_DONE_TAIL)
+                if (localId != null) {
+                    repository.saveProgressAsync(
+                        ReadingProgress(localId, "$localId#${ch.id}", clampedPage, chPages.size),
+                        markChapterRead = reachedTail,
+                    )
+                }
+                if (reachedTail) {
+                    sessionTracker.onChapterCompletedNaturally(ch.id)
+                }
             }
         }
         val modeChanged = lastMode != settings.mode
@@ -1894,12 +1974,15 @@ fun ReaderScreen(
                         prevPageCount = prevPages.size,
                         tailTolerance = READ_DONE_TAIL,
                     )
-                    if (localId != null && prevCh != null && prevPages.isNotEmpty() && decision.shouldMarkPrevRead) {
-                        val prevPage = decision.prevProgressPage ?: prevPages.lastIndex
-                        repository.saveProgressAsync(
-                            ReadingProgress(localId, "$localId#${prevCh.id}", prevPage, prevPages.size),
-                            markChapterRead = true,
-                        )
+                    if (prevCh != null && prevPages.isNotEmpty() && decision.shouldMarkPrevRead) {
+                        if (localId != null) {
+                            val prevPage = decision.prevProgressPage ?: prevPages.lastIndex
+                            repository.saveProgressAsync(
+                                ReadingProgress(localId, "$localId#${prevCh.id}", prevPage, prevPages.size),
+                                markChapterRead = true,
+                            )
+                        }
+                        sessionTracker.onChapterCompletedNaturally(prevCh.id)
                     }
                     val nextChunk = currentStripChunks.firstOrNull { it.chapterIndex == visChIdx }
                     if (nextChunk != null && nextChunk.pages.isNotEmpty()) {
@@ -1915,11 +1998,15 @@ fun ReaderScreen(
                             observedMaxPageByChapter[visChIdx] ?: -1,
                             safeVisPage,
                         )
+                        val reachedTail = safeVisPage >= maxOf(0, nextChunk.pages.size - READ_DONE_TAIL)
                         if (localId != null) {
                             repository.saveProgressAsync(
                                 ReadingProgress(localId, "$localId#${nextChunk.chapter.id}", safeVisPage, nextChunk.pages.size),
-                                markChapterRead = safeVisPage >= maxOf(0, nextChunk.pages.size - READ_DONE_TAIL),
+                                markChapterRead = reachedTail,
                             )
+                        }
+                        if (reachedTail) {
+                            sessionTracker.onChapterCompletedNaturally(nextChunk.chapter.id)
                         }
                         val (trimmed, removedRows) = trimStripChunks(currentStripChunks, visChIdx)
                         if (removedRows > 0) {
@@ -2064,27 +2151,123 @@ fun ReaderScreen(
     val currentSettings by rememberUpdatedState(settings)
     val currentSpreads by rememberUpdatedState(spreads)
 
-    fun goPrev() {
+    var guidedDirectionMode by remember {
+        mutableStateOf(GuidedDirectionMode.of(repository.getPref(ReaderSettings.KEY_GUIDED_DIRECTION)))
+    }
+    var guidedWheelMode by remember {
+        mutableStateOf(GuidedWheelMode.of(repository.getPref(ReaderSettings.KEY_GUIDED_WHEEL_MODE)))
+    }
+    val currentGuidedWheelMode by rememberUpdatedState(guidedWheelMode)
+    var guidedDimMask by remember {
+        mutableStateOf(repository.getPref(ReaderSettings.KEY_GUIDED_DIM_MASK) != "0")
+    }
+    var guidedFullPageFirst by remember {
+        mutableStateOf(repository.getPref(ReaderSettings.KEY_GUIDED_FULL_PAGE_FIRST) != "0")
+    }
+    val effectiveGuidedRtl = when (guidedDirectionMode) {
+        GuidedDirectionMode.FOLLOW_READER -> settings.direction == ReaderDirection.RTL
+        GuidedDirectionMode.RTL -> true
+        GuidedDirectionMode.LTR -> false
+    }
+    // CONSTRAINT: 分镜状态按章节稳定持有单一 MutableState 实例，避免翻页重建状态对象导致滚轮/键盘闭包读到旧页空列表。
+    var guidedPanels by remember(index) { mutableStateOf<List<GuidedPanel>>(emptyList()) }
+    var guidedPanelsPageIndex by remember(index) { mutableIntStateOf(-1) }
+    var guidedPanelIndex by remember(index) { mutableIntStateOf(0) }
+    var guidedEnterFromLast by remember(index) { mutableStateOf(false) }
+    var guidedEngineLabel by remember(index) { mutableStateOf("") }
+    var guidedSuggestedRtl by remember(index) { mutableStateOf<Boolean?>(null) }
+    var lastGuidedWheelStepMs by remember(index) { mutableStateOf(0L) }
+    var lastGuidedWheelForward by remember(index) { mutableStateOf<Boolean?>(null) }
+
+    LaunchedEffect(settings.mode, settings.guidedView, effectiveGuidedRtl, guidedFullPageFirst, pageIndex, pages) {
+        if (settings.mode != ReaderMode.SINGLE || !settings.guidedView || pageIndex !in pages.indices) {
+            guidedPanels = emptyList()
+            guidedPanelsPageIndex = -1
+            guidedPanelIndex = 0
+            guidedEnterFromLast = false
+            guidedEngineLabel = ""
+            guidedSuggestedRtl = null
+            return@LaunchedEffect
+        }
+        if (guidedPanelsPageIndex != pageIndex) {
+            guidedPanels = emptyList()
+            guidedPanelIndex = 0
+            guidedSuggestedRtl = null
+        }
+        val targetPageIdx = pageIndex
+        val currentPageObj = pages[targetPageIdx]
+        val result = GuidedViewService.detectPanels(currentPageObj, rtl = effectiveGuidedRtl)
+        val seq = buildGuidedSequence(result.panels, fullPageFirst = guidedFullPageFirst)
+        guidedPanels = seq
+        guidedPanelsPageIndex = targetPageIdx
+        guidedEngineLabel = result.engine
+        guidedSuggestedRtl = result.suggestedRtl
+        guidedPanelIndex = if (guidedEnterFromLast) {
+            (seq.lastIndex).coerceAtLeast(0)
+        } else {
+            0
+        }
+        guidedEnterFromLast = false
+        val nextPageObj = pages.getOrNull(targetPageIdx + 1)
+        if (nextPageObj != null) {
+            launch(Dispatchers.IO) {
+                app.gamanga.desktop.core.suspendRunCatching {
+                    GuidedViewService.detectPanels(nextPageObj, rtl = effectiveGuidedRtl)
+                }
+            }
+        }
+    }
+
+    fun goPrev(stepPanels: Boolean = true, enterLastPanel: Boolean = true) {
         showEndPanel = false
         if (currentSettings.mode == ReaderMode.VERTICAL) {
             if (pages.isEmpty()) return
             scrollController.enqueueWheel(-verticalStepPx)
         } else {
             if (pages.isEmpty()) return
+            if (stepPanels && currentSettings.mode == ReaderMode.SINGLE && currentSettings.guidedView &&
+                guidedPanelsPageIndex == pageIndex && guidedPanels.size > 1
+            ) {
+                when (val step = stepGuidedPanel(guidedPanelIndex, guidedPanels.size, forward = false)) {
+                    is GuidedStepResult.StayOnPage -> {
+                        guidedPanelIndex = step.panelIndex
+                        return
+                    }
+                    is GuidedStepResult.TurnPage -> Unit
+                }
+            }
             if (spreadChapterEdge(currentSpreads, pageIndex, forward = false) == ChapterEdge.PREV) {
+                guidedEnterFromLast = false
                 jumpChapter(-1, ChapterEdge.PREV, ChapterJumpReason.EDGE_REACHED)
                 return
             }
-            pageIndex = stepSpreadStart(currentSpreads, pageIndex, forward = false)
+            val prevPage = stepSpreadStart(currentSpreads, pageIndex, forward = false)
+            guidedEnterFromLast = enterLastPanel &&
+                prevPage != pageIndex &&
+                currentSettings.mode == ReaderMode.SINGLE &&
+                currentSettings.guidedView
+            pageIndex = prevPage
         }
     }
 
-    fun goNext() {
+    fun goNext(stepPanels: Boolean = true) {
         if (currentSettings.mode == ReaderMode.VERTICAL) {
             if (pages.isEmpty()) return
             scrollController.enqueueWheel(verticalStepPx)
         } else {
             if (pages.isEmpty()) return
+            if (stepPanels && currentSettings.mode == ReaderMode.SINGLE && currentSettings.guidedView &&
+                guidedPanelsPageIndex == pageIndex && guidedPanels.size > 1
+            ) {
+                when (val step = stepGuidedPanel(guidedPanelIndex, guidedPanels.size, forward = true)) {
+                    is GuidedStepResult.StayOnPage -> {
+                        guidedPanelIndex = step.panelIndex
+                        return
+                    }
+                    is GuidedStepResult.TurnPage -> Unit
+                }
+            }
+            guidedEnterFromLast = false
             if (spreadChapterEdge(currentSpreads, pageIndex, forward = true) == ChapterEdge.NEXT) {
                 jumpChapter(+1, ChapterEdge.NEXT, ChapterJumpReason.EDGE_REACHED)
                 return
@@ -2096,6 +2279,7 @@ fun ReaderScreen(
 
     fun jumpToPage(targetPage: Int) {
         showEndPanel = false
+        guidedEnterFromLast = false
         val clamped = targetPage.coerceIn(0, maxOf(0, pages.lastIndex))
         if (settings.mode == ReaderMode.VERTICAL) {
             val targetRow = if (streamActive && stripRows.isNotEmpty()) {
@@ -2209,17 +2393,45 @@ fun ReaderScreen(
         }
     }
 
-    fun wheelPageTurn(forward: Boolean) {
+    fun wheelPageTurn(forward: Boolean, fromWheel: Boolean = false) {
         if (pages.isEmpty()) return
         val now = System.currentTimeMillis()
         rapidPageTurn = now - lastPageTurnAtMs in 1L..130L
         lastPageTurnAtMs = now
+        val stepPanels = !fromWheel || currentGuidedWheelMode == GuidedWheelMode.STEP_PANEL
+        if (stepPanels && currentSettings.mode == ReaderMode.SINGLE && currentSettings.guidedView &&
+            guidedPanelsPageIndex == pageIndex && guidedPanels.size > 1
+        ) {
+            // CONSTRAINT: Windows 高精度/滚轮回弹可能在 130ms 内连发两次同向事件，分镜步进需同向防抖避免 1→3 跳格；反向或点击不限速。
+            if (fromWheel && lastGuidedWheelForward == forward && now - lastGuidedWheelStepMs in 0L until 130L) {
+                return
+            }
+            val step = stepGuidedPanel(guidedPanelIndex, guidedPanels.size, forward = forward)
+            if (step is GuidedStepResult.StayOnPage) {
+                if (fromWheel) {
+                    lastGuidedWheelStepMs = now
+                    lastGuidedWheelForward = forward
+                }
+                scrollController.edgeAccum = 0f
+                guidedPanelIndex = step.panelIndex
+                return
+            }
+            if (fromWheel) {
+                lastGuidedWheelStepMs = now
+                lastGuidedWheelForward = forward
+            }
+        }
         val edge = spreadChapterEdge(currentSpreads, pageIndex, forward)
         if (edge == ChapterEdge.NONE) {
             scrollController.edgeAccum = 0f
-            if (forward) goNext() else goPrev()
+            if (forward) {
+                goNext(stepPanels = stepPanels)
+            } else {
+                goPrev(stepPanels = stepPanels, enterLastPanel = stepPanels)
+            }
             return
         }
+        guidedEnterFromLast = false
         scrollController.chargePageEdge(edge, forward)
     }
 
@@ -2501,7 +2713,7 @@ fun ReaderScreen(
                     horizontalAxis = rotation.degrees == 90 || rotation.degrees == 270,
                     reverseHorizontal = rotation.degrees == 90,
                     onZoomStep = { zoomDeltas.trySend(it) },
-                    onPageWheel = ::wheelPageTurn,
+                    onPageWheel = { forward -> wheelPageTurn(forward, fromWheel = true) },
                 ),
             toolbar = {
                 val rangeLabel = if (settings.mode == ReaderMode.DOUBLE && pages.isNotEmpty()) {
@@ -2541,7 +2753,35 @@ fun ReaderScreen(
                     chromeVisible = chromeVisible,
                     onPageEditingChanged = { pageEditing = it },
                     showBrowser = target.type != SourceType.LOCAL,
-                    onOpenLocalFolder = if (target.type == SourceType.LOCAL) {
+                    onCopyWebDavAddress = if (
+                        target.type == SourceType.LOCAL &&
+                        app.gamanga.desktop.source.WebDavLibrarySource.isWebDavMangaId(target.sourceMangaId)
+                    ) {
+                        {
+                            val addr = app.gamanga.desktop.source.WebDavLibrarySource
+                                .displayAddressForManga(target.sourceMangaId)
+                            if (addr.isNullOrBlank()) {
+                                chapterToast = "未找到 WebDAV 挂载配置"
+                            } else {
+                                runCatching {
+                                    java.awt.Toolkit.getDefaultToolkit().systemClipboard.setContents(
+                                        java.awt.datatransfer.StringSelection(addr),
+                                        null,
+                                    )
+                                }.fold(
+                                    onSuccess = { chapterToast = "已复制 WebDAV 地址" },
+                                    onFailure = { chapterToast = "复制 WebDAV 地址失败" },
+                                )
+                            }
+                        }
+                    } else {
+                        null
+                    },
+                    onOpenLocalFolder = if (
+                        target.type == SourceType.LOCAL &&
+                        !app.gamanga.desktop.source.WebDavLibrarySource.isWebDavMangaId(target.sourceMangaId) &&
+                        !app.gamanga.desktop.data.LocalAggregateStore.isAggregateSourceId(target.sourceMangaId)
+                    ) {
                         {
                             scope.launch {
                                 val resolved = withContext(Dispatchers.IO) {
@@ -3036,6 +3276,12 @@ fun ReaderScreen(
                             upscaleGpu = upscaleSettings.gpuAcceleration,
                             upscaleRevision = upscaleRevision,
                             antiMoire = settings.antiMoire,
+                            guidedPanel = if (settings.mode == ReaderMode.SINGLE && settings.guidedView && guidedPanelsPageIndex == pageIndex) {
+                                guidedPanels.getOrNull(guidedPanelIndex)
+                            } else {
+                                null
+                            },
+                            guidedDimMask = guidedDimMask,
                             onPageBoundsChanged = { pIdx, rect ->
                                 pageBoundsInRoot[pIdx] = rect
                             },
@@ -3051,8 +3297,8 @@ fun ReaderScreen(
                                     }
                                 }
                             },
-                            onTapNext = { wheelPageTurn(forward = true) },
-                            onTapPrev = { wheelPageTurn(forward = false) },
+                            onTapNext = { wheelPageTurn(forward = true, fromWheel = false) },
+                            onTapPrev = { wheelPageTurn(forward = false, fromWheel = false) },
                             onTapCenter = ::handleCenterTap,
                         )
                     }
@@ -3060,6 +3306,76 @@ fun ReaderScreen(
                         if (visual.filterPreset == ReaderFilterPreset.WARM) {
                             PaperTextureOverlay(Modifier.fillMaxSize())
                         }
+                    }
+                }
+
+                if (settings.mode == ReaderMode.SINGLE && settings.guidedView && guidedPanelsPageIndex == pageIndex && guidedPanels.size > 1 && !chromeVisible) {
+                    val hasLeadingOverview = guidedPanels.firstOrNull()?.isFullPage() == true
+                    val realPanelCount = if (hasLeadingOverview) (guidedPanels.size - 1).coerceAtLeast(1) else guidedPanels.size
+                    val isOverviewStep = hasLeadingOverview && guidedPanelIndex == 0
+                    val statusLabel = if (isOverviewStep) {
+                        "整页预览 · 共 $realPanelCount 格"
+                    } else {
+                        val displayIdx = if (hasLeadingOverview) guidedPanelIndex else guidedPanelIndex + 1
+                        "分镜 $displayIdx / $realPanelCount"
+                    }
+                    Row(
+                        Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 14.dp)
+                            .background(Tokens.Color.ReaderPanel.copy(alpha = 0.88f), RoundedCornerShape(999.dp))
+                            .padding(horizontal = 12.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = statusLabel,
+                            color = Tokens.Color.ReaderText,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        if (hasLeadingOverview) {
+                            Text(
+                                text = if (isOverviewStep) "进首格" else "整页",
+                                color = Tokens.Color.ReaderTextMuted,
+                                fontSize = 12.sp,
+                                modifier = Modifier
+                                    .clickable(
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = null,
+                                    ) {
+                                        guidedPanelIndex = if (isOverviewStep) 1.coerceAtMost(guidedPanels.lastIndex) else 0
+                                    },
+                            )
+                        }
+                        Text(
+                            text = if (effectiveGuidedRtl) "右→左" else "左→右",
+                            color = Tokens.Color.ReaderTextMuted,
+                            fontSize = 12.sp,
+                            modifier = Modifier
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                ) {
+                                    val nextDir = if (effectiveGuidedRtl) GuidedDirectionMode.LTR else GuidedDirectionMode.RTL
+                                    guidedDirectionMode = nextDir
+                                    repository.setPrefAsync(ReaderSettings.KEY_GUIDED_DIRECTION, nextDir.name)
+                                    chapterToast = "分镜阅读顺序：${nextDir.label}"
+                                },
+                        )
+                        Text(
+                            text = "退出",
+                            color = Tokens.Color.ReaderInkAccent,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                ) {
+                                    updateSettings(settings.copy(guidedView = false))
+                                },
+                        )
                     }
                 }
 
@@ -3258,7 +3574,7 @@ fun ReaderScreen(
                             onToggleBookmark = ::toggleCurrentBookmark,
                             onScreenshot = ::captureCurrentScreenshot,
                             showTranslate = true,
-                            translateOpen = translateOpen || activeUpscaleModel != null,
+                            translateOpen = translateOpen || activeUpscaleModel != null || (settings.mode == ReaderMode.SINGLE && settings.guidedView),
                             hudSettings = hudSettings,
                             onToggleTranslate = {
                                 settingsOpen = false
@@ -3477,6 +3793,45 @@ fun ReaderScreen(
                         upscaleSwitchSeq++
                         chapterToast = "超分辨率已切换：${chosen.label}"
                     }
+                },
+                guidedViewEnabled = settings.mode == ReaderMode.SINGLE && settings.guidedView,
+                guidedDirectionMode = guidedDirectionMode,
+                guidedWheelMode = guidedWheelMode,
+                guidedDimMask = guidedDimMask,
+                guidedFullPageFirst = guidedFullPageFirst,
+                guidedModelInstalled = LocalOcrPluginManager.isPackInstalled(LocalOcrPackId.PANEL_DETECTOR),
+                guidedActiveEngine = guidedEngineLabel,
+                guidedSuggestedRtl = guidedSuggestedRtl,
+                onToggleGuidedView = {
+                    val active = settings.mode == ReaderMode.SINGLE && settings.guidedView
+                    if (active) {
+                        updateSettings(settings.copy(guidedView = false))
+                        chapterToast = "已关闭 AI 分镜导览"
+                    } else {
+                        val switchedMode = settings.mode != ReaderMode.SINGLE
+                        updateSettings(settings.copy(mode = ReaderMode.SINGLE, guidedView = true))
+                        chapterToast = if (switchedMode) "已切至单页并开启 AI 分镜导览" else "已开启 AI 分镜导览"
+                    }
+                },
+                onChangeGuidedDirection = { nextDir ->
+                    guidedDirectionMode = nextDir
+                    repository.setPrefAsync(ReaderSettings.KEY_GUIDED_DIRECTION, nextDir.name)
+                    chapterToast = "分镜阅读顺序：${nextDir.label}"
+                },
+                onChangeGuidedWheelMode = { nextWheel ->
+                    guidedWheelMode = nextWheel
+                    repository.setPrefAsync(ReaderSettings.KEY_GUIDED_WHEEL_MODE, nextWheel.name)
+                    chapterToast = "分镜滚轮行为：${nextWheel.label}"
+                },
+                onToggleGuidedDimMask = {
+                    val next = !guidedDimMask
+                    guidedDimMask = next
+                    repository.setPrefAsync(ReaderSettings.KEY_GUIDED_DIM_MASK, if (next) "1" else "0")
+                },
+                onToggleGuidedFullPageFirst = {
+                    val next = !guidedFullPageFirst
+                    guidedFullPageFirst = next
+                    repository.setPrefAsync(ReaderSettings.KEY_GUIDED_FULL_PAGE_FIRST, if (next) "1" else "0")
                 },
                 onToggleMinimized = {
                     translateActivePopover = null
@@ -3697,7 +4052,6 @@ private fun ReaderBottomNoticeBubble(
 }
 
 private const val READ_DONE_TAIL = 3
-private const val READING_SECONDS_PER_PAGE = 60
 private val SCROLL_LOG: Boolean = System.getProperty("gamanga.scrolllog") == "1"
 private const val CHAPTER_TOAST_MS = 2_000L
 private const val EDGE_HINT_MS = 2_500L

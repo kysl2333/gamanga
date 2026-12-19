@@ -13,11 +13,15 @@ import java.awt.Dimension
 import java.awt.Font
 import java.awt.Graphics
 import java.awt.Graphics2D
+import java.awt.GraphicsConfiguration
+import java.awt.GraphicsEnvironment
 import java.awt.Image
+import java.awt.Insets
 import java.awt.KeyEventDispatcher
 import java.awt.KeyboardFocusManager
 import java.awt.MouseInfo
 import java.awt.Point
+import java.awt.Rectangle
 import java.awt.RenderingHints
 import java.awt.SystemTray
 import java.awt.Toolkit
@@ -461,20 +465,20 @@ object BossKeyTray {
         fun showNearPointer(fallbackX: Int, fallbackY: Int) {
             val pointer: Point = runCatching { MouseInfo.getPointerInfo()?.location }.getOrNull()
                 ?: Point(fallbackX, fallbackY)
-            val gc = graphicsConfiguration
+            val gc = resolveScreenConfigurationForPoint(pointer) ?: graphicsConfiguration
             val screenBounds = gc.bounds
             val insets = runCatching { Toolkit.getDefaultToolkit().getScreenInsets(gc) }.getOrNull()
-            val minX = screenBounds.x + (insets?.left ?: 0)
-            val minY = screenBounds.y + (insets?.top ?: 0)
-            val maxX = screenBounds.x + screenBounds.width - (insets?.right ?: 0) - width
-            val maxY = screenBounds.y + screenBounds.height - (insets?.bottom ?: 0) - height
-
-            val desiredX = pointer.x - cardWidth / 2
-            val desiredY = pointer.y - height + shadowPad - 6
-            val clampedX = desiredX.coerceIn(minX, maxOf(minX, maxX))
-            val clampedY = desiredY.coerceIn(minY, maxOf(minY, maxY))
+            val target = computeTrayPopupLocation(
+                pointer = pointer,
+                screenBounds = screenBounds,
+                insets = insets,
+                popupWidth = width,
+                popupHeight = height,
+                cardWidth = cardWidth,
+                shadowPad = shadowPad,
+            )
             hoveredIndex = -1
-            setLocation(clampedX, clampedY)
+            setLocation(target.x, target.y)
             if (!isVisible) isVisible = true
             toFront()
             requestFocus()
@@ -500,6 +504,36 @@ object BossKeyTray {
             ImageIO.read(it)
         }
     }.getOrNull()
+}
+
+/**
+ * 按指针坐标匹配所在的物理屏幕配置，避免多屏副屏点击托盘时菜单被钳位到主屏。
+ */
+internal fun resolveScreenConfigurationForPoint(
+    point: Point,
+    configs: List<GraphicsConfiguration> = runCatching {
+        GraphicsEnvironment.getLocalGraphicsEnvironment().screenDevices.map { it.defaultConfiguration }
+    }.getOrDefault(emptyList()),
+): GraphicsConfiguration? = configs.firstOrNull { it.bounds.contains(point) }
+
+internal fun computeTrayPopupLocation(
+    pointer: Point,
+    screenBounds: Rectangle,
+    insets: Insets?,
+    popupWidth: Int,
+    popupHeight: Int,
+    cardWidth: Int,
+    shadowPad: Int,
+): Point {
+    val minX = screenBounds.x + (insets?.left ?: 0)
+    val minY = screenBounds.y + (insets?.top ?: 0)
+    val maxX = screenBounds.x + screenBounds.width - (insets?.right ?: 0) - popupWidth
+    val maxY = screenBounds.y + screenBounds.height - (insets?.bottom ?: 0) - popupHeight
+    val desiredX = pointer.x - cardWidth / 2
+    val desiredY = pointer.y - popupHeight + shadowPad - 6
+    val clampedX = desiredX.coerceIn(minX, maxOf(minX, maxX))
+    val clampedY = desiredY.coerceIn(minY, maxOf(minY, maxY))
+    return Point(clampedX, clampedY)
 }
 
 /**

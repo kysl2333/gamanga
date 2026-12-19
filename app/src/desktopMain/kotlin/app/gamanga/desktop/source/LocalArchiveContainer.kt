@@ -263,7 +263,253 @@ internal object LocalArchiveContainer {
         return result
     }
 
+    internal const val NESTED_ARCHIVE_SEP = "::/"
+    private val NESTED_ARCHIVE_EXTS = setOf("cbz", "zip", "cbr", "rar", "cb7", "7z")
     private const val MAX_ARCHIVE_ENTRY_BYTES = 128 * 1024 * 1024
+    private const val MAX_NESTED_ARCHIVES = 200
+    private const val MAX_NESTED_CACHE_BYTES = 1024L * 1024L * 1024L
+    private val nestedCacheLock = Any()
+    private val nestedExtractLocks = ConcurrentHashMap<String, Any>()
+    private val outerToNestedCachePaths = ConcurrentHashMap<String, MutableSet<String>>()
+
+    @Volatile
+    internal var nestedCacheDirOverrideForTest: Path? = null
+
+    private fun nestedCacheDir(): Path = nestedCacheDirOverrideForTest ?: Path.of(
+        System.getenv("LOCALAPPDATA") ?: System.getProperty("user.home"),
+        "Gamanga",
+        "cache",
+        "nested-archives",
+    )
+
+    internal fun isNestedArchiveEntryPath(rawPath: String, maxFolderDepth: Int = 2): Boolean {
+        val norm = normalizeEntryPath(rawPath)
+        if (norm.isEmpty()) return false
+        val segments = norm.split('/').filter { it.isNotBlank() }
+        if (segments.isEmpty()) return false
+        if (segments.any { it.equals("__MACOSX", ignoreCase = true) || it.startsWith('.') }) return false
+        val folderDepth = segments.size - 1
+        if (folderDepth > maxFolderDepth) return false
+        val ext = segments.last().substringAfterLast('.', "").lowercase()
+        return ext in NESTED_ARCHIVE_EXTS
+    }
+
+    private fun nestedCacheTarget(outerPath: Path, nestedEntry: String): Pair<String, Path> {
+        val normOuter = outerPath.toAbsolutePath().normalize().toString()
+        val mtime = mtimeOf(outerPath)
+        val size = runCatching { Files.size(outerPath) }.getOrDefault(0L)
+        val normEntry = normalizeEntryPath(nestedEntry)
+        val ext = normEntry.substringAfterLast('.', "cbz").lowercase()
+            .takeIf { it in NESTED_ARCHIVE_EXTS } ?: "cbz"
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest("$normOuter|$mtime|$size|$normEntry".toByteArray(StandardCharsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+            .take(24)
+        val dir = nestedCacheDir()
+        return digest to dir.resolve("$digest.$ext")
+    }
+
+    private fun findCachedNestedArchive(outerPath: Path, nestedEntry: String): Path? {
+        val (_, target) = nestedCacheTarget(outerPath, nestedEntry)
+        return if (Files.isRegularFile(target) && runCatching { Files.size(target) }.getOrDefault(0L) > 0L) {
+            target
+        } else {
+            null
+        }
+    }
+
+    private class BoundedFileOutputStream(
+        target: Path,
+        private val maxBytes: Long = MAX_ARCHIVE_ENTRY_BYTES.toLong(),
+    ) : java.io.OutputStream() {
+        private val delegate = java.io.BufferedOutputStream(Files.newOutputStream(target))
+        private var written: Long = 0L
+
+        override fun write(b: Int) {
+            if (written + 1L > maxBytes) {
+                throw IllegalStateException("压缩包条目超过安全大小上限（>$maxBytes 字节）")
+            }
+            written += 1L
+            delegate.write(b)
+        }
+
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            if (len < 0) throw IndexOutOfBoundsException("negative length: $len")
+            if (written + len.toLong() > maxBytes) {
+                throw IllegalStateException("压缩包条目超过安全大小上限（>$maxBytes 字节）")
+            }
+            written += len.toLong()
+            delegate.write(b, off, len)
+        }
+
+        override fun flush() = delegate.flush()
+        override fun close() = delegate.close()
+    }
+
+    private fun copyStreamBoundedToFile(
+        input: java.io.InputStream,
+        target: Path,
+        maxBytes: Long = MAX_ARCHIVE_ENTRY_BYTES.toLong(),
+    ) {
+        BoundedFileOutputStream(target, maxBytes).use { out ->
+            val buf = ByteArray(32 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                if (n > 0) out.write(buf, 0, n)
+            }
+        }
+    }
+
+    private fun extractNestedArchiveToFile(
+        outerPath: Path,
+        outerFormat: LocalContainerFormat,
+        nestedEntry: String,
+        tmp: Path,
+    ) {
+        val targetNorm = normalizeEntryPath(nestedEntry)
+        when (outerFormat) {
+            LocalContainerFormat.ZIP -> {
+                openZipFile(outerPath).use { zf ->
+                    var matched: java.util.zip.ZipEntry? = zf.getEntry(nestedEntry)
+                    if (matched == null) {
+                        val entries = zf.entries()
+                        while (entries.hasMoreElements()) {
+                            val candidate = entries.nextElement()
+                            if (!candidate.isDirectory && normalizeEntryPath(candidate.name) == targetNorm) {
+                                matched = candidate
+                                break
+                            }
+                        }
+                    }
+                    val entry = matched ?: throw IllegalStateException("ZIP 归档缺少嵌套条目：$nestedEntry")
+                    zf.getInputStream(entry).use { input -> copyStreamBoundedToFile(input, tmp) }
+                }
+            }
+            LocalContainerFormat.RAR -> {
+                Archive(outerPath.toFile()).use { archive ->
+                    val header = archive.fileHeaders.firstOrNull { fh ->
+                        !fh.isDirectory && normalizeEntryPath(fh.fileName) == targetNorm
+                    } ?: throw IllegalStateException("RAR 归档缺少嵌套条目：$nestedEntry")
+                    BoundedFileOutputStream(tmp).use { out -> archive.extractFile(header, out) }
+                }
+            }
+            LocalContainerFormat.SEVEN_Z -> {
+                SevenZFile.builder()
+                    .setPath(outerPath)
+                    .setMaxMemoryLimitKiB(MAX_SEVENZ_MEMORY_LIMIT_KIB)
+                    .get()
+                    .use { sevenZ ->
+                        var count = 0
+                        var entry = sevenZ.nextEntry
+                        var extracted = false
+                        while (entry != null) {
+                            count++
+                            if (count > MAX_ARCHIVE_ENTRIES) {
+                                throw IllegalStateException("7z 压缩包条目数超过安全上限（>$MAX_ARCHIVE_ENTRIES）")
+                            }
+                            if (!entry.isDirectory && normalizeEntryPath(entry.name) == targetNorm) {
+                                sevenZ.getInputStream(entry).use { input -> copyStreamBoundedToFile(input, tmp) }
+                                extracted = true
+                                break
+                            }
+                            entry = sevenZ.nextEntry
+                        }
+                        if (!extracted) {
+                            throw IllegalStateException("7z 归档缺少嵌套条目：$nestedEntry")
+                        }
+                    }
+            }
+            else -> error("不支持嵌套归档提取的容器格式：$outerFormat")
+        }
+    }
+
+    private fun ensureNestedArchiveExtracted(
+        outerPath: Path,
+        outerFormat: LocalContainerFormat,
+        nestedEntry: String,
+        deferEviction: Boolean = false,
+    ): Path {
+        val (digest, target) = nestedCacheTarget(outerPath, nestedEntry)
+        val dir = target.parent
+        Files.createDirectories(dir)
+        val normOuter = outerPath.toAbsolutePath().normalize().toString()
+        val normTarget = target.toAbsolutePath().normalize().toString()
+        outerToNestedCachePaths.computeIfAbsent(normOuter) { ConcurrentHashMap.newKeySet() }.add(normTarget)
+        val entryLock = nestedExtractLocks.computeIfAbsent(digest) { Any() }
+        synchronized(entryLock) {
+            if (Files.isRegularFile(target) && runCatching { Files.size(target) }.getOrDefault(0L) > 0L) {
+                runCatching { target.toFile().setLastModified(System.currentTimeMillis()) }
+                return target
+            }
+            val tmp = dir.resolve("${target.fileName}.part")
+            try {
+                extractNestedArchiveToFile(outerPath, outerFormat, nestedEntry, tmp)
+                Files.move(tmp, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            } catch (t: Throwable) {
+                runCatching { Files.deleteIfExists(tmp) }
+                throw t
+            }
+            runCatching { target.toFile().setLastModified(System.currentTimeMillis()) }
+            if (!deferEviction) {
+                synchronized(nestedCacheLock) {
+                    evictNestedCacheLocked(dir, keepPaths = setOf(normTarget))
+                }
+            }
+            return target
+        }
+    }
+
+    private fun evictNestedCacheLocked(dir: Path, keepPaths: Set<String>) {
+        val files = dir.toFile().listFiles()
+            ?.filter { it.isFile && !it.name.endsWith(".part") }
+            ?.sortedBy { it.lastModified() }
+            ?: return
+        var total = files.sumOf { it.length() }
+        if (total <= MAX_NESTED_CACHE_BYTES) return
+        for (f in files) {
+            if (total <= MAX_NESTED_CACHE_BYTES) break
+            val abs = f.toPath().toAbsolutePath().normalize().toString()
+            if (abs in keepPaths) continue
+            val len = f.length()
+            // CONSTRAINT: Windows 下删除嵌套归档缓存前必须先关闭内层已打开的 ZIP/PDF/原生归档句柄。
+            runCatching { clearSolidCacheForPath(f.toPath()) }
+            if (runCatching { f.delete() }.getOrDefault(false)) {
+                total -= len
+            }
+        }
+    }
+
+    private fun inspectNestedArchiveEntries(
+        outerPath: Path,
+        outerFormat: LocalContainerFormat,
+        rawEntries: List<String>,
+    ): List<String> {
+        val nestedEntries = rawEntries
+            .filter { isNestedArchiveEntryPath(it, maxFolderDepth = 2) }
+            .sortedWith(::naturalCompare)
+            .take(MAX_NESTED_ARCHIVES)
+        if (nestedEntries.isEmpty()) return emptyList()
+        val combined = ArrayList<String>()
+        val extractedKeep = HashSet<String>(nestedEntries.size)
+        for (nested in nestedEntries) {
+            val extracted = runCatching {
+                ensureNestedArchiveExtracted(outerPath, outerFormat, nested, deferEviction = true)
+            }.getOrNull() ?: continue
+            extractedKeep += extracted.toAbsolutePath().normalize().toString()
+            val inner = runCatching { inspectInternal(extracted, forceRefresh = false, allowNested = false) }.getOrNull()
+                ?: continue
+            for (innerImg in inner.orderedImageEntries) {
+                combined += "$nested$NESTED_ARCHIVE_SEP$innerImg"
+            }
+        }
+        if (extractedKeep.isNotEmpty()) {
+            synchronized(nestedCacheLock) {
+                evictNestedCacheLocked(nestedCacheDir(), keepPaths = extractedKeep)
+            }
+        }
+        return combined
+    }
     internal const val MAX_ARCHIVE_ENTRIES = 200_000
     // CONSTRAINT: Apache Commons Compress `SevenZFile.Builder.setMaxMemoryLimitKb` internally divides by 1024;
     // always pass KiB to `setMaxMemoryLimitKiB` so the LZMA2 decoder cap stays 128 MiB instead of 128 KiB.
@@ -453,7 +699,21 @@ internal object LocalArchiveContainer {
         evictedArchives.forEach { raw ->
             runCatching { NativeArchiveBridge.evictArchive(Path.of(raw)) }
         }
-        return evictedArchives.isNotEmpty()
+        val nestedToEvict = LinkedHashSet<String>()
+        val outerKeys = outerToNestedCachePaths.keys.filter(predicate)
+        for (outerKey in outerKeys) {
+            outerToNestedCachePaths.remove(outerKey)?.let { nestedToEvict.addAll(it) }
+        }
+        if (nestedToEvict.isNotEmpty()) {
+            val ignoreCase = java.io.File.separatorChar == '\\'
+            evictNormalizedPaths { cand -> nestedToEvict.any { it.equals(cand, ignoreCase = ignoreCase) } }
+            synchronized(nestedCacheLock) {
+                nestedToEvict.forEach { innerRaw ->
+                    runCatching { Files.deleteIfExists(Path.of(innerRaw)) }
+                }
+            }
+        }
+        return evictedArchives.isNotEmpty() || nestedToEvict.isNotEmpty()
     }
 
     /** 所有阅读器窗口关闭后释放 RAR/7z 固实缓存并异步关闭 PDF/ZIP 句柄，回收内存与文件锁。 */
@@ -554,7 +814,37 @@ internal object LocalArchiveContainer {
                 norm.substringAfterLast('/').equals("ComicInfo.xml", ignoreCase = true)
         }
 
-    fun inspect(path: Path, forceRefresh: Boolean = false): LocalContainerInspection? {
+    fun inspect(path: Path, forceRefresh: Boolean = false): LocalContainerInspection? =
+        inspectInternal(path, forceRefresh = forceRefresh, allowNested = true)
+
+    private fun resolveArchiveImages(
+        path: Path,
+        format: LocalContainerFormat,
+        entries: List<String>,
+        allowNested: Boolean,
+    ): Pair<List<String>, String?> {
+        val directImages = entries.filter(::isSupportedImageName).sortedWith(::naturalCompare)
+        val shouldTryNested = allowNested && (
+            directImages.isEmpty() ||
+                (directImages.size <= 2 && entries.any { isNestedArchiveEntryPath(it, maxFolderDepth = 2) })
+            )
+        if (shouldTryNested) {
+            val nestedImages = inspectNestedArchiveEntries(path, format, entries)
+            if (nestedImages.isNotEmpty()) {
+                val explicitCover = directImages.firstOrNull {
+                    normalizeEntryPath(it).substringAfterLast('/').substringBeforeLast('.').equals("cover", ignoreCase = true)
+                }
+                return nestedImages to (explicitCover ?: nestedImages.firstOrNull())
+            }
+        }
+        return directImages to directImages.firstOrNull()
+    }
+
+    private fun inspectInternal(
+        path: Path,
+        forceRefresh: Boolean,
+        allowNested: Boolean,
+    ): LocalContainerInspection? {
         val format = containerFormatOf(path) ?: return null
         val norm = path.toAbsolutePath().normalize().toString()
         val mtime = mtimeOf(path)
@@ -568,7 +858,7 @@ internal object LocalArchiveContainer {
         val result = when (format) {
             LocalContainerFormat.ZIP -> {
                 val entries = LocalArchiveImageReader.listZipEntries(path)
-                val images = entries.filter(::isSupportedImageName).sortedWith(::naturalCompare)
+                val (images, coverEntry) = resolveArchiveImages(path, format, entries, allowNested)
                 val meta = if (hasComicInfoEntry(entries)) {
                     LocalArchiveImageReader.readOptionalZipEntry(path, "ComicInfo.xml")
                         ?.let(::parseComicInfoXml)
@@ -579,12 +869,12 @@ internal object LocalArchiveContainer {
                     format = format,
                     orderedImageEntries = images,
                     meta = meta,
-                    coverEntry = images.firstOrNull(),
+                    coverEntry = coverEntry,
                 )
             }
             LocalContainerFormat.RAR -> {
                 val entries = listRarEntries(path)
-                val images = entries.filter(::isSupportedImageName).sortedWith(::naturalCompare)
+                val (images, coverEntry) = resolveArchiveImages(path, format, entries, allowNested)
                 val meta = if (hasComicInfoEntry(entries)) {
                     readOptionalRarEntry(path, "ComicInfo.xml")?.let(::parseComicInfoXml)
                 } else {
@@ -594,12 +884,12 @@ internal object LocalArchiveContainer {
                     format = format,
                     orderedImageEntries = images,
                     meta = meta,
-                    coverEntry = images.firstOrNull(),
+                    coverEntry = coverEntry,
                 )
             }
             LocalContainerFormat.SEVEN_Z -> {
                 val entries = listSevenZEntries(path)
-                val images = entries.filter(::isSupportedImageName).sortedWith(::naturalCompare)
+                val (images, coverEntry) = resolveArchiveImages(path, format, entries, allowNested)
                 val meta = if (hasComicInfoEntry(entries)) {
                     readOptionalSevenZEntry(path, "ComicInfo.xml")?.let(::parseComicInfoXml)
                 } else {
@@ -609,7 +899,7 @@ internal object LocalArchiveContainer {
                     format = format,
                     orderedImageEntries = images,
                     meta = meta,
-                    coverEntry = images.firstOrNull(),
+                    coverEntry = coverEntry,
                 )
             }
             LocalContainerFormat.PDF -> inspectPdf(path)
@@ -626,8 +916,17 @@ internal object LocalArchiveContainer {
     fun listImageEntries(path: Path): List<String> =
         inspect(path)?.orderedImageEntries.orEmpty()
 
-    fun readEntryBytes(path: Path, entryName: String): ByteArray {
+    fun readEntryBytes(path: Path, entryName: String): ByteArray =
+        readEntryBytesInternal(path, entryName, allowNested = true)
+
+    private fun readEntryBytesInternal(path: Path, entryName: String, allowNested: Boolean): ByteArray {
         val format = containerFormatOf(path) ?: error("不支持的本地容器格式：${path.fileName}")
+        if (allowNested && NESTED_ARCHIVE_SEP in entryName) {
+            val outerEntry = entryName.substringBefore(NESTED_ARCHIVE_SEP)
+            val innerEntry = entryName.substringAfter(NESTED_ARCHIVE_SEP)
+            val extracted = ensureNestedArchiveExtracted(path, format, outerEntry)
+            return readEntryBytesInternal(extracted, innerEntry, allowNested = false)
+        }
         return when (format) {
             LocalContainerFormat.ZIP, LocalContainerFormat.EPUB ->
                 LocalArchiveImageReader.readZipEntryBytes(path, entryName)
@@ -643,8 +942,27 @@ internal object LocalArchiveContainer {
      * - PDF 直接按 [maxSidePx] 低分辨率渲染，避免全尺寸光栅化；
      * - RAR/7z 仅命中已有内存缓冲时返回，避免悬停拖动触发固实归档 O(N) 顺序解压卡顿。
      */
-    fun readEntryBytesForThumbnail(path: Path, entryName: String, maxSidePx: Int): ByteArray? {
+    fun readEntryBytesForThumbnail(path: Path, entryName: String, maxSidePx: Int): ByteArray? =
+        readEntryBytesForThumbnailInternal(path, entryName, maxSidePx, allowNested = true)
+
+    private fun readEntryBytesForThumbnailInternal(
+        path: Path,
+        entryName: String,
+        maxSidePx: Int,
+        allowNested: Boolean,
+    ): ByteArray? {
         val format = containerFormatOf(path) ?: return null
+        if (allowNested && NESTED_ARCHIVE_SEP in entryName) {
+            val outerEntry = entryName.substringBefore(NESTED_ARCHIVE_SEP)
+            val innerEntry = entryName.substringAfter(NESTED_ARCHIVE_SEP)
+            val extracted = when (format) {
+                LocalContainerFormat.RAR, LocalContainerFormat.SEVEN_Z ->
+                    findCachedNestedArchive(path, outerEntry)
+                else ->
+                    runCatching { ensureNestedArchiveExtracted(path, format, outerEntry) }.getOrNull()
+            } ?: return null
+            return readEntryBytesForThumbnailInternal(extracted, innerEntry, maxSidePx, allowNested = false)
+        }
         return when (format) {
             LocalContainerFormat.ZIP, LocalContainerFormat.EPUB ->
                 runCatching { LocalArchiveImageReader.readZipEntryBytes(path, entryName) }.getOrNull()
@@ -662,7 +980,11 @@ internal object LocalArchiveContainer {
 
     private fun listRarEntries(path: Path): List<String> {
         Archive(path.toFile()).use { archive ->
-            return archive.fileHeaders
+            val headers = archive.fileHeaders
+            if (headers.size > MAX_ARCHIVE_ENTRIES) {
+                throw IllegalStateException("RAR 压缩包条目数超过安全上限（>$MAX_ARCHIVE_ENTRIES）")
+            }
+            return headers
                 .filterNot { it.isDirectory }
                 .map { normalizeEntryPath(it.fileName) }
                 .filter { it.isNotEmpty() }

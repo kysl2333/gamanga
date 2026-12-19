@@ -1,6 +1,7 @@
 package app.gamanga.desktop.data
 
 import app.gamanga.desktop.core.AppLog
+import app.gamanga.desktop.core.SafeFileOps
 import app.gamanga.desktop.model.ReadingProgress
 import app.gamanga.desktop.source.ComicInfoMeta
 import app.gamanga.desktop.source.FolderImportMode
@@ -17,6 +18,7 @@ import java.io.File
 import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.Paths
 import java.nio.file.StandardCopyOption
@@ -802,7 +804,13 @@ internal object LocalLibraryTransfer {
         var updated = 0
         var missing = 0
         existingItems.forEach { item ->
-            val path = LocalMangaSource.decodePathId(item.shelfItem.entry.sourceMangaId)
+            val srcId = item.shelfItem.entry.sourceMangaId
+            if (app.gamanga.desktop.source.WebDavLibrarySource.isWebDavMangaId(srcId) ||
+                LocalAggregateStore.isAggregateSourceId(srcId)
+            ) {
+                return@forEach
+            }
+            val path = LocalMangaSource.decodePathId(srcId)
                 ?.toAbsolutePath()
                 ?.normalize()
             if (path == null) {
@@ -934,10 +942,17 @@ internal object LocalLibraryTransfer {
         require(!newPath.isDangerousLocalLibraryRoot()) {
             "已拒绝：${newPath} 是系统或个人公共根目录，不能作为书库浏览器位置"
         }
+        // CONSTRAINT: 严禁把符号链接或 Windows NTFS 目录联结作为迁库源/目标根，防止迁移或清理穿透到库外目录。
+        require(!SafeFileOps.isLinkOrJunction(newPath)) {
+            "已拒绝：目标目录是符号链接或目录联结，不能作为书库浏览器位置"
+        }
+        require(!SafeFileOps.isLinkOrJunction(oldPath)) {
+            "已拒绝：当前书库根目录是符号链接或目录联结，请先手工迁移后再更改路径"
+        }
 
         Files.createDirectories(newPath)
 
-        val oldChildren = if (Files.isDirectory(oldPath)) {
+        val oldChildren = if (Files.isDirectory(oldPath, LinkOption.NOFOLLOW_LINKS)) {
             runCatching { Files.list(oldPath).use { s -> s.toList() } }.getOrDefault(emptyList())
                 .filter { p ->
                     val name = p.fileName.toString()
@@ -948,8 +963,11 @@ internal object LocalLibraryTransfer {
         }
 
         oldChildren.forEach { child ->
+            require(!SafeFileOps.isLinkOrJunction(child)) {
+                "已拒绝：书库目录内包含符号链接或目录联结「${child.fileName}」，请先手工移除后再迁移"
+            }
             val target = newPath.resolve(child.fileName.toString())
-            require(!Files.exists(target)) {
+            require(!Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
                 "目标目录已存在同名项「${child.fileName}」，请选择其他空目录"
             }
         }
@@ -967,12 +985,12 @@ internal object LocalLibraryTransfer {
                 staging = stage
                 oldChildren.forEach { child ->
                     val stageTarget = stage.resolve(child.fileName.toString())
-                    if (child.isDirectory()) {
-                        check(child.toFile().copyRecursively(stageTarget.toFile(), overwrite = false)) {
-                            "复制失败：${child.fileName}"
+                    if (Files.isDirectory(child, LinkOption.NOFOLLOW_LINKS)) {
+                        check(SafeFileOps.copyTreeSafelyNoFollow(child, stageTarget)) {
+                            "复制失败：${child.fileName}（请检查是否包含符号链接、目录联结或文件占用）"
                         }
                     } else {
-                        Files.copy(child, stageTarget)
+                        Files.copy(child, stageTarget, LinkOption.NOFOLLOW_LINKS)
                     }
                 }
                 oldChildren.forEach { child ->
@@ -1009,8 +1027,10 @@ internal object LocalLibraryTransfer {
             repository.setPref(LibraryRepository.PREF_LOCAL_LIBRARY_ROOT, newPath.toString())
             LocalArchiveContainer.clearAllHandles()
             movedPairs.forEach { (oldSrc, _) ->
-                val ok = runCatching { oldSrc.toFile().deleteRecursively() }.getOrDefault(false)
-                if (!ok && Files.exists(oldSrc)) {
+                val ok = runCatching {
+                    SafeFileOps.deleteTreeSafelyNoFollow(oldSrc, boundaryRoot = oldPath)
+                }.getOrDefault(false)
+                if (!ok && Files.exists(oldSrc, LinkOption.NOFOLLOW_LINKS)) {
                     AppLog.w("LocalLibrary", "relocate cleanup could not delete old path: $oldSrc")
                 }
             }
@@ -1023,10 +1043,14 @@ internal object LocalLibraryTransfer {
                 runCatching { repository.relocateLocalManga(newLocalId, oldItemPath) }
                     .onFailure { rbErr -> AppLog.e("LocalLibrary", "rollback relocate failed for $newLocalId", rbErr) }
             }
-            published.forEach { runCatching { it.toFile().deleteRecursively() } }
+            published.forEach {
+                runCatching { SafeFileOps.deleteTreeSafelyNoFollow(it, boundaryRoot = newPath) }
+            }
             throw e
         } finally {
-            staging?.let { runCatching { it.toFile().deleteRecursively() } }
+            staging?.let {
+                runCatching { SafeFileOps.deleteTreeSafelyNoFollow(it, boundaryRoot = newPath) }
+            }
         }
         }
     }

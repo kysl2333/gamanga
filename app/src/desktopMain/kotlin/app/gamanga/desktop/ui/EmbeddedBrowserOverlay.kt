@@ -428,10 +428,18 @@ private fun BrowserBody(
                     if (closing) return@TextButton
                     closing = true
                     scope.launch {
-                        // 800ms 足够读到已有 cookie；没登录的域不必干等 3 秒
-                        val cookies = withContext(Dispatchers.IO) { host.exportCookies(domain, 800) }
-                        if (cookies.isNotEmpty()) onCookiesExported(cookies)
-                        onClose()
+                        try {
+                            // 800ms 足够读到已有 cookie；没登录的域不必干等 3 秒
+                            val cookies = suspendRunCatching {
+                                withContext(Dispatchers.IO) { host.exportCookies(domain, 800) }
+                            }.getOrDefault(emptyMap())
+                            if (cookies.isNotEmpty()) {
+                                runCatching { onCookiesExported(cookies) }
+                            }
+                        } finally {
+                            closing = false
+                            onClose()
+                        }
                     }
                 },
                 colors = textBtnColors,

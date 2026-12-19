@@ -88,8 +88,7 @@ object BangumiMirrors {
     /**
      * 镜像目录（bangumi.wiki）的公开接口：`GET /api/v1/mirrors`。
      *
-     * 实测mi.wiki **不是镜像站**，它是「哪些镜像现在能用」的目录站，
-     * 目录本身用 JSON 发布线路清单（含每条线路的 api / lain 主机名），只读、无需鉴权。
+     * bangumi.wiki 为镜像目录站（非镜像节点本身），通过 JSON 发布可用线路清单（含 api / lain 主机名），只读、无需鉴权。
      * 所以「获取最新镜像源」= 拉这个接口，而不是程序里写死的三条。
      */
     const val DIRECTORY_URL = "https://bangumi.wiki/api/v1/mirrors"

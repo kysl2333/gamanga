@@ -6,11 +6,8 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
-import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.foundation.VerticalScrollbar
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -52,6 +49,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.ReadOnlyComposable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -71,7 +69,6 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.StrokeJoin
-import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.luminance
@@ -113,6 +110,8 @@ import app.gamanga.desktop.core.upscale.UpscaleModelId
 import app.gamanga.desktop.ui.AppCompactDropdown
 import app.gamanga.desktop.ui.AppDropdownOption
 import app.gamanga.desktop.model.CropRect
+import app.gamanga.desktop.model.GuidedDirectionMode
+import app.gamanga.desktop.model.GuidedWheelMode
 import app.gamanga.desktop.model.ReaderMode
 import app.gamanga.desktop.ui.recommend.primaryPress
 import app.gamanga.desktop.ui.shell.DockIcons
@@ -165,8 +164,32 @@ private fun apiModelDisplayLabel(settings: AiTranslateSettings): String =
 /** 灵动条按需弹出的子卡类型（互斥展开）。 */
 internal enum class AiIslandPopover {
     UPSCALE,
+    GUIDED,
     PARAMS,
     ITEMS,
+}
+
+/**
+ * 判定 AI 灵动条子卡应向上还是向下展开：仅依据胶囊位置与预估子卡高度并引入滞回，
+ * 避免展开/收起动画中实测高度变化导致方向来回跳变。
+ */
+internal fun resolveAiPopoverOpenAbove(
+    spaceAbovePx: Float,
+    spaceBelowPx: Float,
+    estimatedPopoverPx: Float,
+    popoverGapPx: Float,
+    currentlyAbove: Boolean,
+    hysteresisPx: Float = 24f,
+): Boolean {
+    if (spaceBelowPx == Float.MAX_VALUE) return false
+    val margin = if (currentlyAbove) -hysteresisPx else 0f
+    val belowInsufficient = (spaceBelowPx - popoverGapPx) < (estimatedPopoverPx - margin)
+    val aboveHasMoreSpace = if (currentlyAbove) {
+        spaceAbovePx + hysteresisPx >= spaceBelowPx
+    } else {
+        spaceAbovePx > spaceBelowPx
+    }
+    return belowInsufficient && aboveHasMoreSpace
 }
 
 @Composable
@@ -201,6 +224,19 @@ internal fun ReaderTranslateHost(
     upscaleEnabled: Boolean = false,
     upscaleModel: UpscaleModelId = UpscaleModelId.SPAN_2X,
     onSelectUpscale: (UpscaleModelId?) -> Unit = {},
+    guidedViewEnabled: Boolean = false,
+    guidedDirectionMode: GuidedDirectionMode = GuidedDirectionMode.FOLLOW_READER,
+    guidedWheelMode: GuidedWheelMode = GuidedWheelMode.STEP_PANEL,
+    guidedDimMask: Boolean = true,
+    guidedFullPageFirst: Boolean = true,
+    guidedModelInstalled: Boolean = false,
+    guidedActiveEngine: String = "",
+    guidedSuggestedRtl: Boolean? = null,
+    onToggleGuidedView: () -> Unit = {},
+    onChangeGuidedDirection: (GuidedDirectionMode) -> Unit = {},
+    onChangeGuidedWheelMode: (GuidedWheelMode) -> Unit = {},
+    onToggleGuidedDimMask: () -> Unit = {},
+    onToggleGuidedFullPageFirst: () -> Unit = {},
     onToggleMinimized: () -> Unit,
     onToggleOverlayOnPage: () -> Unit,
     onSwitchTranslateMode: (useFree: Boolean) -> Unit,
@@ -235,8 +271,9 @@ internal fun ReaderTranslateHost(
         if (onActivePopoverChange != null) onActivePopoverChange(next) else internalPopover = next
     }
 
-    var hostSize by remember { mutableStateOf(IntSize.Zero) }
-    var popoverHeightPx by remember { mutableIntStateOf(0) }
+    var capsuleWidthPx by remember { mutableIntStateOf(0) }
+    val lockedPopoverAboveRef = remember { booleanArrayOf(false) }
+    val wasPopoverOpenRef = remember { booleanArrayOf(false) }
     val density = LocalDensity.current
     val reduceMotion = LocalReduceMotion.current
     val anyLoading = pageSlots.any { it.loading } || backgroundTranslating
@@ -245,15 +282,14 @@ internal fun ReaderTranslateHost(
     val bottomGuardPx = with(density) { 84.dp.toPx() }
     val capsuleHeightPx = with(density) { 44.dp.toPx() }
     val popoverGapPx = with(density) { 8.dp.toPx() }
+    val flipHysteresisPx = with(density) { 24.dp.toPx() }
 
     LaunchedEffect(minimized) {
         if (minimized) {
             updatePopover(null)
-            popoverHeightPx = 0
+            lockedPopoverAboveRef[0] = false
+            wasPopoverOpenRef[0] = false
         }
-    }
-    LaunchedEffect(currentPopover) {
-        if (currentPopover == null) popoverHeightPx = 0
     }
 
     fun clampDragOffset(candidate: Offset, contentWidthPx: Float, contentHeightPx: Float): Offset {
@@ -269,11 +305,12 @@ internal fun ReaderTranslateHost(
         )
     }
 
-    LaunchedEffect(minimized, viewportSize, hostSize, currentPopover) {
-        if (hostSize.width > 0 && hostSize.height > 0) {
-            val ballPx = with(density) { 48.dp.toPx() }
+    LaunchedEffect(minimized, viewportSize, capsuleWidthPx) {
+        val ballPx = with(density) { 48.dp.toPx() }
+        val clampW = if (minimized) ballPx else capsuleWidthPx.toFloat()
+        if (clampW > 0f) {
             val clampH = if (minimized) ballPx else capsuleHeightPx
-            val clamped = clampDragOffset(currentDragOffset, hostSize.width.toFloat(), clampH)
+            val clamped = clampDragOffset(currentDragOffset, clampW, clampH)
             if (clamped != currentDragOffset) updateDragOffset(clamped)
         }
     }
@@ -288,16 +325,32 @@ internal fun ReaderTranslateHost(
     }
     val estimatedPopoverPx = when (currentPopover) {
         AiIslandPopover.UPSCALE -> with(density) { 124.dp.toPx() }
+        AiIslandPopover.GUIDED -> with(density) { 244.dp.toPx() }
         AiIslandPopover.PARAMS -> with(density) { 196.dp.toPx() }
         AiIslandPopover.ITEMS -> with(density) { 320.dp.toPx() }
         null -> 0f
     }
-    val neededPopoverPx = if (popoverHeightPx > 0) popoverHeightPx.toFloat() else estimatedPopoverPx
-    val openPopoverAbove = !minimized &&
-        viewportSize.height > 0 &&
-        currentPopover != null &&
-        (spaceBelowPx - popoverGapPx) < neededPopoverPx &&
-        spaceAbovePx > spaceBelowPx
+    // CONSTRAINT: 仅在子卡打开态按预估高度+滞回计算展开方向；关闭退场期间保持原方向避免向另一侧闪跳。
+    // 使用非快照引用并在 SideEffect 中同步上次方向，保证组合幂等且不触发额外重组；胶囊直接定位在视口锚点坐标，展开/切卡/收起零 1 帧跳动。
+    val isPopoverOpen = !minimized && viewportSize.height > 0 && currentPopover != null
+    val openPopoverAbove = if (isPopoverOpen) {
+        resolveAiPopoverOpenAbove(
+            spaceAbovePx = spaceAbovePx,
+            spaceBelowPx = spaceBelowPx,
+            estimatedPopoverPx = estimatedPopoverPx,
+            popoverGapPx = popoverGapPx,
+            currentlyAbove = wasPopoverOpenRef[0] && lockedPopoverAboveRef[0],
+            hysteresisPx = flipHysteresisPx,
+        )
+    } else if (!minimized) {
+        lockedPopoverAboveRef[0]
+    } else {
+        false
+    }
+    SideEffect {
+        wasPopoverOpenRef[0] = isPopoverOpen
+        lockedPopoverAboveRef[0] = if (minimized) false else openPopoverAbove
+    }
     val popoverMaxHeight = if (viewportSize.height > 0) {
         val availPx = (if (openPopoverAbove) spaceAbovePx else spaceBelowPx) - popoverGapPx
         with(density) { availPx.coerceAtLeast(120.dp.toPx()).toDp() }.coerceAtMost(520.dp)
@@ -305,9 +358,7 @@ internal fun ReaderTranslateHost(
         520.dp
     }
     val viewportWidthDp = if (viewportSize.width > 0) with(density) { viewportSize.width.toDp() } else 0.dp
-    // CONSTRAINT: 向上翻转子卡时将容器整体上移子卡高度与间距，使胶囊屏幕位置保持静止且子卡完全落在父节点命中边界内。
-    val upwardShiftPx = if (openPopoverAbove && popoverHeightPx > 0) popoverHeightPx + popoverGapPx else 0f
-    val visualOffsetY = (currentDragOffset.y - upwardShiftPx).coerceAtLeast(marginPx - initialTopPx)
+    val capsuleAnchorTopY = (initialTopPx + currentDragOffset.y).coerceAtLeast(marginPx)
 
     Box(modifier = modifier) {
         if (!minimized && currentPopover != null) {
@@ -330,104 +381,107 @@ internal fun ReaderTranslateHost(
             )
         }
 
-        Box(
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .padding(top = initialTopPadding)
-                .offset { IntOffset(currentDragOffset.x.roundToInt(), visualOffsetY.roundToInt()) }
-                .onSizeChanged { hostSize = it },
-            contentAlignment = Alignment.TopCenter,
-        ) {
-            val dragHolder = remember {
-                object {
-                    var value: Offset = Offset.Zero
-                }
+        val dragHolder = remember {
+            object {
+                var value: Offset = Offset.Zero
             }
-            dragHolder.value = currentDragOffset
-            AnimatedContent(
-                targetState = minimized,
-                transitionSpec = {
-                    if (reduceMotion) {
-                        fadeIn(Tokens.Motion.tweenOrSnap(80, true)) togetherWith
-                            fadeOut(Tokens.Motion.tweenOrSnap(60, true))
-                    } else if (!targetState) {
-                        (fadeIn(Tokens.Motion.tweenOrSnap(170, false)) + scaleIn(
-                            initialScale = 0.82f,
-                            transformOrigin = TransformOrigin(0.5f, 0f),
-                            animationSpec = Tokens.Motion.springOrSnap(false, dampingRatio = 0.82f, stiffness = 460f),
-                        )) togetherWith (fadeOut(Tokens.Motion.tweenOrSnap(110, false)) + scaleOut(
-                            targetScale = 0.82f,
-                            transformOrigin = TransformOrigin(0.5f, 0f),
-                            animationSpec = Tokens.Motion.tweenOrSnap(110, false),
-                        ))
-                    } else {
-                        (fadeIn(Tokens.Motion.tweenOrSnap(150, false)) + scaleIn(
-                            initialScale = 0.80f,
-                            transformOrigin = TransformOrigin(0.5f, 0f),
-                            animationSpec = Tokens.Motion.springOrSnap(false, dampingRatio = 0.84f, stiffness = 500f),
-                        )) togetherWith (fadeOut(Tokens.Motion.tweenOrSnap(110, false)) + scaleOut(
-                            targetScale = 0.80f,
-                            transformOrigin = TransformOrigin(0.5f, 0f),
-                            animationSpec = Tokens.Motion.tweenOrSnap(110, false),
-                        ))
-                    }
-                },
-                label = "readerTranslateMorph",
-            ) { isBall ->
-                if (isBall) {
-                    ReaderTranslateBall(
-                        loading = anyLoading,
-                        onDrag = { delta ->
-                            val ballPx = with(density) { 48.dp.toPx() }
-                            val next = clampDragOffset(dragHolder.value + delta, ballPx, ballPx)
-                            dragHolder.value = next
-                            updateDragOffset(next)
-                        },
-                        onExpand = onToggleMinimized,
-                    )
+        }
+        dragHolder.value = currentDragOffset
+        AnimatedContent(
+            targetState = minimized,
+            modifier = Modifier.fillMaxSize(),
+            transitionSpec = {
+                if (reduceMotion) {
+                    fadeIn(Tokens.Motion.tweenOrSnap(80, true)) togetherWith
+                        fadeOut(Tokens.Motion.tweenOrSnap(60, true))
                 } else {
-                    ReaderTranslatePanel(
-                        settings = settings,
-                        pageSlots = pageSlots,
-                        pageCount = pageCount,
-                        readerMode = readerMode,
-                        isDoublePage = isDoublePage,
-                        readingOrderRtl = readingOrderRtl,
-                        continuousActive = continuousActive,
-                        regionSelecting = regionSelecting,
-                        overlayOnPage = overlayOnPage,
-                        upscaleEnabled = upscaleEnabled,
-                        upscaleModel = upscaleModel,
-                        onSelectUpscale = onSelectUpscale,
-                        onMinimize = onToggleMinimized,
-                        onToggleOverlayOnPage = onToggleOverlayOnPage,
-                        onSwitchTranslateMode = onSwitchTranslateMode,
-                        onChangeReasoningEffort = onChangeReasoningEffort,
-                        onChangeTargetLang = onChangeTargetLang,
-                        onChangeTextDirection = onChangeTextDirection,
-                        onToggleContinuous = onToggleContinuous,
-                        onTogglePrefetchNext = onTogglePrefetchNext,
-                        onDrag = { delta ->
-                            val w = if (hostSize.width > 0) hostSize.width.toFloat() else with(density) { 540.dp.toPx() }
-                            val next = clampDragOffset(dragHolder.value + delta, w, capsuleHeightPx)
-                            dragHolder.value = next
-                            updateDragOffset(next)
-                        },
-                        onTranslateFullPage = onTranslateFullPage,
-                        onPauseContinuous = onPauseContinuous,
-                        onTranslateSingleSlot = onTranslateSingleSlot,
-                        onCancelSingleSlot = onCancelSingleSlot,
-                        onStartRegionSelect = onStartRegionSelect,
-                        onCancel = onCancel,
-                        onClose = onClose,
-                        activePopover = currentPopover,
-                        onActivePopoverChange = ::updatePopover,
-                        openPopoverAbove = openPopoverAbove,
-                        popoverMaxHeight = popoverMaxHeight,
-                        onPopoverHeightChanged = { popoverHeightPx = it },
-                        viewportWidthDp = viewportWidthDp,
-                    )
+                    fadeIn(Tokens.Motion.tweenOrSnap(150, false)) togetherWith
+                        fadeOut(Tokens.Motion.tweenOrSnap(110, false))
                 }
+            },
+            label = "readerTranslateMorph",
+        ) { isBall ->
+            if (isBall) {
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.TopCenter,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .padding(top = initialTopPadding)
+                            .offset { IntOffset(currentDragOffset.x.roundToInt(), currentDragOffset.y.roundToInt()) },
+                    ) {
+                        ReaderTranslateBall(
+                            loading = anyLoading,
+                            onDrag = { delta ->
+                                val ballPx = with(density) { 48.dp.toPx() }
+                                val next = clampDragOffset(dragHolder.value + delta, ballPx, ballPx)
+                                dragHolder.value = next
+                                updateDragOffset(next)
+                            },
+                            onExpand = onToggleMinimized,
+                        )
+                    }
+                }
+            } else {
+                ReaderTranslatePanel(
+                    settings = settings,
+                    pageSlots = pageSlots,
+                    pageCount = pageCount,
+                    readerMode = readerMode,
+                    isDoublePage = isDoublePage,
+                    readingOrderRtl = readingOrderRtl,
+                    continuousActive = continuousActive,
+                    regionSelecting = regionSelecting,
+                    overlayOnPage = overlayOnPage,
+                    upscaleEnabled = upscaleEnabled,
+                    upscaleModel = upscaleModel,
+                    onSelectUpscale = onSelectUpscale,
+                    guidedViewEnabled = guidedViewEnabled,
+                    guidedDirectionMode = guidedDirectionMode,
+                    guidedWheelMode = guidedWheelMode,
+                    guidedDimMask = guidedDimMask,
+                    guidedFullPageFirst = guidedFullPageFirst,
+                    guidedModelInstalled = guidedModelInstalled,
+                    guidedActiveEngine = guidedActiveEngine,
+                    guidedSuggestedRtl = guidedSuggestedRtl,
+                    onToggleGuidedView = onToggleGuidedView,
+                    onChangeGuidedDirection = onChangeGuidedDirection,
+                    onChangeGuidedWheelMode = onChangeGuidedWheelMode,
+                    onToggleGuidedDimMask = onToggleGuidedDimMask,
+                    onToggleGuidedFullPageFirst = onToggleGuidedFullPageFirst,
+                    onMinimize = onToggleMinimized,
+                    onToggleOverlayOnPage = onToggleOverlayOnPage,
+                    onSwitchTranslateMode = onSwitchTranslateMode,
+                    onChangeReasoningEffort = onChangeReasoningEffort,
+                    onChangeTargetLang = onChangeTargetLang,
+                    onChangeTextDirection = onChangeTextDirection,
+                    onToggleContinuous = onToggleContinuous,
+                    onTogglePrefetchNext = onTogglePrefetchNext,
+                    onDrag = { delta ->
+                        val w = if (capsuleWidthPx > 0) capsuleWidthPx.toFloat() else with(density) { 540.dp.toPx() }
+                        val next = clampDragOffset(dragHolder.value + delta, w, capsuleHeightPx)
+                        dragHolder.value = next
+                        updateDragOffset(next)
+                    },
+                    onTranslateFullPage = onTranslateFullPage,
+                    onPauseContinuous = onPauseContinuous,
+                    onTranslateSingleSlot = onTranslateSingleSlot,
+                    onCancelSingleSlot = onCancelSingleSlot,
+                    onStartRegionSelect = onStartRegionSelect,
+                    onCancel = onCancel,
+                    onClose = onClose,
+                    modifier = Modifier.fillMaxSize(),
+                    activePopover = currentPopover,
+                    onActivePopoverChange = ::updatePopover,
+                    openPopoverAbove = openPopoverAbove,
+                    popoverMaxHeight = popoverMaxHeight,
+                    onCapsuleWidthChanged = { capsuleWidthPx = it },
+                    viewportWidthDp = viewportWidthDp,
+                    anchoredCapsuleOffsetX = currentDragOffset.x,
+                    anchoredCapsuleTopY = capsuleAnchorTopY,
+                    anchoredMarginPx = marginPx,
+                )
             }
         }
     }
@@ -531,6 +585,19 @@ internal fun ReaderTranslatePanel(
     upscaleEnabled: Boolean = false,
     upscaleModel: UpscaleModelId = UpscaleModelId.SPAN_2X,
     onSelectUpscale: (UpscaleModelId?) -> Unit = {},
+    guidedViewEnabled: Boolean = false,
+    guidedDirectionMode: GuidedDirectionMode = GuidedDirectionMode.FOLLOW_READER,
+    guidedWheelMode: GuidedWheelMode = GuidedWheelMode.STEP_PANEL,
+    guidedDimMask: Boolean = true,
+    guidedFullPageFirst: Boolean = true,
+    guidedModelInstalled: Boolean = false,
+    guidedActiveEngine: String = "",
+    guidedSuggestedRtl: Boolean? = null,
+    onToggleGuidedView: () -> Unit = {},
+    onChangeGuidedDirection: (GuidedDirectionMode) -> Unit = {},
+    onChangeGuidedWheelMode: (GuidedWheelMode) -> Unit = {},
+    onToggleGuidedDimMask: () -> Unit = {},
+    onToggleGuidedFullPageFirst: () -> Unit = {},
     onMinimize: () -> Unit,
     onToggleOverlayOnPage: () -> Unit,
     onSwitchTranslateMode: (useFree: Boolean) -> Unit,
@@ -552,8 +619,11 @@ internal fun ReaderTranslatePanel(
     onActivePopoverChange: ((AiIslandPopover?) -> Unit)? = null,
     openPopoverAbove: Boolean = false,
     popoverMaxHeight: Dp = 520.dp,
-    onPopoverHeightChanged: (Int) -> Unit = {},
+    onCapsuleWidthChanged: (Int) -> Unit = {},
     viewportWidthDp: Dp = 0.dp,
+    anchoredCapsuleOffsetX: Float = 0f,
+    anchoredCapsuleTopY: Float? = null,
+    anchoredMarginPx: Float = 0f,
 ) {
     val latestOnDrag by rememberUpdatedState(onDrag)
     val dragThresholdPx = with(LocalDensity.current) { 3.dp.toPx() }
@@ -885,6 +955,17 @@ internal fun ReaderTranslatePanel(
                 modifier = Modifier.testTag("reader-translate-popover-upscale"),
                 onClick = { togglePopover(AiIslandPopover.UPSCALE) },
             )
+            IslandCapsulePill(
+                label = if (compactBar) {
+                    "${if (guidedViewEnabled) "分镜:开" else "分镜"} ▾"
+                } else {
+                    if (guidedViewEnabled) "分镜: 开 ▾" else "分镜 ▾"
+                },
+                active = currentPopover == AiIslandPopover.GUIDED,
+                accentIndicator = guidedViewEnabled,
+                modifier = Modifier.testTag("reader-translate-popover-guided"),
+                onClick = { togglePopover(AiIslandPopover.GUIDED) },
+            )
 
             Box(
                 Modifier
@@ -952,6 +1033,7 @@ internal fun ReaderTranslatePanel(
             val targetWidth by animateDpAsState(
                 targetValue = when (currentPop) {
                     AiIslandPopover.UPSCALE -> 320.dp
+                    AiIslandPopover.GUIDED -> 348.dp
                     AiIslandPopover.PARAMS -> 436.dp
                     AiIslandPopover.ITEMS -> if (showMultiSlotTabs) 464.dp else 420.dp
                 },
@@ -982,6 +1064,7 @@ internal fun ReaderTranslatePanel(
                     .testTag(
                         when (currentPop) {
                             AiIslandPopover.UPSCALE -> "reader-translate-popover-upscale-card"
+                            AiIslandPopover.GUIDED -> "reader-translate-popover-guided-card"
                             AiIslandPopover.PARAMS -> "reader-translate-popover-params-card"
                             AiIslandPopover.ITEMS -> "reader-translate-popover-items-card"
                         },
@@ -1036,6 +1119,211 @@ internal fun ReaderTranslatePanel(
                             "超分辨率独立运行，关闭 AI 翻译面板不会关闭超分。",
                             color = Tokens.Color.ReaderInkSecondary,
                             fontSize = 11.sp,
+                        )
+                    }
+
+                    AiIslandPopover.GUIDED -> {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    "AI 分镜导览",
+                                    color = Tokens.Color.ReaderInk,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Box(
+                                    Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(optionBoxBg)
+                                        .padding(horizontal = 6.dp, vertical = 1.5.dp),
+                                ) {
+                                    Text(
+                                        "实验性",
+                                        color = Tokens.Color.ReaderInkSecondary,
+                                        fontSize = 10.sp,
+                                    )
+                                }
+                            }
+                            Text(
+                                if (guidedViewEnabled) "已开启" else "已关闭",
+                                color = if (guidedViewEnabled) Tokens.Color.ReaderInkAccent else Tokens.Color.ReaderInkSecondary,
+                                fontSize = 11.5.sp,
+                                fontWeight = if (guidedViewEnabled) FontWeight.Medium else FontWeight.Normal,
+                            )
+                        }
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(optionBoxBg)
+                                .padding(4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            AiSegmentOption(
+                                label = "关闭",
+                                selected = !guidedViewEnabled,
+                                modifier = Modifier.weight(1f),
+                                onClick = { if (guidedViewEnabled) onToggleGuidedView() },
+                            )
+                            AiSegmentOption(
+                                label = "开启（单页）",
+                                selected = guidedViewEnabled,
+                                modifier = Modifier.weight(1f),
+                                onClick = { if (!guidedViewEnabled) onToggleGuidedView() },
+                            )
+                        }
+
+                        Column(
+                            Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Text(
+                                "阅读顺序",
+                                color = Tokens.Color.ReaderInkSecondary,
+                                fontSize = 11.sp,
+                            )
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(optionBoxBg)
+                                    .padding(4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                GuidedDirectionMode.entries.forEach { dirMode ->
+                                    AiSegmentOption(
+                                        label = dirMode.shortLabel,
+                                        selected = guidedDirectionMode == dirMode,
+                                        modifier = Modifier.weight(1f),
+                                        onClick = { onChangeGuidedDirection(dirMode) },
+                                    )
+                                }
+                            }
+                        }
+
+                        Column(
+                            Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Text(
+                                "滚轮行为",
+                                color = Tokens.Color.ReaderInkSecondary,
+                                fontSize = 11.sp,
+                            )
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(optionBoxBg)
+                                    .padding(4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                GuidedWheelMode.entries.forEach { wheelMode ->
+                                    AiSegmentOption(
+                                        label = wheelMode.label,
+                                        selected = guidedWheelMode == wheelMode,
+                                        modifier = Modifier.weight(1f),
+                                        onClick = { onChangeGuidedWheelMode(wheelMode) },
+                                    )
+                                }
+                            }
+                        }
+
+                        if (guidedSuggestedRtl != null) {
+                            val currentEffectiveRtl = when (guidedDirectionMode) {
+                                GuidedDirectionMode.FOLLOW_READER -> readingOrderRtl
+                                GuidedDirectionMode.RTL -> true
+                                GuidedDirectionMode.LTR -> false
+                            }
+                            val targetMode = if (guidedSuggestedRtl) GuidedDirectionMode.RTL else GuidedDirectionMode.LTR
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(optionBoxBg)
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    if (guidedSuggestedRtl) "AI 识别本页为竖排日漫（右→左）" else "AI 识别本页为横排（左→右）",
+                                    color = Tokens.Color.ReaderInkSecondary,
+                                    fontSize = 11.sp,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (currentEffectiveRtl != guidedSuggestedRtl) {
+                                    Text(
+                                        "切换",
+                                        color = Tokens.Color.ReaderInkAccent,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .primaryPress { onChangeGuidedDirection(targetMode) }
+                                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                                    )
+                                }
+                            }
+                        }
+
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Row(
+                                Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(optionBoxBg)
+                                    .padding(4.dp),
+                            ) {
+                                AiSegmentOption(
+                                    label = if (guidedDimMask) "暗化遮罩：开" else "暗化遮罩：关",
+                                    selected = guidedDimMask,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    onClick = onToggleGuidedDimMask,
+                                )
+                            }
+                            Row(
+                                Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(optionBoxBg)
+                                    .padding(4.dp),
+                            ) {
+                                AiSegmentOption(
+                                    label = if (guidedFullPageFirst) "先看整页：开" else "先看整页：关",
+                                    selected = guidedFullPageFirst,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    onClick = onToggleGuidedFullPageFirst,
+                                )
+                            }
+                        }
+
+                        val engineHint = if (guidedModelInstalled) {
+                            val providerTag = guidedActiveEngine
+                                .takeIf { it.isNotBlank() && it != "classic" && it != "kotlin-classic" }
+                                ?.let { "（$it）" }
+                                .orEmpty()
+                            "当前引擎：RF-DETR AI 分格模型$providerTag。分镜独立运行，关闭 AI 翻译条不会关闭分镜。"
+                        } else {
+                            "当前引擎：内置轮廓切分（可在「设置 → AI 与插件」按需下载 RF-DETR 实验性模型）。分镜独立运行，关闭 AI 翻译条不会关闭分镜。"
+                        }
+                        Text(
+                            engineHint,
+                            color = Tokens.Color.ReaderInkSecondary,
+                            fontSize = 11.sp,
+                            lineHeight = 15.5.sp,
                         )
                     }
 
@@ -1540,30 +1828,63 @@ internal fun ReaderTranslatePanel(
         }
     }
 
-    // CONSTRAINT: 固定子槽顺序并用 Layout 交换 placeRelative 纵坐标，避免跨翻转阈值拖拽时重建子树导致手势中断或滚动状态丢失。
+    // CONSTRAINT: 固定子槽顺序并在单次 Layout 中直接按胶囊锚点放置胶囊与子卡，
+    // 消除 onSizeChanged 跨帧补偿造成的 1 帧跳动与抽动，同时保证子卡始终落在父节点命中边界内。
     Layout(
         content = {
-            Box { renderCapsule() }
-            Box(Modifier.onSizeChanged { onPopoverHeightChanged(it.height) }) { renderPopover() }
+            Box(
+                Modifier
+                    .then(if (anchoredCapsuleTopY != null) Modifier.testTag("reader-translate-panel") else Modifier)
+                    .onSizeChanged { onCapsuleWidthChanged(it.width) },
+            ) { renderCapsule() }
+            Box { renderPopover() }
         },
-        modifier = modifier.testTag("reader-translate-panel"),
+        modifier = if (anchoredCapsuleTopY == null) modifier.testTag("reader-translate-panel") else modifier,
     ) { measurables, constraints ->
         val loose = constraints.copy(minWidth = 0, minHeight = 0)
         val capsulePlaceable = measurables[0].measure(loose)
         val popoverPlaceable = measurables[1].measure(loose)
         val gapPx = if (popoverPlaceable.height > 0) 8.dp.roundToPx() else 0
-        val width = maxOf(capsulePlaceable.width, popoverPlaceable.width)
-        val height = capsulePlaceable.height + gapPx + popoverPlaceable.height
-        layout(width, height) {
-            val capsuleX = (width - capsulePlaceable.width) / 2
-            val popoverX = (width - popoverPlaceable.width) / 2
-            if (openPopoverAbove && popoverPlaceable.height > 0) {
-                popoverPlaceable.placeRelative(popoverX, 0)
-                capsulePlaceable.placeRelative(capsuleX, popoverPlaceable.height + gapPx)
-            } else {
-                capsulePlaceable.placeRelative(capsuleX, 0)
+        if (anchoredCapsuleTopY != null && constraints.hasBoundedWidth && constraints.hasBoundedHeight) {
+            val width = constraints.maxWidth
+            val height = constraints.maxHeight
+            val margin = anchoredMarginPx.roundToInt().coerceAtLeast(0)
+            val minCapsuleX = margin.coerceAtMost((width - capsulePlaceable.width).coerceAtLeast(0))
+            val maxCapsuleX = (width - capsulePlaceable.width - margin).coerceAtLeast(minCapsuleX)
+            val maxCapsuleY = (height - capsulePlaceable.height).coerceAtLeast(0)
+            val capsuleX = ((width - capsulePlaceable.width) / 2f + anchoredCapsuleOffsetX)
+                .roundToInt()
+                .coerceIn(minCapsuleX, maxCapsuleX)
+            val capsuleY = anchoredCapsuleTopY.roundToInt().coerceIn(0, maxCapsuleY)
+            layout(width, height) {
+                capsulePlaceable.placeRelative(capsuleX, capsuleY)
                 if (popoverPlaceable.height > 0) {
-                    popoverPlaceable.placeRelative(popoverX, capsulePlaceable.height + gapPx)
+                    val maxPopX = (width - popoverPlaceable.width - margin).coerceAtLeast(margin)
+                    val popoverX = (capsuleX + (capsulePlaceable.width - popoverPlaceable.width) / 2)
+                        .coerceIn(margin, maxPopX)
+                    val maxPopY = (height - popoverPlaceable.height - margin).coerceAtLeast(margin)
+                    val popoverY = if (openPopoverAbove) {
+                        (capsuleY - gapPx - popoverPlaceable.height).coerceIn(margin, maxPopY)
+                    } else {
+                        (capsuleY + capsulePlaceable.height + gapPx).coerceIn(margin, maxPopY)
+                    }
+                    popoverPlaceable.placeRelative(popoverX, popoverY)
+                }
+            }
+        } else {
+            val width = maxOf(capsulePlaceable.width, popoverPlaceable.width)
+            val height = capsulePlaceable.height + gapPx + popoverPlaceable.height
+            layout(width, height) {
+                val capsuleX = (width - capsulePlaceable.width) / 2
+                val popoverX = (width - popoverPlaceable.width) / 2
+                if (openPopoverAbove && popoverPlaceable.height > 0) {
+                    popoverPlaceable.placeRelative(popoverX, 0)
+                    capsulePlaceable.placeRelative(capsuleX, popoverPlaceable.height + gapPx)
+                } else {
+                    capsulePlaceable.placeRelative(capsuleX, 0)
+                    if (popoverPlaceable.height > 0) {
+                        popoverPlaceable.placeRelative(popoverX, capsulePlaceable.height + gapPx)
+                    }
                 }
             }
         }
@@ -2209,17 +2530,20 @@ internal fun PageBubbleOverlay(
         val contentW = contentRect.width.coerceAtLeast(16f)
         val contentH = contentRect.height.coerceAtLeast(16f)
 
-        var inpaintBitmaps by remember(positioned) { mutableStateOf<Map<Int, ImageBitmap>>(emptyMap()) }
-        LaunchedEffect(positioned) {
-            val targets = positioned.mapNotNull { (item, _) ->
+        // CONSTRAINT: LaMa 擦除补丁的磁盘解码仅依赖 items 自身路径，与裁切/旋转视图变换解耦。
+        val inpaintTargets = remember(items) {
+            items.mapNotNull { item ->
                 item.inpaintPatchPath?.let { item.index to it }
             }
-            if (targets.isEmpty()) {
+        }
+        var inpaintBitmaps by remember(inpaintTargets) { mutableStateOf<Map<Int, ImageBitmap>>(emptyMap()) }
+        LaunchedEffect(inpaintTargets) {
+            if (inpaintTargets.isEmpty()) {
                 inpaintBitmaps = emptyMap()
             } else {
                 inpaintBitmaps = withContext(Dispatchers.IO) {
-                    val map = HashMap<Int, ImageBitmap>(targets.size)
-                    targets.forEach { (idx, path) ->
+                    val map = HashMap<Int, ImageBitmap>(inpaintTargets.size)
+                    inpaintTargets.forEach { (idx, path) ->
                         val file = java.io.File(path)
                         if (file.isFile) {
                             runCatching {

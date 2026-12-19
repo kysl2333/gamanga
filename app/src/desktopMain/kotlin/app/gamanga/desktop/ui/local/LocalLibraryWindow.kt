@@ -101,6 +101,7 @@ import app.gamanga.desktop.data.CoverCache
 import app.gamanga.desktop.data.CustomCoverStore
 import app.gamanga.desktop.data.DownloadManager
 import app.gamanga.desktop.data.LibraryRepository
+import app.gamanga.desktop.data.LocalAggregateStore
 import app.gamanga.desktop.data.LocalLibraryTransfer
 import app.gamanga.desktop.data.LocalLibraryWatcher
 import app.gamanga.desktop.data.RemoteBrowseGenerationGuard
@@ -123,6 +124,8 @@ import app.gamanga.desktop.source.SmbShareEntry
 import app.gamanga.desktop.source.SourceChapter
 import app.gamanga.desktop.source.SourceManga
 import app.gamanga.desktop.source.Sources
+import app.gamanga.desktop.source.WebDavLibrarySource
+import app.gamanga.desktop.source.WebDavLibraryStore
 import app.gamanga.desktop.source.browserUrl
 import app.gamanga.desktop.source.domainOf
 import app.gamanga.desktop.source.formatLocalTitleDisplayName
@@ -315,6 +318,13 @@ private data class LocalCtxTarget(
     val sourceMissing: Boolean,
 )
 
+private sealed interface LibraryBrowserTab {
+    data object All : LibraryBrowserTab
+    data object Local : LibraryBrowserTab
+    data object WebDav : LibraryBrowserTab
+    data class SelfHosted(val source: SourceType) : LibraryBrowserTab
+}
+
 private data class AllViewRemoteGroup(
     val items: List<SourceManga> = emptyList(),
     val totalCount: Int? = null,
@@ -352,16 +362,44 @@ internal fun LocalLibraryScreen(
     val configuredSelfHosted = remember(sourceRev) {
         SourceConfig.SELF_HOSTED_TYPES.filter { SourceConfig.isConfigured(it) }
     }
-    // activeSource == null 表示「全部」视图（本地源 + 全部局域网源按源分区展示）
-    var activeSource by remember {
-        mutableStateOf<SourceType?>(if (configuredSelfHosted.isNotEmpty()) null else SourceType.LOCAL)
+    val webDavMounts by WebDavLibraryStore.mountsFlow.collectAsState()
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) { WebDavLibraryStore.load(repository) }
     }
-    LaunchedEffect(configuredSelfHosted) {
-        val current = activeSource
-        if (current != null && current != SourceType.LOCAL && current !in configuredSelfHosted) {
-            activeSource = SourceType.LOCAL
-        } else if (current == null && configuredSelfHosted.isEmpty()) {
-            activeSource = SourceType.LOCAL
+    val visibleWebDavMountIds = remember(webDavMounts) {
+        webDavMounts.filter { it.isVisibleInLibrary }.mapTo(HashSet()) { it.id }
+    }
+    val fullSyncWebDavMountIds = remember(webDavMounts) {
+        webDavMounts.filter { it.isFullSyncEnabled }.mapTo(HashSet()) { it.id }
+    }
+    val localOnlyItems = remember(allItems) {
+        allItems.filterNot { WebDavLibrarySource.isWebDavMangaId(it.shelfItem.entry.sourceMangaId) }
+    }
+    val webDavItems = remember(allItems, visibleWebDavMountIds) {
+        allItems.filter { item ->
+            val mid = WebDavLibrarySource.mountIdOf(item.shelfItem.entry.sourceMangaId)
+            mid != null && mid in visibleWebDavMountIds
+        }
+    }
+    val hasExtraSources = configuredSelfHosted.isNotEmpty() || webDavMounts.isNotEmpty()
+    var activeTab by remember {
+        mutableStateOf<LibraryBrowserTab>(
+            if (configuredSelfHosted.isNotEmpty() || WebDavLibraryStore.snapshot().isNotEmpty()) {
+                LibraryBrowserTab.All
+            } else {
+                LibraryBrowserTab.Local
+            },
+        )
+    }
+    LaunchedEffect(configuredSelfHosted, webDavMounts) {
+        val current = activeTab
+        when {
+            current is LibraryBrowserTab.SelfHosted && current.source !in configuredSelfHosted ->
+                activeTab = LibraryBrowserTab.Local
+            current == LibraryBrowserTab.WebDav && webDavMounts.isEmpty() ->
+                activeTab = LibraryBrowserTab.Local
+            current == LibraryBrowserTab.All && configuredSelfHosted.isEmpty() && webDavMounts.isEmpty() ->
+                activeTab = LibraryBrowserTab.Local
         }
     }
 
@@ -422,9 +460,9 @@ internal fun LocalLibraryScreen(
     }
 
     // 在「本地」标签下输入关键词时，若已配置局域网自建书库（Komga / Kavita / OPDS），同步分组检索局域网源
-    LaunchedEffect(activeSource, query, configuredSelfHosted, sourceRev) {
+    LaunchedEffect(activeTab, query, configuredSelfHosted, sourceRev) {
         val kw = query.trim()
-        if (activeSource != SourceType.LOCAL || kw.isEmpty() || configuredSelfHosted.isEmpty()) {
+        if (activeTab != LibraryBrowserTab.Local || kw.isEmpty() || configuredSelfHosted.isEmpty()) {
             lanSearchResults = emptyMap()
             lanSearching = false
             return@LaunchedEffect
@@ -462,8 +500,8 @@ internal fun LocalLibraryScreen(
     }
 
     // 「全部」视图：并发加载所有已配置局域网自建书库（按源分组，单源完成即增量刷新）
-    LaunchedEffect(activeSource, allViewSubmittedQuery, allViewReloadTick, configuredSelfHosted, sourceRev) {
-        if (activeSource != null || configuredSelfHosted.isEmpty()) return@LaunchedEffect
+    LaunchedEffect(activeTab, allViewSubmittedQuery, allViewReloadTick, configuredSelfHosted, sourceRev) {
+        if (activeTab != LibraryBrowserTab.All || configuredSelfHosted.isEmpty()) return@LaunchedEffect
         val kw = allViewSubmittedQuery.trim()
         allViewRemoteGroups = configuredSelfHosted.associateWith { src ->
             allViewRemoteGroups[src]?.copy(loading = true, error = null) ?: AllViewRemoteGroup(loading = true)
@@ -511,9 +549,9 @@ internal fun LocalLibraryScreen(
         }
     }
 
-    LaunchedEffect(activeSource, sourceRev) {
-        val src = activeSource
-        if (src == null || src == SourceType.LOCAL) {
+    LaunchedEffect(activeTab, sourceRev) {
+        val src = (activeTab as? LibraryBrowserTab.SelfHosted)?.source
+        if (src == null) {
             remoteLibraries = emptyList()
             return@LaunchedEffect
         }
@@ -522,11 +560,11 @@ internal fun LocalLibraryScreen(
         }
     }
 
-    LaunchedEffect(activeSource, selectedRemoteLibId, remoteSubmittedQuery, remoteReloadTick, sourceRev) {
-        val src = activeSource
+    LaunchedEffect(activeTab, selectedRemoteLibId, remoteSubmittedQuery, remoteReloadTick, sourceRev) {
+        val src = (activeTab as? LibraryBrowserTab.SelfHosted)?.source
         remoteLoadMoreJob?.cancel()
         remoteLoadMoreJob = null
-        if (src == null || src == SourceType.LOCAL) {
+        if (src == null) {
             remoteBrowseGuard.invalidate(sourceRev)
             remoteLoading = false
             remoteLoadingMore = false
@@ -584,8 +622,8 @@ internal fun LocalLibraryScreen(
     }
 
     fun loadMoreRemote() {
-        val src = activeSource
-        if (src == null || src == SourceType.LOCAL || remoteLoading || remoteLoadingMore || !remoteHasMore) return
+        val src = (activeTab as? LibraryBrowserTab.SelfHosted)?.source
+        if (src == null || remoteLoading || remoteLoadingMore || !remoteHasMore) return
         val nextPage = remotePage + 1
         val libId = selectedRemoteLibId
         val kw = remoteSubmittedQuery
@@ -600,12 +638,20 @@ internal fun LocalLibraryScreen(
         remoteLoadMoreJob = scope.launch {
             try {
                 val pageData = withContext(Dispatchers.IO) {
-                    Sources.of(src)?.browseLibrary(
-                        libraryId = libId,
-                        keyword = kw,
-                        page = nextPage,
-                        pageSize = 36,
-                    ) ?: RemoteBrowsePage(emptyList(), false, null)
+                    val adapter = Sources.of(src)
+                    if (adapter != null) {
+                        remoteZhCache.browseWithZhFallback(
+                            source = src,
+                            adapter = adapter,
+                            libraryId = libId,
+                            keyword = kw,
+                            page = nextPage,
+                            pageSize = 36,
+                            applyOverride = { s, m -> applyOverride(s, m) },
+                        )
+                    } else {
+                        RemoteBrowsePage(emptyList(), false, null)
+                    }
                 }
                 if (remoteBrowseGuard.matches(token)) {
                     val existingIds = remoteItems.mapTo(HashSet()) { it.sourceId }
@@ -628,12 +674,12 @@ internal fun LocalLibraryScreen(
         }
     }
 
-    fun switchSource(target: SourceType?) {
-        if (target == activeSource) return
+    fun switchTab(target: LibraryBrowserTab) {
+        if (target == activeTab) return
         remoteLoadMoreJob?.cancel()
         remoteLoadMoreJob = null
         remoteBrowseGuard.invalidate(sourceRev)
-        activeSource = target
+        activeTab = target
         multi = false
         picked = emptySet()
         ctxTarget = null
@@ -661,8 +707,11 @@ internal fun LocalLibraryScreen(
     var importMenuPos by remember { mutableStateOf<Offset?>(null) }
     var importButtonAnchor by remember { mutableStateOf(Offset(760f, 96f)) }
     var smbDialogOpen by remember { mutableStateOf(false) }
+    var webDavDialogOpen by remember { mutableStateOf(false) }
+    var aggregateTargets by remember { mutableStateOf<List<LibraryRepository.LocalLibraryItem>?>(null) }
     var ignoredDialogOpen by remember { mutableStateOf(false) }
     var refreshing by remember { mutableStateOf(false) }
+    var webDavSyncing by remember { mutableStateOf(false) }
     var refreshSeed by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(pendingDeleteIds, allItems) {
@@ -690,11 +739,12 @@ internal fun LocalLibraryScreen(
     }
 
     val compiledQuery = remember(query) { ZhSearch.compile(query) }
-    val shownItems = remember(allItems, filterTab, sortOrder, compiledQuery) {
+    val activeShelfPool = if (activeTab == LibraryBrowserTab.WebDav) webDavItems else localOnlyItems
+    val shownItems = remember(activeShelfPool, filterTab, sortOrder, compiledQuery) {
         val byTab = when (filterTab) {
-            LocalFilterTab.ALL -> allItems
-            LocalFilterTab.IN_SHELF -> allItems.filter { it.inShelf }
-            LocalFilterTab.LOCAL_ONLY -> allItems.filterNot { it.inShelf }
+            LocalFilterTab.ALL -> activeShelfPool
+            LocalFilterTab.IN_SHELF -> activeShelfPool.filter { it.inShelf }
+            LocalFilterTab.LOCAL_ONLY -> activeShelfPool.filterNot { it.inShelf }
         }
         val searched = if (compiledQuery.isEmpty) byTab else byTab.filter {
             compiledQuery.matches(it.shelfItem.entry.title, it.shelfItem.entry.author)
@@ -708,7 +758,7 @@ internal fun LocalLibraryScreen(
         }
     }
 
-    val inShelfCount = remember(allItems) { allItems.count { it.inShelf } }
+    val inShelfCount = remember(localOnlyItems) { localOnlyItems.count { it.inShelf } }
 
     // 筛选或搜索变化后同步收缩多选选中集，避免对不可见项执行批量操作
     LaunchedEffect(shownItems) {
@@ -833,12 +883,33 @@ internal fun LocalLibraryScreen(
         }
     }
 
+    fun syncWebDavMounts() {
+        if (webDavSyncing) return
+        webDavSyncing = true
+        scope.launch {
+            try {
+                val report = WebDavLibrarySource.syncEnabledMounts(repository, webDavMounts)
+                refreshSeed++
+                notice = when {
+                    report.syncedMounts == 0 && report.failedMounts.isEmpty() ->
+                        "未勾选任何 WebDAV 文件夹，请在「管理挂载」中勾选"
+                    report.failedMounts.isNotEmpty() ->
+                        "WebDAV 同步完成：已同步 ${report.importedCount} 部，${report.failedMounts.size} 个目录失败"
+                    else ->
+                        "WebDAV 同步完成：已同步 ${report.syncedMounts} 个目录，共 ${report.importedCount} 部漫画"
+                }
+            } finally {
+                webDavSyncing = false
+            }
+        }
+    }
+
     val watcherSync by LocalLibraryWatcher.lastSyncEvent.collectAsState()
     val initialWatcherSeq = remember { LocalLibraryWatcher.lastSyncEvent.value?.seq ?: 0L }
     LaunchedEffect(watcherSync?.seq) {
         val ev = watcherSync ?: return@LaunchedEffect
         if (ev.seq <= initialWatcherSeq) return@LaunchedEffect
-        if (activeSource == SourceType.LOCAL || activeSource == null) {
+        if (activeTab == LibraryBrowserTab.Local || activeTab == LibraryBrowserTab.All) {
             refreshSeed++
             if (ev.addedCount > 0 || ev.updatedCount > 0) {
                 notice = buildString {
@@ -852,8 +923,8 @@ internal fun LocalLibraryScreen(
     }
 
     // 打开书库浏览器或切回本地视图时，延迟一帧后台执行轻量增量扫描（45s 冷却，无变化静默不打扰）
-    LaunchedEffect(activeSource) {
-        if (activeSource != SourceType.LOCAL) return@LaunchedEffect
+    LaunchedEffect(activeTab) {
+        if (activeTab != LibraryBrowserTab.Local) return@LaunchedEffect
         delay(260L)
         val localRoot = LocalLibraryTransfer.localLibraryRoot(repository)
         val watcherCoversLocal = LocalLibraryWatcher.isLocalRootSettled(localRoot)
@@ -939,12 +1010,27 @@ internal fun LocalLibraryScreen(
     fun rescanOne(item: LibraryRepository.LocalLibraryItem) {
         scope.launch {
             ImageCache.clearFailedLocal()
-            val path = LocalMangaSource.decodePathId(item.shelfItem.entry.sourceMangaId)
-            val inspected = if (path != null) {
+            val srcId = item.shelfItem.entry.sourceMangaId
+            if (LocalAggregateStore.isAggregateSourceId(srcId)) {
+                notice = "聚合漫画请拆分为单行本后再重新扫描"
+                return@launch
+            }
+            val inspected = if (WebDavLibrarySource.isWebDavMangaId(srcId)) {
                 withContext(Dispatchers.IO) {
-                    suspendRunCatching { LocalMangaSource.inspectPath(path) }.getOrNull()
+                    suspendRunCatching {
+                        val details = WebDavLibrarySource.loadDetails(srcId)
+                        val m = details.manga ?: return@suspendRunCatching null
+                        m to details.chapters
+                    }.getOrNull()
                 }
-            } else null
+            } else {
+                val path = LocalMangaSource.decodePathId(srcId)
+                if (path != null) {
+                    withContext(Dispatchers.IO) {
+                        suspendRunCatching { LocalMangaSource.inspectPath(path) }.getOrNull()
+                    }
+                } else null
+            }
             if (inspected == null || inspected.second.isEmpty()) {
                 notice = "找不到源文件或目录内无可用图片"
             } else {
@@ -957,36 +1043,49 @@ internal fun LocalLibraryScreen(
         }
     }
 
+    var openingReaderItemId by remember { mutableStateOf<String?>(null) }
+
     fun openItemReader(item: LibraryRepository.LocalLibraryItem) {
         val localId = item.shelfItem.entry.id
-        val chapters = repository.sourceChaptersOf(localId)
-        if (chapters.isEmpty()) {
-            detail.open(
-                SourceManga(
-                    sourceId = item.shelfItem.entry.sourceMangaId,
-                    title = item.shelfItem.entry.title,
-                    coverUrl = item.shelfItem.entry.coverUrl,
-                    author = item.shelfItem.entry.author,
-                ),
-                SourceType.LOCAL,
-            )
-            return
+        if (openingReaderItemId != null) return
+        openingReaderItemId = localId
+        scope.launch {
+            try {
+                val (chapters, progress) = withContext(Dispatchers.IO) {
+                    val ch = repository.sourceChaptersOf(localId)
+                    val pr = if (ch.isNotEmpty()) repository.progressOf(localId) else null
+                    ch to pr
+                }
+                if (chapters.isEmpty()) {
+                    detail.open(
+                        SourceManga(
+                            sourceId = item.shelfItem.entry.sourceMangaId,
+                            title = item.shelfItem.entry.title,
+                            coverUrl = item.shelfItem.entry.coverUrl,
+                            author = item.shelfItem.entry.author,
+                        ),
+                        SourceType.LOCAL,
+                    )
+                    return@launch
+                }
+                val idx = progress?.let { pr ->
+                    chapters.indexOfFirst { "$localId#${it.id}" == pr.chapterId }
+                } ?: -1
+                onRead(
+                    ReaderTarget(
+                        type = SourceType.LOCAL,
+                        sourceMangaId = item.shelfItem.entry.sourceMangaId,
+                        title = item.shelfItem.entry.title,
+                        chapters = chapters,
+                        startIndex = if (idx >= 0) idx else 0,
+                        localMangaId = localId,
+                        coverUrl = item.shelfItem.entry.coverUrl,
+                    )
+                )
+            } finally {
+                if (openingReaderItemId == localId) openingReaderItemId = null
+            }
         }
-        val progress = repository.progressOf(localId)
-        val idx = progress?.let { pr ->
-            chapters.indexOfFirst { "$localId#${it.id}" == pr.chapterId }
-        } ?: -1
-        onRead(
-            ReaderTarget(
-                type = SourceType.LOCAL,
-                sourceMangaId = item.shelfItem.entry.sourceMangaId,
-                title = item.shelfItem.entry.title,
-                chapters = chapters,
-                startIndex = if (idx >= 0) idx else 0,
-                localMangaId = localId,
-                coverUrl = item.shelfItem.entry.coverUrl,
-            )
-        )
     }
 
     fun openFileLocation(item: LibraryRepository.LocalLibraryItem) {
@@ -1012,8 +1111,9 @@ internal fun LocalLibraryScreen(
         }
     }
 
-    fun applyCoverBytes(id: String, bytes: ByteArray) {
-        if (!CustomCoverStore.setFromBytes(id, bytes)) {
+    suspend fun applyCoverBytes(id: String, bytes: ByteArray) {
+        val saved = withContext(Dispatchers.IO) { CustomCoverStore.setFromBytes(id, bytes) }
+        if (!saved) {
             coverError = "封面设置失败：文件不是可用的图片"
             return
         }
@@ -1049,7 +1149,7 @@ internal fun LocalLibraryScreen(
 
     // 注册窗口文件拖放监听（仅本地视图启用）
     RegisterFileDropTarget(
-        enabled = activeSource == SourceType.LOCAL && coverPickerFor == null && fileDialog?.current == null,
+        enabled = activeTab == LibraryBrowserTab.Local && coverPickerFor == null && fileDialog?.current == null,
         onDragStateChange = { draggingFiles = it },
         onFilesDropped = { dropped ->
             importFiles(dropped)
@@ -1058,13 +1158,15 @@ internal fun LocalLibraryScreen(
 
     Box(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize()) {
-            // 顶部窗体栏
+            // 顶部窗体栏（嵌入式模式下顶部背景铺至窗口顶端，内容行让出壳层拖拽带避免源切换标签被遮挡）
+            val topBarTopInset = if (embedded) app.gamanga.desktop.ui.shell.DragStripHeight else 0.dp
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .height(54.dp)
                     .background(Tokens.Color.BgElevatedSolid)
-                    .padding(horizontal = 24.dp),
+                    .padding(top = topBarTopInset)
+                    .height(54.dp)
+                    .padding(start = 24.dp, end = if (embedded) 96.dp else 24.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 MixText(
@@ -1072,7 +1174,7 @@ internal fun LocalLibraryScreen(
                     style = Tokens.Type.Subtitle.toTextStyle().copy(fontWeight = FontWeight.SemiBold),
                     color = Tokens.Color.TextPrimary,
                 )
-                if (configuredSelfHosted.isNotEmpty()) {
+                if (hasExtraSources) {
                     Spacer(Modifier.width(12.dp))
                     Row(
                         Modifier
@@ -1082,15 +1184,21 @@ internal fun LocalLibraryScreen(
                             .padding(3.dp),
                         horizontalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
-                        val tabs: List<SourceType?> = listOf(null, SourceType.LOCAL) + configuredSelfHosted
-                        tabs.forEach { src ->
-                            val active = src == activeSource
-                            val label = when (src) {
-                                null -> "全部"
-                                SourceType.LOCAL -> "本地"
-                                else -> sourceNameOf(src)
+                        val tabs: List<LibraryBrowserTab> = buildList {
+                            add(LibraryBrowserTab.All)
+                            add(LibraryBrowserTab.Local)
+                            if (webDavMounts.isNotEmpty()) add(LibraryBrowserTab.WebDav)
+                            configuredSelfHosted.forEach { add(LibraryBrowserTab.SelfHosted(it)) }
+                        }
+                        tabs.forEach { tab ->
+                            val active = tab == activeTab
+                            val label = when (tab) {
+                                LibraryBrowserTab.All -> "全部"
+                                LibraryBrowserTab.Local -> "本地"
+                                LibraryBrowserTab.WebDav -> "WebDAV"
+                                is LibraryBrowserTab.SelfHosted -> sourceNameOf(tab.source)
                             }
-                            val srcInteraction = remember(src) { MutableInteractionSource() }
+                            val srcInteraction = remember(tab) { MutableInteractionSource() }
                             val srcHovered by srcInteraction.collectIsHoveredAsState()
                             val bg by animateColorAsState(
                                 when {
@@ -1107,7 +1215,7 @@ internal fun LocalLibraryScreen(
                                     .background(bg)
                                     .hoverable(srcInteraction)
                                     .clickable(interactionSource = srcInteraction, indication = null) {
-                                        switchSource(src)
+                                        switchTab(tab)
                                     }
                                     .padding(horizontal = 10.dp, vertical = 4.dp),
                             ) {
@@ -1128,9 +1236,12 @@ internal fun LocalLibraryScreen(
                 }
                 Spacer(Modifier.width(10.dp))
                 val compiledAllViewQuery = remember(allViewQuery) { ZhSearch.compile(allViewQuery) }
-                val headerSummary = when (activeSource) {
-                    null -> {
-                        val localCount = if (compiledAllViewQuery.isEmpty) allItems.size else allItems.count {
+                val headerSummary = when (activeTab) {
+                    LibraryBrowserTab.All -> {
+                        val localCount = if (compiledAllViewQuery.isEmpty) localOnlyItems.size else localOnlyItems.count {
+                            compiledAllViewQuery.matches(it.shelfItem.entry.title, it.shelfItem.entry.author)
+                        }
+                        val webDavCount = if (compiledAllViewQuery.isEmpty) webDavItems.size else webDavItems.count {
                             compiledAllViewQuery.matches(it.shelfItem.entry.title, it.shelfItem.entry.author)
                         }
                         val anyLoading = allViewRemoteGroups.values.any { it.loading }
@@ -1138,11 +1249,18 @@ internal fun LocalLibraryScreen(
                             val g = allViewRemoteGroups[src]
                             g?.totalCount ?: g?.items?.size ?: 0
                         }
-                        if (anyLoading && remoteTotal == 0) "本地 $localCount 本 · 局域网加载中…"
-                        else "本地 $localCount 本 · 局域网 $remoteTotal 部"
+                        buildString {
+                            append("本地 $localCount 本")
+                            if (webDavMounts.isNotEmpty()) append(" · WebDAV $webDavCount 本")
+                            if (configuredSelfHosted.isNotEmpty()) {
+                                if (anyLoading && remoteTotal == 0) append(" · 局域网加载中…")
+                                else append(" · 局域网 $remoteTotal 部")
+                            }
+                        }
                     }
-                    SourceType.LOCAL -> "${allItems.size} 本 · 已入书架 $inShelfCount 本"
-                    else -> when {
+                    LibraryBrowserTab.Local -> "${localOnlyItems.size} 本 · 已入书架 $inShelfCount 本"
+                    LibraryBrowserTab.WebDav -> "${webDavItems.size} 本 · 已挂入 ${visibleWebDavMountIds.size}/${webDavMounts.size} 个目录"
+                    is LibraryBrowserTab.SelfHosted -> when {
                         remoteLoading && remoteItems.isEmpty() -> "加载中…"
                         remoteTotalCount != null -> "已载入 ${remoteItems.size} / $remoteTotalCount 部"
                         else -> "${remoteItems.size} 部"
@@ -1174,11 +1292,23 @@ internal fun LocalLibraryScreen(
             }
             HorizontalDivider(color = Tokens.Color.BorderHairline)
 
-            if (activeSource == null) {
-                // 「全部」聚合视图：本地源 + 所有局域网源按源分区展示（与搜索页分组一致）
+            if (activeTab == LibraryBrowserTab.All) {
+                // 「全部」聚合视图：本地源 + WebDAV + 局域网源按源分区展示
                 val compiledAllViewQuery = remember(allViewQuery) { ZhSearch.compile(allViewQuery) }
-                val allViewLocalItems = remember(allItems, compiledAllViewQuery, sortOrder) {
-                    val searched = if (compiledAllViewQuery.isEmpty) allItems else allItems.filter {
+                val allViewLocalItems = remember(localOnlyItems, compiledAllViewQuery, sortOrder) {
+                    val searched = if (compiledAllViewQuery.isEmpty) localOnlyItems else localOnlyItems.filter {
+                        compiledAllViewQuery.matches(it.shelfItem.entry.title, it.shelfItem.entry.author)
+                    }
+                    when (sortOrder) {
+                        LocalSortOrder.ADDED_DESC -> searched.sortedByDescending { it.addedAt }
+                        LocalSortOrder.TITLE_ASC -> searched.sortedWith { a, b ->
+                            naturalCompare(a.shelfItem.entry.title, b.shelfItem.entry.title)
+                        }
+                        LocalSortOrder.LAST_READ_DESC -> searched.sortedByDescending { it.shelfItem.lastReadAt }
+                    }
+                }
+                val allViewWebDavItems = remember(webDavItems, compiledAllViewQuery, sortOrder) {
+                    val searched = if (compiledAllViewQuery.isEmpty) webDavItems else webDavItems.filter {
                         compiledAllViewQuery.matches(it.shelfItem.entry.title, it.shelfItem.entry.author)
                     }
                     when (sortOrder) {
@@ -1297,7 +1427,7 @@ internal fun LocalLibraryScreen(
                                 TextAction(
                                     text = "进入本地源 →",
                                     idleColor = Tokens.Color.AccentText,
-                                    onClick = { switchSource(SourceType.LOCAL) },
+                                    onClick = { switchTab(LibraryBrowserTab.Local) },
                                 )
                             }
                         }
@@ -1319,7 +1449,22 @@ internal fun LocalLibraryScreen(
                                     refreshSeed = refreshSeed,
                                     onClick = {
                                         scope.launch {
-                                            val srcPath = LocalMangaSource.decodePathId(item.shelfItem.entry.sourceMangaId)
+                                            val srcId = item.shelfItem.entry.sourceMangaId
+                                            if (WebDavLibrarySource.isWebDavMangaId(srcId) ||
+                                                LocalAggregateStore.isAggregateSourceId(srcId)
+                                            ) {
+                                                detail.open(
+                                                    SourceManga(
+                                                        sourceId = srcId,
+                                                        title = item.shelfItem.entry.title,
+                                                        coverUrl = item.shelfItem.entry.coverUrl,
+                                                        author = item.shelfItem.entry.author,
+                                                    ),
+                                                    SourceType.LOCAL,
+                                                )
+                                                return@launch
+                                            }
+                                            val srcPath = LocalMangaSource.decodePathId(srcId)
                                             val exists = if (srcPath != null) {
                                                 withContext(Dispatchers.IO) { Files.exists(srcPath) }
                                             } else false
@@ -1328,7 +1473,7 @@ internal fun LocalLibraryScreen(
                                             } else {
                                                 detail.open(
                                                     SourceManga(
-                                                        sourceId = item.shelfItem.entry.sourceMangaId,
+                                                        sourceId = srcId,
                                                         title = item.shelfItem.entry.title,
                                                         coverUrl = item.shelfItem.entry.coverUrl,
                                                         author = item.shelfItem.entry.author,
@@ -1342,6 +1487,66 @@ internal fun LocalLibraryScreen(
                                         ctxTarget = LocalCtxTarget(item, pos, missing)
                                     },
                                 )
+                            }
+                        }
+
+                        if (webDavMounts.isNotEmpty()) {
+                            item(span = { GridItemSpan(maxLineSpan) }, key = "all_hdr_webdav") {
+                                Row(
+                                    Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    MixText(
+                                        text = "WebDAV",
+                                        style = Tokens.Type.Subtitle.toTextStyle().copy(fontWeight = FontWeight.SemiBold),
+                                        color = Tokens.Color.TextPrimary,
+                                    )
+                                    MixText(
+                                        text = "${allViewWebDavItems.size} 部 · ${visibleWebDavMountIds.size}/${webDavMounts.size} 个目录",
+                                        style = Tokens.Type.Caption.toTextStyle().copy(fontFeatureSettings = "tnum"),
+                                        color = Tokens.Color.TextTertiary,
+                                    )
+                                    Spacer(Modifier.weight(1f))
+                                    TextAction(
+                                        text = "进入 WebDAV →",
+                                        idleColor = Tokens.Color.AccentText,
+                                        onClick = { switchTab(LibraryBrowserTab.WebDav) },
+                                    )
+                                }
+                            }
+                            if (allViewWebDavItems.isEmpty()) {
+                                item(span = { GridItemSpan(maxLineSpan) }, key = "all_empty_webdav") {
+                                    MixText(
+                                        text = if (allViewQuery.isBlank()) "暂无已同步的 WebDAV 漫画" else "WebDAV 书库没有匹配作品",
+                                        style = Tokens.Type.Caption.toTextStyle(),
+                                        color = Tokens.Color.TextTertiary,
+                                        modifier = Modifier.padding(vertical = 8.dp),
+                                    )
+                                }
+                            } else {
+                                items(allViewWebDavItems, key = { "all_webdav:${it.shelfItem.entry.id}" }) { item ->
+                                    LocalLibraryCard(
+                                        item = item,
+                                        multi = false,
+                                        picked = false,
+                                        refreshSeed = refreshSeed,
+                                        onClick = {
+                                            detail.open(
+                                                SourceManga(
+                                                    sourceId = item.shelfItem.entry.sourceMangaId,
+                                                    title = item.shelfItem.entry.title,
+                                                    coverUrl = item.shelfItem.entry.coverUrl,
+                                                    author = item.shelfItem.entry.author,
+                                                ),
+                                                SourceType.LOCAL,
+                                            )
+                                        },
+                                        onContextMenu = { pos, missing ->
+                                            ctxTarget = LocalCtxTarget(item, pos, missing)
+                                        },
+                                    )
+                                }
                             }
                         }
 
@@ -1375,7 +1580,7 @@ internal fun LocalLibraryScreen(
                                     TextAction(
                                         text = "查看全部 →",
                                         idleColor = Tokens.Color.AccentText,
-                                        onClick = { switchSource(src) },
+                                        onClick = { switchTab(LibraryBrowserTab.SelfHosted(src)) },
                                     )
                                 }
                             }
@@ -1441,8 +1646,9 @@ internal fun LocalLibraryScreen(
                         modifier = Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(8.dp).padding(end = 4.dp),
                     )
                 }
-            } else if (activeSource == SourceType.LOCAL) {
-            // 二级控制条：筛选 + 搜索 + 排序 + 导入操作
+            } else if (activeTab == LibraryBrowserTab.Local || activeTab == LibraryBrowserTab.WebDav) {
+            val isWebDavTab = activeTab == LibraryBrowserTab.WebDav
+            // 二级控制条：筛选 + 搜索 + 排序 + 导入/WebDAV 管理操作
             Row(
                 Modifier
                     .fillMaxWidth()
@@ -1479,8 +1685,9 @@ internal fun LocalLibraryScreen(
                                 .clickable(interactionSource = tabInteraction, indication = null) { filterTab = tab }
                                 .padding(horizontal = 12.dp, vertical = 5.dp),
                         ) {
+                            val tabLabel = if (isWebDavTab && tab == LocalFilterTab.LOCAL_ONLY) "未入书架" else tab.label
                             MixText(
-                                text = tab.label,
+                                text = tabLabel,
                                 style = Tokens.Type.Caption.toTextStyle().copy(
                                     fontWeight = if (active) FontWeight.Medium else FontWeight.Normal,
                                 ),
@@ -1509,7 +1716,11 @@ internal fun LocalLibraryScreen(
                     Icon(DockIcons.Browse, null, tint = Tokens.Color.TextTertiary, modifier = Modifier.size(14.dp))
                     Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
                         if (query.isEmpty()) {
-                            MixText("搜索书库浏览器（书名 / 作者）…", style = Tokens.Type.Caption.toTextStyle(), color = Tokens.Color.TextTertiary)
+                            MixText(
+                                if (isWebDavTab) "搜索 WebDAV 书库（书名 / 作者）…" else "搜索书库浏览器（书名 / 作者）…",
+                                style = Tokens.Type.Caption.toTextStyle(),
+                                color = Tokens.Color.TextTertiary,
+                            )
                         }
                         BasicTextField(
                             value = query,
@@ -1538,37 +1749,93 @@ internal fun LocalLibraryScreen(
                         sortOrder = all[(all.indexOf(sortOrder) + 1) % all.size]
                     },
                 )
-                ToolbarPillButton(
-                    icon = DockIcons.FolderPlus,
-                    text = "导入 ▾",
-                    primary = true,
-                    modifier = Modifier.onGloballyPositioned { coords ->
-                        val p = coords.localToWindow(Offset(0f, coords.size.height.toFloat() + 6f))
-                        importButtonAnchor = p
-                    },
-                    onClick = { importMenuPos = importButtonAnchor },
-                )
-                ToolbarPillButton(
-                    icon = DockIcons.Refresh,
-                    text = if (refreshing) "刷新中…" else "刷新",
-                    enabled = !refreshing,
-                    onClick = ::refreshAllEntries,
-                )
+                if (isWebDavTab) {
+                    ToolbarPillButton(
+                        icon = DockIcons.Globe,
+                        text = "管理挂载（${visibleWebDavMountIds.size}/${webDavMounts.size}）",
+                        onClick = { webDavDialogOpen = true },
+                    )
+                    ToolbarPillButton(
+                        icon = DockIcons.Refresh,
+                        text = if (webDavSyncing) "同步中…" else "同步目录",
+                        enabled = !webDavSyncing && fullSyncWebDavMountIds.isNotEmpty(),
+                        onClick = ::syncWebDavMounts,
+                    )
+                } else {
+                    ToolbarPillButton(
+                        icon = DockIcons.FolderPlus,
+                        text = "导入 ▾",
+                        primary = true,
+                        modifier = Modifier.onGloballyPositioned { coords ->
+                            val p = coords.localToWindow(Offset(0f, coords.size.height.toFloat() + 6f))
+                            importButtonAnchor = p
+                        },
+                        onClick = { importMenuPos = importButtonAnchor },
+                    )
+                    ToolbarPillButton(
+                        icon = DockIcons.Refresh,
+                        text = if (refreshing) "刷新中…" else "刷新",
+                        enabled = !refreshing,
+                        onClick = ::refreshAllEntries,
+                    )
+                }
             }
 
             // 内容列表
             Box(Modifier.fillMaxSize()) {
                 when {
-                    allItems.isEmpty() -> {
+                    isWebDavTab && webDavItems.isEmpty() -> {
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                MixText(
+                                    text = when {
+                                        fullSyncWebDavMountIds.isNotEmpty() ->
+                                            "已全量勾选 ${fullSyncWebDavMountIds.size} 个 WebDAV 文件夹，点击同步即可汇总展示"
+                                        visibleWebDavMountIds.isNotEmpty() ->
+                                            "可在「管理挂载」中继续浏览导入单部漫画，或勾选目录全量同步"
+                                        else ->
+                                            "尚未将 WebDAV 文件夹并入书库，可全量勾选或浏览导入单部漫画"
+                                    },
+                                    style = Tokens.Type.Body.toTextStyle(),
+                                    color = Tokens.Color.TextSecondary,
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    ToolbarPillButton(
+                                        icon = DockIcons.Globe,
+                                        text = "管理 WebDAV 挂载",
+                                        onClick = { webDavDialogOpen = true },
+                                    )
+                                    if (fullSyncWebDavMountIds.isNotEmpty()) {
+                                        ToolbarPillButton(
+                                            icon = DockIcons.Refresh,
+                                            text = if (webDavSyncing) "同步中…" else "同步已勾选目录",
+                                            primary = true,
+                                            enabled = !webDavSyncing,
+                                            onClick = ::syncWebDavMounts,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    !isWebDavTab && localOnlyItems.isEmpty() -> {
                         LocalLibraryEmptyDropZone(
                             onOpenImportMenu = { importMenuPos = importButtonAnchor },
                             onOpenSmb = { smbDialogOpen = true },
+                            onOpenWebDav = { webDavDialogOpen = true },
                         )
                     }
                     shownItems.isEmpty() && lanSearchResults.isEmpty() && !lanSearching -> {
                         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                             MixText(
-                                text = "当前筛选下没有匹配的本地或局域网漫画",
+                                text = if (isWebDavTab) {
+                                    "当前筛选下没有匹配的 WebDAV 漫画"
+                                } else {
+                                    "当前筛选下没有匹配的本地或局域网漫画"
+                                },
                                 style = Tokens.Type.Body.toTextStyle(),
                                 color = Tokens.Color.TextTertiary,
                             )
@@ -1619,7 +1886,22 @@ internal fun LocalLibraryScreen(
                                                 picked = if (entryId in picked) picked - entryId else picked + entryId
                                             } else {
                                                 scope.launch {
-                                                    val srcPath = LocalMangaSource.decodePathId(item.shelfItem.entry.sourceMangaId)
+                                                    val srcId = item.shelfItem.entry.sourceMangaId
+                                                    if (WebDavLibrarySource.isWebDavMangaId(srcId) ||
+                                                        LocalAggregateStore.isAggregateSourceId(srcId)
+                                                    ) {
+                                                        detail.open(
+                                                            SourceManga(
+                                                                sourceId = srcId,
+                                                                title = item.shelfItem.entry.title,
+                                                                coverUrl = item.shelfItem.entry.coverUrl,
+                                                                author = item.shelfItem.entry.author,
+                                                            ),
+                                                            SourceType.LOCAL,
+                                                        )
+                                                        return@launch
+                                                    }
+                                                    val srcPath = LocalMangaSource.decodePathId(srcId)
                                                     val exists = if (srcPath != null) {
                                                         withContext(Dispatchers.IO) { Files.exists(srcPath) }
                                                     } else false
@@ -1628,7 +1910,7 @@ internal fun LocalLibraryScreen(
                                                     } else {
                                                         detail.open(
                                                             SourceManga(
-                                                                sourceId = item.shelfItem.entry.sourceMangaId,
+                                                                sourceId = srcId,
                                                                 title = item.shelfItem.entry.title,
                                                                 coverUrl = item.shelfItem.entry.coverUrl,
                                                                 author = item.shelfItem.entry.author,
@@ -1685,7 +1967,7 @@ internal fun LocalLibraryScreen(
                 }
             }
             } else {
-                val remoteSrc = activeSource!!
+                val remoteSrc = (activeTab as LibraryBrowserTab.SelfHosted).source
                 // 自建书库协议（Komga / Kavita / OPDS）控制条与内容网格
                 Column(
                     Modifier
@@ -1994,7 +2276,11 @@ internal fun LocalLibraryScreen(
                         val ids = visibleSelectedLocalIds(picked, shownIds)
                         if (ids.isEmpty()) return@LocalMultiActionPill
                         repository.restoreToLibrary(ids)
-                        notice = "已将 ${ids.size} 本本地漫画放入主书架"
+                        notice = if (activeTab == LibraryBrowserTab.WebDav) {
+                            "已将 ${ids.size} 本 WebDAV 漫画放入主书架"
+                        } else {
+                            "已将 ${ids.size} 本本地漫画放入主书架"
+                        }
                         multi = false
                         picked = emptySet()
                     },
@@ -2011,6 +2297,24 @@ internal fun LocalLibraryScreen(
                         notice = "已将 ${ids.size} 本漫画从主书架移出"
                         multi = false
                         picked = emptySet()
+                    },
+                )
+                val aggregatableItems = remember(shownItems, visiblePickedIds) {
+                    shownItems.filter {
+                        it.shelfItem.entry.id in visiblePickedIds &&
+                            !LocalAggregateStore.isAggregateSourceId(it.shelfItem.entry.sourceMangaId) &&
+                            !WebDavLibrarySource.isWebDavMangaId(it.shelfItem.entry.sourceMangaId)
+                    }
+                }
+                LocalMultiActionPill(
+                    icon = DockIcons.FolderPlus,
+                    label = "聚合为单部",
+                    enabled = aggregatableItems.size >= 2,
+                    tone = LocalMultiPillTone.NEUTRAL,
+                    onClick = {
+                        if (aggregatableItems.size >= 2) {
+                            aggregateTargets = aggregatableItems
+                        }
                     },
                 )
                 LocalMultiActionPill(
@@ -2080,10 +2384,11 @@ internal fun LocalLibraryScreen(
                             Modifier
                                 .size(56.dp)
                                 .clip(RoundedCornerShape(16.dp))
-                                .background(Tokens.Color.AccentSoft),
+                                .background(Tokens.Color.BgElevatedSolid)
+                                .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(16.dp)),
                             contentAlignment = Alignment.Center,
                         ) {
-                            Icon(DockIcons.FolderPlus, null, tint = Tokens.Color.AccentText, modifier = Modifier.size(28.dp))
+                            Icon(DockIcons.FolderPlus, null, tint = Tokens.Color.TextSecondary, modifier = Modifier.size(28.dp))
                         }
                         Spacer(Modifier.height(14.dp))
                         MixText(
@@ -2122,6 +2427,10 @@ internal fun LocalLibraryScreen(
                 MenuItemRow("添加 SMB 网络共享…", DockIcons.Globe, false) {
                     importMenuPos = null
                     smbDialogOpen = true
+                }
+                MenuItemRow("挂载 WebDAV 文件夹…", DockIcons.Globe, false) {
+                    importMenuPos = null
+                    webDavDialogOpen = true
                 }
                 MenuItemRow(
                     if (ignoredCount > 0) "忽略清单（$ignoredCount）" else "忽略清单",
@@ -2166,6 +2475,53 @@ internal fun LocalLibraryScreen(
             )
         }
 
+        if (webDavDialogOpen) {
+            WebDavMountDialog(
+                repository = repository,
+                onDismiss = { webDavDialogOpen = false },
+                onImported = { importedCount, mountName ->
+                    webDavDialogOpen = false
+                    switchTab(LibraryBrowserTab.WebDav)
+                    notice = if (importedCount > 0) {
+                        "已从 WebDAV「$mountName」导入 $importedCount 部漫画"
+                    } else {
+                        "已更新 WebDAV「$mountName」勾选导入状态"
+                    }
+                },
+                onSynced = { report ->
+                    webDavDialogOpen = false
+                    switchTab(LibraryBrowserTab.WebDav)
+                    notice = if (report.failedMounts.isNotEmpty()) {
+                        "已同步 ${report.importedCount} 部 WebDAV 漫画（${report.failedMounts.size} 个目录失败）"
+                    } else {
+                        "已同步 ${report.syncedMounts} 个 WebDAV 文件夹，共 ${report.importedCount} 部漫画"
+                    }
+                },
+            )
+        }
+
+        aggregateTargets?.let { targets ->
+            LocalAggregateDialog(
+                initialItems = targets,
+                onDismiss = { aggregateTargets = null },
+                onConfirm = { aggTitle, orderedIds ->
+                    aggregateTargets = null
+                    scope.launch(Dispatchers.IO) {
+                        val createdId = repository.aggregateLocalBooks(aggTitle, orderedIds)
+                        withContext(Dispatchers.Main) {
+                            if (createdId != null) {
+                                multi = false
+                                picked = emptySet()
+                                notice = "已将 ${orderedIds.size} 卷聚合为《${aggTitle.ifBlank { "合订本" }}》"
+                            } else {
+                                notice = "聚合失败：请至少选择 2 部本地单行本"
+                            }
+                        }
+                    }
+                },
+            )
+        }
+
         // 忽略清单与扫描规则三级弹窗（支持多选还原与扫描排除规则）
         if (ignoredDialogOpen) {
             IgnoredLocalPathsDialog(
@@ -2188,8 +2544,10 @@ internal fun LocalLibraryScreen(
         ctxTarget?.let { target ->
             val entry = target.item.shelfItem.entry
             val hasCustomCover = CustomCoverStore.has(entry.id)
-            val srcPath = LocalMangaSource.decodePathId(entry.sourceMangaId)
-            val sourceMissing = target.sourceMissing || srcPath == null
+            val isWebDavEntry = WebDavLibrarySource.isWebDavMangaId(entry.sourceMangaId)
+            val isAggregateEntry = LocalAggregateStore.isAggregateSourceId(entry.sourceMangaId)
+            val srcPath = if (isWebDavEntry || isAggregateEntry) null else LocalMangaSource.decodePathId(entry.sourceMangaId)
+            val sourceMissing = !isWebDavEntry && !isAggregateEntry && (target.sourceMissing || srcPath == null)
             WindowMenu(position = target.position, onDismiss = { ctxTarget = null }, width = 204.dp) {
                 if (sourceMissing) {
                     MenuItemRow("重新定位文件夹…", DockIcons.Folder, false) {
@@ -2231,7 +2589,18 @@ internal fun LocalLibraryScreen(
                         notice = "已将《${entry.title}》放入主书架"
                     }
                 }
-                if (activeSource == SourceType.LOCAL) {
+                if (isAggregateEntry) {
+                    MenuItemRow("拆分为独立单行本", DockIcons.Back, false) {
+                        ctxTarget = null
+                        scope.launch(Dispatchers.IO) {
+                            val restored = repository.unaggregateLocalBook(entry.id)
+                            withContext(Dispatchers.Main) {
+                                notice = "已将《${entry.title}》拆分为 ${restored.size} 部独立单行本"
+                            }
+                        }
+                    }
+                }
+                if (activeTab == LibraryBrowserTab.Local || activeTab == LibraryBrowserTab.WebDav) {
                     MenuItemRow("多选", DockIcons.Pick, false) {
                         ctxTarget = null
                         multi = true
@@ -2262,11 +2631,13 @@ internal fun LocalLibraryScreen(
                         coverPickerFor = entry.id
                     }
                 }
-                if (!sourceMissing) {
+                if (!sourceMissing && !isAggregateEntry) {
                     MenuItemRow("重新扫描章节", DockIcons.Refresh, false) {
                         ctxTarget = null
                         rescanOne(target.item)
                     }
+                }
+                if (!sourceMissing && !isWebDavEntry && !isAggregateEntry) {
                     MenuItemRow("重新定位源文件…", DockIcons.Folder, false) {
                         ctxTarget = null
                         scope.launch {
@@ -2590,6 +2961,7 @@ internal fun LocalLibraryScreen(
 private fun LocalLibraryEmptyDropZone(
     onOpenImportMenu: () -> Unit,
     onOpenSmb: () -> Unit,
+    onOpenWebDav: () -> Unit,
 ) {
     val dropBorderColor = Tokens.Color.Indicator.copy(alpha = 0.28f)
     Box(Modifier.fillMaxSize().padding(36.dp), contentAlignment = Alignment.Center) {
@@ -2619,10 +2991,11 @@ private fun LocalLibraryEmptyDropZone(
                     Modifier
                         .size(54.dp)
                         .clip(RoundedCornerShape(15.dp))
-                        .background(Tokens.Color.AccentSoft),
+                        .background(Tokens.Color.BgElevatedSolid)
+                        .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(15.dp)),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Icon(DockIcons.FolderPlus, null, tint = Tokens.Color.AccentText, modifier = Modifier.size(26.dp))
+                    Icon(DockIcons.FolderPlus, null, tint = Tokens.Color.TextSecondary, modifier = Modifier.size(26.dp))
                 }
                 Spacer(Modifier.height(16.dp))
                 MixText(
@@ -2632,7 +3005,7 @@ private fun LocalLibraryEmptyDropZone(
                 )
                 Spacer(Modifier.height(6.dp))
                 MixText(
-                    text = "支持单部文件夹、多部漫画合集目录、CBZ/ZIP 及 SMB 网络共享；\n导入后留在书库浏览器，由您选择「放入书架」后在主页面显示。",
+                    text = "支持单部文件夹、多部漫画合集目录、CBZ/ZIP、SMB 网络共享及 WebDAV 远端文件夹；\n导入后留在书库浏览器，由您选择「放入书架」后在主页面显示。",
                     style = Tokens.Type.Caption.toTextStyle(),
                     color = Tokens.Color.TextSecondary,
                     textAlign = TextAlign.Center,
@@ -2640,6 +3013,7 @@ private fun LocalLibraryEmptyDropZone(
                 Spacer(Modifier.height(20.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     ToolbarPillButton(DockIcons.Globe, "添加 SMB 共享", onClick = onOpenSmb)
+                    ToolbarPillButton(DockIcons.Globe, "挂载 WebDAV", onClick = onOpenWebDav)
                     ToolbarPillButton(DockIcons.FolderPlus, "导入漫画…", primary = true, onClick = onOpenImportMenu)
                 }
             }
@@ -2658,12 +3032,21 @@ private fun LocalLibraryCard(
     onContextMenu: (Offset, Boolean) -> Unit,
 ) {
     val entry = item.shelfItem.entry
-    val sourcePath = remember(entry.sourceMangaId) { LocalMangaSource.decodePathId(entry.sourceMangaId) }
-    var existsOnDisk by remember(sourcePath) { mutableStateOf(sourcePath != null) }
+    val isWebDav = remember(entry.sourceMangaId) { WebDavLibrarySource.isWebDavMangaId(entry.sourceMangaId) }
+    val isAggregate = remember(entry.sourceMangaId) { LocalAggregateStore.isAggregateSourceId(entry.sourceMangaId) }
+    val sourcePath = remember(entry.sourceMangaId, isWebDav, isAggregate) {
+        if (isWebDav || isAggregate) null else LocalMangaSource.decodePathId(entry.sourceMangaId)
+    }
+    var existsOnDisk by remember(sourcePath, isWebDav, isAggregate) { mutableStateOf(isWebDav || isAggregate || sourcePath != null) }
     var isDirOnDisk by remember(sourcePath) { mutableStateOf(false) }
     var coverLoaded by remember(sourcePath) { mutableStateOf(false) }
     var coverLoadedTick by remember(sourcePath) { mutableIntStateOf(0) }
-    LaunchedEffect(sourcePath, refreshSeed, coverLoadedTick) {
+    LaunchedEffect(sourcePath, isWebDav, isAggregate, refreshSeed, coverLoadedTick) {
+        if (isWebDav || isAggregate) {
+            existsOnDisk = true
+            isDirOnDisk = false
+            return@LaunchedEffect
+        }
         if (sourcePath == null) {
             existsOnDisk = false
             isDirOnDisk = false
@@ -2680,8 +3063,10 @@ private fun LocalLibraryCard(
         isDirOnDisk = isDir
     }
     val isSmb = remember(sourcePath) { SmbLibraryConnector.isUncPath(sourcePath) }
-    val kindLabel = remember(isSmb, isDirOnDisk, existsOnDisk) {
+    val kindLabel = remember(isWebDav, isAggregate, isSmb, isDirOnDisk, existsOnDisk) {
         when {
+            isAggregate -> "合订本"
+            isWebDav -> "WebDAV"
             !existsOnDisk -> "未找到源文件"
             isSmb && isDirOnDisk -> "SMB 共享"
             isSmb -> "SMB · 归档"
@@ -2955,6 +3340,11 @@ private fun LocalMultiActionPill(
             .height(32.dp)
             .clip(RoundedCornerShape(Tokens.Radius.Capsule))
             .background(bg)
+            .border(
+                1.dp,
+                if (enabled && tone != LocalMultiPillTone.NEUTRAL) Color.Transparent else Tokens.Color.BorderHairline,
+                RoundedCornerShape(Tokens.Radius.Capsule),
+            )
             .hoverable(interaction, enabled = enabled)
             .clickable(interactionSource = interaction, indication = null, enabled = enabled, onClick = onClick)
             .padding(horizontal = 12.dp),
@@ -3813,7 +4203,7 @@ private fun WindowCloseButton(onClick: () -> Unit) {
         Modifier
             .size(30.dp)
             .clip(CircleShape)
-            .background(if (hovered) Tokens.Color.DangerSoft else Color.Transparent)
+            .background(if (hovered) Tokens.Color.HoverNeutral else Color.Transparent)
             .hoverable(interaction)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick),
         contentAlignment = Alignment.Center,
@@ -3821,7 +4211,7 @@ private fun WindowCloseButton(onClick: () -> Unit) {
         Icon(
             imageVector = DockIcons.Close,
             contentDescription = "关闭书库浏览器",
-            tint = if (hovered) Tokens.Color.Danger else Tokens.Color.TextSecondary,
+            tint = if (hovered) Tokens.Color.TextPrimary else Tokens.Color.TextSecondary,
             modifier = Modifier.size(14.dp),
         )
     }

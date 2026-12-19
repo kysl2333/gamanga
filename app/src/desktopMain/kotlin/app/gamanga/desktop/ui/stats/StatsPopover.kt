@@ -86,6 +86,7 @@ import kotlin.math.roundToInt
 @Composable
 fun StatsButton(
     statsProvider: () -> ReadingStats,
+    onOpenStats: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     var expanded by remember { mutableStateOf(false) }
@@ -152,7 +153,16 @@ fun StatsButton(
         }
         if (expanded) {
             stats?.let { loaded ->
-                StatsPopover(stats = loaded, onDismiss = { expanded = false })
+                StatsPopover(
+                    stats = loaded,
+                    onOpenStats = onOpenStats?.let { open ->
+                        {
+                            expanded = false
+                            open()
+                        }
+                    },
+                    onDismiss = { expanded = false },
+                )
             }
         }
     }
@@ -207,7 +217,11 @@ private fun StatsGlyph(tint: Color, modifier: Modifier = Modifier) {
  * 比把六个数字平铺成 2×3 更能一眼看出「今天读了多少、占总量的多少」。
  */
 @Composable
-private fun StatsPopover(stats: ReadingStats, onDismiss: () -> Unit) {
+private fun StatsPopover(
+    stats: ReadingStats,
+    onOpenStats: (() -> Unit)? = null,
+    onDismiss: () -> Unit,
+) {
     val density = LocalDensity.current
     val layoutDirection = LocalLayoutDirection.current
     val anchorGap = with(density) { 8.dp.roundToPx() }
@@ -355,6 +369,47 @@ private fun StatsPopover(stats: ReadingStats, onDismiss: () -> Unit) {
                         unit = "部",
                         label = "下载漫画",
                         modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+
+            if (onOpenStats != null) {
+                Spacer(Modifier.height(Tokens.Space.Lg))
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(1.dp)
+                        .background(Tokens.Color.BorderHairline),
+                )
+                Spacer(Modifier.height(Tokens.Space.Md))
+                val detailInteraction = remember { MutableInteractionSource() }
+                val detailHovered by detailInteraction.collectIsHoveredAsState()
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (detailHovered) Tokens.Color.BgSunken else Color.Transparent)
+                        .hoverable(detailInteraction)
+                        .clickable(
+                            interactionSource = detailInteraction,
+                            indication = null,
+                            onClick = onOpenStats,
+                        )
+                        .padding(horizontal = 8.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    MixText(
+                        text = "查看详细统计",
+                        color = Tokens.Color.AccentText,
+                        fontSize = Tokens.Type.Caption.size,
+                        style = Tokens.Type.Caption.copy(weight = FontWeight.Medium).toTextStyle(),
+                    )
+                    MixText(
+                        text = "→",
+                        color = Tokens.Color.AccentText,
+                        fontSize = Tokens.Type.Caption.size,
+                        style = Tokens.Type.Caption.copy(weight = FontWeight.Medium).toTextStyle(),
                     )
                 }
             }

@@ -72,7 +72,6 @@ import app.gamanga.desktop.ui.detail.DetailHost
 import app.gamanga.desktop.ui.detail.rememberDetailHostState
 import app.gamanga.desktop.ui.shell.DockIcons
 import app.gamanga.desktop.ui.shell.DockReservedHeight
-import app.gamanga.desktop.ui.shell.DragStripHeight
 import app.gamanga.desktop.ui.shell.MenuItemRow
 import app.gamanga.desktop.ui.shell.MenuSeparator
 import app.gamanga.desktop.ui.shell.TextAction
@@ -112,8 +111,8 @@ private val PagePaddingH = 40.dp
 private val CardGapH = 18.dp
 private val CardGapV = 16.dp
 
-/** 内容最大宽度：页头、筛选栏与两列卡片统一居中对齐。 */
-private val ContentMaxWidth = 1180.dp
+/** 内容最大宽度（含左右 40dp 留白，内芯 1200dp，与阅读统计/下载页完全对齐）。 */
+private val ContentMaxWidth = 1280.dp
 
 /** 错峰：相邻两张卡的启动间隔（毫秒）。 */
 private const val RevealStepMs = 55
@@ -488,12 +487,7 @@ private fun ClearAllHistoryButton(
     }
 }
 
-/**
- * 页头：标题 + 计数 + 一句操作提示。
- *
- * 顶部留 [DragStripHeight]（无边框窗口的拖拽带），否则标题会被拖拽条压住一半——
- * 壳层是纯浮层，不替页面让位（`NormalShell` 文件头第 4 条）。
- */
+/** 页头：标题 + 计数 + 一句操作提示（外层壳已让出拖拽带，内部与书架顶栏保持统一 20dp 呼吸间距）。 */
 @Composable
 private fun HistoryHeader(count: Int) {
     Column(
@@ -502,7 +496,7 @@ private fun HistoryHeader(count: Int) {
             .padding(
                 start = PagePaddingH,
                 end = PagePaddingH,
-                top = DragStripHeight + Tokens.Space.Lg,
+                top = 36.dp,
                 bottom = Tokens.Space.Md,
             )
     ) {

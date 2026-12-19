@@ -31,14 +31,18 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -88,7 +92,7 @@ import app.gamanga.desktop.ui.detail.rememberDetailHostState
 import app.gamanga.desktop.ui.local.LocalLibraryWindows
 import app.gamanga.desktop.ui.local.RegisterFileDropTarget
 import app.gamanga.desktop.ui.local.batchInspectAndImport
-import app.gamanga.desktop.ui.local.collectImportableTargets
+import app.gamanga.desktop.ui.local.collectImportableTargetsAsync
 import app.gamanga.desktop.ui.search.SearchBarTopInset
 import app.gamanga.desktop.ui.search.SearchTopBar
 import app.gamanga.desktop.ui.stats.StatsButton
@@ -122,7 +126,7 @@ import kotlinx.coroutines.withContext
  * ## 页面结构
  *
  * ```
- * ┌ 顶栏 76dp：居中 [胶囊搜索框] [圆形搜索键] ┐   ← UI-SPEC 1.1「顶栏搜索组」
+ * ┌ 顶栏 76dp：居中 [胶囊搜索框] [圆形搜索键] ┐   ← 顶栏搜索组
  * │ 继续阅读  4 部              查看全部     │
  * │ [封面] [封面] [封面] [封面]              │
  * │ 全部漫画  12 部                          │
@@ -172,6 +176,8 @@ fun BookshelfScreen(
     onShowUpdateFeedChange: ((Boolean) -> Unit)? = null,
     /** 当前页是否处于前台显示态（常驻挂载切离时禁用全局文件拖拽监听）。 */
     active: Boolean = true,
+    /** 统计浮层底部的「查看详细统计」跳转回调。 */
+    onOpenStats: () -> Unit = {},
 ) {
     val rawAll by repository.shelfItems.collectAsState()
     val all = remember(rawAll, pureLocalMode) {
@@ -334,29 +340,38 @@ fun BookshelfScreen(
         multiSelect.exit()
     }
 
+    var importingDropped by remember { mutableStateOf(false) }
+
     fun importDroppedToLocalLibrary(files: List<java.io.File>) {
-        val targets = collectImportableTargets(files)
-        if (targets.isEmpty()) {
-            undo.dismiss()
-            coverHint = "请拖入漫画文件夹或 CBZ / ZIP 压缩包"
-            return
-        }
+        if (importingDropped) return
+        importingDropped = true
+        // CONSTRAINT: 拖放目录/压缩包扫描与批量入库均必须在 IO 协程执行，避免阻塞 UI 线程。
         scope.launch {
-            var lastTitle = ""
-            val count = withContext(Dispatchers.IO) {
-                batchInspectAndImport(
-                    targets = targets,
-                    onImport = { manga, chapters ->
-                        lastTitle = manga.title
-                        repository.importToLocalLibrary(manga, chapters, addToShelf = false)
-                    },
-                )
-            }
-            undo.dismiss()
-            coverHint = when (count) {
-                0 -> "所选内容中未找到可用的漫画图片"
-                1 -> "《$lastTitle》已加入书库浏览器，可在书库浏览器选择放入书架"
-                else -> "已将 $count 本漫画加入书库浏览器"
+            try {
+                val targets = collectImportableTargetsAsync(files)
+                if (targets.isEmpty()) {
+                    undo.dismiss()
+                    coverHint = "请拖入漫画文件夹或 CBZ / ZIP 压缩包"
+                    return@launch
+                }
+                var lastTitle = ""
+                val count = withContext(Dispatchers.IO) {
+                    batchInspectAndImport(
+                        targets = targets,
+                        onImport = { manga, chapters ->
+                            lastTitle = manga.title
+                            repository.importToLocalLibrary(manga, chapters, addToShelf = false)
+                        },
+                    )
+                }
+                undo.dismiss()
+                coverHint = when (count) {
+                    0 -> "所选内容中未找到可用的漫画图片"
+                    1 -> "《$lastTitle》已加入书库浏览器，可在书库浏览器选择放入书架"
+                    else -> "已将 $count 本漫画加入书库浏览器"
+                }
+            } finally {
+                importingDropped = false
             }
         }
     }
@@ -373,6 +388,24 @@ fun BookshelfScreen(
     // 所以必须自己判一次几何。
     val searchBounds = rememberSearchBarBounds()
     val density = LocalDensity.current
+    val dragController = LocalShelfDragDrop.current
+    val dragBlocked = !active ||
+        multiSelect.active ||
+        detail.selected != null ||
+        effectiveShowUpdateFeed ||
+        categoryManagerOpen ||
+        assignCategoryTargetIds != null ||
+        tagEditItem != null
+    LaunchedEffect(dragBlocked, dragController) {
+        if (dragBlocked) {
+            dragController?.cancelDrag()
+        }
+    }
+    DisposableEffect(dragController) {
+        onDispose {
+            dragController?.cancelDrag()
+        }
+    }
     val topBarHidePx = remember(density) { with(density) { (SearchBarTopInset + 68.dp).toPx() } }
     val topBarOffsetPx = remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
     LaunchedEffect(effectiveShowUpdateFeed, all.isEmpty(), filtered.isEmpty()) {
@@ -465,8 +498,23 @@ fun BookshelfScreen(
                     animationSpec = Tokens.Motion.tweenOrSnap(220, reduced, Tokens.Motion.DrawerEasing),
                     label = "libraryFilterDrawerProgress",
                 )
+                val gridState = rememberLazyGridState()
+                val inlineCategoryBarVisible by remember(gridState) {
+                    derivedStateOf {
+                        val info = gridState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == "sec-category-bar" }
+                        // CONSTRAINT: LazyVerticalGrid 的 contentPadding.top 已让出顶栏，offset.y + height <= 16 表示行内分类条已滚出可视区。
+                        info != null && (info.offset.y + info.size.height) > 16
+                    }
+                }
+                val showFloatingCategoryDropBar = shouldShowFloatingCategoryDropBar(
+                    isDragging = dragController?.isDragging == true,
+                    showShelfCategories = showShelfCategories,
+                    hasCategories = categories.isNotEmpty(),
+                    inlineBarVisible = inlineCategoryBarVisible,
+                )
                 Box(Modifier.fillMaxSize()) {
                     ShelfGrid(
+                    gridState = gridState,
                     continueItems = continueItems,
                     allItems = filtered,
                     multi = multiSelect.active,
@@ -525,6 +573,7 @@ fun BookshelfScreen(
                                         onManageCategories = { categoryManagerOpen = true },
                                         onOpenUpdateFeed = { setUpdateFeedVisible(true) },
                                         showUpdateFeedButton = false,
+                                        registerDropTargets = !showFloatingCategoryDropBar,
                                     )
                                 }
                             }
@@ -586,7 +635,77 @@ fun BookshelfScreen(
                         }
                     },
                     onCardContextMenu = { item, pos -> if (!multiSelect.active) ctx = LibraryContextTarget(item, pos) },
+                    dragEnabled = dragController != null && !dragBlocked,
+                    activeDragMangaId = dragController?.activeDrag?.mangaId,
+                    onCardDragStart = { payload, startInRoot ->
+                        focus.clearFocus()
+                        ctx = null
+                        dragController?.beginDrag(payload, startInRoot)
+                    },
+                    onCardDragMove = { posInRoot ->
+                        dragController?.updateDrag(posInRoot, with(density) { 10.dp.toPx() })
+                    },
+                    onCardDragCancel = {
+                        dragController?.cancelDrag()
+                    },
+                    onCardDragEnd = {
+                        val result = dragController?.finishDrag()
+                        if (result != null) {
+                            val (payload, target) = result
+                            when (target) {
+                                is ShelfDropTarget.Category -> {
+                                    val prev = mangaCategoryMap[payload.mangaId].orEmpty()
+                                    if (target.categoryId in prev) {
+                                        undo.dismiss()
+                                        coverHint = "《${payload.title}》已在「${target.label}」中"
+                                    } else {
+                                        repository.setMangaCategories(payload.mangaId, prev + target.categoryId)
+                                        coverHint = null
+                                        undo.show(
+                                            UndoRequest("已将《${payload.title}》加入「${target.label}」") {
+                                                repository.setMangaCategories(payload.mangaId, prev)
+                                            },
+                                        )
+                                    }
+                                }
+                                ShelfDropTarget.FavoriteDock -> {
+                                    val alreadyFavorite = all.firstOrNull { it.entry.id == payload.mangaId }?.isFavorite
+                                        ?: payload.isFavorite
+                                    if (alreadyFavorite) {
+                                        undo.dismiss()
+                                        coverHint = "《${payload.title}》已在收藏中"
+                                    } else {
+                                        repository.setFavorite(payload.mangaId, true)
+                                        coverHint = null
+                                        undo.show(
+                                            UndoRequest("已收藏《${payload.title}》") {
+                                                repository.setFavorite(payload.mangaId, false)
+                                            },
+                                        )
+                                    }
+                                }
+                                null -> Unit
+                            }
+                        }
+                    },
                 )
+                    val floatingDropTopPad = SearchBarTopInset + with(density) {
+                        (topBarHidePx + topBarOffsetPx.floatValue).coerceAtLeast(0f).toDp()
+                    } + 6.dp
+                    FloatingCategoryDropBar(
+                        visible = showFloatingCategoryDropBar,
+                        allItems = all,
+                        categories = categories,
+                        categoryMap = mangaCategoryMap,
+                        selected = selectedCategoryFilter,
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(
+                                top = floatingDropTopPad,
+                                start = Tokens.Grid.ContentPaddingH,
+                                end = Tokens.Grid.ContentPaddingH,
+                            ),
+                    )
                     if (filterDrawerOpen || drawerProgress > 0.001f) {
                         LibraryFilterDrawer(
                             smartCollections = smartCollections,
@@ -657,7 +776,10 @@ fun BookshelfScreen(
             },
             bounds = searchBounds,
             leading = {
-                StatsButton(statsProvider = { repository.readingStats() })
+                StatsButton(
+                    statsProvider = { repository.readingStats() },
+                    onOpenStats = onOpenStats,
+                )
             },
             deferWhileComposing = true,
             modifier = Modifier
@@ -1093,6 +1215,7 @@ private fun EmptyShelfAction(text: String = "去推荐页看看", onClick: () ->
  */
 @Composable
 private fun ShelfGrid(
+    gridState: LazyGridState,
     continueItems: List<LibraryRepository.ShelfItem>,
     allItems: List<LibraryRepository.ShelfItem>,
     multi: Boolean,
@@ -1107,12 +1230,19 @@ private fun ShelfGrid(
     emptyContent: (@Composable () -> Unit)? = null,
     onCardClick: (LibraryRepository.ShelfItem) -> Unit,
     onCardContextMenu: (LibraryRepository.ShelfItem, Offset) -> Unit,
+    dragEnabled: Boolean = false,
+    activeDragMangaId: String? = null,
+    onCardDragStart: ((ShelfDragPayload, Offset) -> Unit)? = null,
+    onCardDragMove: ((Offset) -> Unit)? = null,
+    onCardDragEnd: (() -> Unit)? = null,
+    onCardDragCancel: (() -> Unit)? = null,
 ) {
     BoxWithConstraints(modifier.fillMaxSize()) {
         val available = maxWidth - Tokens.Grid.ContentPaddingH * 2
         val columns = Tokens.Grid.columnsFor(available)
         LazyVerticalGrid(
             columns = GridCells.Fixed(columns),
+            state = gridState,
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(
                 start = Tokens.Grid.ContentPaddingH,
@@ -1154,6 +1284,12 @@ private fun ShelfGrid(
                         newChapters = chapterUpdates[item.entry.id] ?: 0,
                         onClick = { onCardClick(item) },
                         onContextMenu = { pos -> onCardContextMenu(item, pos) },
+                        dragEnabled = dragEnabled && !multi,
+                        onDragStart = onCardDragStart,
+                        onDragMove = onCardDragMove,
+                        onDragEnd = onCardDragEnd,
+                        onDragCancel = onCardDragCancel,
+                        isBeingDragged = activeDragMangaId == item.entry.id,
                     )
                 }
             }
@@ -1183,6 +1319,12 @@ private fun ShelfGrid(
                         newChapters = chapterUpdates[item.entry.id] ?: 0,
                         onClick = { onCardClick(item) },
                         onContextMenu = { pos -> onCardContextMenu(item, pos) },
+                        dragEnabled = dragEnabled && !multi,
+                        onDragStart = onCardDragStart,
+                        onDragMove = onCardDragMove,
+                        onDragEnd = onCardDragEnd,
+                        onDragCancel = onCardDragCancel,
+                        isBeingDragged = activeDragMangaId == item.entry.id,
                     )
                 }
             }
@@ -1197,7 +1339,7 @@ private fun SectionHeader(
     count: Int?,
     action: String?,
     onAction: (() -> Unit)?,
-    /** 为 true 时刷新图标转圈（不用转圈 loading，UI-SPEC 第 5 节）。 */
+    /** 为 true 时刷新图标旋转以指示刷新中。 */
     refreshing: Boolean = false,
     /** 有更新的漫画本数（0 = 没有，按钮上不挂绿点）。 */
     updates: Int = 0,

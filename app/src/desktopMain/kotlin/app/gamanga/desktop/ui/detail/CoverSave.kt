@@ -109,6 +109,16 @@ internal suspend fun writeCoverTo(
                     return@withContext
                 }
             }
+            is MediaRoute.WebDavMedia -> {
+                val webdavBytes = runCatching {
+                    app.gamanga.desktop.source.WebDavMediaReader.readBytes(route.uri)
+                }.getOrNull()
+                if (webdavBytes != null && webdavBytes.isNotEmpty()) {
+                    val outBytes = transcodeInternalCoverIfNeeded(webdavBytes, target)
+                    target.writeBytes(outBytes)
+                    return@withContext
+                }
+            }
             is MediaRoute.HttpUrl -> Unit
             is MediaRoute.Rejected -> error("非本地源封面仅允许 http/https 协议")
         }

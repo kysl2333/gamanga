@@ -90,7 +90,7 @@ private fun GamangaColors.toMaterialColorScheme(): ColorScheme = if (isDark) {
 }
 
 /**
- * 排版：直接由 [Tokens.Type] 的「角色表」生成（UI-SPEC 4.3）。
+ * 排版：直接由 [Tokens.Type] 的角色表生成。
  *
  * 字体：家族统一 [AppFont.Ui]（MiSans）。中英混排靠 [MixText] 在文本内部按字符分段
  * ——家族级回落不生效，原因见 `AppFont.kt` 文件头。

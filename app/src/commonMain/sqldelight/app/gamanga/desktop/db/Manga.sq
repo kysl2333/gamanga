@@ -1,19 +1,17 @@
--- M1: 本地数据层 schema
+-- 本地数据层 schema
 -- manga 收藏 / chapter 章节 / readingProgress 阅读进度 / appPrefs 键值（窗口尺寸等）
--- 依据 docs/plan/phase1.md M1 与 model/Models.kt
 
 CREATE TABLE manga (
   id TEXT NOT NULL PRIMARY KEY,
   title TEXT NOT NULL,
   source TEXT NOT NULL,          -- SourceType.name
   sourceMangaId TEXT NOT NULL,
-  coverUrl TEXT,                 -- 远端封面（M3 起填充）
+  coverUrl TEXT,                 -- 远端封面
   coverColorHex TEXT,            -- 无封面时的本地占位色，如 FF_B5D4F4
   author TEXT,
   addedAt INTEGER NOT NULL DEFAULT 0,
-  -- R-123：1 = 在书架里；0 = 「幽灵行」，只为历史/进度存书名与封面（书架外试读也会写）。
-  -- **所有书架语义的查询必须过滤 inLibrary = 1**，否则试读过的书会凭空出现在书架上。
-  -- 加列已同步 GamangaDatabaseFactory.STEPS 的 v7。
+  -- 1 = 在书架里；0 = 历史/进度占位行（书架外试读也会写入）。
+  -- CONSTRAINT: 所有书架语义的查询必须过滤 inLibrary = 1，否则试读过的书会出现在书架上。
   inLibrary INTEGER NOT NULL DEFAULT 1,
   -- 独立收藏星标（与 inLibrary 双向解耦）与关联 Bangumi 条目 ID（Schema v15）。
   isFavorite INTEGER NOT NULL DEFAULT 0,
@@ -26,8 +24,8 @@ CREATE TABLE chapter (
   name TEXT NOT NULL,
   chapterIndex INTEGER NOT NULL,
   isRead INTEGER NOT NULL DEFAULT 0,   -- common 源码集不支持 AS Boolean（会生成无法解析的 import Boolean）；0/1 由 Repository 转换
-  lastOpenedAt INTEGER NOT NULL DEFAULT 0, -- 「点过」的时间戳（0 = 没点过）。F-39：详情页灰显判据，与 isRead 无关
-  pageCount INTEGER NOT NULL DEFAULT 0, -- 每章页数（#30）：Komiic 源接口直给；G社接口没有，阅读时按 pages.size 回填。加列必须同步 GamangaDatabaseFactory.STEPS 补迁移，否则老库缺列崩库
+  lastOpenedAt INTEGER NOT NULL DEFAULT 0, -- 点开过的时间戳（0 = 未点开），详情页灰显判据，与 isRead 无关
+  pageCount INTEGER NOT NULL DEFAULT 0, -- 每章页数：部分源接口直给，其余在阅读时按 pages.size 回填。加列须同步 GamangaDatabaseFactory.STEPS 迁移
   readAt INTEGER NOT NULL DEFAULT 0,
   FOREIGN KEY (mangaId) REFERENCES manga(id) ON DELETE CASCADE
 );
@@ -48,8 +46,7 @@ CREATE TABLE readingProgress (
 );
 CREATE INDEX readingProgress_updatedAt ON readingProgress(updatedAt DESC);
 
--- F-38 观看时长：按天累计秒数（不做精确审计，只统计「在阅读器里停留」的时间）。
--- 规则：每页最多计 60 秒，翻页/切话重置（用户 2026-10-25 口径）。
+-- 观看时长：按天累计阅读器停留秒数（单页上限 60 秒，翻页/切话重置）。
 CREATE TABLE readingTime (
   day TEXT NOT NULL PRIMARY KEY,      -- yyyy-MM-dd（本地时区）
   seconds INTEGER NOT NULL DEFAULT 0
@@ -115,7 +112,7 @@ DELETE FROM bookmark WHERE mangaId = ?;
 clearAllBookmarks:
 DELETE FROM bookmark;
 
--- 书架条目（含未读章节数）。**必须过滤 inLibrary**：R-123 之后书架上不再是「manga 表的全部」。
+-- 书架条目（含未读章节数）。CONSTRAINT: 必须过滤 inLibrary = 1。
 selectMangaMetadata:
 SELECT m.id,
        COALESCE(NULLIF(o.customTitle, ''), m.title) AS title,
@@ -142,7 +139,7 @@ LEFT JOIN mangaMetaOverride o ON o.mangaId = m.id
 WHERE m.inLibrary = 1
 ORDER BY m.addedAt DESC;
 
--- 书架条目 + 阅读进度（2026-10-26 新书架页用）。
+-- 书架条目与阅读进度联合查询。
 -- 卡片第二行要显示「第 N 话　68%」，所以把进度和章节序号一次带出来——
 -- 让 UI 逐本再查一次进度会变成 N+1 次查询，一屏十几本时明显卡顿。
 -- LEFT JOIN：没读过的书没有 readingProgress 行，仍然要出现在书架上。
@@ -223,24 +220,18 @@ LEFT JOIN chapter pc ON pc.id = p.chapterId
 WHERE m.source = 'LOCAL'
 ORDER BY m.addedAt DESC;
 
--- 整本标记已读（书架右键菜单「标记已读」，2026-10-26）。
--- 只动 isRead，**不动 lastOpenedAt**：读过必然点过，清了会让章节重新变黑（与 F-39 口径一致）。
+-- CONSTRAINT: 整本标记已读只更新 isRead，不清空 lastOpenedAt，以保留已点开章节的视觉状态。
 markAllChaptersRead:
 UPDATE chapter SET isRead = 1 WHERE mangaId = ?;
 
 markAllChaptersReadAt:
 UPDATE chapter SET isRead = 1, readAt = ? WHERE mangaId = ?;
 
--- 整本标记未读（右键菜单在「整本已读」时切换成这一项，2026-10-26 用户要求）。
--- 与单章口径一致：**连 lastOpenedAt 一起清**，否则章节仍是灰的，用户会以为没生效（F-39）。
+-- CONSTRAINT: 整本标记未读需同步清空 lastOpenedAt 与 readAt，与单章标未读保持同一视觉口径。
 markAllChaptersUnread:
 UPDATE chapter SET isRead = 0, lastOpenedAt = 0, readAt = 0 WHERE mangaId = ?;
 
--- 书架内/外切换（新书架页的「移出书架」= 置 0，2026-10-26）。
--- 为什么不用硬删：新书架页的删除**可撤销**（原型要求 6 秒撤销条）。
--- 硬删会把 chapter 和 readingProgress 一起删掉，撤销就再也恢复不了进度；
--- 置 0 只是「不在书架上」，章节与进度全留着，撤销 = 置回 1，零丢失。
--- 硬删仍然保留给旧书架页（removeFromLibrary），两套语义并存，等旧页退役再统一。
+-- CONSTRAINT: 移出书架采用软标记（inLibrary = 0）而非硬删，保留 chapter 与 readingProgress 以支持撤销恢复。
 setLibraryFlag:
 UPDATE manga SET inLibrary = ? WHERE id = ?;
 
@@ -250,18 +241,8 @@ SELECT COUNT(*) AS total FROM chapter c
 JOIN manga m ON m.id = c.mangaId
 WHERE c.isRead = 0 AND m.inLibrary = 1;
 
--- 入架 / 重新入架（2026-10-27 第五轮 R-131 + 第六批方言修正）。
---
--- 坑：`INSERT OR REPLACE` 在 SQLite 里是「先 DELETE 旧行再 INSERT 新行」。本库在
--- `GamangaDatabaseFactory` 里开了 `PRAGMA foreign_keys = ON`，而 chapter / readingProgress /
--- downloadChapter 三张表都是 `ON DELETE CASCADE` —— 于是「移出书架 → 又加回来」会把
--- 阅读进度、已读标记、下载记录**全部级联删掉**。用户实测：「移出书架能保留记录，但加入书架就被清掉」。
---
--- 正解是 UPSERT（`ON CONFLICT(id) DO UPDATE`，原地 UPDATE 不产生 DELETE），但项目用的
--- SQLDelight 方言是 `sqlite_3_18`，UPSERT 要 3.24+ —— 生成阶段直接报「',' expected, got 'ON'」。
--- 所以拆成两条**语义等价**的语句，由调用方在同一个事务里连着调（见 `LibraryRepository.upsertManga`）：
---   ① `insertManga`：`INSERT OR IGNORE`，行不存在才新建；
---   ② `updateMangaMeta`：原地 UPDATE 刷新元信息并把 inLibrary 置回 1。
+-- CONSTRAINT: 严禁使用 INSERT OR REPLACE 入架（会触发 ON DELETE CASCADE 清空章节、进度与下载记录）；
+-- SQLDelight sqlite_3_18 方言不支持 ON CONFLICT DO UPDATE，须在同事务内顺序调用 insertManga + updateMangaMeta。
 insertManga:
 INSERT OR IGNORE INTO manga (id, title, source, sourceMangaId, coverUrl, coverColorHex, author, addedAt, inLibrary)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1);
@@ -297,9 +278,7 @@ UPDATE manga SET
   inLibrary = 1
 WHERE id = :id;
 
--- R-123：只为历史/进度写一行「幽灵 manga」（inLibrary = 0）。
--- INSERT OR IGNORE：已经在书架里的书**绝不能**被降级成幽灵行；
--- 反过来，幽灵行后来被用户收进书架时走 insertManga + updateMangaMeta 会升成 inLibrary = 1。
+-- CONSTRAINT: 仅为阅读历史/进度写入幽灵行（inLibrary = 0）；必须用 INSERT OR IGNORE 防止把已在书架的条目降级。
 insertGhostManga:
 INSERT OR IGNORE INTO manga (id, title, source, sourceMangaId, coverUrl, coverColorHex, author, addedAt, inLibrary)
 VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0);
@@ -332,14 +311,7 @@ insertChapter:
 INSERT OR REPLACE INTO chapter (id, mangaId, name, chapterIndex, isRead, pageCount, lastOpenedAt, readAt)
 VALUES (?, ?, ?, ?, ?, ?, ?, 0);
 
--- 同步章节时**只刷新元信息**，不动 isRead / lastOpenedAt（2026-10-29 R-159）。
---
--- 坑：`insertChapter`（INSERT OR REPLACE）是整行替换，调用方必须先把旧行的
--- isRead / lastOpenedAt 读出来再传回去；而「读快照 → 写回」中间只要插进来一次
--- 「右键标记已读」，写回就会把刚标好的已读**冲掉**——这正是用户看到的
--- 「一开始标记已读不生效，过一会儿再标记又好了」（详情页打开时的后台刷新与点击撞车）。
--- 现在拆成两条：`insertGhostChapter`（只补不存在的行）+ 这条（只更新名字/序号/页数），
--- 状态列压根不出现在 UPDATE 里，竞态从根上消失。
+-- CONSTRAINT: 同步章节只更新元信息列，不触碰 isRead / lastOpenedAt / readAt，避免与并发已读标记竞态覆盖。
 updateChapterMeta:
 UPDATE chapter SET
   name = :name,
@@ -352,22 +324,20 @@ WHERE id = :id;
 selectChapterById:
 SELECT * FROM chapter WHERE id = ?;
 
--- 某本已落库的章节数（F-271 书架章节刷新：判断「比看过的那一版多了几话」）
+-- 某本已落库的章节数
 selectChapterCountByManga:
 SELECT COUNT(*) FROM chapter WHERE mangaId = ?;
 
--- F-39「点过」：点开章节就记时间，与已读无关
+-- 记录章节最近打开时间，与已读状态独立
 markChapterOpened:
 UPDATE chapter SET lastOpenedAt = ? WHERE id = ?;
 
--- R-123：书架外试读时补一行幽灵章节（让历史页能显示章节名、F-39 的「点过」也能生效）。
--- 用 OR IGNORE 而不是 insertChapter 的 OR REPLACE：已经在书架里的章节
--- 绝不能被这里重置 isRead / lastOpenedAt。
+-- CONSTRAINT: 试读场景补建幽灵章节须使用 INSERT OR IGNORE，防止覆盖已存在的 isRead / lastOpenedAt。
 insertGhostChapter:
 INSERT OR IGNORE INTO chapter (id, mangaId, name, chapterIndex, isRead, pageCount, lastOpenedAt, readAt)
 VALUES (?, ?, ?, ?, 0, 0, 0, 0);
 
--- F-39「标记未读」：已读和点过一起清，章节恢复原色
+-- 单章标记未读：同时清空 isRead、lastOpenedAt 与 readAt
 markChapterUnread:
 UPDATE chapter SET isRead = 0, lastOpenedAt = 0, readAt = 0 WHERE id = ?;
 
@@ -393,9 +363,7 @@ WHERE m.inLibrary = 1
 ORDER BY p.updatedAt DESC
 LIMIT 1;
 
--- 历史页（排期第 4 项）：按最近阅读时间倒序的全量进度 + 书名/封面/源信息。
--- chapter 用 LEFT JOIN：书架外试读时 chapter 行可能不存在，但进度仍要能显示。
--- R-123 起书架外的书也有 manga 行（inLibrary = 0），所以 INNER JOIN 不再丢记录。
+-- 历史页全量阅读进度（chapter 用 LEFT JOIN 以兼容未建章节行的试读进度）
 selectHistory:
 SELECT p.mangaId AS mangaId, p.chapterId AS chapterId, p.page AS page, p.totalPages AS totalPages,
        p.updatedAt AS updatedAt, COALESCE(NULLIF(o.customTitle, ''), m.title) AS mangaTitle, m.coverUrl AS coverUrl,
@@ -426,9 +394,7 @@ SELECT value FROM appPrefs WHERE key = ?;
 upsertPref:
 INSERT OR REPLACE INTO appPrefs (key, value) VALUES (?, ?);
 
--- 「清除所有数据」用（2026-10-27 第五轮）：按 key 精确删，不做 DELETE FROM appPrefs ——
--- 窗口尺寸 / 代理 / 下载位置 / 阅读设置 / 备份账号这些是**配置**不是**内容**，
--- 一起清掉等于让用户重装一遍。见 LibraryRepository.clearAllUserData()。
+-- CONSTRAINT: 按 key 精确删除偏好项，避免误清窗口尺寸、代理、下载目录等配置。
 deletePref:
 DELETE FROM appPrefs WHERE key = ?;
 
@@ -444,11 +410,7 @@ DELETE FROM chapter;
 clearAllManga:
 DELETE FROM manga;
 
--- 2026-10-27 第五轮：**保留下载缓存**之后新增的三条（见 LibraryRepository.clearAllUserData）
---
--- 所有 manga id（含幽灵行）：调用方算出「哪些有下载记录要留」再逐条删其余的。
--- 不能用 clearAllManga —— 那会把有下载的书一起删，downloadChapter 跟着级联消失，
--- 下载页当场变空、已下载的章节再也读不了。
+-- CONSTRAINT: 清除内容数据且保留下载缓存时，需先列出全部 manga id 并跳过存在下载记录的条目，避免级联删除 downloadChapter。
 selectAllMangaIds:
 SELECT id FROM manga;
 
@@ -461,16 +423,14 @@ UPDATE manga SET inLibrary = 0, isFavorite = 0, bangumiSubjectId = NULL;
 clearContentPrefs:
 DELETE FROM appPrefs WHERE key <> 'download.root';
 
--- F-03 备份：整库快照查询（导出/恢复用，不动 schema）
--- **只导出书架内的书**（R-123）：幽灵行只服务本机历史，导出后恢复会变成「凭空多出
--- 一堆没入架的书」，而恢复路径走 insertManga（inLibrary 恒为 1）。历史本就不是备份目标。
+-- CONSTRAINT: 备份快照仅导出书架内或已收藏条目，排除仅用于本机历史的幽灵行。
 selectAllManga:
 SELECT * FROM manga WHERE inLibrary = 1 OR isFavorite = 1;
 
 selectAllMangaRows:
 SELECT * FROM manga;
 
--- 单本是否存在（2026-10-29 R-159：标记已读补行前判断外键目标在不在）
+-- 查询单本是否存在（用于补行前校验外键目标）
 selectMangaById:
 SELECT * FROM manga WHERE id = ?;
 
@@ -480,7 +440,7 @@ SELECT * FROM readingProgress;
 selectAllPrefs:
 SELECT * FROM appPrefs;
 
--- ---- F-38 统计 ----
+-- ---- 阅读统计 ----
 
 -- 先确保当天行存在，再累加（不用 UPSERT 语法：SQLDelight 的解析器对它支持不稳）
 ensureReadingDay:
@@ -495,9 +455,7 @@ SELECT seconds FROM readingTime WHERE day = ?;
 selectTotalReadingSeconds:
 SELECT COALESCE(SUM(seconds), 0) AS total FROM readingTime;
 
--- 统计清理（F-38 的 UI 入口）：只清观看时长台账。
--- 书架(manga)/章节(chapter)/阅读进度(readingProgress) 是另外的表，这里碰不到，
--- 所以「清统计」不会让用户丢收藏或读到的位置；只删行、不改表结构，无需迁移。
+-- 仅清空阅读时长统计表，不影响书架、章节与阅读进度
 deleteReadingDays:
 DELETE FROM readingTime;
 
@@ -514,7 +472,7 @@ WHERE c.isRead = 1 AND m.inLibrary = 1;
 selectDownloadedChapterCount:
 SELECT COUNT(*) FROM downloadChapter WHERE status = 'COMPLETED';
 
--- 按漫画计数：同一本下载了 3 话也只算 1 本（用户 2026-10-25 口径）
+-- 按漫画去重计数已下载条目
 selectDownloadedMangaCount:
 SELECT COUNT(DISTINCT mangaId) FROM downloadChapter WHERE status = 'COMPLETED';
 
@@ -763,3 +721,105 @@ DELETE FROM syncTombstone WHERE updatedAt > 0 AND updatedAt < ?;
 
 clearAllSyncTombstones:
 DELETE FROM syncTombstone;
+
+-- ---- 每日作品级阅读日志（v17）----
+
+CREATE TABLE dailyReadingLog (
+  day TEXT NOT NULL,
+  mangaId TEXT NOT NULL,
+  seconds INTEGER NOT NULL DEFAULT 0,
+  pagesRead INTEGER NOT NULL DEFAULT 0,
+  chaptersCompleted INTEGER NOT NULL DEFAULT 0,
+  lastReadAt INTEGER NOT NULL DEFAULT 0,
+  updatedAt INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (day, mangaId)
+);
+CREATE INDEX dailyReadingLog_day ON dailyReadingLog(day);
+CREATE INDEX dailyReadingLog_mangaId_day ON dailyReadingLog(mangaId, day);
+
+ensureDailyReadingLogRow:
+INSERT OR IGNORE INTO dailyReadingLog (day, mangaId, seconds, pagesRead, chaptersCompleted, lastReadAt, updatedAt)
+VALUES (?, ?, 0, 0, 0, 0, 0);
+
+addDailyReadingActivity:
+UPDATE dailyReadingLog
+SET seconds = seconds + :addSeconds,
+    pagesRead = pagesRead + :addPages,
+    chaptersCompleted = chaptersCompleted + :addChapters,
+    lastReadAt = MAX(lastReadAt, :readAt),
+    updatedAt = MAX(updatedAt, :updatedAt)
+WHERE day = :day AND mangaId = :mangaId;
+
+mergeDailyReadingLogRow:
+UPDATE dailyReadingLog
+SET seconds = MAX(seconds, :seconds),
+    pagesRead = MAX(pagesRead, :pagesRead),
+    chaptersCompleted = MAX(chaptersCompleted, :chaptersCompleted),
+    lastReadAt = MAX(lastReadAt, :lastReadAt),
+    updatedAt = MAX(updatedAt, :updatedAt)
+WHERE day = :day AND mangaId = :mangaId;
+
+selectAllDailyReadingLogs:
+SELECT day, mangaId, seconds, pagesRead, chaptersCompleted, lastReadAt, updatedAt
+FROM dailyReadingLog
+ORDER BY day DESC, seconds DESC, lastReadAt DESC;
+
+selectDailyReadingLogsInRange:
+SELECT day, mangaId, seconds, pagesRead, chaptersCompleted, lastReadAt, updatedAt
+FROM dailyReadingLog
+WHERE day >= :startDay AND day <= :endDay
+ORDER BY day ASC, seconds DESC, lastReadAt DESC;
+
+selectAllReadingTimes:
+SELECT day, seconds FROM readingTime ORDER BY day ASC;
+
+selectReadingTimesInRange:
+SELECT day, seconds FROM readingTime
+WHERE day >= :startDay AND day <= :endDay
+ORDER BY day ASC;
+
+mergeReadingSecondsOfDay:
+UPDATE readingTime
+SET seconds = MAX(seconds, :seconds)
+WHERE day = :day;
+
+selectDailyReadingLogsByManga:
+SELECT day, mangaId, seconds, pagesRead, chaptersCompleted, lastReadAt, updatedAt
+FROM dailyReadingLog
+WHERE mangaId = ?;
+
+deleteDailyReadingLogsByManga:
+DELETE FROM dailyReadingLog WHERE mangaId = ?;
+
+deleteAllDailyReadingLogs:
+DELETE FROM dailyReadingLog;
+
+-- ---- 本地多单行本聚合（v18）----
+
+CREATE TABLE localAggregateBook (
+  mangaId TEXT NOT NULL PRIMARY KEY,
+  title TEXT NOT NULL,
+  volumeSourcesJson TEXT NOT NULL,
+  updatedAt INTEGER NOT NULL DEFAULT 0,
+  FOREIGN KEY (mangaId) REFERENCES manga(id) ON DELETE CASCADE
+);
+
+selectAllLocalAggregateBooks:
+SELECT mangaId, title, volumeSourcesJson, updatedAt
+FROM localAggregateBook
+ORDER BY updatedAt DESC;
+
+selectLocalAggregateBookByManga:
+SELECT mangaId, title, volumeSourcesJson, updatedAt
+FROM localAggregateBook
+WHERE mangaId = ?;
+
+upsertLocalAggregateBook:
+INSERT OR REPLACE INTO localAggregateBook (mangaId, title, volumeSourcesJson, updatedAt)
+VALUES (?, ?, ?, ?);
+
+deleteLocalAggregateBook:
+DELETE FROM localAggregateBook WHERE mangaId = ?;
+
+clearAllLocalAggregateBooks:
+DELETE FROM localAggregateBook;

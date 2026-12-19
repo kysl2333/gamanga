@@ -215,8 +215,11 @@ class JcefWebViewHost(
     @Volatile
     private var glCanvas: GlCanvasHost? = null
 
-    /** 宿主关闭幂等守卫：确保 browser/client/GLCanvas/线程池在并发取消或重复释放时恰好关闭一次。 */
-    private val closed = java.util.concurrent.atomic.AtomicBoolean(false)
+    /** 宿主生命周期与异步关闭状态机：保证 client.dispose 永不早于 onBeforeClose。 */
+    private val lifecycle = JcefHostLifecycle()
+
+    @Volatile
+    private var fallbackCloseFuture: java.util.concurrent.ScheduledFuture<*>? = null
 
     private val _frame = kotlinx.coroutines.flow.MutableStateFlow<androidx.compose.ui.graphics.ImageBitmap?>(null)
     val frameFlow: kotlinx.coroutines.flow.StateFlow<androidx.compose.ui.graphics.ImageBitmap?> = _frame
@@ -254,9 +257,6 @@ class JcefWebViewHost(
         _interceptedDownload.value = null
     }
 
-    /** 原生浏览器是否已创建完成（onAfterCreated 后置位；之前 loadURL 是静默 no-op）。 */
-    private val created = java.util.concurrent.atomic.AtomicBoolean(false)
-
     /** 创建完成前收到的导航请求，挂到 onAfterCreated 后补发。 */
     @Volatile
     private var pendingUrl: String? = null
@@ -283,6 +283,7 @@ class JcefWebViewHost(
             override fun onLoadingStateChange(
                 b: CefBrowser?, isLoading: Boolean, canGoBack: Boolean, canGoForward: Boolean
             ) {
+                if (lifecycle.isClosed) return
                 _uiState.update {
                     it.copy(isLoading = isLoading, canGoBack = canGoBack, canGoForward = canGoForward)
                 }
@@ -298,7 +299,7 @@ class JcefWebViewHost(
                 frame: org.cef.browser.CefFrame?,
                 transitionType: org.cef.network.CefRequest.TransitionType?
             ) {
-                if (frame == null || !frame.isMain) return
+                if (lifecycle.isClosed || frame == null || !frame.isMain) return
                 injectNoBlank(b)
             }
 
@@ -314,16 +315,18 @@ class JcefWebViewHost(
              * 站点章节列表是异步插入的，所以挂 MutationObserver 而不是只跑一次。
              */
             override fun onLoadEnd(b: CefBrowser?, frame: org.cef.browser.CefFrame?, httpStatusCode: Int) {
-                if (frame == null || !frame.isMain) return
+                if (lifecycle.isClosed || frame == null || !frame.isMain) return
                 injectNoBlank(b)
             }
         })
         client.addDisplayHandler(object : CefDisplayHandlerAdapter() {
             override fun onAddressChange(b: CefBrowser?, frame: org.cef.browser.CefFrame?, url: String?) {
+                if (lifecycle.isClosed) return
                 _uiState.update { it.copy(url = url ?: "") }
             }
 
             override fun onTitleChange(b: CefBrowser?, title: String?) {
+                if (lifecycle.isClosed) return
                 _uiState.update { it.copy(title = sanitizeCefTitle(title)) }
             }
         })
@@ -332,6 +335,7 @@ class JcefWebViewHost(
         // 无限递归，CEF UI 线程被占死。官方 OSR 样例同款 browserFocus_ 守卫。
         client.addFocusHandler(object : CefFocusHandlerAdapter() {
             override fun onGotFocus(b: CefBrowser?) {
+                if (lifecycle.isClosed) return
                 if (cefFocus.getAndSet(true)) return
                 b?.setFocus(true)
             }
@@ -353,7 +357,7 @@ class JcefWebViewHost(
             ): Boolean {
                 val url = request?.getURL().orEmpty()
                 if (adblockEnabled && AdBlocker.isBlocked(url)) {
-                    println("[adblock] 拦截导航：$url")
+                    AppLog.i("Browser", "adblock blocked navigation url=${sanitizeUrlForLog(url)}")
                     return true // 取消
                 }
                 return false
@@ -367,7 +371,7 @@ class JcefWebViewHost(
                 val url = request?.getURL().orEmpty()
                 if (isDownload) {
                     val fileName = url.substringAfterLast('/').substringBefore('?').substringBefore('#')
-                    AppLog.w("Browser", "blocked resource download url=$url name=$fileName", null)
+                    AppLog.w("Browser", "blocked resource download url=${sanitizeUrlForLog(url)} name=$fileName", null)
                     if (url.startsWith("http://", ignoreCase = true) ||
                         url.startsWith("https://", ignoreCase = true)
                     ) {
@@ -404,8 +408,9 @@ class JcefWebViewHost(
                 if (!targetUrl.isNullOrBlank()) {
                     val url = targetUrl
                     java.awt.EventQueue.invokeLater {
+                        if (lifecycle.isClosed) return@invokeLater
                         runCatching {
-                            if (created.get()) browser?.loadURL(url) else pendingUrl = url
+                            if (lifecycle.isCreated) browser?.loadURL(url) else pendingUrl = url
                         }
                     }
                 }
@@ -413,8 +418,16 @@ class JcefWebViewHost(
             }
 
             override fun onAfterCreated(b: CefBrowser?) {
-                if (b == null || created.get()) return // 同一 client 的弹窗忽略，只认首个
-                created.set(true)
+                if (b == null) return
+                when (lifecycle.onAfterCreated()) {
+                    JcefHostLifecycle.CreatedAction.IGNORE -> return
+                    JcefHostLifecycle.CreatedAction.CLOSE_BROWSER_NOW -> {
+                        // CONSTRAINT: 推迟到下一轮 EDT 补发 close(true)，避免在原生 OnAfterCreated 栈帧内重入销毁。
+                        postToEdt { runCatching { b.close(true) } }
+                        return
+                    }
+                    JcefHostLifecycle.CreatedAction.INITIALIZE -> Unit
+                }
                 // 用回调里的实例而非 browser 属性：同步回调时属性可能尚未赋值
                 cefFocus.set(true)
                 b.setFocus(true)
@@ -432,6 +445,15 @@ class JcefWebViewHost(
                 val (vw, vh) = viewport ?: (DEFAULT_VIEWPORT_W to DEFAULT_VIEWPORT_H)
                 applyViewport(b, vw, vh)
             }
+
+            override fun onBeforeClose(b: CefBrowser?) {
+                if (lifecycle.onBeforeClose() == JcefHostLifecycle.BeforeCloseAction.DISPOSE_CLIENT_AND_CANVAS) {
+                    cancelFallbackCloseTimer()
+                    // CONSTRAINT: 必须通过 invokeLater 推迟到原生 OnBeforeClose 栈帧返回后再 dispose client，
+                    // 避免在 N_DoMessageLoopWork 回调链内销毁自身引发 libcef.dll 原生崩溃。
+                    postToEdt { disposeClientAndCanvasOnEdt() }
+                }
+            }
         })
 
         // 拦截网页内的文件/APK 下载，防止离屏 CEF 因无弹窗路径或下载回调异常崩溃。
@@ -444,7 +466,7 @@ class JcefWebViewHost(
             ): Boolean {
                 val dlUrl = downloadItem?.getURL().orEmpty()
                 val name = suggestedName.orEmpty().ifBlank { downloadItem?.getSuggestedFileName().orEmpty() }
-                AppLog.w("Browser", "intercepted download url=$dlUrl name=$name", null)
+                AppLog.w("Browser", "intercepted download url=${sanitizeUrlForLog(dlUrl)} name=$name", null)
                 if (dlUrl.startsWith("http://", ignoreCase = true) ||
                     dlUrl.startsWith("https://", ignoreCase = true)
                 ) {
@@ -481,13 +503,13 @@ class JcefWebViewHost(
         // 避免隐藏探针或可见层在同步 JNI 构造期阻塞桌面 EDT；并检查 closed 防止取消后泄漏离屏窗口。
         browser.uiComponent?.let { component ->
             val attachCanvas = Runnable {
-                if (closed.get()) return@Runnable
+                if (lifecycle.isClosed) return@Runnable
                 val canvasHost = runCatching {
                     GlCanvasHost(component, DEFAULT_VIEWPORT_W, DEFAULT_VIEWPORT_H)
                 }.getOrNull() ?: return@Runnable
                 var disposeImmediately = false
                 synchronized(glCanvasLock) {
-                    if (closed.get()) {
+                    if (lifecycle.isClosed) {
                         disposeImmediately = true
                     } else {
                         glCanvas = canvasHost
@@ -512,14 +534,21 @@ class JcefWebViewHost(
      * （N_CreateBrowser 异步，此刻 loadURL 是静默 no-op，见类注释约束 1）。
      */
     override fun open(url: String) {
-        if (created.get()) browser.loadURL(url) else pendingUrl = url
+        if (lifecycle.isClosed) return
+        if (lifecycle.isCreated) browser.loadURL(url) else pendingUrl = url
     }
 
-    fun goBack() = browser.goBack()
+    fun goBack() {
+        if (!lifecycle.isClosed) browser.goBack()
+    }
 
-    fun goForward() = browser.goForward()
+    fun goForward() {
+        if (!lifecycle.isClosed) browser.goForward()
+    }
 
-    fun reload() = browser.reload()
+    fun reload() {
+        if (!lifecycle.isClosed) browser.reload()
+    }
 
     /**
      * 同步 OSR 视口尺寸（Compose 画布像素；CEF 按设备像素渲染，hidpi 下天然清晰）。
@@ -536,7 +565,7 @@ class JcefWebViewHost(
      * rAF 恢复回调。代价是隐藏探针持续占一点 CPU，但取图只在需要时跑，可接受。
      */
     private fun startFramePump() {
-        if (framePump != null) return
+        if (lifecycle.isClosed || framePump != null) return
         val exec = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r ->
             Thread(r, "cef-frame-pump").apply { isDaemon = true }
         }
@@ -559,7 +588,7 @@ class JcefWebViewHost(
 
     /** 恢复帧泵（下次复用前调；[forceFrames] 为 false 的 host 不受影响）。 */
     fun resumeFramePump() {
-        if (forceFrames) startFramePump()
+        if (forceFrames && !lifecycle.isClosed) startFramePump()
     }
 
     /**
@@ -569,13 +598,14 @@ class JcefWebViewHost(
      * 30 次/秒的反射查找纯属浪费（每秒几十微秒 × 常驻 host）。
      */
     private fun forceRepaint() {
+        if (lifecycle.isClosed || !lifecycle.isCreated) return
         OsrInputBridge.invalidate(browser)
     }
 
     fun resize(width: Int, height: Int) {
-        if (width <= 0 || height <= 0) return
+        if (lifecycle.isClosed || width <= 0 || height <= 0) return
         viewport = width to height
-        if (created.get()) applyViewport(browser, width, height)
+        if (lifecycle.isCreated) applyViewport(browser, width, height)
     }
 
     /**
@@ -587,13 +617,14 @@ class JcefWebViewHost(
      * 不是常驻轮询。
      */
     private fun applyViewport(b: CefBrowser, w: Int, h: Int, attempt: Int = 0) {
+        if (lifecycle.isClosed) return
         if (!OsrInputBridge.setViewRect(b, w, h)) {
             glCanvas?.resize(w, h) // 反射失效的退路
             return
         }
         if (attempt >= RETRY_TIMES || resizeRetry.isShutdown) return
         resizeRetry.schedule({
-            if (closed.get() || viewport != (w to h)) return@schedule // 拖拽连发或已关闭时丢弃过期目标
+            if (lifecycle.isClosed || viewport != (w to h)) return@schedule // 拖拽连发或已关闭时丢弃过期目标
             val m = _frameMetrics.value
             if (m.frameCount == 0L || abs(m.width - w) > 2 || abs(m.height - h) > 2) {
                 applyViewport(b, w, h, attempt + 1)
@@ -601,7 +632,7 @@ class JcefWebViewHost(
         }, RETRY_DELAY_MS, TimeUnit.MILLISECONDS)
     }
 
-    fun currentUrl(): String = browser.getURL() ?: ""
+    fun currentUrl(): String = if (lifecycle.isClosed) "" else browser.getURL() ?: ""
 
     /**
      * 注入「把所有 `a[target=_blank]` 改成 `_self`」的脚本（可重复调用）。
@@ -610,6 +641,7 @@ class JcefWebViewHost(
      * `fix()` 每次都跑，MutationObserver 只装一次。
      */
     private fun injectNoBlank(b: CefBrowser?) {
+        if (lifecycle.isClosed) return
         runCatching { b?.executeJavaScript(NO_BLANK_TARGET_JS, "", 0) }
     }
 
@@ -618,6 +650,7 @@ class JcefWebViewHost(
      * 不调用时 Chromium 丢弃键盘事件（OSR 无自然焦点来源，见类注释第 3 条）。
      */
     fun setFocus(focused: Boolean) {
+        if (lifecycle.isClosed || !lifecycle.isCreated) return
         cefFocus.set(focused)
         browser.setFocus(focused)
     }
@@ -676,41 +709,96 @@ class JcefWebViewHost(
     }
 
     override fun close() {
-        if (!closed.compareAndSet(false, true)) return
+        val action = lifecycle.requestClose()
+        if (action == JcefHostLifecycle.CloseAction.NO_OP) return
         paintDispatcher.close()
         runCatching { paintWorker?.shutdownNow() }
         resizeRetry.shutdownNow()
         runCatching { framePump?.shutdownNow() }
         framePump = null
-        runCatching { browser.close(true) }
+
+        // CONSTRAINT: browser.close(true) 与 client.dispose() 必须统一在 EDT 串行执行并与
+        // CefApp.doMessageLoopWork 同线程；client.dispose() 仅在 onBeforeClose（或兜底超时）后执行。
+        if (action == JcefHostLifecycle.CloseAction.CLOSE_BROWSER_AND_SCHEDULE_FALLBACK) {
+            postToEdt { runCatching { browser.close(true) } }
+        }
+        scheduleFallbackCloseTimer()
+    }
+
+    private fun scheduleFallbackCloseTimer() {
+        cancelFallbackCloseTimer()
+        fallbackCloseFuture = fallbackCloseExecutor.schedule({
+            when (lifecycle.onFallbackTimeout()) {
+                JcefHostLifecycle.TimeoutAction.NO_OP -> Unit
+                JcefHostLifecycle.TimeoutAction.CLOSE_BROWSER_AND_DISPOSE -> {
+                    postToEdt {
+                        runCatching { browser.close(true) }
+                        postToEdt { disposeClientAndCanvasOnEdt() }
+                    }
+                }
+                JcefHostLifecycle.TimeoutAction.DISPOSE_ONLY -> {
+                    postToEdt { disposeClientAndCanvasOnEdt() }
+                }
+            }
+        }, CLOSE_FALLBACK_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+    }
+
+    private fun cancelFallbackCloseTimer() {
+        fallbackCloseFuture?.cancel(false)
+        fallbackCloseFuture = null
+    }
+
+    private fun disposeClientAndCanvasOnEdt() {
         runCatching { client.dispose() }
         val canvas = synchronized(glCanvasLock) {
             val c = glCanvas
             glCanvas = null
             c
         }
-        canvas?.dispose()
+        runCatching { canvas?.dispose() }
+    }
+
+    private fun postToEdt(block: () -> Unit) {
+        javax.swing.SwingUtilities.invokeLater(block)
     }
 
     // ---- 输入转发 ----
 
-    fun sendMouseEvent(e: MouseEvent) = OsrInputBridge.sendMouseEvent(browser, e)
+    fun sendMouseEvent(e: MouseEvent) {
+        if (!lifecycle.isClosed && lifecycle.isCreated) OsrInputBridge.sendMouseEvent(browser, e)
+    }
 
-    fun sendKeyEvent(e: KeyEvent) = OsrInputBridge.sendKeyEvent(browser, e)
+    fun sendKeyEvent(e: KeyEvent) {
+        if (!lifecycle.isClosed && lifecycle.isCreated) OsrInputBridge.sendKeyEvent(browser, e)
+    }
 
-    fun sendWheelEvent(e: MouseWheelEvent) = OsrInputBridge.sendMouseWheelEvent(browser, e)
+    fun sendWheelEvent(e: MouseWheelEvent) {
+        if (!lifecycle.isClosed && lifecycle.isCreated) OsrInputBridge.sendMouseWheelEvent(browser, e)
+    }
 
     /**
-     * 在页面里执行 JS（M4 借浏览器解密的通道）。
+     * 在页面里执行 JS（借浏览器上下文运行站点脚本）。
      * JCEF 的 executeJavaScript 不返回结果，取结果靠页面改 `document.title`
      * ——见 [app.gamanga.desktop.source.BrowserProbe]。
      */
-    fun executeJavaScript(js: String) = browser.executeJavaScript(js, "", 0)
+    fun executeJavaScript(js: String) {
+        if (!lifecycle.isClosed && lifecycle.isCreated) browser.executeJavaScript(js, "", 0)
+    }
 
     private companion object {
         /** 视口下发后等新帧的最长重试次数（10 × 100ms = 1s 内收敛）。 */
         const val RETRY_TIMES = 10
         const val RETRY_DELAY_MS = 100L
+        /** 兜底释放超时：极端情况下 onBeforeClose 未到达时防止 CefClient / 离屏画布泄漏。 */
+        const val CLOSE_FALLBACK_TIMEOUT_MS = 3_000L
+
+        val fallbackCloseExecutor: java.util.concurrent.ScheduledExecutorService =
+            java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r ->
+                Thread(r, "cef-close-fallback").apply { isDaemon = true }
+            }
+
+        /** 去除 URL 中的 query 与 fragment，避免日志泄露令牌或敏感参数。 */
+        fun sanitizeUrlForLog(url: String): String = url.substringBefore('?').substringBefore('#')
 
         /**
          * 把页面里所有 `target="_blank"` 改成 `_self`，并持续观察新增节点。

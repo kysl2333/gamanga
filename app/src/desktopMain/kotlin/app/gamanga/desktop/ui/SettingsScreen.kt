@@ -6,6 +6,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.ScrollbarStyle
 import androidx.compose.foundation.VerticalScrollbar
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -183,8 +184,16 @@ fun SettingsScreen(
                 }
                 VerticalScrollbar(
                     adapter = rememberScrollbarAdapter(scroll),
+                    style = ScrollbarStyle(
+                        minimalHeight = 32.dp,
+                        thickness = 4.dp,
+                        shape = CircleShape,
+                        hoverDurationMillis = 240,
+                        unhoverColor = Tokens.Color.TextTertiary.copy(alpha = 0.14f),
+                        hoverColor = Tokens.Color.TextTertiary.copy(alpha = 0.38f),
+                    ),
                     modifier = Modifier.align(Alignment.CenterEnd).fillMaxHeight()
-                        .width(10.dp).padding(vertical = 12.dp),
+                        .padding(end = 3.dp, top = 12.dp, bottom = 12.dp),
                 )
             }
         }
@@ -231,8 +240,8 @@ internal fun SettingsSidebar(
 ) {
     val searchHits = remember(query) { SettingsSearchIndex.search(query) }
     Column(
-        Modifier.width(238.dp).fillMaxHeight()
-            .padding(start = 22.dp, end = 12.dp, top = 26.dp, bottom = 18.dp)
+        Modifier.width(248.dp).fillMaxHeight()
+            .padding(start = 32.dp, end = 12.dp, top = 36.dp, bottom = 18.dp)
     ) {
         MixText(
             "设置",

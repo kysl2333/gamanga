@@ -351,9 +351,16 @@ object LocalMangaSource : SourceAdapter {
     fun encodePathId(path: Path): String =
         encoder.encodeToString(path.toAbsolutePath().normalize().toString().toByteArray(StandardCharsets.UTF_8))
 
-    fun decodePathId(id: String): Path? = runCatching {
-        Paths.get(String(decoder.decode(id), StandardCharsets.UTF_8))
-    }.getOrNull()
+    fun decodePathId(id: String): Path? {
+        if (WebDavLibrarySource.isWebDavMangaId(id) ||
+            app.gamanga.desktop.data.LocalAggregateStore.isAggregateSourceId(id)
+        ) {
+            return null
+        }
+        return runCatching {
+            Paths.get(String(decoder.decode(id), StandardCharsets.UTF_8))
+        }.getOrNull()
+    }
 
     private fun encodeDirChapterId(dir: Path): String = "d_" + encodePathId(dir)
 
@@ -367,8 +374,33 @@ object LocalMangaSource : SourceAdapter {
     internal fun encodeArchiveRootChapterId(zip: Path): String = "r_" + encodePathId(zip)
 
     private fun archiveEntryDir(entryName: String): String {
+        val sep = LocalArchiveContainer.NESTED_ARCHIVE_SEP
+        if (sep in entryName) {
+            val outer = entryName.substringBefore(sep).replace('\\', '/')
+            val inner = entryName.substringAfter(sep).replace('\\', '/')
+            return if ('/' in inner) "$outer$sep${inner.substringBeforeLast('/')}" else outer
+        }
         val norm = entryName.replace('\\', '/')
         return if ('/' in norm) norm.substringBeforeLast('/') else ""
+    }
+
+    private fun archiveChapterLabel(subDir: String, fallback: String): String {
+        val sep = LocalArchiveContainer.NESTED_ARCHIVE_SEP
+        if (sep in subDir) {
+            val outerName = subDir.substringBefore(sep).substringAfterLast('/').substringBeforeLast('.')
+            val innerDir = subDir.substringAfter(sep).substringAfterLast('/')
+            return when {
+                outerName.isNotBlank() && innerDir.isNotBlank() -> "$outerName · $innerDir"
+                innerDir.isNotBlank() -> innerDir
+                outerName.isNotBlank() -> outerName
+                else -> fallback
+            }
+        }
+        val tail = subDir.substringAfterLast('/')
+        if (LocalArchiveContainer.isNestedArchiveEntryPath(tail, maxFolderDepth = 0)) {
+            return tail.substringBeforeLast('.').ifBlank { fallback }
+        }
+        return tail.ifBlank { fallback }
     }
 
     private fun shouldSplitArchiveGroups(grouped: Map<String, List<String>>): Boolean =
@@ -396,6 +428,8 @@ object LocalMangaSource : SourceAdapter {
         knownChapters: List<SourceChapter>,
         hasCover: Boolean,
     ): Boolean {
+        if (app.gamanga.desktop.data.LocalAggregateStore.isAggregateSourceId(mangaId)) return false
+        if (WebDavLibrarySource.isWebDavMangaId(mangaId)) return knownChapters.isEmpty()
         if (knownChapters.isEmpty() || !hasCover) return true
         val path = decodePathId(mangaId)?.toAbsolutePath()?.normalize() ?: return true
         if (!Files.exists(path)) return true
@@ -435,7 +469,30 @@ object LocalMangaSource : SourceAdapter {
         for (subDir in dirChildren) {
             val cid = encodeDirChapterId(subDir)
             currentCandidateIds += cid
-            if (cid !in knownIds && listDirImages(subDir).isNotEmpty()) return true
+            val directImages = listDirImages(subDir)
+            if (directImages.isNotEmpty()) {
+                if (cid !in knownIds) return true
+            } else {
+                // 覆盖最多 2 层包装目录穿透（如 漫画/外层目录/章节目录或归档）
+                val subEntries = runCatching {
+                    Files.list(subDir).use { s -> s.toList() }
+                }.getOrDefault(emptyList())
+                for (grand in subEntries) {
+                    if (grand.name.startsWith('.')) continue
+                    when {
+                        isSupportedArchivePath(grand) -> {
+                            val gcid = encodeArchiveChapterId(grand)
+                            currentCandidateIds += gcid
+                            if (gcid !in knownIds) return true
+                        }
+                        grand.isDirectory() -> {
+                            val gcid = encodeDirChapterId(grand)
+                            currentCandidateIds += gcid
+                            if (gcid !in knownIds && listDirImages(grand).isNotEmpty()) return true
+                        }
+                    }
+                }
+            }
         }
         // 只要已知章节中有一项已从目录中消失或重命名，即触发刷新
         return knownIds.any { it !in currentCandidateIds }
@@ -580,6 +637,74 @@ object LocalMangaSource : SourceAdapter {
                             ),
                             imgs.first().toUri().toString(),
                         )
+                    } else {
+                        val grandChildren = runCatching { Files.list(child).use { it.toList() } }.getOrDefault(emptyList())
+                            .filter { !it.name.startsWith('.') && !ignoreRules.isIgnored(effectiveRoot, it) }
+                        val onlyGrand = grandChildren.singleOrNull()?.takeIf { it.isDirectory() }
+                        val deepChildImgs = if (onlyGrand != null && listDirImages(onlyGrand).isEmpty()) {
+                            resolveDirImages(child, maxPenetrateDepth = 2)
+                        } else {
+                            emptyList()
+                        }
+                        if (deepChildImgs.isNotEmpty()) {
+                            chapterSources += Triple(
+                                child.name,
+                                SourceChapter(
+                                    id = encodeDirChapterId(child),
+                                    name = child.name,
+                                    index = 0,
+                                    pageCount = deepChildImgs.size,
+                                    kind = chapterKindOf(child.name),
+                                ),
+                                deepChildImgs.first().toUri().toString(),
+                            )
+                        } else {
+                            // 自动穿透一层包装文件夹，发现第二层中的章节目录或归档
+                            grandChildren.forEach { grand ->
+                                when {
+                                    grand.isDirectory() -> {
+                                        val gImgs = resolveDirImages(grand, maxPenetrateDepth = 2)
+                                        if (gImgs.isNotEmpty()) {
+                                            val sortKey = "${child.name}/${grand.name}"
+                                            chapterSources += Triple(
+                                                sortKey,
+                                                SourceChapter(
+                                                    id = encodeDirChapterId(grand),
+                                                    name = grand.name,
+                                                    index = 0,
+                                                    pageCount = gImgs.size,
+                                                    kind = chapterKindOf(grand.name),
+                                                ),
+                                                gImgs.first().toUri().toString(),
+                                            )
+                                        }
+                                    }
+                                    isSupportedArchivePath(grand) -> {
+                                        val inspected = runCatching { LocalArchiveContainer.inspect(grand, forceRefresh) }.getOrNull()
+                                        val gImgs = inspected?.orderedImageEntries.orEmpty()
+                                        if (gImgs.isNotEmpty()) {
+                                            val displayName = inspected?.meta?.title?.takeIf { it.isNotBlank() }
+                                                ?: grand.nameWithoutExtension
+                                            val firstCover = (inspected?.coverEntry ?: gImgs.firstOrNull())?.let {
+                                                LocalArchiveImageReader.buildUri(grand, it)
+                                            }
+                                            val sortKey = "${child.name}/${grand.nameWithoutExtension}"
+                                            chapterSources += Triple(
+                                                sortKey,
+                                                SourceChapter(
+                                                    id = encodeArchiveChapterId(grand),
+                                                    name = displayName,
+                                                    index = 0,
+                                                    pageCount = gImgs.size,
+                                                    kind = chapterKindOf(displayName),
+                                                ),
+                                                firstCover,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 isSupportedArchivePath(child) -> {
@@ -612,7 +737,7 @@ object LocalMangaSource : SourceAdapter {
             val sorted = chapterSources.sortedWith { a, b -> naturalCompare(a.first, b.first) }
             sorted.mapIndexed { idx, (_, ch, _) -> ch.copy(index = idx) } to sorted.first().third
         } else {
-            val rootImages = listDirImages(dir)
+            val rootImages = resolveDirImages(dir, maxPenetrateDepth = 2)
             if (rootImages.isEmpty()) return null
             listOf(
                 SourceChapter(
@@ -651,7 +776,7 @@ object LocalMangaSource : SourceAdapter {
                 grouped.entries
                     .sortedWith { a, b -> naturalCompare(a.key, b.key) }
                     .mapIndexed { idx, (subDir, imgs) ->
-                        val label = subDir.substringAfterLast('/').ifBlank { archive.nameWithoutExtension }
+                        val label = archiveChapterLabel(subDir, archive.nameWithoutExtension)
                         val chapterId = if (subDir.isEmpty()) {
                             encodeArchiveRootChapterId(archive)
                         } else {
@@ -710,31 +835,67 @@ object LocalMangaSource : SourceAdapter {
         }.sortedWith { a, b -> naturalCompare(a.name, b.name) }
     }
 
+    private fun resolveDirImages(dir: Path, maxPenetrateDepth: Int = 2): List<Path> {
+        var current = dir
+        for (depth in 0..maxPenetrateDepth) {
+            val direct = listDirImages(current)
+            if (direct.isNotEmpty() || depth == maxPenetrateDepth) return direct
+            val entries = runCatching { Files.list(current).use { it.toList() } }.getOrDefault(emptyList())
+                .filterNot { it.name.startsWith('.') }
+            val subDirs = entries.filter { it.isDirectory() }
+            val hasArchives = entries.any { isSupportedArchivePath(it) }
+            if (subDirs.size != 1 || hasArchives) return emptyList()
+            current = subDirs.first()
+        }
+        return emptyList()
+    }
+
     override suspend fun search(keyword: String, page: Int, pageSize: Int): List<SourceManga> = emptyList()
 
     override suspend fun detail(mangaId: String): SourceManga? {
+        if (app.gamanga.desktop.data.LocalAggregateStore.isAggregateSourceId(mangaId)) return null
+        if (WebDavLibrarySource.isWebDavMangaId(mangaId)) {
+            return WebDavLibrarySource.detail(mangaId)
+        }
         val path = decodePathId(mangaId) ?: return null
         return inspectPath(path)?.first
     }
 
     override suspend fun chapters(mangaId: String): List<SourceChapter> {
+        if (app.gamanga.desktop.data.LocalAggregateStore.isAggregateSourceId(mangaId)) return emptyList()
+        if (WebDavLibrarySource.isWebDavMangaId(mangaId)) {
+            return WebDavLibrarySource.chapters(mangaId)
+        }
         val path = decodePathId(mangaId) ?: return emptyList()
         return inspectPath(path)?.second.orEmpty()
     }
 
     override suspend fun loadDetails(mangaId: String, forceRefresh: Boolean): SourceDetails {
+        if (app.gamanga.desktop.data.LocalAggregateStore.isAggregateSourceId(mangaId)) {
+            return SourceDetails(null, emptyList())
+        }
+        if (WebDavLibrarySource.isWebDavMangaId(mangaId)) {
+            return WebDavLibrarySource.loadDetails(mangaId)
+        }
         val path = decodePathId(mangaId) ?: return SourceDetails(null, emptyList())
         val pair = inspectPath(path, forceRefresh) ?: return SourceDetails(null, emptyList())
         return SourceDetails(pair.first, pair.second, chaptersComplete = pair.second.isNotEmpty())
     }
 
-    override suspend fun pages(chapterId: String): List<PageImage> = pagesSync(chapterId)
+    override suspend fun pages(chapterId: String): List<PageImage> {
+        if (WebDavLibrarySource.isWebDavChapterId(chapterId)) {
+            return WebDavLibrarySource.pages(chapterId)
+        }
+        return pagesSync(chapterId)
+    }
 
     private fun pagesSync(chapterId: String): List<PageImage> {
         return when {
             chapterId.startsWith("d_") -> {
                 val dir = decodePathId(chapterId.removePrefix("d_")) ?: return emptyList()
-                listDirImages(dir).map { file -> PageImage(url = file.toUri().toString(), mediaAccess = MediaAccess.TRUSTED_LOCAL) }
+                resolveDirImages(dir, maxPenetrateDepth = 2).map { file ->
+                    PageImage(url = file.toUri().toString(), mediaAccess = MediaAccess.TRUSTED_LOCAL)
+                }
             }
             chapterId.startsWith("r_") -> {
                 val archive = decodePathId(chapterId.removePrefix("r_")) ?: return emptyList()
@@ -769,11 +930,7 @@ object LocalMangaSource : SourceAdapter {
                 val subPrefix = runCatching { String(decoder.decode(subB64), StandardCharsets.UTF_8) }.getOrNull().orEmpty()
                 if (!archive.isRegularFile()) return emptyList()
                 LocalArchiveContainer.listImageEntries(archive)
-                    .filter { name ->
-                        val norm = name.replace('\\', '/')
-                        val dir = if ('/' in norm) norm.substringBeforeLast('/') else ""
-                        dir == subPrefix
-                    }
+                    .filter { name -> archiveEntryDir(name) == subPrefix }
                     .sortedWith(::naturalCompare)
                     .map { entryName -> PageImage(url = LocalArchiveImageReader.buildUri(archive, entryName), mediaAccess = MediaAccess.TRUSTED_LOCAL) }
             }

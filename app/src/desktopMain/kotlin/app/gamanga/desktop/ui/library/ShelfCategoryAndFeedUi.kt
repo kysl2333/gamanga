@@ -13,6 +13,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.VerticalScrollbar
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -50,6 +52,7 @@ import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateMapOf
@@ -60,6 +63,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
@@ -70,6 +74,8 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
@@ -155,6 +161,17 @@ internal fun reduceShelfPillTap(
     }
 }
 
+/**
+ * 判断拖拽书架卡片时是否需要弹出顶部悬浮分类投放条：
+ * 当处于拖拽态、开启了分类栏且存在自定义分类，同时行内分类条已滚出可见区时返回 true。
+ */
+internal fun shouldShowFloatingCategoryDropBar(
+    isDragging: Boolean,
+    showShelfCategories: Boolean,
+    hasCategories: Boolean,
+    inlineBarVisible: Boolean,
+): Boolean = isDragging && showShelfCategories && hasCategories && !inlineBarVisible
+
 @Composable
 internal fun ShelfCategoryBar(
     allItems: List<LibraryRepository.ShelfItem>,
@@ -166,6 +183,7 @@ internal fun ShelfCategoryBar(
     onManageCategories: () -> Unit,
     onOpenUpdateFeed: () -> Unit,
     showUpdateFeedButton: Boolean = true,
+    registerDropTargets: Boolean = true,
 ) {
     val categoryCounts = remember(allItems, categories, categoryMap) {
         categories.associate { cat ->
@@ -186,8 +204,26 @@ internal fun ShelfCategoryBar(
     }
     val hasStack = orderedPills.size > 1
     var expanded by remember { mutableStateOf(false) }
+    var autoExpandedByDrag by remember { mutableStateOf(false) }
+    val dragController = LocalShelfDragDrop.current
+    val isDragging = dragController?.isDragging == true
+    val hoveredDropTarget = dragController?.hoveredTarget
     LaunchedEffect(hasStack) {
-        if (!hasStack) expanded = false
+        if (!hasStack) {
+            expanded = false
+            autoExpandedByDrag = false
+        }
+    }
+    LaunchedEffect(isDragging, hasStack) {
+        if (isDragging) {
+            if (hasStack && !expanded) {
+                autoExpandedByDrag = true
+                expanded = true
+            }
+        } else if (autoExpandedByDrag) {
+            expanded = false
+            autoExpandedByDrag = false
+        }
     }
 
     val canonicalPills = remember(allItems.size, categories, categoryCounts, uncategorizedCount) {
@@ -204,6 +240,7 @@ internal fun ShelfCategoryBar(
     }
 
     fun handlePillTap(tapped: ShelfCategoryFilter) {
+        autoExpandedByDrag = false
         val outcome = reduceShelfPillTap(
             tapped = tapped,
             currentSelected = selected,
@@ -328,11 +365,36 @@ internal fun ShelfCategoryBar(
                             ((expandProgress - 0.08f) / 0.72f).coerceIn(0f, 1f)
                         }
                         val clickable = isPrimary || (expanded && pillAlpha > 0.5f)
+                        val categoryFilter = pill.filter as? ShelfCategoryFilter.Category
+                        val dropTarget = categoryFilter?.let { ShelfDropTarget.Category(it.id, pill.label) }
+                        val canAcceptDrop = registerDropTargets && dropTarget != null && (isPrimary || expanded)
+                        val isDropAvailable = canAcceptDrop && isDragging
+                        val isDropHovered = dropTarget != null && hoveredDropTarget == dropTarget
+                        var baseBounds by remember { mutableStateOf<Rect?>(null) }
+                        DisposableEffect(dragController, dropTarget, canAcceptDrop) {
+                            if (!canAcceptDrop && dropTarget != null) {
+                                dragController?.unregisterTarget(dropTarget)
+                            }
+                            onDispose {
+                                if (dropTarget != null) {
+                                    dragController?.unregisterTarget(dropTarget)
+                                }
+                            }
+                        }
+                        LaunchedEffect(dragController, dropTarget, canAcceptDrop, baseBounds, animX) {
+                            val bounds = baseBounds
+                            if (dragController != null && dropTarget != null && canAcceptDrop && bounds != null) {
+                                // CONSTRAINT: baseBounds 在 graphicsLayer 之前采集，叠加 animX 得到胶囊真实屏幕热区。
+                                dragController.registerTarget(dropTarget, bounds.translate(animX, 0f))
+                            }
+                        }
                         CategoryFilterChip(
                             label = pill.label,
                             count = pill.count,
                             active = pill.filter == selected,
                             enabled = clickable,
+                            isDropAvailable = isDropAvailable,
+                            isDropHovered = isDropHovered,
                             onClick = { handlePillTap(pill.filter) },
                             modifier = Modifier
                                 .wrapContentWidth(align = Alignment.Start, unbounded = true)
@@ -342,6 +404,15 @@ internal fun ShelfCategoryBar(
                                         measuredWidths[pill.key] = sz.width
                                     }
                                 }
+                                .then(
+                                    if (dropTarget != null) {
+                                        Modifier.onGloballyPositioned { coords ->
+                                            baseBounds = coords.boundsInRoot()
+                                        }
+                                    } else {
+                                        Modifier
+                                    }
+                                )
                                 .graphicsLayer {
                                     translationX = animX
                                     alpha = pillAlpha
@@ -373,6 +444,96 @@ internal fun ShelfCategoryBar(
     }
 }
 
+/**
+ * 书架下滑隐藏行内分类栏后，拖拽漫画卡片时在顶部弹出的悬浮分类投放条。
+ * 接管 [ShelfDropTarget.Category] 命中热区，使任意滚动位置都能将卡片拖入分类。
+ */
+@Composable
+internal fun FloatingCategoryDropBar(
+    visible: Boolean,
+    allItems: List<LibraryRepository.ShelfItem>,
+    categories: List<MangaCategory>,
+    categoryMap: Map<String, Set<String>>,
+    selected: ShelfCategoryFilter,
+    modifier: Modifier = Modifier,
+) {
+    val reduced = LocalReduceMotion.current
+    val dragController = LocalShelfDragDrop.current
+    val hoveredDropTarget = dragController?.hoveredTarget
+    val categoryCounts = remember(allItems, categories, categoryMap) {
+        categories.associate { cat ->
+            cat.id to allItems.count { cat.id in categoryMap[it.entry.id].orEmpty() }
+        }
+    }
+    val scrollState = rememberScrollState()
+
+    AnimatedVisibility(
+        visible = visible,
+        modifier = modifier,
+        enter = if (reduced) fadeIn(tween(0)) else fadeIn(tween(150)) + slideInVertically(tween(170)) { -it / 2 },
+        exit = if (reduced) fadeOut(tween(0)) else fadeOut(tween(110)) + slideOutVertically(tween(120)) { -it / 2 },
+    ) {
+        Row(
+            Modifier
+                .shadow(
+                    elevation = 12.dp,
+                    shape = RoundedCornerShape(Tokens.Radius.Capsule),
+                    ambientColor = Color(0x1A000000),
+                    spotColor = Color(0x26000000),
+                )
+                .clip(RoundedCornerShape(Tokens.Radius.Capsule))
+                .background(Tokens.Color.BgElevatedSolid.copy(alpha = 0.96f))
+                .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(Tokens.Radius.Capsule))
+                .padding(horizontal = 14.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            MixText(
+                text = "拖到分类",
+                color = Tokens.Color.TextSecondary,
+                fontSize = Tokens.Type.Micro.size,
+                style = Tokens.Type.Micro.copy(weight = FontWeight.Medium).toTextStyle(),
+            )
+            Row(
+                Modifier.horizontalScroll(scrollState),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                categories.forEach { cat ->
+                    key("floating-cat-${cat.id}") {
+                        val dropTarget = ShelfDropTarget.Category(cat.id, cat.name)
+                        val isDropHovered = hoveredDropTarget == dropTarget
+                        var bounds by remember { mutableStateOf<Rect?>(null) }
+                        DisposableEffect(dragController, dropTarget) {
+                            onDispose {
+                                dragController?.unregisterTarget(dropTarget)
+                            }
+                        }
+                        LaunchedEffect(dragController, dropTarget, bounds) {
+                            val rect = bounds
+                            if (dragController != null && rect != null) {
+                                dragController.registerTarget(dropTarget, rect)
+                            }
+                        }
+                        CategoryFilterChip(
+                            label = cat.name,
+                            count = categoryCounts[cat.id] ?: 0,
+                            active = selected == ShelfCategoryFilter.Category(cat.id),
+                            enabled = false,
+                            isDropAvailable = true,
+                            isDropHovered = isDropHovered,
+                            onClick = {},
+                            modifier = Modifier.onGloballyPositioned { coords ->
+                                bounds = coords.boundsInRoot()
+                            },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun CategoryFilterChip(
     label: String,
@@ -381,30 +542,46 @@ private fun CategoryFilterChip(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    isDropAvailable: Boolean = false,
+    isDropHovered: Boolean = false,
 ) {
+    val reduced = LocalReduceMotion.current
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
+    val accentFilled = active || isDropHovered
+    val capsuleShape = RoundedCornerShape(Tokens.Radius.Capsule)
+    // CONSTRAINT: 胶囊位于固定 30.dp 高度与 horizontalScroll 裁剪容器内，拖拽悬停禁止放大 scale，
+    // 避免左右圆弧被父裁剪裁成直线；同时对背景与边框颜色统一做平滑动画并禁用拖拽期间的 hoverable，消除左右晃动闪烁。
     val bg by animateColorAsState(
         when {
-            active -> Tokens.Color.Accent
-            hovered && enabled -> Tokens.Color.HoverNeutral
+            accentFilled -> Tokens.Color.Accent
+            !isDropAvailable && hovered && enabled -> Tokens.Color.HoverNeutral
             else -> Tokens.Color.BgElevatedSolid
         },
-        tween(Tokens.Motion.HoverMs),
+        Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
         label = "catChipBg",
+    )
+    val borderColor by animateColorAsState(
+        when {
+            accentFilled -> Tokens.Color.Accent
+            isDropAvailable -> Tokens.Color.Indicator.copy(alpha = 0.55f)
+            else -> Tokens.Color.BorderHairline
+        },
+        Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
+        label = "catChipBorder",
     )
     Row(
         modifier
             .height(30.dp)
-            .clip(RoundedCornerShape(Tokens.Radius.Capsule))
+            .clip(capsuleShape)
             .background(bg)
             .border(
                 1.dp,
-                if (active) Color.Transparent else Tokens.Color.BorderHairline,
-                RoundedCornerShape(Tokens.Radius.Capsule),
+                borderColor,
+                capsuleShape,
             )
             .then(
-                if (enabled) {
+                if (enabled && !isDropAvailable) {
                     Modifier
                         .hoverable(interaction)
                         .clickable(interactionSource = interaction, indication = null, onClick = onClick)
@@ -419,14 +596,14 @@ private fun CategoryFilterChip(
         MixText(
             text = label,
             style = Tokens.Type.Caption.toTextStyle().copy(
-                fontWeight = if (active) FontWeight.Medium else FontWeight.Normal,
+                fontWeight = if (accentFilled) FontWeight.Medium else FontWeight.Normal,
             ),
-            color = if (active) Tokens.Color.OnAccent else Tokens.Color.TextPrimary,
+            color = if (accentFilled) Tokens.Color.OnAccent else Tokens.Color.TextPrimary,
         )
         MixText(
             text = count.toString(),
             style = Tokens.Type.Micro.toTextStyle().copy(fontFeatureSettings = "tnum"),
-            color = if (active) Tokens.Color.OnAccent.copy(alpha = 0.88f) else Tokens.Color.TextTertiary,
+            color = if (accentFilled) Tokens.Color.OnAccent.copy(alpha = 0.88f) else Tokens.Color.TextTertiary,
         )
     }
 }
@@ -1129,7 +1306,12 @@ private fun UpdateFeedCard(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    val localCover = remember(entry.coverUrl) { CoverCache.localUri(entry.coverUrl) }
+    var localCover by remember(entry.coverUrl) { mutableStateOf(CoverCache.peekLocalUri(entry.coverUrl)) }
+    LaunchedEffect(entry.coverUrl, entry.source) {
+        if (localCover == null && !entry.coverUrl.isNullOrBlank()) {
+            localCover = CoverCache.resolve(entry.coverUrl, entry.source)
+        }
+    }
     val shape = RoundedCornerShape(Tokens.Radius.Card)
     Row(
         Modifier

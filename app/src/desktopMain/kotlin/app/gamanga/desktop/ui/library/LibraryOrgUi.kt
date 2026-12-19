@@ -429,7 +429,6 @@ internal fun LibraryFilterDrawer(
                                     }
                                     val selected = tag.id in selectedTagIds
                                     val isDragging = dragState.isDragging(tag.id)
-                                    val dragShadowPx = if (Tokens.Color.IsDark) 10f else 6f
                                     DrawerTagChip(
                                         label = tag.name,
                                         selected = selected,
@@ -445,14 +444,15 @@ internal fun LibraryFilterDrawer(
                                             .onGloballyPositioned { coords ->
                                                 dragState.updateChipBounds(tag.id, coords.boundsInParent())
                                             }
+                                            // CONSTRAINT: 仅在 graphicsLayer 做平移与微缩放，阴影改由 DrawerTagChip 以胶囊形状绘制，
+                                            // 避免默认 RectangleShape 的 shadowElevation 在 Skia 上产生矩形灰框残影。
                                             .graphicsLayer {
                                                 if (isDragging) {
                                                     translationX = dragState.dragDelta.x
                                                     translationY = dragState.dragDelta.y
-                                                    val s = if (reduced) 1f else 1.04f
+                                                    val s = if (reduced) 1f else 1.03f
                                                     scaleX = s
                                                     scaleY = s
-                                                    shadowElevation = dragShadowPx
                                                 }
                                             }
                                             .then(

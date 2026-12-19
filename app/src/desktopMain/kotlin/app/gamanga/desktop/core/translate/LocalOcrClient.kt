@@ -40,6 +40,22 @@ data class LocalOcrDetectedRegion(
     val inkColorArgb: Int? = null,
 )
 
+data class LocalPanelBox(
+    val index: Int,
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float,
+    val confidence: Float = 1f,
+)
+
+data class LocalPanelDetectReport(
+    val panels: List<LocalPanelBox>,
+    val providerUsed: String,
+    val elapsedMs: Long,
+    val suggestedRtl: Boolean? = null,
+)
+
 data class LocalOcrPageReport(
     val regions: List<LocalOcrDetectedRegion>,
     val providerUsed: String,
@@ -920,6 +936,104 @@ object LocalOcrClient {
         writer = null
         reader = null
         process = null
+    }
+
+    /**
+     * 通过进程内 ABI v3 `gamanga_ai_detect_panels_mem` 检测漫画分格；若 DLL 未安装或低于 ABI v3 则返回 null 供调用方回退纯 Kotlin 检测。
+     */
+    suspend fun detectPanelsFromBytes(
+        imageBytes: ByteArray,
+        rtl: Boolean,
+        useGpu: Boolean = LocalOcrStore.settings.value.gpuAcceleration,
+        confidenceThreshold: Float = 0.40f,
+        maxSide: Int = 1024,
+    ): LocalPanelDetectReport? = withContext(Dispatchers.IO) {
+        if (imageBytes.isEmpty()) return@withContext null
+        val loaded = LocalOcrNativeBridge.ensureLoaded() ?: return@withContext null
+        if (!loaded.hasDetectPanelsMem || !LocalOcrNativeBridge.supportsDetectPanelsMemoryApi()) {
+            return@withContext null
+        }
+        if (!tryEnterNativeCall()) return@withContext null
+        var scheduleIdle = false
+        try {
+            val panelModelFile = File(LocalOcrPluginManager.translateDir(), "models/panel/panel_detector.onnx")
+            val modelPath = if (panelModelFile.isFile) panelModelFile.absolutePath else ""
+            val effectiveGpu = modelPath.isNotEmpty() && LocalOcrNativeBridge.gpuSentinel.effectiveGpu(useGpu)
+            val reqJson = buildJsonObject {
+                put("model_path", modelPath)
+                put("gpu", effectiveGpu)
+                put("rtl", rtl)
+                put("confidence_threshold", confidenceThreshold)
+                put("max_side", maxSide)
+            }.toString()
+            nativePipelinePermits.withPermit {
+                cancelIdleShutdownLocked()
+                lifecycleGeneration.incrementAndGet()
+                val armed = LocalOcrNativeBridge.gpuSentinel.beginGpuCall(effectiveGpu, scope = "panel")
+                var usedGpu = false
+                try {
+                    val rawLine = LocalOcrNativeBridge.detectPanelsMem(reqJson, imageBytes)
+                    val report = parseDetectPanelsResponse(rawLine)
+                    usedGpu = effectiveGpu && isGpuProviderLabel(report.providerUsed)
+                    scheduleIdle = modelPath.isNotEmpty()
+                    report
+                } finally {
+                    LocalOcrNativeBridge.gpuSentinel.endGpuCall(
+                        armed = armed,
+                        usedGpu = usedGpu,
+                        scope = "panel",
+                        verifyOnSuccess = usedGpu,
+                    )
+                }
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            AppLog.w("LocalOcr", "原生分格检测失败，回退内置切分：${t.message}")
+            null
+        } finally {
+            if (inFlightNativeCalls.decrementAndGet() == 0 && scheduleIdle) {
+                scheduleIdleShutdownLocked(LocalOcrStore.settings.value.idleShutdownMinutes)
+            }
+        }
+    }
+
+    internal fun parseDetectPanelsResponse(rawLine: String): LocalPanelDetectReport {
+        val root = json.parseToJsonElement(rawLine).jsonObject
+        val ok = root["ok"]?.jsonPrimitive?.booleanOrNull ?: false
+        if (!ok) {
+            val err = root["error"]?.jsonPrimitive?.contentOrNull ?: "本地分格检测失败"
+            throw IllegalStateException(err)
+        }
+        val provider = root["provider"]?.jsonPrimitive?.contentOrNull ?: "classic"
+        val elapsedMs = root["elapsed_ms"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: 0L
+        val arr = (root["panels"] as? JsonArray) ?: JsonArray(emptyList())
+        val panels = arr.mapIndexedNotNull { idx, el ->
+            val obj = el as? JsonObject ?: return@mapIndexedNotNull null
+            val b = (obj["box"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.floatOrNull }
+                ?: return@mapIndexedNotNull null
+            if (b.size != 4) return@mapIndexedNotNull null
+            val l = b[0].coerceIn(0f, 1f)
+            val t = b[1].coerceIn(0f, 1f)
+            val r = b[2].coerceIn(0f, 1f)
+            val bt = b[3].coerceIn(0f, 1f)
+            if (r <= l || bt <= t) return@mapIndexedNotNull null
+            LocalPanelBox(
+                index = obj["index"]?.jsonPrimitive?.intOrNull ?: idx,
+                left = l,
+                top = t,
+                right = r,
+                bottom = bt,
+                confidence = obj["confidence"]?.jsonPrimitive?.floatOrNull ?: 1f,
+            )
+        }
+        val suggestedRtl = root["suggested_rtl"]?.jsonPrimitive?.booleanOrNull
+        return LocalPanelDetectReport(
+            panels = panels,
+            providerUsed = provider,
+            elapsedMs = elapsedMs,
+            suggestedRtl = suggestedRtl,
+        )
     }
 
     internal fun parseAnalyzeResponse(rawLine: String): LocalOcrPageReport {

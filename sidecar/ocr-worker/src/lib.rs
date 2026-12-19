@@ -1,8 +1,10 @@
 pub mod onnx_dml_fix;
+pub mod panel;
 pub mod pipeline;
 pub mod upscale;
 pub mod worker;
 
+pub use panel::PanelBox;
 pub use worker::DetectedRegion;
 
 use std::ffi::{CStr, CString};
@@ -14,8 +16,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use worker::{
-    handle_analyze_mem_locked, handle_json_command_locked, handle_upscale_mem_locked,
-    WorkerResponse, WorkerState,
+    handle_analyze_mem_locked, handle_detect_panels_mem_locked, handle_json_command_locked,
+    handle_upscale_mem_locked, WorkerResponse, WorkerState,
 };
 
 static IN_PROCESS_STATE: OnceLock<Mutex<WorkerState>> = OnceLock::new();
@@ -41,9 +43,10 @@ fn to_c_string_ptr(s: impl Into<String>) -> *mut c_char {
 /// C-ABI version identifier for host compatibility checks.
 /// v1: file-path JSON-RPC (`gamanga_ai_call`).
 /// v2: adds zero-copy memory buffer FFI (`gamanga_ai_upscale_mem`, `gamanga_ai_analyze_mem`, `gamanga_ai_free_buf`).
+/// v3: adds in-memory manga panel detection FFI (`gamanga_ai_detect_panels_mem`).
 #[no_mangle]
 pub extern "C" fn gamanga_ai_abi_version() -> i32 {
-    2
+    3
 }
 
 /// Diagnostic counter of live native byte buffers awaiting `gamanga_ai_free_buf`.
@@ -334,7 +337,7 @@ pub unsafe extern "C" fn gamanga_ai_analyze_mem(
         handle_analyze_mem_locked(global_state(), &req_str, img_slice)
     }));
 
-    match outcome {
+    panic::catch_unwind(AssertUnwindSafe(|| match outcome {
         Ok(resp_json) => to_c_string_ptr(&resp_json),
         Err(payload) => {
             recover_and_unload_on_panic();
@@ -350,7 +353,71 @@ pub unsafe extern "C" fn gamanga_ai_analyze_mem(
             .unwrap_or_default();
             to_c_string_ptr(&resp)
         }
-    }
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+/// Detect manga panels directly from encoded image bytes in memory and sort them in reading order.
+/// Caller MUST release the returned JSON string via `gamanga_ai_free_str`.
+///
+/// # Safety
+/// `req_json` must be a valid NUL-terminated UTF-8 string; `img_ptr` must be valid for `img_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn gamanga_ai_detect_panels_mem(
+    req_json: *const c_char,
+    img_ptr: *const u8,
+    img_len: u64,
+) -> *mut c_char {
+    let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
+        if req_json.is_null() || img_ptr.is_null() || img_len == 0 {
+            return serde_json::to_string(&WorkerResponse::err(
+                None,
+                "Null or empty input passed to gamanga_ai_detect_panels_mem".to_string(),
+            ))
+            .unwrap_or_default();
+        }
+        let len_usize = match usize::try_from(img_len) {
+            Ok(n) if n <= isize::MAX as usize => n,
+            _ => {
+                return serde_json::to_string(&WorkerResponse::err(
+                    None,
+                    "Image length exceeds platform limit".to_string(),
+                ))
+                .unwrap_or_default();
+            }
+        };
+        let req_str = match unsafe { CStr::from_ptr(req_json) }.to_str() {
+            Ok(s) => s.to_string(),
+            Err(e) => {
+                return serde_json::to_string(&WorkerResponse::err(
+                    None,
+                    format!("Invalid UTF-8 in detect_panels_mem request: {}", e),
+                ))
+                .unwrap_or_default();
+            }
+        };
+        let img_slice = unsafe { std::slice::from_raw_parts(img_ptr, len_usize) };
+        handle_detect_panels_mem_locked(global_state(), &req_str, img_slice)
+    }));
+
+    panic::catch_unwind(AssertUnwindSafe(|| match outcome {
+        Ok(resp_json) => to_c_string_ptr(&resp_json),
+        Err(payload) => {
+            recover_and_unload_on_panic();
+            let panic_msg = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown native panic".to_string());
+            let resp = serde_json::to_string(&WorkerResponse::err(
+                None,
+                format!("Native Rust detect_panels_mem panicked safely: {}", panic_msg),
+            ))
+            .unwrap_or_default();
+            to_c_string_ptr(&resp)
+        }
+    }))
+    .unwrap_or(std::ptr::null_mut())
 }
 
 #[cfg(test)]
@@ -359,7 +426,7 @@ mod tests {
 
     #[test]
     fn ffi_ping_and_unload_roundtrip() {
-        assert_eq!(gamanga_ai_abi_version(), 2);
+        assert_eq!(gamanga_ai_abi_version(), 3);
         let req = CString::new(r#"{"cmd":"ping"}"#).unwrap();
         let ptr = unsafe { gamanga_ai_call(req.as_ptr()) };
         assert!(!ptr.is_null());
@@ -444,6 +511,20 @@ mod tests {
         let r4 = unsafe { CStr::from_ptr(p4) }.to_str().unwrap().to_string();
         unsafe { gamanga_ai_free_str(p4) };
         assert!(r4.contains(r#""ok":false"#));
+
+        let p5 = unsafe { gamanga_ai_detect_panels_mem(std::ptr::null(), std::ptr::null(), 0) };
+        assert!(!p5.is_null());
+        let r5 = unsafe { CStr::from_ptr(p5) }.to_str().unwrap().to_string();
+        unsafe { gamanga_ai_free_str(p5) };
+        assert!(r5.contains(r#""ok":false"#));
+
+        let p6 = unsafe {
+            gamanga_ai_detect_panels_mem(req.as_ptr(), garbage.as_ptr(), garbage.len() as u64)
+        };
+        assert!(!p6.is_null());
+        let r6 = unsafe { CStr::from_ptr(p6) }.to_str().unwrap().to_string();
+        unsafe { gamanga_ai_free_str(p6) };
+        assert!(r6.contains(r#""ok":false"#));
     }
 
     #[test]

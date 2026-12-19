@@ -30,6 +30,8 @@ data class AppModeSettings(
     val showShelfCategories: Boolean = true,
     val showFavorites: Boolean = true,
     val searchAsSecondaryPage: Boolean = false,
+    val dockHiddenItems: Set<String> = emptySet(),
+    val dockOrder: List<String> = emptyList(),
 ) {
     companion object {
         const val KEY_PURE_LOCAL_MODE = "ui.pureLocalMode"
@@ -37,38 +39,79 @@ data class AppModeSettings(
         const val KEY_SHOW_SHELF_CATEGORIES = "ui.showShelfCategories"
         const val KEY_SHOW_FAVORITES = "ui.showFavorites"
         const val KEY_SEARCH_AS_SECONDARY_PAGE = "ui.searchAsSecondaryPage"
+        const val KEY_DOCK_HIDDEN_ITEMS = "ui.dockHiddenItems"
+        const val KEY_DOCK_ORDER = "ui.dockOrder"
     }
 }
+
+/** 底部 Dock 永久常驻项（不可隐藏）：仅「书架」与「设置」。 */
+internal val LOCKED_DOCK_ITEMS: Set<NavItem> = setOf(NavItem.LIBRARY, NavItem.SETTINGS)
+
+internal fun defaultDockItemsFor(pureLocalMode: Boolean): List<NavItem> = if (pureLocalMode) {
+    listOf(
+        NavItem.LIBRARY,
+        NavItem.FAVORITES,
+        NavItem.LOCAL_LIBRARY,
+        NavItem.DOWNLOADS,
+        NavItem.STATS,
+        NavItem.SETTINGS,
+    )
+} else {
+    listOf(
+        NavItem.LIBRARY,
+        NavItem.FAVORITES,
+        NavItem.BROWSE,
+        NavItem.HISTORY,
+        NavItem.DOWNLOADS,
+        NavItem.STATS,
+        NavItem.SETTINGS,
+    )
+}
+
+internal fun orderedDockCandidatesFor(settings: AppModeSettings): List<NavItem> {
+    val defaults = defaultDockItemsFor(settings.pureLocalMode)
+    if (settings.dockOrder.isEmpty()) return defaults
+    val allowed = defaults.toSet()
+    val result = ArrayList<NavItem>(defaults.size)
+    for (name in settings.dockOrder) {
+        val item = runCatching { NavItem.valueOf(name) }.getOrNull() ?: continue
+        if (item in allowed && item !in result) {
+            result += item
+        }
+    }
+    for (item in defaults) {
+        if (item !in result) result += item
+    }
+    return result
+}
+
+internal fun isDockItemHidden(item: NavItem, settings: AppModeSettings): Boolean {
+    if (item in LOCKED_DOCK_ITEMS) return false
+    if (item == NavItem.FAVORITES && !settings.showFavorites) return true
+    return item.name in settings.dockHiddenItems
+}
+
+/** 正常模式下右侧独立「本地书库」圆钮是否显示（受可开关隐藏控制）。 */
+internal fun isLocalLibraryDockButtonVisible(settings: AppModeSettings): Boolean =
+    !settings.pureLocalMode && NavItem.LOCAL_LIBRARY.name !in settings.dockHiddenItems
 
 /** 判断漫画源是否属于本地书库或局域网自建书库（纯本地模式下始终保留）。 */
 internal fun isLocalOrSelfHostedSource(type: SourceType): Boolean =
     type == SourceType.LOCAL || type in SourceConfig.SELF_HOSTED_TYPES
 
 /**
- * 按当前模式计算底部胶囊 Dock 内展示的一级导航项。
+ * 按当前模式与菜单栏定制配置计算底部胶囊 Dock 内展示的一级导航项。
  *
- * CONSTRAINT: 底部 Dock 瘦身仅针对纯本地看书模式；正常模式默认 6 项（含收藏，关闭收藏开关时为 5 项），
- * 纯本地模式默认 5 项（含收藏，关闭收藏开关时为 4 项）。
+ * CONSTRAINT: 仅 [NavItem.LIBRARY] 与 [NavItem.SETTINGS] 永久常驻，其余项（含纯本地模式下的
+ * [NavItem.LOCAL_LIBRARY] 与 [NavItem.STATS]）均可隐藏与自定义排序。
  */
-internal fun visibleDockItemsFor(settings: AppModeSettings): List<NavItem> = buildList {
-    add(NavItem.LIBRARY)
-    if (settings.showFavorites) add(NavItem.FAVORITES)
-    if (settings.pureLocalMode) {
-        add(NavItem.LOCAL_LIBRARY)
-        add(NavItem.DOWNLOADS)
-        add(NavItem.SETTINGS)
-    } else {
-        add(NavItem.BROWSE)
-        add(NavItem.HISTORY)
-        add(NavItem.DOWNLOADS)
-        add(NavItem.SETTINGS)
-    }
-}
+internal fun visibleDockItemsFor(settings: AppModeSettings): List<NavItem> =
+    orderedDockCandidatesFor(settings).filterNot { isDockItemHidden(it, settings) }
 
 /** 当模式或模块开关变化时，将不可用的当前导航页平滑回退到书架页。 */
 internal fun sanitizeNavForMode(current: NavItem, settings: AppModeSettings): NavItem = when {
     current == NavItem.RECOMMEND && !settings.showRecommend -> NavItem.LIBRARY
-    current == NavItem.FAVORITES && !settings.showFavorites -> NavItem.LIBRARY
+    current == NavItem.FAVORITES && isDockItemHidden(NavItem.FAVORITES, settings) -> NavItem.LIBRARY
     settings.pureLocalMode && (current == NavItem.BROWSE || current == NavItem.HISTORY) -> NavItem.LIBRARY
     !settings.pureLocalMode && current == NavItem.LOCAL_LIBRARY -> NavItem.LIBRARY
     else -> current
@@ -138,12 +181,26 @@ object AppModeStore {
     fun isPureLocalMode(): Boolean = _settings.value.pureLocalMode
 
     fun loadFrom(repository: LibraryRepository) {
+        val rawHidden = repository.getPref(AppModeSettings.KEY_DOCK_HIDDEN_ITEMS)
+            .orEmpty()
+            .split(',')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && it != NavItem.LIBRARY.name && it != NavItem.SETTINGS.name }
+            .toSet()
+        val rawOrder = repository.getPref(AppModeSettings.KEY_DOCK_ORDER)
+            .orEmpty()
+            .split(',')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
         _settings.value = AppModeSettings(
             pureLocalMode = repository.getPref(AppModeSettings.KEY_PURE_LOCAL_MODE) == "1",
             showRecommend = repository.getPref(AppModeSettings.KEY_SHOW_RECOMMEND) != "0",
             showShelfCategories = repository.getPref(AppModeSettings.KEY_SHOW_SHELF_CATEGORIES) != "0",
             showFavorites = repository.getPref(AppModeSettings.KEY_SHOW_FAVORITES) != "0",
             searchAsSecondaryPage = repository.getPref(AppModeSettings.KEY_SEARCH_AS_SECONDARY_PAGE) == "1",
+            dockHiddenItems = rawHidden,
+            dockOrder = rawOrder,
         )
     }
 
@@ -151,7 +208,15 @@ object AppModeStore {
         repository: LibraryRepository,
         transform: (AppModeSettings) -> AppModeSettings,
     ): AppModeSettings {
-        val next = transform(_settings.value)
+        val rawNext = transform(_settings.value)
+        val sanitizedHidden = rawNext.dockHiddenItems
+            .filterNot { it == NavItem.LIBRARY.name || it == NavItem.SETTINGS.name }
+            .toSet()
+        val sanitizedOrder = rawNext.dockOrder.filter { it.isNotBlank() }.distinct()
+        val next = rawNext.copy(
+            dockHiddenItems = sanitizedHidden,
+            dockOrder = sanitizedOrder,
+        )
         _settings.value = next
         repository.setPrefAsync(
             AppModeSettings.KEY_PURE_LOCAL_MODE,
@@ -172,6 +237,14 @@ object AppModeStore {
         repository.setPrefAsync(
             AppModeSettings.KEY_SEARCH_AS_SECONDARY_PAGE,
             if (next.searchAsSecondaryPage) "1" else "0",
+        )
+        repository.setPrefAsync(
+            AppModeSettings.KEY_DOCK_HIDDEN_ITEMS,
+            next.dockHiddenItems.sorted().joinToString(","),
+        )
+        repository.setPrefAsync(
+            AppModeSettings.KEY_DOCK_ORDER,
+            next.dockOrder.joinToString(","),
         )
         return next
     }

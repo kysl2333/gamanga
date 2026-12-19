@@ -159,9 +159,16 @@ internal fun GeneralSettingsSection(
             help = "关闭后隐藏底部 Dock 中书架右侧的爱心「收藏」图标（已收藏的数据仍会保留）。",
         ) {
             SettingsSwitch(
-                checked = appMode.showFavorites,
+                checked = appMode.showFavorites && app.gamanga.desktop.ui.shell.NavItem.FAVORITES.name !in appMode.dockHiddenItems,
                 onCheckedChange = { checked ->
-                    AppModeStore.update(repository) { it.copy(showFavorites = checked) }
+                    AppModeStore.update(repository) { current ->
+                        val nextHidden = if (checked) {
+                            current.dockHiddenItems - app.gamanga.desktop.ui.shell.NavItem.FAVORITES.name
+                        } else {
+                            current.dockHiddenItems + app.gamanga.desktop.ui.shell.NavItem.FAVORITES.name
+                        }
+                        current.copy(showFavorites = checked, dockHiddenItems = nextHidden)
+                    }
                     say(
                         if (checked) "已显示收藏夹入口"
                         else "已隐藏收藏夹入口",
@@ -222,6 +229,14 @@ internal fun GeneralSettingsSection(
             )
         }
     }
+
+    Spacer(Modifier.height(12.dp))
+
+    DockCustomizationCard(
+        appMode = appMode,
+        repository = repository,
+        say = say,
+    )
 
     Spacer(Modifier.height(12.dp))
 

@@ -44,6 +44,7 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.net.URI
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
@@ -1312,8 +1313,11 @@ class DownloadManager(
                     fetched
                 }
                 if (!updateIfCurrentRun(id, runId) { it.copy(status = DownloadStatus.DOWNLOADING, pageCount = pages.size) }) return
-                // 2) 断点续传：按页序索引匹配并去重已落盘有效页，防止链接扩展名变更或历史混存重复下载。
+                // 2) 断点续传：先清理上次异常中断残留的 .tmp 临时文件，再按页序索引匹配并去重已落盘有效页，防止链接扩展名变更或历史混存重复下载。
                 Files.createDirectories(dir)
+                dir.toFile().listFiles()
+                    ?.filter { it.isFile && it.name.endsWith(".tmp") && it.name.startsWith(".") }
+                    ?.forEach { runCatching { it.delete() } }
                 val existingFiles = dedupIndexedPageFiles(dir, maxPages = pages.size)
                 val existingIndices = existingFiles.mapNotNullTo(HashSet(existingFiles.size)) {
                     it.nameWithoutExtension.toIntOrNull()
@@ -1341,12 +1345,30 @@ class DownloadManager(
                     }
                     val stillActiveBeforeWrite = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]?.isActive != false
                     if (!stillActiveBeforeWrite || !isCurrentRun(id, runId)) return false
-                    Files.write(
-                        dir.resolve(fileName),
-                        data,
-                        StandardOpenOption.CREATE,
-                        StandardOpenOption.TRUNCATE_EXISTING
-                    )
+                    // CONSTRAINT: 页文件先写同目录临时文件再原子重命名，防止中途断电或强杀留下非空截断文件被续传误判为已完成。
+                    val targetFile = dir.resolve(fileName)
+                    val tmpFile = dir.resolve(".$fileName.$runId.tmp")
+                    try {
+                        Files.write(
+                            tmpFile,
+                            data,
+                            StandardOpenOption.CREATE,
+                            StandardOpenOption.TRUNCATE_EXISTING,
+                        )
+                        try {
+                            Files.move(
+                                tmpFile,
+                                targetFile,
+                                StandardCopyOption.ATOMIC_MOVE,
+                                StandardCopyOption.REPLACE_EXISTING,
+                            )
+                        } catch (_: AtomicMoveNotSupportedException) {
+                            Files.move(tmpFile, targetFile, StandardCopyOption.REPLACE_EXISTING)
+                        }
+                    } catch (writeErr: Throwable) {
+                        runCatching { Files.deleteIfExists(tmpFile) }
+                        throw writeErr
+                    }
                     bytes.addAndGet(data.size.toLong())
                     recordRate(data.size.toLong())
                     val n = done.incrementAndGet()
@@ -1539,48 +1561,78 @@ class DownloadManager(
      * **不是**书架条目 —— 移出书架是软移出（只翻 `inLibrary`），下载缓存必须留着。
      */
     private fun cleanupOrphans(liveMangaIds: Set<String>) {
-        // 目录名是 sanitize 过的，比对时用同一套规则且在 Windows 下大小写不敏感
-        val liveDirKeys = liveMangaIds.mapTo(HashSet()) { dirKey(sanitizePathSegment(it)) }
-        val dbOrphanRows = withDb {
-            queries.selectAllDownloads().executeAsList().filter { it.mangaId !in liveMangaIds }
-        }
-        val staleMirrorTasks = _tasks.value.values.filter { it.mangaId !in liveMangaIds }
-
-        // CONSTRAINT: 绝不通过遍历 rootDir 差集授权删除；仅允许清理在登记表、DB 或任务镜像中
-        // 确有应用归属记录的孤儿漫画目录，旧目录中无可靠归属的旁路内容一律原样保留。
-        val ownedCandidates = buildSet {
-            addAll(snapshotOwnedMangaDirs())
-            dbOrphanRows.forEach { add(sanitizePathSegment(it.mangaId)) }
-            staleMirrorTasks.forEach { add(sanitizePathSegment(it.mangaId)) }
-        }.filter { it.isNotEmpty() && dirKey(it) !in liveDirKeys }
-
-        if (hasValidMarker(rootDir)) {
-            val removed = mutableListOf<String>()
-            ownedCandidates.forEach { dirName ->
-                val child = rootDir.resolve(dirName)
-                if (Files.exists(child, LinkOption.NOFOLLOW_LINKS)) {
-                    SafeFileOps.deleteTreeSafelyNoFollow(child, boundaryRoot = rootDir)
+        // CONSTRAINT: 先在互斥锁内检测 relocate 状态并取消在途孤儿下载协程，锁外等待协程退出后再删盘，
+        // 避免在途 downloadOnePage 重建已删目录或与 relocate 并发操作同一目录。
+        val orphanJobs = synchronized(this) {
+            if (relocating) return
+            val staleTaskIds = _tasks.value.values
+                .filter { it.mangaId !in liveMangaIds }
+                .mapTo(HashSet()) { it.id }
+            synchronized(queue) {
+                if (staleTaskIds.isNotEmpty()) {
+                    queue.removeAll(staleTaskIds)
                 }
-                if (!Files.exists(child, LinkOption.NOFOLLOW_LINKS)) {
-                    removed += dirName
+                val jobs = mutableListOf<Job>()
+                activeRuns.entries.forEach { (taskId, active) ->
+                    val isOrphan = taskId in staleTaskIds ||
+                        _tasks.value[taskId]?.mangaId?.let { it !in liveMangaIds } == true
+                    if (isOrphan) {
+                        activeRuns.remove(taskId, active)
+                        active.job.cancel()
+                        jobs += active.job
+                    }
                 }
+                jobs
             }
-            unregisterOwnedMangaDirs(removed)
-        } else {
-            AppLog.w("Download", "cleanupOrphans skipped disk sweep: no valid marker in $rootDir")
         }
+        if (orphanJobs.isNotEmpty()) {
+            runBlocking { orphanJobs.forEach { runCatching { it.join() } } }
+        }
+        synchronized(this) {
+            if (relocating) return
+            // 目录名是 sanitize 过的，比对时用同一套规则且在 Windows 下大小写不敏感
+            val liveDirKeys = liveMangaIds.mapTo(HashSet()) { dirKey(sanitizePathSegment(it)) }
+            val dbOrphanRows = withDb {
+                queries.selectAllDownloads().executeAsList().filter { it.mangaId !in liveMangaIds }
+            }
+            val staleMirrorTasks = _tasks.value.values.filter { it.mangaId !in liveMangaIds }
 
-        withDb {
-            dbOrphanRows.forEach { queries.deleteDownload(it.id) }
-        }
-        val staleMirrorIds = staleMirrorTasks.map { it.id }
-        if (staleMirrorIds.isNotEmpty()) {
-            _tasks.update { map -> map - staleMirrorIds.toSet() }
-            _pausedTasks.update { set -> set - staleMirrorIds.toSet() }
-            if (_tasks.value.values.none { it.status == DownloadStatus.QUEUED || it.status == DownloadStatus.DOWNLOADING }) {
-                paused = false
+            // CONSTRAINT: 绝不通过遍历 rootDir 差集授权删除；仅允许清理在登记表、DB 或任务镜像中
+            // 确有应用归属记录的孤儿漫画目录，旧目录中无可靠归属的旁路内容一律原样保留。
+            val ownedCandidates = buildSet {
+                addAll(snapshotOwnedMangaDirs())
+                dbOrphanRows.forEach { add(sanitizePathSegment(it.mangaId)) }
+                staleMirrorTasks.forEach { add(sanitizePathSegment(it.mangaId)) }
+            }.filter { it.isNotEmpty() && dirKey(it) !in liveDirKeys }
+
+            if (hasValidMarker(rootDir)) {
+                val removed = mutableListOf<String>()
+                ownedCandidates.forEach { dirName ->
+                    val child = rootDir.resolve(dirName)
+                    if (Files.exists(child, LinkOption.NOFOLLOW_LINKS)) {
+                        SafeFileOps.deleteTreeSafelyNoFollow(child, boundaryRoot = rootDir)
+                    }
+                    if (!Files.exists(child, LinkOption.NOFOLLOW_LINKS)) {
+                        removed += dirName
+                    }
+                }
+                unregisterOwnedMangaDirs(removed)
+            } else {
+                AppLog.w("Download", "cleanupOrphans skipped disk sweep: no valid marker in $rootDir")
             }
-            persistPauseState()
+
+            withDb {
+                dbOrphanRows.forEach { queries.deleteDownload(it.id) }
+            }
+            val staleMirrorIds = staleMirrorTasks.map { it.id }
+            if (staleMirrorIds.isNotEmpty()) {
+                _tasks.update { map -> map - staleMirrorIds.toSet() }
+                _pausedTasks.update { set -> set - staleMirrorIds.toSet() }
+                if (_tasks.value.values.none { it.status == DownloadStatus.QUEUED || it.status == DownloadStatus.DOWNLOADING }) {
+                    paused = false
+                }
+                persistPauseState()
+            }
         }
     }
 

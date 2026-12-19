@@ -429,7 +429,7 @@ internal fun AboutSettingsSection(
     SettingsCollapsibleCard(
         title = "许可与第三方组件",
         cardKey = "about.licenses",
-        summary = "Apache License 2.0 · 7 个开源组件与字体",
+        summary = "Apache License 2.0 · 15 个开源组件与字体",
         help = "本程序不提供、不托管、不分发任何漫画内容，仅作为本地阅读与管理工具。",
         defaultExpanded = false,
     ) {
@@ -444,6 +444,22 @@ internal fun AboutSettingsSection(
         AboutComponent("SQLDelight", "Apache License 2.0 · 本地数据库")
         SettingsDivider()
         AboutComponent("JCEF / jcefmaven", "BSD 3-Clause · 内嵌 Chromium")
+        SettingsDivider()
+        AboutComponent("Apache Commons Compress", "Apache License 2.0 · 归档压缩支持")
+        SettingsDivider()
+        AboutComponent("Apache PDFBox", "Apache License 2.0 · PDF 解析回退")
+        SettingsDivider()
+        AboutComponent("XZ for Java (tukaani)", "Public Domain / 0BSD · LZMA/XZ 解压")
+        SettingsDivider()
+        AboutComponent("junrar", "UnRAR Freeware · RAR/CBR 解压")
+        SettingsDivider()
+        AboutComponent("ONNX Runtime / ort", "MIT / Apache License 2.0 · 本地 AI 推理与超分")
+        SettingsDivider()
+        AboutComponent("PDFium / pdfium-render", "BSD 3-Clause / Apache License 2.0 · 原生 PDF 渲染")
+        SettingsDivider()
+        AboutComponent("jxl-oxide / image / fast_image_resize", "MIT / Apache License 2.0 · 图像解码与缩放")
+        SettingsDivider()
+        AboutComponent("sevenz-rust2 / zip-rs / encoding_rs", "Apache License 2.0 / MIT · 原生流式归档引擎")
         SettingsDivider()
         AboutComponent("MiSans", "小米免费商用许可 · 正文字体")
         SettingsDivider()
@@ -496,12 +512,7 @@ private fun AboutIdentity(version: String) {
             Spacer(Modifier.height(3.dp))
             MixText("Gamanga · 桌面漫画阅读器", fontSize = 12.sp, color = Tokens.Color.TextSecondary)
         }
-        Box(
-            Modifier.clip(RoundedCornerShape(6.dp)).background(Tokens.Color.AccentSoft)
-                .padding(horizontal = 8.dp, vertical = 3.dp)
-        ) {
-            MixText(version, color = Tokens.Color.AccentText, fontSize = 11.sp)
-        }
+        MixText(version, color = Tokens.Color.TextTertiary, fontSize = 12.sp)
     }
 }
 

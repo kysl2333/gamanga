@@ -32,6 +32,32 @@ class DetailCoverPreviewMathTest {
     }
 
     @Test
+    fun clampOffsetAllowsFreeDragAt100PercentScale() {
+        val clamped = CoverPreviewTransform.clampOffset(
+            offset = Offset(180f, -120f),
+            scale = CoverPreviewTransform.MIN_SCALE,
+            fitWidth = 400f,
+            fitHeight = 600f,
+            viewportWidth = 1000f,
+            viewportHeight = 800f,
+        )
+        assertEquals(180f, clamped.x, 0.01f)
+        assertEquals(-120f, clamped.y, 0.01f)
+
+        val overDragged = CoverPreviewTransform.clampOffset(
+            offset = Offset(900f, -900f),
+            scale = CoverPreviewTransform.MIN_SCALE,
+            fitWidth = 400f,
+            fitHeight = 600f,
+            viewportWidth = 1000f,
+            viewportHeight = 800f,
+        )
+        // X: max(-300, 300, 140) = 300; Y: max(-100, 100, 210) = 210
+        assertEquals(300f, overDragged.x, 0.01f)
+        assertEquals(-210f, overDragged.y, 0.01f)
+    }
+
+    @Test
     fun clampOffsetAllowsFreeDragWithinViewportAndBoundsOverflowedAxis() {
         val clamped = CoverPreviewTransform.clampOffset(
             offset = Offset(500f, -500f),

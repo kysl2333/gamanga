@@ -31,10 +31,7 @@ import kotlinx.coroutines.sync.withPermit
  * 预加载窗口。一个 UI 修饰都不放在这里。
  */
 
-/** 预加载窗口：当前页往后提前烘进 ImageCache 的页数。
- *
- * 用户实测「加载看着难受」要求预加载 5-10 页。8 页是阅读流畅与源站配额间的
- * 折中——Komiic 图片按账号日限额，预加载了不看的页会白烧额度。 */
+/** 预加载窗口：当前页往后提前缓存进 ImageCache 的页数（兼顾翻页流畅度与源站日配额）。 */
 private const val PREFETCH_AHEAD = 8
 
 /** 预加载并发度。 */
@@ -349,9 +346,7 @@ internal fun ReaderPrefetch(
     val prefetchStart = remember(pages, mode) { MutableStateFlow(-1) }
 
     LaunchedEffect(pages, mode, isLocal, isSelfHosted, isQuotaLimited, maxDecodeSide, maxDecodePixels) {
-        // **必须先把 pages 快照成本地 val**：它是 Compose state，在长生命周期的
-        // 循环里读会拿到"未来值"——换话瞬间被清空，`coerceIn(0, lastIndex=-1)`
-        // 直接抛 "Cannot coerce value to an empty range"（23:16 线上崩溃 ）。
+        // CONSTRAINT: 必须先将 Compose state pages 快照为本地 val，防止换话清空时 coerceIn 遇到空区间抛异常。
         val list = pages
         if (list.isEmpty()) return@LaunchedEffect
         // 大页数条漫（如 PDF 横切条漫 100~250 切片/话）一屏同时展示 2~4 页，

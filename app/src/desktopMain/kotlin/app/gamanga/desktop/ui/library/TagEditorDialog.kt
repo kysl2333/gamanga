@@ -62,6 +62,8 @@ import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
 import app.gamanga.desktop.ui.theme.pressScale
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 /** 详情页统一纯净标签栏（纯图标编辑按钮 + Tooltip）。 */
@@ -164,6 +166,8 @@ internal fun TagEditorDialog(
     var bgmError by remember { mutableStateOf<String?>(null) }
     var bgmResults by remember { mutableStateOf<List<BangumiClient.Item>>(emptyList()) }
     var bgmPicked by remember { mutableStateOf<BangumiClient.Item?>(null) }
+    var bgmSearchJob by remember { mutableStateOf<Job?>(null) }
+    var bgmSearchGen by remember { mutableStateOf(0) }
     val scope = rememberCoroutineScope()
 
     fun commitNewTagInput() {
@@ -196,21 +200,27 @@ internal fun TagEditorDialog(
     fun searchBgm() {
         val kw = bgmQuery.trim()
         if (kw.isEmpty()) return
+        bgmSearchJob?.cancel()
+        val gen = ++bgmSearchGen
         bgmLoading = true
         bgmError = null
         bgmPicked = null
-        scope.launch {
+        bgmSearchJob = scope.launch {
             try {
-                bgmResults = BangumiClient.search(keyword = kw, sort = "match").items.take(8)
-                if (bgmResults.isEmpty()) bgmError = "未找到匹配的 Bangumi 条目"
+                val found = BangumiClient.search(keyword = kw, sort = "match").items.take(8)
+                if (gen != bgmSearchGen) return@launch
+                bgmResults = found
+                if (found.isEmpty()) bgmError = "未找到匹配的 Bangumi 条目"
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: BangumiClient.AuthException) {
-                bgmError = e.message
+                if (gen == bgmSearchGen) bgmError = e.message
             } catch (e: BangumiClient.NetworkException) {
-                bgmError = e.message
+                if (gen == bgmSearchGen) bgmError = e.message
             } catch (e: Throwable) {
-                bgmError = "搜索失败：${e.message ?: "请稍后重试"}"
+                if (gen == bgmSearchGen) bgmError = "搜索失败：${e.message ?: "请稍后重试"}"
             } finally {
-                bgmLoading = false
+                if (gen == bgmSearchGen) bgmLoading = false
             }
         }
     }

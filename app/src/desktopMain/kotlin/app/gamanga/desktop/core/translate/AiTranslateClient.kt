@@ -33,6 +33,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import java.io.BufferedReader
 import java.io.File
+import java.io.IOException
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.net.URI
@@ -665,6 +666,11 @@ object AiTranslateClient {
                                         onProgress(clipStreamPreview(mergedThink), clipStreamPreview(cleanC))
                                     }
                                 } else if (!sawSseLine) {
+                                    // CONSTRAINT: 非 SSE 回退缓冲必须施加硬上限，防止异常响应无界增长触发 OOM。
+                                    val projected = nonSseBuf.length.toLong() + line.length.toLong() + 1L
+                                    if (projected > JSON_BODY_MAX_BYTES.toLong()) {
+                                        throw IOException("响应正文超过允许上限（>${JSON_BODY_MAX_BYTES} 字节）")
+                                    }
                                     nonSseBuf.append(line).append('\n')
                                 }
                             }
@@ -1017,6 +1023,11 @@ object AiTranslateClient {
                                         onProgress(clipStreamPreview(mergedThink), clipStreamPreview(cleanC))
                                     }
                                 } else if (!sawSseLine) {
+                                    // CONSTRAINT: 非 SSE 回退缓冲必须施加硬上限，防止异常响应无界增长触发 OOM。
+                                    val projected = nonSseBuf.length.toLong() + line.length.toLong() + 1L
+                                    if (projected > JSON_BODY_MAX_BYTES.toLong()) {
+                                        throw IOException("响应正文超过允许上限（>${JSON_BODY_MAX_BYTES} 字节）")
+                                    }
                                     nonSseBuf.append(line).append('\n')
                                 }
                             }

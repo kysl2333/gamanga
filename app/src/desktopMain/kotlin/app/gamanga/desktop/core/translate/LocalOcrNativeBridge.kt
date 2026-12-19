@@ -67,6 +67,15 @@ class GamangaAiCoreFfm internal constructor(
             ValueLayout.JAVA_LONG,
         ),
     )
+    private val detectPanelsMemHandle = optional(
+        "gamanga_ai_detect_panels_mem",
+        FunctionDescriptor.of(
+            ValueLayout.ADDRESS,
+            ValueLayout.ADDRESS,
+            ValueLayout.ADDRESS,
+            ValueLayout.JAVA_LONG,
+        ),
+    )
     private val freeBufHandle = optional(
         "gamanga_ai_free_buf",
         FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG),
@@ -77,6 +86,9 @@ class GamangaAiCoreFfm internal constructor(
 
     val hasAnalyzeMem: Boolean
         get() = analyzeMemHandle != null
+
+    val hasDetectPanelsMem: Boolean
+        get() = detectPanelsMemHandle != null
 
     fun abiVersion(): Int = abiVersionHandle.invokeExact() as Int
 
@@ -123,6 +135,16 @@ class GamangaAiCoreFfm internal constructor(
     fun analyzeMem(reqJson: String, imageBytes: ByteArray): MemorySegment {
         val handle = analyzeMemHandle
             ?: throw UnsupportedOperationException("gamanga_ai_analyze_mem symbol unavailable")
+        return Arena.ofConfined().use { arena ->
+            val reqSeg = Win32FfmInterop.allocUtf8CString(arena, reqJson)
+            val imgSeg = Win32FfmInterop.allocBytes(arena, imageBytes)
+            handle.invokeExact(reqSeg, imgSeg, imageBytes.size.toLong()) as MemorySegment
+        }
+    }
+
+    fun detectPanelsMem(reqJson: String, imageBytes: ByteArray): MemorySegment {
+        val handle = detectPanelsMemHandle
+            ?: throw UnsupportedOperationException("gamanga_ai_detect_panels_mem symbol unavailable")
         return Arena.ofConfined().use { arena ->
             val reqSeg = Win32FfmInterop.allocUtf8CString(arena, reqJson)
             val imgSeg = Win32FfmInterop.allocBytes(arena, imageBytes)
@@ -254,7 +276,7 @@ class GpuCrashSentinel(private val baseDir: File) {
 object LocalOcrNativeBridge {
 
     private const val MIN_ABI_VERSION = 1
-    private const val MAX_ABI_VERSION = 2
+    private const val MAX_ABI_VERSION = 3
     private const val MAX_NATIVE_RGBA_BYTES = 512L * 1024L * 1024L
     private const val MAX_UPSCALE_OUTPUT_DIM = 32768
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
@@ -291,6 +313,11 @@ object LocalOcrNativeBridge {
     internal fun supportsAnalyzeMemoryApi(): Boolean {
         val state = loadedState ?: return false
         return state.abiVersion >= 2 && state.lib.hasAnalyzeMem
+    }
+
+    internal fun supportsDetectPanelsMemoryApi(): Boolean {
+        val state = loadedState ?: return false
+        return state.abiVersion >= 3 && state.lib.hasDetectPanelsMem
     }
 
     internal fun validateNativeBufferBounds(
@@ -455,10 +482,34 @@ object LocalOcrNativeBridge {
         }
     }
 
+    /** 零磁盘内存缓冲漫画分格检测（ABI v3+）。 */
+    fun detectPanelsMem(
+        reqJson: String,
+        imageBytes: ByteArray,
+        binDir: File = File(LocalOcrPluginManager.translateDir(), "bin"),
+    ): String {
+        ensureLoaded(binDir)
+        val state = loadedState
+            ?: throw IllegalStateException("进程内 AI 引擎不可用：${loadFailureReason ?: "缺少 gamanga_ai_core.dll"}")
+        if (state.abiVersion < 3 || !state.lib.hasDetectPanelsMem) {
+            throw UnsupportedOperationException("当前 gamanga_ai_core.dll 为 ABI v${state.abiVersion}，不支持内存缓冲分格检测")
+        }
+        val lib = state.lib
+        val respPtr = lib.detectPanelsMem(reqJson, imageBytes)
+        if (respPtr == MemorySegment.NULL) {
+            throw IllegalStateException("进程内 AI 引擎 detect_panels_mem 返回空指针")
+        }
+        return try {
+            Win32FfmInterop.readCStringUtf8(respPtr)
+        } finally {
+            runCatching { lib.freeStr(respPtr) }
+        }
+    }
+
     fun unloadSync(target: String = "all"): Boolean {
         val lib = loadedState?.lib ?: return true
         val safeTarget = when (target) {
-            "ocr", "upscale", "all" -> target
+            "ocr", "upscale", "panel", "all" -> target
             else -> "all"
         }
         val ptr = try {

@@ -5,7 +5,7 @@ import app.gamanga.desktop.model.SourceType
 /**
  * mihon 备份（`.tachibk` = gzip 压缩的 protobuf）里我们关心的字段。
  *
- * 字段号来自 mihon `data/backup/models/`（2026-10 版）：
+ * 字段号来自 mihon `data/backup/models/`：
  * BackupManga{1:source, 2:url, 3:title, 5:author, 9:thumbnailUrl, 13:dateAdded, 16:chapters}、
  * BackupChapter{1:url, 2:name, 4:read, 6:lastPageRead, 9:chapterNumber}。
  * 其余字段（分类/追踪/源偏好等）对「观看历史层面上的备份」没有意义，直接跳过。

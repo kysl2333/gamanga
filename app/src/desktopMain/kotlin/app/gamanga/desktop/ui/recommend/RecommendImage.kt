@@ -3,63 +3,42 @@ package app.gamanga.desktop.ui.recommend
 
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.focusable
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.*
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.key.Key
-import androidx.compose.ui.input.key.KeyEventType
-import androidx.compose.ui.input.key.key
-import androidx.compose.ui.input.key.onPreviewKeyEvent
-import androidx.compose.ui.input.key.type
-import androidx.compose.ui.input.pointer.*
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.toComposeImageBitmap
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.isSecondaryPressed
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import java.awt.Toolkit
-import java.awt.datatransfer.StringSelection
-import app.gamanga.desktop.ui.shell.WindowMenu
-import app.gamanga.desktop.ui.shell.MenuItemRow
-import app.gamanga.desktop.ui.shell.DockIcons
+import app.gamanga.desktop.source.BangumiMirrors
+import app.gamanga.desktop.source.Http
 import app.gamanga.desktop.ui.common.AppFileDialogMode
 import app.gamanga.desktop.ui.common.AppFileDialogRequest
 import app.gamanga.desktop.ui.common.LocalFileDialogState
 import app.gamanga.desktop.ui.detail.chooseCoverSaveFile
 import app.gamanga.desktop.ui.detail.defaultCoverFileName
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.toComposeImageBitmap
-import androidx.compose.ui.layout.ContentScale
-import app.gamanga.desktop.source.BangumiMirror
-import app.gamanga.desktop.source.BangumiMirrors
-import app.gamanga.desktop.source.Http
-import app.gamanga.desktop.ui.theme.GamangaPalettes
-import app.gamanga.desktop.ui.theme.LocalGamangaColors
+import app.gamanga.desktop.ui.shell.DockIcons
+import app.gamanga.desktop.ui.shell.MenuItemRow
+import app.gamanga.desktop.ui.shell.WindowMenu
 import app.gamanga.desktop.ui.theme.Tokens
+import java.awt.Toolkit
+import java.awt.datatransfer.StringSelection
 import kotlinx.coroutines.*
-import kotlinx.coroutines.CompletableDeferred
-import java.io.ByteArrayInputStream
-import java.io.ByteArrayOutputStream
-import javax.imageio.ImageIO
+import java.io.File
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
+import java.util.HexFormat
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * 封面与人物图的路由。
@@ -115,62 +94,180 @@ internal object RecommendImageRouting {
 internal object RecommendImageCache {
     const val MAX_SIDE = 384
     const val BUDGET = 64L * 1024 * 1024
-    /** 同一张图只发一次请求；不同图之间不再排队。 */
-    private val inFlight = HashMap<String, CompletableDeferred<ImageBitmap?>>()
+    private const val DISK_TTL_MS = 14L * 24 * 60 * 60 * 1000
+    private const val DISK_MAX_FILES = 512
+    private const val DISK_MAX_BYTES = 96L * 1024 * 1024
+    private const val DISK_TRIM_INTERVAL = 16
+
+    /** 仅单测注入隔离目录，生产环境恒为 null。 */
+    @Volatile
+    internal var overrideDiskDirForTest: File? = null
+
+    private val defaultDiskDir: File by lazy {
+        File(
+            System.getenv("LOCALAPPDATA") ?: System.getProperty("user.home"),
+            "Gamanga/cache/recommend-thumbs",
+        )
+    }
+    private val hexFormat = HexFormat.of()
+    private val diskScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // CONSTRAINT: 单飞下载托管到独立 scope，调用方取消（如预取/离屏）仅退出自身 await，不污染同 URL 的其他等待者。
+    private val loadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val diskWriteCount = AtomicInteger(0)
+    private val diskTrimming = AtomicBoolean(false)
+
+    /** 同一张图只发一次请求；不同图并发拉取不设人为上限。 */
+    private val inFlight = HashMap<String, Deferred<ImageBitmap?>>()
     private val cache = LinkedHashMap<String, ImageBitmap>(64, .75f, true)
     private var bytes = 0L
-    fun peek(url: String): ImageBitmap? = synchronized(cache) { cache[url] }
-    /** 切换线路后旧域名解出来的图一律作废。 */
-    fun clear() = synchronized(cache) { cache.clear(); bytes = 0L }
-    internal fun decode(data: ByteArray): ImageBitmap {
-        // Subsample JPEG/PNG during decode, rather than allocating a full cover first.
-        val stream = ImageIO.createImageInputStream(ByteArrayInputStream(data))
-        val sampled = stream?.use { input ->
-            val readers = ImageIO.getImageReaders(input)
-            if (!readers.hasNext()) null else {
-                val reader = readers.next()
-                try {
-                    reader.input = input
-                    val factor = (maxOf(reader.getWidth(0), reader.getHeight(0)) / MAX_SIDE).coerceAtLeast(1)
-                    if (factor == 1) return@use null
-                    val param = reader.defaultReadParam.apply { setSourceSubsampling(factor, factor, 0, 0) }
-                    val image = reader.read(0, param)
-                    try { ByteArrayOutputStream().use { out -> ImageIO.write(image, "png", out); out.toByteArray() } }
-                    finally { image.flush() }
-                } finally { reader.dispose() }
-            }
+
+    private fun diskDir(createIfMissing: Boolean = false): File =
+        (overrideDiskDirForTest ?: defaultDiskDir).also { if (createIfMissing) runCatching { it.mkdirs() } }
+
+    private fun diskFileFor(url: String, createDir: Boolean = false): File {
+        val hash = hexFormat.formatHex(
+            MessageDigest.getInstance("SHA-256").digest(url.toByteArray(Charsets.UTF_8))
+        )
+        return File(diskDir(createIfMissing = createDir), "$hash.img")
+    }
+
+    private fun readDiskBytes(url: String): ByteArray? = runCatching {
+        val file = diskFileFor(url, createDir = false)
+        if (!file.isFile || file.length() <= 0L) return@runCatching null
+        if (System.currentTimeMillis() - file.lastModified() > DISK_TTL_MS) {
+            runCatching { file.delete() }
+            return@runCatching null
         }
-        return org.jetbrains.skia.Image.makeFromEncoded(sampled ?: data).use { image ->
-            val size = thumbnailSize(image.width, image.height)
-            if (size.first == image.width && size.second == image.height) image.toComposeImageBitmap()
-            else org.jetbrains.skia.Surface.makeRasterN32Premul(size.first, size.second).use { surface ->
-                surface.canvas.drawImageRect(image, org.jetbrains.skia.Rect.makeWH(image.width.toFloat(), image.height.toFloat()), org.jetbrains.skia.Rect.makeWH(size.first.toFloat(), size.second.toFloat()), org.jetbrains.skia.SamplingMode.LINEAR, null, true)
-                surface.makeImageSnapshot().use { it.toComposeImageBitmap() }
+        file.readBytes().takeIf { it.isNotEmpty() }
+    }.getOrNull()
+
+    private fun writeDiskBytesAsync(url: String, data: ByteArray) {
+        if (data.isEmpty()) return
+        diskScope.launch {
+            runCatching {
+                val target = diskFileFor(url, createDir = true)
+                val tmp = File(target.parentFile, "${target.name}.${System.nanoTime()}.tmp")
+                try {
+                    tmp.writeBytes(data)
+                    try {
+                        Files.move(
+                            tmp.toPath(),
+                            target.toPath(),
+                            StandardCopyOption.ATOMIC_MOVE,
+                            StandardCopyOption.REPLACE_EXISTING,
+                        )
+                    } catch (_: AtomicMoveNotSupportedException) {
+                        Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                    }
+                } finally {
+                    if (tmp.exists()) runCatching { tmp.delete() }
+                }
+                if (diskWriteCount.incrementAndGet() % DISK_TRIM_INTERVAL == 0) {
+                    trimDiskCache()
+                }
             }
         }
     }
+
+    private fun trimDiskCache() {
+        if (!diskTrimming.compareAndSet(false, true)) return
+        try {
+            val dir = diskDir(createIfMissing = false)
+            val files = dir.listFiles { f -> f.isFile && !f.name.endsWith(".tmp") } ?: return
+            var totalSize = files.sumOf { it.length() }
+            var remaining = files.size
+            if (remaining <= DISK_MAX_FILES && totalSize <= DISK_MAX_BYTES) return
+            files.sortBy { it.lastModified() }
+            for (file in files) {
+                if (remaining <= DISK_MAX_FILES && totalSize <= DISK_MAX_BYTES) break
+                val len = file.length()
+                if (file.delete()) {
+                    remaining--
+                    totalSize -= len
+                }
+            }
+        } catch (_: Exception) {
+            // 磁盘缓存淘汰异常静默降级，不阻塞图片主加载链路
+        } finally {
+            diskTrimming.set(false)
+        }
+    }
+
+    fun peek(url: String): ImageBitmap? = synchronized(cache) { cache[url] }
+    /** 切换线路后旧域名解出来的图一律作废。 */
+    fun clear() = synchronized(cache) { cache.clear(); bytes = 0L }
+
+    internal fun decode(data: ByteArray): ImageBitmap = decodeScaledBitmap(data, MAX_SIDE)
+
     internal fun thumbnailSize(width: Int, height: Int): Pair<Int, Int> {
         val scale = minOf(1f, MAX_SIDE.toFloat() / maxOf(width, height))
         return (width * scale).toInt().coerceAtLeast(1) to (height * scale).toInt().coerceAtLeast(1)
     }
+
+    fun prefetch(urls: List<String>, scope: CoroutineScope) {
+        for (raw in urls) {
+            if (raw.isBlank()) continue
+            val routed = RecommendImageRouting.resolve(RecommendImageRouting.thumbnail(raw))
+            if (peek(routed) != null) continue
+            scope.launch {
+                try {
+                    load(routed)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // 后台预热异常静默吞掉，可见时由主路径重试
+                }
+            }
+        }
+    }
+
     suspend fun load(url: String): ImageBitmap? {
         peek(url)?.let { return it }
-        // 去重：同一 URL 只发一次请求，后来者等同一个结果；不同 URL 直接并发，不排队。
-        val (created, running) = synchronized(inFlight) {
-            val active = inFlight[url]
-            if (active != null) null to active
-            else CompletableDeferred<ImageBitmap?>().also { inFlight[url] = it } to null
+        // 去重：同一 URL 只发一次请求，后来者等同一个结果；不同 URL 并发下载。
+        val deferred = synchronized(inFlight) {
+            inFlight[url] ?: loadScope.async {
+                loadInternal(url)
+            }.also { created ->
+                inFlight[url] = created
+                created.invokeOnCompletion {
+                    synchronized(inFlight) {
+                        if (inFlight[url] === created) inFlight.remove(url)
+                    }
+                }
+            }
         }
-        if (running != null) return running.await()
-        val mine = created ?: return null
+        return deferred.await()
+    }
+
+    private suspend fun loadInternal(url: String): ImageBitmap? {
+        peek(url)?.let { return it }
         val started = System.nanoTime()
         try {
-            val networkStarted = System.nanoTime()
-            val data = Http.getThumbnailBytes(url)
-            val networkMs = (System.nanoTime() - networkStarted) / 1_000_000
-            val decodeStarted = System.nanoTime()
-            val bitmap = withContext(Dispatchers.Default) { decode(data) }
-            app.gamanga.desktop.core.AppLog.i("RecommendImage", "host=${java.net.URI(url).host} networkMs=$networkMs decodeMs=${(System.nanoTime() - decodeStarted) / 1_000_000} bytes=${data.size}")
+            val diskBytes = withContext(Dispatchers.IO) { readDiskBytes(url) }
+            val diskBitmap = if (diskBytes != null) {
+                runCatching { withContext(Dispatchers.Default) { decode(diskBytes) } }.getOrNull().also { decoded ->
+                    if (decoded == null) {
+                        withContext(Dispatchers.IO) { runCatching { diskFileFor(url, createDir = false).delete() } }
+                    }
+                }
+            } else {
+                null
+            }
+            val bitmap = if (diskBitmap != null) {
+                diskBitmap
+            } else {
+                val networkStarted = System.nanoTime()
+                val data = Http.getThumbnailBytes(url)
+                val networkMs = (System.nanoTime() - networkStarted) / 1_000_000
+                val decodeStarted = System.nanoTime()
+                val decoded = withContext(Dispatchers.Default) { decode(data) }
+                app.gamanga.desktop.core.AppLog.i(
+                    "RecommendImage",
+                    "host=${java.net.URI(url).host} networkMs=$networkMs decodeMs=${(System.nanoTime() - decodeStarted) / 1_000_000} bytes=${data.size}",
+                )
+                writeDiskBytesAsync(url, data)
+                decoded
+            }
             currentCoroutineContext().ensureActive()
             synchronized(cache) {
                 val incoming = bitmap.width.toLong() * bitmap.height * 4
@@ -185,16 +282,12 @@ internal object RecommendImageCache {
                 cache.put(url, bitmap)?.let { bytes -= it.width.toLong() * it.height * 4 }
                 bytes += incoming
             }
-            mine.complete(bitmap)
             return bitmap
         } catch (e: CancellationException) {
-            mine.complete(null)
             throw e
         } catch (_: Exception) {
-            mine.complete(null)
             return null
         } finally {
-            synchronized(inFlight) { inFlight.remove(url) }
             if ((System.nanoTime() - started) / 1_000_000 > 5_000) {
                 app.gamanga.desktop.core.AppLog.w("RecommendImage", "slow image ${(System.nanoTime() - started) / 1_000_000}ms $url")
             }
@@ -273,41 +366,29 @@ internal fun RecommendImage(url: String?, description: String?, modifier: Modifi
     }
 }
 
-private fun decodeScaledBitmap(data: ByteArray, maxSide: Int): ImageBitmap {
-    val stream = ImageIO.createImageInputStream(ByteArrayInputStream(data))
-    val sampled = stream?.use { input ->
-        val readers = ImageIO.getImageReaders(input)
-        if (!readers.hasNext()) null else {
-            val reader = readers.next()
-            try {
-                reader.input = input
-                val factor = (maxOf(reader.getWidth(0), reader.getHeight(0)) / maxSide).coerceAtLeast(1)
-                if (factor == 1) return@use null
-                val param = reader.defaultReadParam.apply { setSourceSubsampling(factor, factor, 0, 0) }
-                val image = reader.read(0, param)
-                try { ByteArrayOutputStream().use { out -> ImageIO.write(image, "png", out); out.toByteArray() } }
-                finally { image.flush() }
-            } finally { reader.dispose() }
+private fun decodeScaledBitmap(data: ByteArray, maxSide: Int): ImageBitmap =
+    // CONSTRAINT: 直接由 Skia 一次解码并按需线性缩放，禁止经 ImageIO 二次 PNG 重编码。
+    org.jetbrains.skia.Image.makeFromEncoded(data).use { image ->
+        val maxDim = maxOf(image.width, image.height)
+        if (maxDim <= maxSide) {
+            image.toComposeImageBitmap()
+        } else {
+            val scale = maxSide.toFloat() / maxDim.toFloat()
+            val targetW = (image.width * scale).toInt().coerceAtLeast(1)
+            val targetH = (image.height * scale).toInt().coerceAtLeast(1)
+            org.jetbrains.skia.Surface.makeRasterN32Premul(targetW, targetH).use { surface ->
+                surface.canvas.drawImageRect(
+                    image,
+                    org.jetbrains.skia.Rect.makeWH(image.width.toFloat(), image.height.toFloat()),
+                    org.jetbrains.skia.Rect.makeWH(targetW.toFloat(), targetH.toFloat()),
+                    org.jetbrains.skia.SamplingMode.LINEAR,
+                    null,
+                    true,
+                )
+                surface.makeImageSnapshot().use { it.toComposeImageBitmap() }
+            }
         }
     }
-    return org.jetbrains.skia.Image.makeFromEncoded(sampled ?: data).use { image ->
-        val scale = minOf(1f, maxSide.toFloat() / maxOf(image.width, image.height))
-        val targetW = (image.width * scale).toInt().coerceAtLeast(1)
-        val targetH = (image.height * scale).toInt().coerceAtLeast(1)
-        if (targetW == image.width && targetH == image.height) image.toComposeImageBitmap()
-        else org.jetbrains.skia.Surface.makeRasterN32Premul(targetW, targetH).use { surface ->
-            surface.canvas.drawImageRect(
-                image,
-                org.jetbrains.skia.Rect.makeWH(image.width.toFloat(), image.height.toFloat()),
-                org.jetbrains.skia.Rect.makeWH(targetW.toFloat(), targetH.toFloat()),
-                org.jetbrains.skia.SamplingMode.LINEAR,
-                null,
-                true,
-            )
-            surface.makeImageSnapshot().use { it.toComposeImageBitmap() }
-        }
-    }
-}
 
 internal suspend fun loadRecommendPreviewImage(url: String, maxSide: Int = 1600): ImageBitmap? {
     val targetUrl = RecommendImageRouting.original(url)
@@ -325,159 +406,32 @@ internal suspend fun loadRecommendPreviewImage(url: String, maxSide: Int = 1600)
 internal fun RecommendImagePreview(url: String, title: String, onDismiss: () -> Unit) {
     val thumbUrl = remember(url) { RecommendImageRouting.resolve(RecommendImageRouting.thumbnail(url)) }
     val origUrl = remember(url) { RecommendImageRouting.original(url) }
-    var image by remember(url) { mutableStateOf(RecommendImageCache.peek(thumbUrl)) }
-    var loading by remember(url) { mutableStateOf(true) }
-    LaunchedEffect(url) {
-        loading = true
-        loadRecommendPreviewImage(url)?.let { image = it }
-        loading = false
+    val initialImage = remember(url) { RecommendImageCache.peek(thumbUrl) }
+    val request = remember(origUrl, title) {
+        app.gamanga.desktop.ui.detail.CoverPreviewRequest(
+            displayUrl = origUrl,
+            rawCoverUrl = origUrl,
+            sourceType = app.gamanga.desktop.model.SourceType.LOCAL,
+            title = title,
+        )
     }
-    val focus = remember { FocusRequester() }
-    LaunchedEffect(Unit) { focus.requestFocus() }
-    val scope = rememberCoroutineScope()
-    var origin by remember { mutableStateOf(Offset.Zero) }
-    var menu by remember { mutableStateOf<Offset?>(null) }
-    var message by remember { mutableStateOf<String?>(null) }
-    val fileDialog = LocalFileDialogState.current
-    LaunchedEffect(message) { if (message != null) { delay(3000); message = null } }
-
-    CompositionLocalProvider(LocalGamangaColors provides GamangaPalettes.SkyBlueLight) {
-        MaterialTheme(colorScheme = lightColorScheme(primary = RecommendTokens.Pink, secondary = RecommendTokens.Bright, surface = Color.White)) {
-            Box(
-                Modifier
-                    .fillMaxSize()
-                    .testTag("recommend-image-preview")
-                    .background(Color(0xCC000000))
-                    .focusRequester(focus)
-                    .focusable()
-                    .onPreviewKeyEvent { event ->
-                        if (event.type == KeyEventType.KeyDown && event.key == Key.Escape) {
-                            if (menu != null) menu = null else onDismiss()
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    .primaryPress { onDismiss() },
-            ) {
-                Box(
-                    Modifier
-                        .align(Alignment.Center)
-                        .padding(horizontal = 48.dp, vertical = 56.dp)
-                        .onGloballyPositioned { origin = it.localToWindow(Offset.Zero) }
-                        .onPointerEvent(PointerEventType.Press) { event ->
-                            when {
-                                event.buttons.isSecondaryPressed -> {
-                                    menu = origin + event.changes.first().position
-                                    event.changes.forEach { it.consume() }
-                                }
-                                event.buttons.isPrimaryPressed -> {
-                                    event.changes.forEach { it.consume() }
-                                }
-                            }
-                        },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    image?.let { bmp ->
-                        Image(
-                            bmp,
-                            title,
-                            Modifier
-                                .shadow(20.dp, RoundedCornerShape(12.dp))
-                                .clip(RoundedCornerShape(12.dp)),
-                            contentScale = ContentScale.Fit,
-                        )
-                    }
-                    if (loading) {
-                        Surface(
-                            shape = RoundedCornerShape(50),
-                            color = Color(0x99000000),
-                            modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp),
-                        ) {
-                            CircularProgressIndicator(
-                                Modifier.padding(8.dp).size(18.dp),
-                                color = Color.White,
-                                strokeWidth = 2.dp,
-                            )
-                        }
-                    }
-                    menu?.let { anchor ->
-                        WindowMenu(anchor, onDismiss = { menu = null }) {
-                            MenuItemRow("复制图片链接", DockIcons.Picture, false) {
-                                menu = null
-                                runCatching {
-                                    Toolkit.getDefaultToolkit().systemClipboard.setContents(StringSelection(origUrl), null)
-                                }
-                                message = "已复制图片链接"
-                            }
-                            MenuItemRow("保存图片", DockIcons.Picture, false) {
-                                menu = null
-                                val defaultName = defaultCoverFileName(title.ifBlank { "图片" })
-                                fun saveTo(target: java.io.File) {
-                                    scope.launch {
-                                        try {
-                                            val data = Http.getThumbnailBytes(origUrl)
-                                            withContext(Dispatchers.IO) { target.writeBytes(data) }
-                                            message = "图片已保存"
-                                        } catch (e: CancellationException) { throw e }
-                                        catch (_: Exception) { message = "保存失败，请重试" }
-                                    }
-                                }
-                                if (fileDialog != null) {
-                                    fileDialog.open(
-                                        AppFileDialogRequest(
-                                            mode = AppFileDialogMode.SAVE_FILE,
-                                            title = "保存推荐图片",
-                                            confirmText = "保存图片",
-                                            extensions = setOf("jpg", "jpeg", "png", "webp"),
-                                            defaultFileName = defaultName,
-                                            scopeKey = "save-cover",
-                                            onPickFiles = { files -> files.firstOrNull()?.let(::saveTo) },
-                                        )
-                                    )
-                                } else {
-                                    chooseCoverSaveFile(defaultName)?.let(::saveTo)
-                                }
-                            }
-                        }
-                    }
-                }
-                Box(Modifier.align(Alignment.TopEnd).padding(20.dp)) {
-                    RoundAction(CloseIcon, "关闭图片预览") { onDismiss() }
-                }
-                Surface(
-                    shape = RecommendTokens.Button,
-                    color = Color(0xAA000000),
-                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 20.dp),
-                ) {
-                    Row(
-                        Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (title.isNotBlank()) {
-                            Text(
-                                title,
-                                color = Color.White,
-                                fontSize = 13.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        Text("点击空白处或按 Esc 关闭", color = Color(0xCCFFFFFF), fontSize = 12.sp)
-                    }
-                }
-                message?.let { text ->
-                    Surface(
-                        shape = RecommendTokens.Button,
-                        color = Color.White,
-                        shadowElevation = 4.dp,
-                        modifier = Modifier.align(Alignment.TopCenter).padding(top = 20.dp),
-                    ) {
-                        Text(text, color = RecommendTokens.Ink, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp))
-                    }
-                }
+    app.gamanga.desktop.ui.detail.DetailCoverPreview(
+        request = request,
+        onDismiss = onDismiss,
+        modifier = Modifier.testTag("recommend-image-preview"),
+        initialImage = initialImage,
+        customLoader = { loadRecommendPreviewImage(url) },
+        customSave = { target ->
+            try {
+                val data = Http.getThumbnailBytes(origUrl)
+                withContext(Dispatchers.IO) { target.writeBytes(data) }
+                Result.success(Unit)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Result.failure(e)
             }
-        }
-    }
+        },
+        saveDialogTitle = "保存推荐图片",
+    )
 }

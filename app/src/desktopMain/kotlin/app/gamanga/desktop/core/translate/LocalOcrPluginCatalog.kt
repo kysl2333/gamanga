@@ -77,6 +77,7 @@ enum class LocalOcrPackId(val id: String, val requiredForBase: Boolean) {
     INPAINT_LAMA_INT8("inpaint_lama_int8", false),
     OCR_HAYAI_V27_QUANT("ocr_hayai_v27_quant", false),
     DETECTOR_FAST("detector_fast", false),
+    PANEL_DETECTOR("panel_detector", false),
 }
 
 data class PluginFileArtifact(
@@ -116,6 +117,7 @@ enum class LocalOcrPackCategory(val label: String) {
     OCR("OCR 文字识别"),
     DETECTOR("漫画气泡检测"),
     INPAINT("智能背景擦除"),
+    PANEL("分格导览检测"),
 }
 
 data class LocalOcrPackSpec(
@@ -262,6 +264,25 @@ object LocalOcrPluginCatalog {
                     hfPath = "lama-manga-512-fp16w.onnx",
                     approxBytes = 111_851_312L,
                     sha256 = "135e4eadb08c16372b8f212686aa59e03a3b185b7a33b9e947ee1e59d8d5e3c6",
+                ),
+            ),
+        ),
+        LocalOcrPackSpec(
+            id = LocalOcrPackId.PANEL_DETECTOR,
+            category = LocalOcrPackCategory.PANEL,
+            title = "AI 分镜检测 · RF-DETR 漫画分格模型（实验性）",
+            badge = "实验性 · 可选",
+            description = "实验性功能：基于 RF-DETR-Medium（Manga109-s 训练，Apache-2.0，Panel detection by Manga Panel Detector (forkger)）识别无框/异形格与对话排版方向；按需下载，卸载即释放空间。未下载时阅读器仍可使用内置轮廓切分。",
+            approxSizeLabel = "约 121 MB",
+            requiredForBase = false,
+            localBuildOnly = false,
+            files = listOf(
+                PluginFileArtifact(
+                    relativePath = "models/panel/panel_detector.onnx",
+                    hfRepo = "forkger/manga-panel-rfdetr",
+                    hfPath = "manga-panel-rfdetr-med-576.onnx",
+                    approxBytes = 121L * 1024 * 1024,
+                    sha256 = "38d42cd9717359914aa40376ec554c7741e4abf37c989ce8a16e6c7c9bc37a29",
                 ),
             ),
         ),

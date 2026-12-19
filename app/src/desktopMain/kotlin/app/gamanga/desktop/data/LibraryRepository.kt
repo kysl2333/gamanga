@@ -5,6 +5,14 @@ import app.cash.sqldelight.coroutines.mapToList
 import app.cash.sqldelight.coroutines.mapToOneOrNull
 import app.gamanga.desktop.core.AppLog
 import app.gamanga.desktop.core.db.GamangaDatabaseFactory
+import app.gamanga.desktop.core.stats.MangaReadingDetail
+import app.gamanga.desktop.core.stats.PeriodReadingReport
+import app.gamanga.desktop.core.stats.StatsChartBucket
+import app.gamanga.desktop.core.stats.StatsTimeRange
+import app.gamanga.desktop.core.stats.computeStreakDays
+import app.gamanga.desktop.core.stats.daysBetweenInclusive
+import app.gamanga.desktop.core.stats.formatDayChineseWeekday
+import app.gamanga.desktop.core.stats.formatDayShort
 import app.gamanga.desktop.data.backup.refreshRuntimeStores
 import app.gamanga.desktop.db.MangaQueries
 import app.gamanga.desktop.db.GamangaDatabase
@@ -536,10 +544,18 @@ class LibraryRepository(private val db: GamangaDatabase) {
             }
             .stateIn(scope, SharingStarted.Eagerly, emptyList())
 
+    private val webDavMountsReloadListener = PrefsReloadListener { repo, changedKeys ->
+        if (changedKeys == null || app.gamanga.desktop.source.WebDavLibraryStore.PREF_MOUNTS in changedKeys) {
+            runCatching { app.gamanga.desktop.source.WebDavLibraryStore.load(repo) }
+        }
+    }
+
     init {
         ensureDefaultSmartCollectionsSeeded()
         sanitizeLegacyPersistedCoverUrls()
         sanitizeLegacyUpdateFeedPref()
+        runCatching { app.gamanga.desktop.source.WebDavLibraryStore.load(this) }
+        registerPrefsReloadListener(webDavMountsReloadListener)
     }
 
     /**
@@ -814,6 +830,7 @@ class LibraryRepository(private val db: GamangaDatabase) {
             _updateFeed.value = decodeUpdateFeedJson(getPref(PREF_UPDATE_FEED))
         }
         _progressVersion.value += 1
+        _statsVersion.update { it + 1 }
         refreshRuntimeStores(this, changedPrefKeys)
     }
 
@@ -977,26 +994,96 @@ class LibraryRepository(private val db: GamangaDatabase) {
         } else {
             emptyList()
         }
+        val now = System.currentTimeMillis()
+        val removedSet = mangaIds.toHashSet()
+        val cleanedAggregateIds = ArrayList<String>()
         db.transaction {
+            val deletedSrcChapterIds = HashSet<String>()
             mangaIds.forEach { id ->
+                queries.selectChaptersByManga(id).executeAsList().forEach { ch ->
+                    deletedSrcChapterIds += sourceChapterIdOf(ch.id)
+                }
+            }
+            mangaIds.forEach { id ->
+                val isAggregate = queries.selectLocalAggregateBookByManga(id).executeAsOneOrNull() != null
+                queries.deleteLocalAggregateBook(id)
+                if (isAggregate) {
+                    queries.upsertSyncTombstone(SYNC_ENTITY_LOCAL_AGGREGATE, id, 0L, now)
+                }
                 queries.deleteProgressByManga(id)
                 queries.deleteChaptersByManga(id)
                 queries.deleteMangaCategoryByManga(id)
+                queries.deleteMangaTagByManga(id)
                 queries.deleteMangaReaderPref(id)
                 queries.deleteMangaMetaOverride(id)
                 queries.deleteBookmarksByManga(id)
+                queries.deletePref("chapterKinds.$id")
                 queries.deleteManga(id)
             }
+            // CONSTRAINT: 删除单行本时同步裁剪或清理引用它的本地聚合书，避免聚合书残留失效章节与悬空卷引用。
+            queries.selectAllLocalAggregateBooks().executeAsList().forEach { aggRow ->
+                if (aggRow.mangaId in removedSet) return@forEach
+                val volumes = LocalAggregateStore.decodeVolumesJson(aggRow.volumeSourcesJson)
+                if (volumes.none { it.originalMangaId in removedSet }) return@forEach
+                val remainingVolumes = volumes.filterNot { it.originalMangaId in removedSet }
+                if (remainingVolumes.isEmpty()) {
+                    queries.deleteLocalAggregateBook(aggRow.mangaId)
+                    queries.upsertSyncTombstone(SYNC_ENTITY_LOCAL_AGGREGATE, aggRow.mangaId, 0L, now)
+                    queries.deleteProgressByManga(aggRow.mangaId)
+                    queries.deleteChaptersByManga(aggRow.mangaId)
+                    queries.deleteMangaCategoryByManga(aggRow.mangaId)
+                    queries.deleteMangaTagByManga(aggRow.mangaId)
+                    queries.deleteMangaReaderPref(aggRow.mangaId)
+                    queries.deleteMangaMetaOverride(aggRow.mangaId)
+                    queries.deleteBookmarksByManga(aggRow.mangaId)
+                    queries.deletePref("chapterKinds.${aggRow.mangaId}")
+                    queries.deleteManga(aggRow.mangaId)
+                    cleanedAggregateIds += aggRow.mangaId
+                } else {
+                    queries.upsertLocalAggregateBook(
+                        mangaId = aggRow.mangaId,
+                        title = aggRow.title,
+                        volumeSourcesJson = LocalAggregateStore.encodeVolumesJson(remainingVolumes),
+                        updatedAt = now,
+                    )
+                    if (deletedSrcChapterIds.isNotEmpty()) {
+                        val aggChapters = queries.selectChaptersByManga(aggRow.mangaId).executeAsList()
+                        val survivingChapters = aggChapters.filterNot { sourceChapterIdOf(it.id) in deletedSrcChapterIds }
+                        if (survivingChapters.size != aggChapters.size) {
+                            queries.deleteChaptersByManga(aggRow.mangaId)
+                            survivingChapters.forEachIndexed { idx, ch ->
+                                queries.insertChapter(
+                                    id = ch.id,
+                                    mangaId = aggRow.mangaId,
+                                    name = ch.name,
+                                    chapterIndex = idx.toLong(),
+                                    isRead = ch.isRead,
+                                    pageCount = ch.pageCount,
+                                    lastOpenedAt = ch.lastOpenedAt,
+                                )
+                                if (ch.isRead == 1L && ch.readAt > 0L) {
+                                    queries.markChapterReadAt(readAt = ch.readAt, id = ch.id)
+                                }
+                            }
+                            val aggProgress = queries.selectProgressByManga(aggRow.mangaId).executeAsOneOrNull()
+                            if (aggProgress != null && survivingChapters.none { it.id == aggProgress.chapterId }) {
+                                queries.deleteProgressByManga(aggRow.mangaId)
+                            }
+                        }
+                    }
+                }
+            }
         }
+        val allRemovedIds = removedSet + cleanedAggregateIds
         if (ignoredTargets.isNotEmpty()) {
             addIgnoredLocalPaths(ignoredTargets)
         }
-        val nextPinned = pinnedIds.value - mangaIds.toSet()
+        val nextPinned = pinnedIds.value - allRemovedIds
         if (nextPinned.size != pinnedIds.value.size) {
             setPref(PREF_PINNED, nextPinned.joinToString(","))
             pinnedIds.value = nextPinned
         }
-        mangaIds.forEach { id -> CustomCoverStore.purgeForManga(id) }
+        allRemovedIds.forEach { id -> CustomCoverStore.purgeForManga(id) }
         markSyncDataDirty()
         _progressVersion.value += 1
     }
@@ -1147,6 +1234,7 @@ class LibraryRepository(private val db: GamangaDatabase) {
         val oldReaderPref = readerPrefOf(oldLocalId)
         val oldDoublePageGapPref = getPref(ReaderSettings.KEY_MANGA_DOUBLE_PAGE_GAP_PREFIX + oldLocalId)
         val oldAntiMoirePref = getPref(ReaderSettings.KEY_MANGA_ANTI_MOIRE_PREFIX + oldLocalId)
+        val oldGuidedViewPref = getPref(ReaderSettings.KEY_MANGA_GUIDED_VIEW_PREFIX + oldLocalId)
         val oldRotationPref = getPref(ReaderRotation.KEY_MANGA_ROTATION_PREFIX + oldLocalId)
         val oldCropPref = getPref(ReaderCropSettings.KEY_MANGA_CROP_PREFIX + oldLocalId)
         val oldMetaOverride = metaOverrideOf(oldLocalId)
@@ -1319,6 +1407,127 @@ class LibraryRepository(private val db: GamangaDatabase) {
                 queries.insertMangaTag(mangaId = newLocalId, tagId = tagId)
             }
 
+            // 迁移每日作品级阅读日志，目标已存在同日记录时按增量累加合并
+            val oldDailyLogs = queries.selectDailyReadingLogsByManga(oldLocalId).executeAsList()
+            oldDailyLogs.forEach { log ->
+                queries.ensureDailyReadingLogRow(log.day, newLocalId)
+                queries.addDailyReadingActivity(
+                    addSeconds = log.seconds,
+                    addPages = log.pagesRead,
+                    addChapters = log.chaptersCompleted,
+                    readAt = log.lastReadAt,
+                    updatedAt = log.updatedAt,
+                    day = log.day,
+                    mangaId = newLocalId,
+                )
+            }
+            if (oldDailyLogs.isNotEmpty()) {
+                queries.deleteDailyReadingLogsByManga(oldLocalId)
+            }
+
+            // CONSTRAINT: 重定位本地单行本时必须同步更新引用它的本地聚合书（卷列表、章节 ID、进度、书签与封面），
+            // 否则聚合书章节路径和可逆拆分引用都会随旧 ID 删除而失效。
+            val oldSrcToNewCh = oldToNewChapter.entries.associate { (oldChId, newCh) ->
+                sourceChapterIdOf(oldChId) to newCh
+            }
+            val relocateNow = System.currentTimeMillis()
+            queries.selectAllLocalAggregateBooks().executeAsList().forEach { aggRow ->
+                val volumes = LocalAggregateStore.decodeVolumesJson(aggRow.volumeSourcesJson)
+                if (volumes.none { it.originalMangaId == oldLocalId }) return@forEach
+                val updatedVolumes = volumes.map { ref ->
+                    if (ref.originalMangaId == oldLocalId) {
+                        ref.copy(
+                            originalMangaId = newLocalId,
+                            sourceMangaId = newManga.sourceId,
+                            title = newManga.title,
+                        )
+                    } else {
+                        ref
+                    }
+                }
+                queries.upsertLocalAggregateBook(
+                    mangaId = aggRow.mangaId,
+                    title = aggRow.title,
+                    volumeSourcesJson = LocalAggregateStore.encodeVolumesJson(updatedVolumes),
+                    updatedAt = relocateNow,
+                )
+                val aggChapters = queries.selectChaptersByManga(aggRow.mangaId).executeAsList()
+                val aggChIdRemap = hashMapOf<String, String>()
+                val srcChIdRemap = hashMapOf<String, String>()
+                aggChapters.forEach { aggCh ->
+                    val oldSrc = sourceChapterIdOf(aggCh.id)
+                    val matchedNew = oldSrcToNewCh[oldSrc] ?: return@forEach
+                    if (matchedNew.id != oldSrc) {
+                        aggChIdRemap[aggCh.id] = "${aggRow.mangaId}#${matchedNew.id}"
+                        srcChIdRemap[oldSrc] = matchedNew.id
+                    }
+                }
+                if (aggChIdRemap.isNotEmpty()) {
+                    queries.deleteChaptersByManga(aggRow.mangaId)
+                    val seenNewIds = HashSet<String>(aggChapters.size)
+                    aggChapters.forEach { aggCh ->
+                        val nextId = aggChIdRemap[aggCh.id] ?: aggCh.id
+                        if (!seenNewIds.add(nextId)) return@forEach
+                        queries.insertChapter(
+                            id = nextId,
+                            mangaId = aggRow.mangaId,
+                            name = aggCh.name,
+                            chapterIndex = aggCh.chapterIndex,
+                            isRead = aggCh.isRead,
+                            pageCount = aggCh.pageCount,
+                            lastOpenedAt = aggCh.lastOpenedAt,
+                        )
+                        if (aggCh.isRead == 1L && aggCh.readAt > 0L) {
+                            queries.markChapterReadAt(readAt = aggCh.readAt, id = nextId)
+                        }
+                    }
+                    val aggProgress = queries.selectProgressByManga(aggRow.mangaId).executeAsOneOrNull()
+                    val nextProgChId = aggProgress?.let { aggChIdRemap[it.chapterId] }
+                    if (aggProgress != null && nextProgChId != null) {
+                        queries.upsertProgress(
+                            mangaId = aggRow.mangaId,
+                            chapterId = nextProgChId,
+                            page = aggProgress.page,
+                            totalPages = aggProgress.totalPages,
+                            updatedAt = aggProgress.updatedAt,
+                        )
+                    }
+                    val aggBookmarks = queries.selectBookmarksByManga(aggRow.mangaId).executeAsList()
+                    if (aggBookmarks.any { normalizeBookmarkChapterId(aggRow.mangaId, it.chapterId) in srcChIdRemap }) {
+                        queries.deleteBookmarksByManga(aggRow.mangaId)
+                        aggBookmarks.forEach { bm ->
+                            val normOld = normalizeBookmarkChapterId(aggRow.mangaId, bm.chapterId)
+                            val nextSrc = srcChIdRemap[normOld] ?: normOld
+                            queries.upsertBookmark(
+                                id = "${aggRow.mangaId}|$nextSrc|${bm.page}",
+                                mangaId = aggRow.mangaId,
+                                chapterId = nextSrc,
+                                chapterName = bm.chapterName,
+                                page = bm.page,
+                                note = bm.note,
+                                createdAt = bm.createdAt,
+                            )
+                        }
+                    }
+                }
+                val aggMangaRow = queries.selectMangaById(aggRow.mangaId).executeAsOneOrNull()
+                if (aggMangaRow != null &&
+                    !oldManga.coverUrl.isNullOrBlank() &&
+                    aggMangaRow.coverUrl == oldManga.coverUrl &&
+                    !newManga.coverUrl.isNullOrBlank()
+                ) {
+                    queries.updateMangaMetaKeepLibrary(
+                        title = aggMangaRow.title,
+                        source = aggMangaRow.source,
+                        sourceMangaId = aggMangaRow.sourceMangaId,
+                        coverUrl = newManga.coverUrl,
+                        coverColorHex = aggMangaRow.coverColorHex,
+                        author = aggMangaRow.author,
+                        id = aggMangaRow.id,
+                    )
+                }
+            }
+
             queries.deleteProgressByManga(oldLocalId)
             queries.deleteChaptersByManga(oldLocalId)
             queries.deleteMangaCategoryByManga(oldLocalId)
@@ -1326,6 +1535,7 @@ class LibraryRepository(private val db: GamangaDatabase) {
             queries.deleteMangaReaderPref(oldLocalId)
             queries.deleteMangaMetaOverride(oldLocalId)
             queries.deleteBookmarksByManga(oldLocalId)
+            queries.deletePref("chapterKinds.$oldLocalId")
             queries.deleteManga(oldLocalId)
         }
 
@@ -1336,6 +1546,10 @@ class LibraryRepository(private val db: GamangaDatabase) {
         if (!oldAntiMoirePref.isNullOrEmpty()) {
             setPref(ReaderSettings.KEY_MANGA_ANTI_MOIRE_PREFIX + newLocalId, oldAntiMoirePref)
             setPref(ReaderSettings.KEY_MANGA_ANTI_MOIRE_PREFIX + oldLocalId, "")
+        }
+        if (!oldGuidedViewPref.isNullOrEmpty()) {
+            setPref(ReaderSettings.KEY_MANGA_GUIDED_VIEW_PREFIX + newLocalId, oldGuidedViewPref)
+            setPref(ReaderSettings.KEY_MANGA_GUIDED_VIEW_PREFIX + oldLocalId, "")
         }
         if (!oldRotationPref.isNullOrEmpty()) {
             setPref(ReaderRotation.KEY_MANGA_ROTATION_PREFIX + newLocalId, oldRotationPref)
@@ -1650,20 +1864,326 @@ class LibraryRepository(private val db: GamangaDatabase) {
         return true
     }
 
+    private val _statsVersion = MutableStateFlow(0)
+    val statsVersion: StateFlow<Int> = _statsVersion
+
     /**
      * 累加观看时长。[day] 用本地日期 `yyyy-MM-dd`，默认今天。
-     *
-     * 计时规则在调用方（阅读器）：每页最多计 60 秒、翻页/切话重置——这里只负责落库。
      */
     fun addReadingSeconds(seconds: Int, day: String = java.time.LocalDate.now().toString()) {
         if (seconds <= 0) return
         queries.ensureReadingDay(day)
         queries.addReadingSecondsOfDay(seconds.toLong(), day)
+        _statsVersion.update { it + 1 }
     }
 
     fun addReadingSecondsAsync(seconds: Int, day: String = java.time.LocalDate.now().toString()) {
         if (seconds <= 0) return
         writeScope.launch { addReadingSeconds(seconds, day) }
+    }
+
+    /**
+     * 写入单次作品级阅读活动增量，并同步累加 `readingTime` 兼容旧统计读路径。
+     */
+    fun recordReadingActivity(
+        mangaId: String,
+        seconds: Int,
+        pagesRead: Int = 0,
+        chaptersCompleted: Int = 0,
+        day: String = java.time.LocalDate.now().toString(),
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        val safeSec = seconds.coerceAtLeast(0)
+        val safePages = pagesRead.coerceAtLeast(0)
+        val safeChapters = chaptersCompleted.coerceAtLeast(0)
+        if (mangaId.isBlank() || (safeSec == 0 && safePages == 0 && safeChapters == 0)) return
+        db.transaction {
+            queries.ensureDailyReadingLogRow(day, mangaId)
+            queries.addDailyReadingActivity(
+                addSeconds = safeSec.toLong(),
+                addPages = safePages.toLong(),
+                addChapters = safeChapters.toLong(),
+                readAt = nowMs,
+                updatedAt = nowMs,
+                day = day,
+                mangaId = mangaId,
+            )
+            if (safeSec > 0) {
+                queries.ensureReadingDay(day)
+                queries.addReadingSecondsOfDay(safeSec.toLong(), day)
+            }
+        }
+        _statsVersion.update { it + 1 }
+        markSyncDataDirty()
+    }
+
+    fun recordReadingActivityAsync(
+        mangaId: String,
+        seconds: Int,
+        pagesRead: Int = 0,
+        chaptersCompleted: Int = 0,
+        day: String = java.time.LocalDate.now().toString(),
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        if (mangaId.isBlank() || (seconds <= 0 && pagesRead <= 0 && chaptersCompleted <= 0)) return
+        writeScope.launch {
+            recordReadingActivity(
+                mangaId = mangaId,
+                seconds = seconds,
+                pagesRead = pagesRead,
+                chaptersCompleted = chaptersCompleted,
+                day = day,
+                nowMs = nowMs,
+            )
+        }
+    }
+
+    /**
+     * 查询阅读统计中心报告（不区分本地/线上模式，全源合并，并无缝兼容升级前 `readingTime` 历史时长）。
+     */
+    fun queryReadingStatsReport(
+        range: StatsTimeRange,
+        anchorDate: java.time.LocalDate = java.time.LocalDate.now(),
+        today: java.time.LocalDate = java.time.LocalDate.now(),
+    ): PeriodReadingReport {
+        val allLogs = queries.selectAllDailyReadingLogs().executeAsList()
+        val allLegacyTimes = queries.selectAllReadingTimes().executeAsList()
+
+        val logsByDay = allLogs.groupBy { it.day }
+        val legacyByDay = allLegacyTimes.associate { it.day to it.seconds.coerceAtLeast(0L) }
+
+        val activeDates = HashSet<java.time.LocalDate>()
+        for ((dayStr, rows) in logsByDay) {
+            if (rows.any { it.seconds > 0L || it.pagesRead > 0L || it.chaptersCompleted > 0L }) {
+                runCatching { java.time.LocalDate.parse(dayStr) }.getOrNull()?.let { activeDates += it }
+            }
+        }
+        for ((dayStr, sec) in legacyByDay) {
+            if (sec > 0L) {
+                runCatching { java.time.LocalDate.parse(dayStr) }.getOrNull()?.let { activeDates += it }
+            }
+        }
+        val streakDays = computeStreakDays(activeDates, today)
+
+        fun dayEffectiveSeconds(dayStr: String): Long {
+            val fromLog = logsByDay[dayStr]?.sumOf { it.seconds.coerceAtLeast(0L) } ?: 0L
+            val fromLegacy = legacyByDay[dayStr] ?: 0L
+            return maxOf(fromLog, fromLegacy)
+        }
+
+        fun sumEffectiveSeconds(start: java.time.LocalDate, end: java.time.LocalDate): Long {
+            var sum = 0L
+            var cursor = start
+            while (!cursor.isAfter(end)) {
+                sum += dayEffectiveSeconds(cursor.toString())
+                cursor = cursor.plusDays(1)
+            }
+            return sum
+        }
+
+        val overridesMap = metaOverrides.value
+        val mangaCache = HashMap<String, app.gamanga.desktop.db.Manga?>()
+        fun mangaRowOf(mangaId: String): app.gamanga.desktop.db.Manga? =
+            mangaCache.getOrPut(mangaId) { queries.selectMangaById(mangaId).executeAsOneOrNull() }
+
+        fun buildMangaDetails(rows: List<app.gamanga.desktop.db.DailyReadingLog>): List<MangaReadingDetail> {
+            if (rows.isEmpty()) return emptyList()
+            val grouped = rows.groupBy { it.mangaId }
+            return grouped.map { (mangaId, group) ->
+                val row = mangaRowOf(mangaId)
+                val customTitle = overridesMap[mangaId]?.customTitle?.takeIf { it.isNotBlank() }
+                val inferredSource = row?.source ?: run {
+                    val prefix = mangaId.substringBefore(':', "").uppercase()
+                    SourceType.entries.firstOrNull { it.name == prefix }?.name ?: SourceType.LOCAL.name
+                }
+                MangaReadingDetail(
+                    mangaId = mangaId,
+                    title = customTitle ?: row?.title ?: "已移除作品",
+                    coverUrl = row?.coverUrl,
+                    coverColorHex = row?.coverColorHex,
+                    source = inferredSource,
+                    inLibrary = row != null && row.inLibrary != 0L,
+                    existsInDb = row != null,
+                    seconds = group.sumOf { it.seconds.coerceAtLeast(0L) },
+                    pagesRead = group.sumOf { it.pagesRead.coerceAtLeast(0L) },
+                    chaptersCompleted = group.sumOf { it.chaptersCompleted.coerceAtLeast(0L) },
+                    lastReadAt = group.maxOfOrNull { it.lastReadAt } ?: 0L,
+                )
+            }.sortedWith(
+                compareByDescending<MangaReadingDetail> { it.seconds }
+                    .thenByDescending { it.pagesRead }
+                    .thenByDescending { it.lastReadAt }
+            )
+        }
+
+        class PeriodBounds(
+            val start: java.time.LocalDate,
+            val end: java.time.LocalDate,
+            val prevStart: java.time.LocalDate,
+            val prevEnd: java.time.LocalDate,
+            val title: String,
+        )
+        val bounds = when (range) {
+            StatsTimeRange.TODAY -> {
+                val prev = anchorDate.minusDays(1)
+                val title = if (anchorDate == today) "今日阅读" else "${formatDayShort(anchorDate)} 阅读"
+                PeriodBounds(anchorDate, anchorDate, prev, prev, title)
+            }
+            StatsTimeRange.WEEK -> {
+                val start = anchorDate.minusDays(6)
+                val pStart = start.minusDays(7)
+                val pEnd = start.minusDays(1)
+                val title = if (anchorDate == today) "近 7 天" else "${formatDayShort(start)} – ${formatDayShort(anchorDate)}"
+                PeriodBounds(start, anchorDate, pStart, pEnd, title)
+            }
+            StatsTimeRange.MONTH -> {
+                val start = anchorDate.withDayOfMonth(1)
+                val end = anchorDate.withDayOfMonth(anchorDate.lengthOfMonth())
+                val prevMonth = start.minusMonths(1)
+                val pStart = prevMonth.withDayOfMonth(1)
+                val pEnd = prevMonth.withDayOfMonth(prevMonth.lengthOfMonth())
+                val title = "${anchorDate.year} 年 ${anchorDate.monthValue} 月"
+                PeriodBounds(start, end, pStart, pEnd, title)
+            }
+            StatsTimeRange.YEAR -> {
+                val start = java.time.LocalDate.of(anchorDate.year, 1, 1)
+                val end = java.time.LocalDate.of(anchorDate.year, 12, 31)
+                val pStart = java.time.LocalDate.of(anchorDate.year - 1, 1, 1)
+                val pEnd = java.time.LocalDate.of(anchorDate.year - 1, 12, 31)
+                val title = "${anchorDate.year} 年"
+                PeriodBounds(start, end, pStart, pEnd, title)
+            }
+        }
+        val pStartDate = bounds.start
+        val pEndDate = bounds.end
+        val prevStartDate = bounds.prevStart
+        val prevEndDate = bounds.prevEnd
+        val titleStr = bounds.title
+
+        val startKey = pStartDate.toString()
+        val endKey = pEndDate.toString()
+        val periodLogs = allLogs.filter { it.day >= startKey && it.day <= endKey }
+        val totalSeconds = sumEffectiveSeconds(pStartDate, pEndDate)
+        val previousPeriodSeconds = sumEffectiveSeconds(prevStartDate, prevEndDate)
+        val totalPages = periodLogs.sumOf { it.pagesRead.coerceAtLeast(0L) }
+        val totalChapters = periodLogs.sumOf { it.chaptersCompleted.coerceAtLeast(0L) }
+
+        var activeDays = 0
+        run {
+            var cursor = pStartDate
+            while (!cursor.isAfter(pEndDate)) {
+                val dStr = cursor.toString()
+                val hasActivity = dayEffectiveSeconds(dStr) > 0L ||
+                    (logsByDay[dStr]?.any { it.pagesRead > 0L || it.chaptersCompleted > 0L } == true)
+                if (hasActivity) activeDays++
+                cursor = cursor.plusDays(1)
+            }
+        }
+
+        val buckets = ArrayList<StatsChartBucket>()
+        val detailByBucket = linkedMapOf<String, List<MangaReadingDetail>>()
+
+        when (range) {
+            StatsTimeRange.TODAY, StatsTimeRange.WEEK -> {
+                val chartStart = anchorDate.minusDays(6)
+                var cursor = chartStart
+                while (!cursor.isAfter(anchorDate)) {
+                    val key = cursor.toString()
+                    val dayRows = logsByDay[key].orEmpty()
+                    buckets += StatsChartBucket(
+                        key = key,
+                        label = "${formatDayShort(cursor)} ${formatDayChineseWeekday(cursor)}",
+                        shortLabel = if (cursor == today) "今天" else formatDayChineseWeekday(cursor),
+                        startDay = key,
+                        endDay = key,
+                        seconds = dayEffectiveSeconds(key),
+                        pagesRead = dayRows.sumOf { it.pagesRead.coerceAtLeast(0L) },
+                        chaptersCompleted = dayRows.sumOf { it.chaptersCompleted.coerceAtLeast(0L) },
+                        isToday = cursor == today,
+                        isCurrentPeriod = cursor == anchorDate,
+                    )
+                    detailByBucket[key] = buildMangaDetails(dayRows)
+                    cursor = cursor.plusDays(1)
+                }
+            }
+            StatsTimeRange.MONTH -> {
+                var cursor = pStartDate
+                while (!cursor.isAfter(pEndDate)) {
+                    val key = cursor.toString()
+                    val dayRows = logsByDay[key].orEmpty()
+                    buckets += StatsChartBucket(
+                        key = key,
+                        label = "${cursor.monthValue} 月 ${cursor.dayOfMonth} 日",
+                        shortLabel = cursor.dayOfMonth.toString(),
+                        startDay = key,
+                        endDay = key,
+                        seconds = dayEffectiveSeconds(key),
+                        pagesRead = dayRows.sumOf { it.pagesRead.coerceAtLeast(0L) },
+                        chaptersCompleted = dayRows.sumOf { it.chaptersCompleted.coerceAtLeast(0L) },
+                        isToday = cursor == today,
+                        isCurrentPeriod = cursor == today,
+                    )
+                    detailByBucket[key] = buildMangaDetails(dayRows)
+                    cursor = cursor.plusDays(1)
+                }
+            }
+            StatsTimeRange.YEAR -> {
+                for (month in 1..12) {
+                    val mStart = java.time.LocalDate.of(anchorDate.year, month, 1)
+                    val mEnd = mStart.withDayOfMonth(mStart.lengthOfMonth())
+                    val key = String.format(java.util.Locale.US, "%04d-%02d", anchorDate.year, month)
+                    val mStartKey = mStart.toString()
+                    val mEndKey = mEnd.toString()
+                    val monthRows = periodLogs.filter { it.day >= mStartKey && it.day <= mEndKey }
+                    buckets += StatsChartBucket(
+                        key = key,
+                        label = "${anchorDate.year} 年 $month 月",
+                        shortLabel = "${month}月",
+                        startDay = mStartKey,
+                        endDay = mEndKey,
+                        seconds = sumEffectiveSeconds(mStart, mEnd),
+                        pagesRead = monthRows.sumOf { it.pagesRead.coerceAtLeast(0L) },
+                        chaptersCompleted = monthRows.sumOf { it.chaptersCompleted.coerceAtLeast(0L) },
+                        isToday = anchorDate.year == today.year && month == today.monthValue,
+                        isCurrentPeriod = anchorDate.year == today.year && month == today.monthValue,
+                    )
+                    detailByBucket[key] = buildMangaDetails(monthRows)
+                }
+            }
+        }
+
+        val defaultSelectedKey = when (range) {
+            StatsTimeRange.TODAY -> anchorDate.toString()
+            StatsTimeRange.WEEK -> buckets.lastOrNull { it.seconds > 0L || it.pagesRead > 0L }?.key
+                ?: anchorDate.toString()
+            StatsTimeRange.MONTH -> {
+                val todayKey = today.toString()
+                if (buckets.any { it.key == todayKey }) todayKey
+                else buckets.lastOrNull { it.seconds > 0L || it.pagesRead > 0L }?.key ?: buckets.firstOrNull()?.key
+            }
+            StatsTimeRange.YEAR -> {
+                val currentMonthKey = String.format(java.util.Locale.US, "%04d-%02d", today.year, today.monthValue)
+                if (buckets.any { it.key == currentMonthKey }) currentMonthKey
+                else buckets.lastOrNull { it.seconds > 0L || it.pagesRead > 0L }?.key ?: buckets.firstOrNull()?.key
+            }
+        }
+
+        return PeriodReadingReport(
+            range = range,
+            anchorDate = anchorDate,
+            periodTitle = titleStr,
+            totalSeconds = totalSeconds,
+            previousPeriodSeconds = previousPeriodSeconds,
+            totalPages = totalPages,
+            totalChapters = totalChapters,
+            activeDays = activeDays,
+            totalDaysInPeriod = daysBetweenInclusive(pStartDate, pEndDate),
+            streakDays = streakDays,
+            buckets = buckets,
+            defaultSelectedBucketKey = defaultSelectedKey,
+            detailByBucket = detailByBucket,
+            periodRanking = buildMangaDetails(periodLogs),
+        )
     }
 
     /** 查询已完成下载章节的清理候选元数据。 */
@@ -1702,7 +2222,12 @@ class LibraryRepository(private val db: GamangaDatabase) {
      * 清空后 [readingStats] 的 `todaySeconds` / `totalSeconds` 自然回到 0。
      */
     fun clearReadingTime() {
-        queries.deleteReadingDays()
+        db.transaction {
+            queries.deleteReadingDays()
+            queries.deleteAllDailyReadingLogs()
+        }
+        _statsVersion.update { it + 1 }
+        markSyncDataDirty()
     }
 
     /**
@@ -1753,6 +2278,7 @@ class LibraryRepository(private val db: GamangaDatabase) {
         var removed = 0
         db.transaction {
             queries.deleteReadingDays()
+            queries.deleteAllDailyReadingLogs()
             queries.clearAllProgress()
             // 不能 clearAllChapters / clearAllManga：会把要保留的书一起删掉
             queries.selectAllMangaIds().executeAsList()
@@ -1780,6 +2306,7 @@ class LibraryRepository(private val db: GamangaDatabase) {
         pinnedIds.value = emptyList()
         _updateFeed.value = emptyList()
         _progressVersion.value += 1
+        _statsVersion.update { it + 1 }
         ensureDefaultSmartCollectionsSeeded()
         markSyncDataDirty()
         return ClearResult(keptForDownloads = keepIds.size, removedBooks = removed)
@@ -2540,6 +3067,9 @@ class LibraryRepository(private val db: GamangaDatabase) {
             val antiMoire = (getPref(ReaderSettings.KEY_MANGA_ANTI_MOIRE_PREFIX + mangaId)
                 ?.takeIf { it.isNotEmpty() }
                 ?: getPref(ReaderSettings.KEY_ANTI_MOIRE)) != "0"
+            val guidedView = (getPref(ReaderSettings.KEY_MANGA_GUIDED_VIEW_PREFIX + mangaId)
+                ?.takeIf { it.isNotEmpty() }
+                ?: getPref(ReaderSettings.KEY_GUIDED_VIEW)) == "1"
             ReaderSettings(
                 mode = ReaderMode.of(row.mode),
                 zoom = row.zoom.toFloat().coerceIn(ReaderSettings.ZOOM_MIN, ReaderSettings.ZOOM_MAX),
@@ -2547,6 +3077,7 @@ class LibraryRepository(private val db: GamangaDatabase) {
                 coverOffset = row.coverOffset != 0L,
                 doublePageGapDp = gapDp,
                 antiMoire = antiMoire,
+                guidedView = guidedView,
             )
         }
 
@@ -2567,6 +3098,10 @@ class LibraryRepository(private val db: GamangaDatabase) {
             ReaderSettings.KEY_MANGA_ANTI_MOIRE_PREFIX + mangaId,
             if (settings.antiMoire) "1" else "0",
         )
+        setPref(
+            ReaderSettings.KEY_MANGA_GUIDED_VIEW_PREFIX + mangaId,
+            if (settings.guidedView) "1" else "0",
+        )
     }
 
     fun saveMangaReaderPrefAsync(mangaId: String, settings: ReaderSettings) {
@@ -2578,6 +3113,7 @@ class LibraryRepository(private val db: GamangaDatabase) {
             queries.deleteMangaReaderPref(mangaId)
             setPref(ReaderSettings.KEY_MANGA_DOUBLE_PAGE_GAP_PREFIX + mangaId, "")
             setPref(ReaderSettings.KEY_MANGA_ANTI_MOIRE_PREFIX + mangaId, "")
+            setPref(ReaderSettings.KEY_MANGA_GUIDED_VIEW_PREFIX + mangaId, "")
         }
     }
 
@@ -2833,6 +3369,7 @@ class LibraryRepository(private val db: GamangaDatabase) {
         const val SYNC_ENTITY_TAG = "TAG"
         const val SYNC_ENTITY_MANGA_TAG = "MANGA_TAG"
         const val SYNC_ENTITY_SMART_COLLECTION = "SMART_COLLECTION"
+        const val SYNC_ENTITY_LOCAL_AGGREGATE = "LOCAL_AGGREGATE"
 
         /** 构造漫画-标签墓碑复合键（使用规范化标签名隔离跨设备 UUID 差异）。 */
         fun mangaTagTombstoneKey(mangaId: String, normalizedTagName: String): String =
@@ -2863,6 +3400,248 @@ class LibraryRepository(private val db: GamangaDatabase) {
             SeedManga("local-5", "人间武圣", SourceType.KOMIIC, "m1005", "FFF4C0D1", null, 9, 5),
             SeedManga("local-6", "玄皓战记", SourceType.GODA, "m2003", "FFC0DD97", "郑多强", 5, 5)
         )
+    }
+
+    fun isLocalAggregateBook(mangaId: String): Boolean =
+        queries.selectLocalAggregateBookByManga(mangaId).executeAsOneOrNull() != null
+
+    fun aggregateVolumesOf(mangaId: String): List<AggregateVolumeRef> {
+        val row = queries.selectLocalAggregateBookByManga(mangaId).executeAsOneOrNull() ?: return emptyList()
+        return LocalAggregateStore.decodeVolumesJson(row.volumeSourcesJson)
+    }
+
+    /**
+     * 将多部本地单行本在应用库层聚合为一部漫画（按给定卷顺序编排章节），
+     * 不移动、不重命名磁盘或远端原始文件，并保留原单行本行以便随时可逆拆分。
+     */
+    fun aggregateLocalBooks(
+        title: String,
+        orderedMangaIds: List<String>,
+        addToShelf: Boolean? = null,
+    ): String? {
+        val distinctIds = orderedMangaIds.distinct()
+        if (distinctIds.size < 2) return null
+
+        val alreadyAggregatedIds = queries.selectAllLocalAggregateBooks().executeAsList()
+            .flatMapTo(HashSet()) { row ->
+                LocalAggregateStore.decodeVolumesJson(row.volumeSourcesJson).map { it.originalMangaId }
+            }
+        val sourceRows = distinctIds.mapNotNull { id ->
+            if (id in alreadyAggregatedIds) return@mapNotNull null
+            val row = queries.selectMangaById(id).executeAsOneOrNull() ?: return@mapNotNull null
+            if (row.source != SourceType.LOCAL.name) return@mapNotNull null
+            if (LocalAggregateStore.isAggregateSourceId(row.sourceMangaId)) return@mapNotNull null
+            if (app.gamanga.desktop.source.WebDavLibrarySource.isWebDavMangaId(row.sourceMangaId)) return@mapNotNull null
+            row
+        }
+        if (sourceRows.size < 2) return null
+
+        val finalTitle = title.trim().ifBlank {
+            LocalAggregateStore.suggestAggregateTitle(sourceRows.map { it.title })
+        }
+        val aggSourceId = LocalAggregateStore.newAggregateSourceId()
+        val aggMangaId = "local:$aggSourceId"
+        val now = System.currentTimeMillis()
+        val putInShelf = addToShelf ?: sourceRows.any { it.inLibrary == 1L }
+
+        val firstCover = sourceRows.firstNotNullOfOrNull { it.coverUrl?.takeIf(String::isNotBlank) }
+        val firstColor = sourceRows.firstNotNullOfOrNull { it.coverColorHex?.takeIf(String::isNotBlank) }
+        val firstAuthor = sourceRows.firstNotNullOfOrNull { it.author?.takeIf(String::isNotBlank) }
+
+        val volumeRefs = sourceRows.mapIndexed { idx, row ->
+            AggregateVolumeRef(
+                originalMangaId = row.id,
+                sourceMangaId = row.sourceMangaId,
+                title = row.title,
+                volumeLabel = LocalAggregateStore.extractVolumeLabel(row.title, idx),
+                wasInShelf = row.inLibrary == 1L,
+            )
+        }
+
+        val allMangaCats = queries.selectAllMangaCategories().executeAsList()
+        val allMangaTags = queries.selectAllMangaTags().executeAsList()
+        val sourceIdSet = sourceRows.mapTo(HashSet()) { it.id }
+        val mergedCategoryIds = allMangaCats.filter { it.mangaId in sourceIdSet }.mapTo(LinkedHashSet()) { it.categoryId }
+        val mergedTagIds = allMangaTags.filter { it.mangaId in sourceIdSet }.mapTo(LinkedHashSet()) { it.tagId }
+
+        db.transaction {
+            queries.insertLocalManga(
+                id = aggMangaId,
+                title = finalTitle,
+                source = SourceType.LOCAL.name,
+                sourceMangaId = aggSourceId,
+                coverUrl = firstCover,
+                coverColorHex = firstColor,
+                author = firstAuthor,
+                addedAt = now,
+                inLibrary = if (putInShelf) 1L else 0L,
+            )
+            queries.upsertLocalAggregateBook(
+                mangaId = aggMangaId,
+                title = finalTitle,
+                volumeSourcesJson = LocalAggregateStore.encodeVolumesJson(volumeRefs),
+                updatedAt = now,
+            )
+
+            val seenSourceChapterIds = HashSet<String>()
+            val oldToNewChapterId = HashMap<String, String>()
+            var chapterOrder = 0L
+
+            sourceRows.forEachIndexed { volIdx, volRow ->
+                val volLabel = volumeRefs[volIdx].volumeLabel
+                val chapters = queries.selectChaptersByManga(volRow.id).executeAsList()
+                chapters.forEach { ch ->
+                    val srcChapterId = ch.id.substringAfter('#', ch.id)
+                    if (!seenSourceChapterIds.add(srcChapterId)) return@forEach
+                    val newChapterId = "$aggMangaId#$srcChapterId"
+                    val displayName = when {
+                        chapters.size == 1 && ch.name.equals(volRow.title, ignoreCase = true) -> volLabel
+                        ch.name.startsWith(volLabel, ignoreCase = true) -> ch.name
+                        else -> "$volLabel · ${ch.name}"
+                    }
+                    queries.insertChapter(
+                        id = newChapterId,
+                        mangaId = aggMangaId,
+                        name = displayName,
+                        chapterIndex = chapterOrder++,
+                        isRead = ch.isRead,
+                        pageCount = ch.pageCount,
+                        lastOpenedAt = ch.lastOpenedAt,
+                    )
+                    if (ch.isRead == 1L && ch.readAt > 0L) {
+                        queries.markChapterReadAt(readAt = ch.readAt, id = newChapterId)
+                    }
+                    oldToNewChapterId[ch.id] = newChapterId
+                }
+            }
+
+            val latestProgress = sourceRows
+                .mapNotNull { queries.selectProgressByManga(it.id).executeAsOneOrNull() }
+                .maxByOrNull { it.updatedAt }
+            if (latestProgress != null) {
+                val mappedChapterId = oldToNewChapterId[latestProgress.chapterId]
+                if (mappedChapterId != null) {
+                    queries.upsertProgress(
+                        mangaId = aggMangaId,
+                        chapterId = mappedChapterId,
+                        page = latestProgress.page,
+                        totalPages = latestProgress.totalPages,
+                        updatedAt = latestProgress.updatedAt,
+                    )
+                }
+            }
+
+            mergedCategoryIds.forEach { catId ->
+                queries.insertMangaCategory(mangaId = aggMangaId, categoryId = catId)
+            }
+            mergedTagIds.forEach { tagId ->
+                queries.insertMangaTag(mangaId = aggMangaId, tagId = tagId)
+            }
+
+            // 聚合后原独立单行本退出主书架，避免书架重复展示；仍留在本地库表中以支持随时可逆拆分。
+            sourceRows.forEach { volRow ->
+                if (volRow.inLibrary == 1L) {
+                    queries.setLibraryFlag(inLibrary = 0L, id = volRow.id)
+                }
+            }
+            queries.upsertSyncTombstone(SYNC_ENTITY_LOCAL_AGGREGATE, aggMangaId, 1L, now)
+        }
+
+        markSyncDataDirty()
+        return aggMangaId
+    }
+
+    /**
+     * 将聚合漫画可逆拆分为原独立单行本，并将聚合期间新增的已读状态与阅读进度写回原单行本。
+     */
+    fun unaggregateLocalBook(aggregateMangaId: String): List<String> {
+        val aggRow = queries.selectLocalAggregateBookByManga(aggregateMangaId).executeAsOneOrNull() ?: return emptyList()
+        val aggManga = queries.selectMangaById(aggregateMangaId).executeAsOneOrNull()
+        val volumes = LocalAggregateStore.decodeVolumesJson(aggRow.volumeSourcesJson)
+        val existingPairs = volumes.mapNotNull { ref ->
+            queries.selectMangaById(ref.originalMangaId).executeAsOneOrNull()?.let { ref to it }
+        }
+        val aggChaptersBySrcId = queries.selectChaptersByManga(aggregateMangaId)
+            .executeAsList()
+            .associateBy { it.id.substringAfter('#', it.id) }
+        val aggProgress = queries.selectProgressByManga(aggregateMangaId).executeAsOneOrNull()
+        val aggProgressSrcChapterId = aggProgress?.chapterId?.substringAfter('#', aggProgress.chapterId)
+        val aggBookmarks = bookmarksOf(aggregateMangaId)
+        val restoredIds = ArrayList<String>(existingPairs.size)
+        val now = System.currentTimeMillis()
+
+        db.transaction {
+            existingPairs.forEach { (ref, origManga) ->
+                restoredIds += origManga.id
+                if (ref.wasInShelf || aggManga?.inLibrary == 1L) {
+                    queries.setLibraryFlag(inLibrary = 1L, id = origManga.id)
+                }
+                val origChapters = queries.selectChaptersByManga(origManga.id).executeAsList()
+                val origChaptersBySrcId = origChapters.associateBy { it.id.substringAfter('#', it.id) }
+                origChapters.forEach { origCh ->
+                    val srcId = origCh.id.substringAfter('#', origCh.id)
+                    val aggCh = aggChaptersBySrcId[srcId] ?: return@forEach
+                    if (aggCh.isRead == 1L && origCh.isRead == 0L) {
+                        val readAt = if (aggCh.readAt > 0L) aggCh.readAt else now
+                        queries.markChapterReadAt(readAt = readAt, id = origCh.id)
+                    }
+                    if (aggCh.lastOpenedAt > origCh.lastOpenedAt) {
+                        queries.markChapterOpened(lastOpenedAt = aggCh.lastOpenedAt, id = origCh.id)
+                    }
+                    if (aggProgress != null && aggProgressSrcChapterId == srcId) {
+                        val existingProg = queries.selectProgressByManga(origManga.id).executeAsOneOrNull()
+                        if (existingProg == null || aggProgress.updatedAt >= existingProg.updatedAt) {
+                            queries.upsertProgress(
+                                mangaId = origManga.id,
+                                chapterId = origCh.id,
+                                page = aggProgress.page,
+                                totalPages = aggProgress.totalPages,
+                                updatedAt = aggProgress.updatedAt,
+                            )
+                        }
+                    }
+                }
+                aggBookmarks.forEach { bm ->
+                    val bmSrcId = normalizeBookmarkChapterId(aggregateMangaId, bm.chapterId)
+                    val targetCh = origChaptersBySrcId[bmSrcId] ?: return@forEach
+                    val existingBm = queries.selectBookmarkAt(origManga.id, bmSrcId, bm.page.toLong()).executeAsOneOrNull()
+                    if (existingBm == null || bm.createdAt > existingBm.createdAt) {
+                        queries.upsertBookmark(
+                            id = existingBm?.id ?: "${origManga.id}|$bmSrcId|${bm.page}",
+                            mangaId = origManga.id,
+                            chapterId = bmSrcId,
+                            chapterName = targetCh.name,
+                            page = bm.page.toLong(),
+                            note = bm.note,
+                            createdAt = bm.createdAt,
+                        )
+                    }
+                }
+            }
+
+            // CONSTRAINT: 即便原单行本已全部缺失，拆分时也必须彻底清除僵尸聚合记录及关联偏好/书签/封面。
+            queries.deleteLocalAggregateBook(aggregateMangaId)
+            queries.upsertSyncTombstone(SYNC_ENTITY_LOCAL_AGGREGATE, aggregateMangaId, 0L, now)
+            queries.deleteChaptersByManga(aggregateMangaId)
+            queries.deleteProgressByManga(aggregateMangaId)
+            queries.deleteMangaCategoryByManga(aggregateMangaId)
+            queries.deleteMangaTagByManga(aggregateMangaId)
+            queries.deleteMangaReaderPref(aggregateMangaId)
+            queries.deleteMangaMetaOverride(aggregateMangaId)
+            queries.deleteBookmarksByManga(aggregateMangaId)
+            queries.deletePref("chapterKinds.$aggregateMangaId")
+            queries.deleteManga(aggregateMangaId)
+        }
+
+        if (pinnedIds.value.contains(aggregateMangaId)) {
+            val nextPinned = pinnedIds.value - aggregateMangaId
+            setPref(PREF_PINNED, nextPinned.joinToString(","))
+            pinnedIds.value = nextPinned
+        }
+        CustomCoverStore.purgeForManga(aggregateMangaId)
+        markSyncDataDirty()
+        _progressVersion.value += 1
+        return restoredIds
     }
 }
 

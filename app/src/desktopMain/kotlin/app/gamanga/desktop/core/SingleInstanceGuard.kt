@@ -17,6 +17,7 @@ import java.nio.file.Paths
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import java.security.SecureRandom
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
 /**
@@ -35,8 +36,8 @@ internal class SingleInstanceGuard(
     private var server: ServerSocket? = null
     private var listenerThread: Thread? = null
 
-    @Volatile
-    private var released = false
+    private val released = AtomicBoolean(false)
+    private val lifecycleLock = Any()
 
     private val handlerLock = Any()
     private var activateHandler: (() -> Unit)? = null
@@ -82,34 +83,41 @@ internal class SingleInstanceGuard(
             pendingActivate = false
             pendingOpenPaths.clear()
         }
-        released = false
-        runCatching { Files.createDirectories(lockDir) }
-        val ch = runCatching {
-            FileChannel.open(
-                lockFile,
-                StandardOpenOption.CREATE,
-                StandardOpenOption.WRITE,
-                StandardOpenOption.READ,
-            )
-        }.getOrNull() ?: return true
+        val acquired = synchronized(lifecycleLock) {
+            released.set(false)
+            runCatching { Files.createDirectories(lockDir) }
+            val ch = runCatching {
+                FileChannel.open(
+                    lockFile,
+                    StandardOpenOption.CREATE,
+                    StandardOpenOption.WRITE,
+                    StandardOpenOption.READ,
+                )
+            }.getOrNull() ?: return true
 
-        val lock = try {
-            ch.tryLock()
-        } catch (_: OverlappingFileLockException) {
-            null
-        } catch (_: Throwable) {
-            null
+            val lock = try {
+                ch.tryLock()
+            } catch (_: OverlappingFileLockException) {
+                null
+            } catch (_: Throwable) {
+                null
+            }
+
+            if (lock == null) {
+                runCatching { ch.close() }
+                false
+            } else {
+                channel = ch
+                fileLock = lock
+                startIpcServer()
+                true
+            }
         }
 
-        if (lock == null) {
-            runCatching { ch.close() }
+        if (!acquired) {
             notifyExistingInstance(initialOpenPath)
             return false
         }
-
-        channel = ch
-        fileLock = lock
-        startIpcServer()
         return true
     }
 
@@ -126,7 +134,7 @@ internal class SingleInstanceGuard(
             isDaemon = true,
             name = "gamanga-single-instance",
         ) {
-            while (!released && !ss.isClosed) {
+            while (!released.get() && !ss.isClosed) {
                 val client = try {
                     ss.accept()
                 } catch (_: Throwable) {
@@ -231,20 +239,21 @@ internal class SingleInstanceGuard(
     }.getOrDefault(false)
 
     fun release() {
-        if (released) return
-        released = true
-        val hadLock = fileLock != null
-        runCatching { server?.close() }
-        server = null
-        listenerThread = null
-        // CONSTRAINT: 必须在释放 fileLock 之前删除 instance.ipc，避免快速重启时新实例抢先获锁并写出新端点后被旧实例误删。
-        if (hadLock) {
-            runCatching { Files.deleteIfExists(ipcFile) }
+        if (!released.compareAndSet(false, true)) return
+        synchronized(lifecycleLock) {
+            val hadLock = fileLock != null
+            runCatching { server?.close() }
+            server = null
+            listenerThread = null
+            // CONSTRAINT: 必须在释放 fileLock 之前删除 instance.ipc，避免快速重启时新实例抢先获锁并写出新端点后被旧实例误删。
+            if (hadLock) {
+                runCatching { Files.deleteIfExists(ipcFile) }
+            }
+            runCatching { fileLock?.release() }
+            fileLock = null
+            runCatching { channel?.close() }
+            channel = null
         }
-        runCatching { fileLock?.release() }
-        fileLock = null
-        runCatching { channel?.close() }
-        channel = null
     }
 
     companion object {

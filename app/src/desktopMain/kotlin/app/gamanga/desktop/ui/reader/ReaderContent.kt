@@ -1,7 +1,10 @@
 package app.gamanga.desktop.ui.reader
 
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.animateOffsetAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -29,8 +32,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.isSecondaryPressed
 import androidx.compose.ui.input.pointer.pointerHoverIcon
@@ -55,6 +60,7 @@ import app.gamanga.desktop.model.panLimit
 import app.gamanga.desktop.source.PageImage
 import app.gamanga.desktop.source.requestHeaders
 import app.gamanga.desktop.ui.RemoteImage
+import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -92,6 +98,8 @@ internal fun PageSpread(
     translateTextDirection: TranslateTextDirection = TranslateTextDirection.AUTO,
     translateTargetLang: TranslateTargetLang = TranslateTargetLang.ZH_CN,
     antiMoire: Boolean = false,
+    guidedPanel: GuidedPanel? = null,
+    guidedDimMask: Boolean = true,
 ) {
     val indices = (0 until count).mapNotNull { offset ->
         val idx = startIndex + offset
@@ -101,16 +109,16 @@ internal fun PageSpread(
     val orderedIndices = if (rtl) indices.reversed() else indices
     val ordered = orderedIndices.map { pages[it] }
 
+    val reduceMotion = LocalReduceMotion.current
+    val activeGuidedPanel = if (ordered.size == 1) guidedPanel else null
+    // CONSTRAINT: manualPanOverride 与 pan 均不可带 key 重建，否则 pointerInput(Unit) 闭包会持有过期 MutableState，
+    // 导致翻页后单页拖动失效、双页拖动误走分镜弹簧动画。
+    var manualPanOverride by remember { mutableStateOf(false) }
     var pan by remember { mutableStateOf(Offset.Zero) }
     LaunchedEffect(startIndex, pages) {
         pan = Offset.Zero
+        manualPanOverride = false
     }
-
-    val animatedZoom by animateFloatAsState(
-        targetValue = zoom,
-        animationSpec = spring(dampingRatio = 0.86f, stiffness = 420f),
-        label = "readerPageZoom",
-    )
 
     val fallbackRatio = remember(knownRatios) {
         val portrait = knownRatios.values.filter { it in 0.45f..1.05f }.sorted()
@@ -163,20 +171,121 @@ internal fun PageSpread(
         } else {
             maxHeight.value
         }
+        val density = LocalDensity.current
+        val viewportWpx = with(density) { maxWidth.toPx() }
+        val viewportHpx = with(density) { maxHeight.toPx() }
+        val basePageWpx = with(density) { (baseCellHeight * totalRatio).dp.toPx() }
+        val basePageHpx = with(density) { baseCellHeight.dp.toPx() }
+
+        val singlePageEffectiveCrop = if (cropSettings.mode == CropMode.MANUAL) {
+            cropSettings.manualCropRect() ?: CropRect.FULL
+        } else {
+            CropRect.FULL
+        }
+        val displayGuidedPanel = remember(
+            activeGuidedPanel,
+            singlePageEffectiveCrop,
+            rotationDegrees,
+        ) {
+            activeGuidedPanel?.let { panel ->
+                transformGuidedPanelToDisplay(
+                    panel = panel,
+                    crop = singlePageEffectiveCrop,
+                    rotationDegrees = rotationDegrees,
+                ) ?: GuidedPanel.FULL_PAGE
+            }
+        }
+        val guidedTransform = remember(
+            displayGuidedPanel,
+            zoom,
+            basePageWpx,
+            basePageHpx,
+            viewportWpx,
+            viewportHpx,
+        ) {
+            displayGuidedPanel?.let { displayPanel ->
+                computePanelFocusTransform(
+                    panel = displayPanel,
+                    basePageWidthPx = basePageWpx,
+                    basePageHeightPx = basePageHpx,
+                    viewportWidthPx = viewportWpx,
+                    viewportHeightPx = viewportHpx,
+                    zoomMultiplier = zoom,
+                )
+            }
+        }
+        val targetZoom = guidedTransform?.zoom ?: zoom
+        val animatedZoom by animateFloatAsState(
+            targetValue = targetZoom,
+            animationSpec = if (reduceMotion) snap() else spring(dampingRatio = 0.86f, stiffness = if (guidedTransform != null) 380f else 420f),
+            label = "readerPageZoom",
+        )
+        // CONSTRAINT: 非分镜模式（guidedTransform == null）下不在组合阶段读取 pan，也不经过 animateOffsetAsState，
+        // 确保单/双页手动拖动保持零重组、零缓动的 1:1 跟手体验。
+        val targetPan = when {
+            guidedTransform == null -> Offset.Zero
+            !manualPanOverride -> Offset(guidedTransform.panX, guidedTransform.panY)
+            else -> pan
+        }
+        val animatedPan by animateOffsetAsState(
+            targetValue = targetPan,
+            animationSpec = if (reduceMotion || guidedTransform == null || manualPanOverride) {
+                snap()
+            } else {
+                spring(dampingRatio = 0.86f, stiffness = 360f)
+            },
+            label = "readerGuidedPan",
+        )
+        LaunchedEffect(guidedTransform) {
+            if (guidedTransform != null) {
+                pan = Offset(guidedTransform.panX, guidedTransform.panY)
+                manualPanOverride = false
+            } else {
+                pan = Offset.Zero
+                manualPanOverride = false
+            }
+        }
+
+        val maskTarget = displayGuidedPanel?.takeIf { guidedDimMask && !it.isFullPage() }
+        val maskAlpha by animateFloatAsState(
+            targetValue = if (maskTarget != null) 0.56f else 0f,
+            animationSpec = if (reduceMotion) snap() else spring(dampingRatio = 0.9f, stiffness = 420f),
+            label = "guidedMaskAlpha",
+        )
+        val maskLeft by animateFloatAsState(
+            targetValue = maskTarget?.x ?: 0f,
+            animationSpec = if (reduceMotion) snap() else spring(dampingRatio = 0.86f, stiffness = 380f),
+            label = "guidedMaskLeft",
+        )
+        val maskTop by animateFloatAsState(
+            targetValue = maskTarget?.y ?: 0f,
+            animationSpec = if (reduceMotion) snap() else spring(dampingRatio = 0.86f, stiffness = 380f),
+            label = "guidedMaskTop",
+        )
+        val maskRight by animateFloatAsState(
+            targetValue = maskTarget?.right ?: 1f,
+            animationSpec = if (reduceMotion) snap() else spring(dampingRatio = 0.86f, stiffness = 380f),
+            label = "guidedMaskRight",
+        )
+        val maskBottom by animateFloatAsState(
+            targetValue = maskTarget?.bottom ?: 1f,
+            animationSpec = if (reduceMotion) snap() else spring(dampingRatio = 0.86f, stiffness = 380f),
+            label = "guidedMaskBottom",
+        )
+
         val cellHeight = (baseCellHeight * animatedZoom).coerceAtLeast(1f)
         val contentWidth = cellHeight * totalRatio + gapTotal
         val contentHeight = cellHeight
 
-        val density = LocalDensity.current
         val contentWpx = with(density) { contentWidth.dp.toPx() }
         val contentHpx = with(density) { contentHeight.dp.toPx() }
-        val viewportWpx = with(density) { maxWidth.toPx() }
-        val viewportHpx = with(density) { maxHeight.toPx() }
         val limitX = panLimit(1f, contentWpx, viewportWpx)
         val limitY = panLimit(1f, contentHpx, viewportHpx)
 
         val limitXState by rememberUpdatedState(limitX)
         val limitYState by rememberUpdatedState(limitY)
+        val guidedActiveState by rememberUpdatedState(guidedTransform != null)
+        val animatedPanState by rememberUpdatedState(animatedPan)
         val rtlState by rememberUpdatedState(rtl)
         val onTapNextState by rememberUpdatedState(onTapNext)
         val onTapPrevState by rememberUpdatedState(onTapPrev)
@@ -214,6 +323,10 @@ internal fun PageSpread(
                             val lx = limitXState
                             val ly = limitYState
                             if (lx > 0f || ly > 0f) {
+                                if (guidedActiveState && !manualPanOverride) {
+                                    pan = animatedPanState
+                                }
+                                manualPanOverride = true
                                 pan = Offset(
                                     (pan.x + delta.x).coerceIn(-lx, lx),
                                     (pan.y + delta.y).coerceIn(-ly, ly),
@@ -247,9 +360,10 @@ internal fun PageSpread(
                 Modifier
                     .align(Alignment.Center)
                     .offset {
+                        val currentPan = if (guidedTransform != null && !manualPanOverride) animatedPan else pan
                         IntOffset(
-                            pan.x.coerceIn(-limitXState, limitXState).roundToInt(),
-                            pan.y.coerceIn(-limitYState, limitYState).roundToInt(),
+                            currentPan.x.coerceIn(-limitXState, limitXState).roundToInt(),
+                            currentPan.y.coerceIn(-limitYState, limitYState).roundToInt(),
                         )
                     }
                     // CONSTRAINT: 必须用 requiredSize 忽略父约束，否则放大内容会被父容器压回视口尺寸。
@@ -308,6 +422,35 @@ internal fun PageSpread(
                             mediaAccess = page.mediaAccess,
                             onRatioKnown = { r -> onPageRatioKnown(actualIdx, r) },
                         )
+                        if (ordered.size == 1 && maskAlpha > 0.01f) {
+                            Canvas(Modifier.fillMaxSize()) {
+                                val l = (maskLeft * size.width).coerceIn(0f, size.width)
+                                val t = (maskTop * size.height).coerceIn(0f, size.height)
+                                val r = (maskRight * size.width).coerceIn(l, size.width)
+                                val b = (maskBottom * size.height).coerceIn(t, size.height)
+                                val dim = Color.Black.copy(alpha = maskAlpha)
+                                if (t > 0f) {
+                                    drawRect(dim, topLeft = Offset.Zero, size = Size(size.width, t))
+                                }
+                                if (b < size.height) {
+                                    drawRect(dim, topLeft = Offset(0f, b), size = Size(size.width, size.height - b))
+                                }
+                                if (l > 0f && b > t) {
+                                    drawRect(dim, topLeft = Offset(0f, t), size = Size(l, b - t))
+                                }
+                                if (r < size.width && b > t) {
+                                    drawRect(dim, topLeft = Offset(r, t), size = Size(size.width - r, b - t))
+                                }
+                                if (r > l && b > t) {
+                                    drawRect(
+                                        color = Color.White.copy(alpha = maskAlpha * 0.45f),
+                                        topLeft = Offset(l, t),
+                                        size = Size(r - l, b - t),
+                                        style = Stroke(width = 1.dp.toPx()),
+                                    )
+                                }
+                            }
+                        }
                         val overlayItems = pageTranslations[actualIdx]
                         if (showTranslationOverlay && !overlayItems.isNullOrEmpty()) {
                             PageBubbleOverlay(

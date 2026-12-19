@@ -22,8 +22,17 @@ class RecommendState(
         BangumiClient.search(keyword, category, sort, offset, refresh)
     },
     private val randomizer: kotlin.random.Random = kotlin.random.Random.Default,
+    private val fetchComments: suspend (Int, Int, Int, String) -> BangumiClient.CommentPage = { id, limit, offset, tk ->
+        BangumiClient.comments(id, limit, offset, tk)
+    },
+    private val fetchAccount: suspend (String) -> BangumiClient.Account = BangumiClient::account,
+    private val fetchCollections: suspend (String, String, Int, Map<Int, BangumiClient.Item>, MutableSet<Int>) -> Pair<List<BangumiClient.Collection>, Int> = BangumiClient::collections,
 ) {
     data class Record(val type: Int = 0, val rate: Int = 0)
+    enum class CommentSort(val label: String) {
+        LATEST("最新"),
+        HOT("最热"),
+    }
     class Detail(val item: BangumiClient.Item) {
         var content by mutableStateOf(item)
         val scroll = ScrollState(0)
@@ -33,6 +42,16 @@ class RecommendState(
         var loading by mutableStateOf(true)
         var error by mutableStateOf<String?>(null)
         var job: Job? = null
+        var comments by mutableStateOf<List<BangumiClient.Comment>>(emptyList())
+        var commentsTotal by mutableIntStateOf(0)
+        var commentsLoading by mutableStateOf(false)
+        var commentsLoadingMore by mutableStateOf(false)
+        var commentsError by mutableStateOf<String?>(null)
+        var commentsRequiresAuth by mutableStateOf(false)
+        var commentsOffset by mutableIntStateOf(0)
+        var commentSort by mutableStateOf(CommentSort.LATEST)
+        var commentsJob: Job? = null
+        var commentsGeneration = 0
     }
     private val grids = mutableMapOf<String, LazyGridState>()
     val grid: LazyGridState get() = grids.getOrPut(tab) { LazyGridState() }
@@ -429,6 +448,9 @@ class RecommendState(
         const val RANDOM_MAX_POOL_PAGES = 40
         const val RANDOM_RECENT_LIMIT = 300
         const val MAX_DISCOVERY_ITEMS = 600
+        const val COMMENTS_PAGE_SIZE = 20
+        const val HOT_COMMENTS_SAMPLE_TARGET = 60
+        const val HOT_COMMENTS_EXTRA_PAGES = 2
         val YEAR_TAG_RX = Regex("""\d{4}(年)?""")
     }
 
@@ -465,14 +487,30 @@ class RecommendState(
         if (randomBrowse) search(forceRefresh = true, newRandomBatch = retryRandomBatch, commitDraft = false)
         else search(more = items.isNotEmpty(), commitDraft = false)
     }
-    fun closeDetail() { stack.removeLastOrNull()?.job?.cancel() }
-    fun clearDetails() { stack.forEach { it.job?.cancel() }; stack.clear() }
+    fun closeDetail() {
+        stack.removeLastOrNull()?.let {
+            it.job?.cancel()
+            it.commentsJob?.cancel()
+        }
+        if (token.isNotBlank()) {
+            stack.lastOrNull()?.takeIf { it.commentsRequiresAuth && !it.commentsLoading }?.let {
+                loadComments(it, reset = true)
+            }
+        }
+    }
+    fun clearDetails() {
+        stack.forEach {
+            it.job?.cancel()
+            it.commentsJob?.cancel()
+        }
+        stack.clear()
+    }
     fun open(item: BangumiClient.Item) {
         known[item.id] = item.copy(summary = "", info = emptyList(), votes = emptyMap(), collections = emptyMap())
         history.remove(item.id); history.add(0, item.id)
         while (history.size > 50) known.remove(history.removeAt(history.lastIndex))
         persist()
-        if (stack.size >= 6) stack.removeAt(0).job?.cancel()
+        if (stack.size >= 6) stack.removeAt(0).let { it.job?.cancel(); it.commentsJob?.cancel() }
         val entry = Detail(item); stack.add(entry); load(entry)
     }
     fun load(entry: Detail) {
@@ -481,13 +519,121 @@ class RecommendState(
             entry.loading = true; entry.error = null; entry.people = emptyList()
             try {
                 entry.content = BangumiClient.detail(entry.item.id); entry.loading = false
+                loadComments(entry, reset = true)
                 suspend fun optional(block: suspend () -> Unit) { try { block() } catch (e: CancellationException) { throw e } catch (_: Exception) { entry.error = "部分关联资料未加载，点击重试" } }
                 optional { entry.related = BangumiClient.related(entry.item.id) }
-                optional { entry.similar = similarTag(entry.content.tags)?.let { tag -> BangumiClient.search(category = tag).items.filter { it.id != entry.item.id }.take(6) }.orEmpty() }
+                optional { entry.similar = similarTag(entry.content.tags)?.let { tag -> BangumiClient.search(category = tag).items.filter { it.id != entry.item.id } }.orEmpty() }
                 for (characters in listOf(false, true)) optional { entry.people = entry.people + BangumiClient.people(entry.item.id, characters) }
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) { entry.error = "详情加载失败，请重试" }
             finally { entry.loading = false }
+        }
+    }
+    fun setCommentSort(entry: Detail, sort: CommentSort) {
+        if (entry.commentSort == sort) return
+        entry.commentSort = sort
+        if (sort == CommentSort.HOT &&
+            !entry.commentsLoading &&
+            !entry.commentsLoadingMore &&
+            !entry.commentsRequiresAuth &&
+            entry.comments.size < HOT_COMMENTS_SAMPLE_TARGET &&
+            entry.commentsTotal > entry.comments.size
+        ) {
+            prefetchCommentsForHot(entry)
+        }
+    }
+    private fun prefetchCommentsForHot(entry: Detail) {
+        val gen = entry.commentsGeneration
+        val credential = token
+        entry.commentsLoadingMore = true
+        entry.commentsJob = scope.launch {
+            try {
+                var pagesFetched = 0
+                while (
+                    gen == entry.commentsGeneration &&
+                    pagesFetched < HOT_COMMENTS_EXTRA_PAGES &&
+                    entry.comments.size < HOT_COMMENTS_SAMPLE_TARGET &&
+                    entry.comments.size < entry.commentsTotal
+                ) {
+                    val requestOffset = entry.commentsOffset
+                    val page = fetchComments(entry.item.id, COMMENTS_PAGE_SIZE, requestOffset, credential)
+                    ensureActive()
+                    if (gen != entry.commentsGeneration) return@launch
+                    val merged = (entry.comments + page.items).distinctBy { it.id }
+                    entry.comments = merged
+                    entry.commentsTotal = if (page.items.isEmpty() && requestOffset + COMMENTS_PAGE_SIZE >= page.total) {
+                        merged.size
+                    } else {
+                        page.total
+                    }
+                    entry.commentsOffset = requestOffset + COMMENTS_PAGE_SIZE
+                    pagesFetched++
+                    if (page.items.isEmpty()) break
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // 预取最热样本失败时保留已加载评论，不覆盖已有列表
+            } finally {
+                if (gen == entry.commentsGeneration) {
+                    entry.commentsLoadingMore = false
+                }
+            }
+        }
+    }
+    fun loadComments(entry: Detail, reset: Boolean = false) {
+        if (!reset && (entry.commentsLoading || entry.commentsLoadingMore)) return
+        if (!reset && entry.commentsTotal > 0 && entry.comments.size >= entry.commentsTotal) return
+        if (reset) entry.commentsJob?.cancel()
+        val gen = ++entry.commentsGeneration
+        val requestOffset = if (reset) 0 else entry.commentsOffset
+        if (reset) {
+            entry.commentsLoading = true
+            entry.commentsLoadingMore = false
+        } else {
+            entry.commentsLoadingMore = true
+        }
+        entry.commentsError = null
+        entry.commentsRequiresAuth = false
+        val credential = token
+        entry.commentsJob = scope.launch {
+            try {
+                val page = fetchComments(entry.item.id, COMMENTS_PAGE_SIZE, requestOffset, credential)
+                ensureActive()
+                if (gen != entry.commentsGeneration) return@launch
+                val merged = if (reset) {
+                    page.items.distinctBy { it.id }
+                } else {
+                    (entry.comments + page.items).distinctBy { it.id }
+                }
+                entry.comments = merged
+                entry.commentsTotal = if (!reset && page.items.isEmpty() && requestOffset + COMMENTS_PAGE_SIZE >= page.total) {
+                    merged.size
+                } else {
+                    page.total
+                }
+                entry.commentsOffset = requestOffset + COMMENTS_PAGE_SIZE
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: BangumiClient.AuthException) {
+                if (gen == entry.commentsGeneration) {
+                    entry.commentsRequiresAuth = true
+                    entry.commentsError = "查看 Bangumi 条目评论需要登录账号"
+                }
+            } catch (e: BangumiClient.CommentsUnsupportedException) {
+                if (gen == entry.commentsGeneration) {
+                    entry.commentsError = e.message ?: "当前线路暂不支持获取评论"
+                }
+            } catch (_: Exception) {
+                if (gen == entry.commentsGeneration) {
+                    entry.commentsError = "评论加载失败，请重试"
+                }
+            } finally {
+                if (gen == entry.commentsGeneration) {
+                    entry.commentsLoading = false
+                    entry.commentsLoadingMore = false
+                }
+            }
         }
     }
     fun record(item: BangumiClient.Item, record: Record) {
@@ -527,7 +673,7 @@ class RecommendState(
         accountJob = scope.launch {
             try {
                 val credential = value.trim()
-                val me = BangumiClient.account(credential)
+                val me = fetchAccount(credential)
                 if (persistCredential) {
                     withContext(Dispatchers.IO) {
                         credentialGate.withLock {
@@ -543,11 +689,12 @@ class RecommendState(
                 if (username != me.username) { records.clear(); accountItems.clear(); excludedSubjects.clear() }
                 token = credential; username = me.username; avatar = me.avatar
                 persistAccountSnapshot()
+                stack.lastOrNull()?.takeIf { it.commentsRequiresAuth }?.let { loadComments(it, reset = true) }
                 val incoming = mutableListOf<BangumiClient.Collection>()
                 var start = 0
                 do {
                     val excludedSnapshot = synchronized(excludedSubjects) { excludedSubjects.toMutableSet() }
-                    val (list, count) = BangumiClient.collections(me.username, credential, start, accountItems.toMap(), excludedSnapshot)
+                    val (list, count) = fetchCollections(me.username, credential, start, accountItems.toMap(), excludedSnapshot)
                     ensureActive()
                     if (generation != accountGeneration.get()) return@launch
                     excludedSubjects.addAll(excludedSnapshot)
@@ -564,4 +711,20 @@ class RecommendState(
             finally { if (generation == accountGeneration.get()) syncing = false }
         }
     }
+}
+
+/** 条目评论排序：最新按更新时间倒序；最热优先按贴贴/互动数，次按评论正文长度与更新时间。 */
+internal fun sortRecommendComments(
+    comments: List<BangumiClient.Comment>,
+    sort: RecommendState.CommentSort,
+): List<BangumiClient.Comment> = when (sort) {
+    RecommendState.CommentSort.LATEST -> comments.sortedWith(
+        compareByDescending<BangumiClient.Comment> { it.updatedAt }.thenByDescending { it.id },
+    )
+    RecommendState.CommentSort.HOT -> comments.sortedWith(
+        compareByDescending<BangumiClient.Comment> { it.reactionsCount }
+            .thenByDescending { it.comment.length }
+            .thenByDescending { it.updatedAt }
+            .thenByDescending { it.id },
+    )
 }

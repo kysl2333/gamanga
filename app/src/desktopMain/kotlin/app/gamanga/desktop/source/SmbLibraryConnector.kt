@@ -91,6 +91,7 @@ internal object SmbLibraryConnector {
     )
 
     private val leaseLock = Any()
+    private val connectLocks = java.util.concurrent.ConcurrentHashMap<String, Any>()
     private val nextLeaseTokenId = AtomicLong(0L)
     private val activeLeases = HashMap<String, ShareLeaseBucket>()
     private val retainedWatchRootLeases = HashMap<String, SmbSessionLease>()
@@ -103,6 +104,7 @@ internal object SmbLibraryConnector {
             activeLeases.clear()
             retainedWatchRootLeases.clear()
         }
+        connectLocks.clear()
         transport = customTransport
     }
 
@@ -421,7 +423,9 @@ internal object SmbLibraryConnector {
         rawAddress: String,
         username: String? = null,
         password: String? = null,
-    ): Result<Path> = connectAndVerifySmbWithLease(rawAddress, username, password).map { it.path }
+    ): Result<Path> = connectAndVerifySmbWithLease(rawAddress, username, password).map { verified ->
+        verified.lease.use { verified.path }
+    }
 
     private fun acquireShareLease(
         shareRoot: String,
@@ -459,26 +463,71 @@ internal object SmbLibraryConnector {
             )
         }
 
-        val host = extractHostFromShareRoot(canonicalRoot)
-        if (host != null && !transport.probePortReachable(host)) {
-            error("SMB 连接超时：无法访问主机 \\\\$host 的 445 端口")
-        }
+        val keyConnectLock = connectLocks.computeIfAbsent(key) { Any() }
+        synchronized(keyConnectLock) {
+            synchronized(leaseLock) {
+                val existing = activeLeases[key]
+                if (existing != null) {
+                    val tokenId = nextLeaseTokenId.incrementAndGet()
+                    existing.borrowers[tokenId] = ownerLabel
+                    return SmbSessionLease(
+                        shareRoot = existing.canonicalShareRoot,
+                        appOwned = existing.appOwned,
+                        leaseKey = key,
+                        tokenId = tokenId,
+                        ownerLabel = ownerLabel,
+                    )
+                }
+            }
 
-        // CONSTRAINT: 在建立会话前先探测系统已有连接/映射盘；对非应用创建的既有会话或枚举失败归属不明的会话
-        // 保守标记为非应用独占，避免探测结束或取消导入时误断开用户工作盘符。
-        val existingConnections = transport.listExistingConnections()
-        val ownershipKnown = existingConnections != null
-        val preExisting = existingConnections?.any { entry ->
-            val entryKey = shareRootLeaseKey(entry.remoteUnc)
-            entryKey != null && entryKey == key
-        } == true
-        if (preExisting) {
+            val host = extractHostFromShareRoot(canonicalRoot)
+            if (host != null && !transport.probePortReachable(host)) {
+                error("SMB 连接超时：无法访问主机 \\\\$host 的 445 端口")
+            }
+
+            // CONSTRAINT: 在建立会话前先探测系统已有连接/映射盘；对非应用创建的既有会话或枚举失败归属不明的会话
+            // 保守标记为非应用独占，避免探测结束或取消导入时误断开用户工作盘符。
+            val existingConnections = transport.listExistingConnections()
+            val ownershipKnown = existingConnections != null
+            val preExisting = existingConnections?.any { entry ->
+                val entryKey = shareRootLeaseKey(entry.remoteUnc)
+                entryKey != null && entryKey == key
+            } == true
+            if (preExisting) {
+                val tokenId = nextLeaseTokenId.incrementAndGet()
+                synchronized(leaseLock) {
+                    val bucket = activeLeases.getOrPut(key) {
+                        ShareLeaseBucket(
+                            canonicalShareRoot = canonicalRoot,
+                            appOwned = false,
+                            borrowers = LinkedHashMap(),
+                        )
+                    }
+                    bucket.borrowers[tokenId] = ownerLabel
+                    return SmbSessionLease(
+                        shareRoot = bucket.canonicalShareRoot,
+                        appOwned = bucket.appOwned,
+                        leaseKey = key,
+                        tokenId = tokenId,
+                        ownerLabel = ownerLabel,
+                    )
+                }
+            }
+
+            val win32Err = transport.connectShare(canonicalRoot, cleanUser, rawPass)
+            if (win32Err != 0) {
+                if (win32Err == WIN32_ERROR_SESSION_CREDENTIAL_CONFLICT) {
+                    error("该主机已存在其他 SMB 会话（Win32 错误 1219），请先在系统中断开旧连接后重试")
+                }
+                error("SMB 认证失败（Win32 错误 $win32Err）：请核对用户名与密码")
+            }
+
             val tokenId = nextLeaseTokenId.incrementAndGet()
             synchronized(leaseLock) {
                 val bucket = activeLeases.getOrPut(key) {
                     ShareLeaseBucket(
                         canonicalShareRoot = canonicalRoot,
-                        appOwned = false,
+                        appOwned = ownershipKnown,
                         borrowers = LinkedHashMap(),
                     )
                 }
@@ -491,33 +540,6 @@ internal object SmbLibraryConnector {
                     ownerLabel = ownerLabel,
                 )
             }
-        }
-
-        val win32Err = transport.connectShare(canonicalRoot, cleanUser, rawPass)
-        if (win32Err != 0) {
-            if (win32Err == WIN32_ERROR_SESSION_CREDENTIAL_CONFLICT) {
-                error("该主机已存在其他 SMB 会话（Win32 错误 1219），请先在系统中断开旧连接后重试")
-            }
-            error("SMB 认证失败（Win32 错误 $win32Err）：请核对用户名与密码")
-        }
-
-        val tokenId = nextLeaseTokenId.incrementAndGet()
-        synchronized(leaseLock) {
-            val bucket = activeLeases.getOrPut(key) {
-                ShareLeaseBucket(
-                    canonicalShareRoot = canonicalRoot,
-                    appOwned = ownershipKnown,
-                    borrowers = LinkedHashMap(),
-                )
-            }
-            bucket.borrowers[tokenId] = ownerLabel
-            return SmbSessionLease(
-                shareRoot = bucket.canonicalShareRoot,
-                appOwned = bucket.appOwned,
-                leaseKey = key,
-                tokenId = tokenId,
-                ownerLabel = ownerLabel,
-            )
         }
     }
 

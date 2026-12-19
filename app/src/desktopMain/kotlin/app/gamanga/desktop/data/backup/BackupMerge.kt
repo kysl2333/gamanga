@@ -60,6 +60,16 @@ data class BackupSyncTombstoneRecord(
     val updatedAt: Long,
 )
 
+data class BackupDailyReadingLogRecord(
+    val day: String,
+    val mangaId: String,
+    val seconds: Long,
+    val pagesRead: Long,
+    val chaptersCompleted: Long,
+    val lastReadAt: Long,
+    val updatedAt: Long,
+)
+
 data class BackupChapterRecord(
     val id: String,
     val mangaId: String,
@@ -109,6 +119,13 @@ data class BackupMangaMetaOverrideRecord(
     val updatedAt: Long,
 )
 
+data class BackupLocalAggregateBookRecord(
+    val mangaId: String,
+    val title: String,
+    val volumeSourcesJson: String,
+    val updatedAt: Long,
+)
+
 data class BackupSnapshot(
     val format: String = BackupManager.FORMAT_NAME,
     val version: Long = BackupManager.FORMAT_VERSION,
@@ -125,6 +142,8 @@ data class BackupSnapshot(
     val mangaTags: List<BackupMangaTagRecord> = emptyList(),
     val smartCollections: List<BackupSmartCollectionRecord> = emptyList(),
     val syncTombstones: List<BackupSyncTombstoneRecord> = emptyList(),
+    val dailyReadingLogs: List<BackupDailyReadingLogRecord> = emptyList(),
+    val localAggregateBooks: List<BackupLocalAggregateBookRecord> = emptyList(),
     val minCompatibleVersion: Long = BackupCompatibility.MIN_COMPATIBLE_FORMAT_VERSION,
     val compatBaseline: String? = BackupCompatibility.COMPAT_BASELINE,
     val sourceAppVersion: String? = AppVersion.VERSION,
@@ -318,16 +337,32 @@ internal fun mergeBackupSnapshots(
     val tagTombs = hashMapOf<String, BackupSyncTombstoneRecord>()
     val mangaTagTombs = hashMapOf<String, BackupSyncTombstoneRecord>()
     val scTombs = hashMapOf<String, BackupSyncTombstoneRecord>()
+    val aggregateTombs = hashMapOf<String, BackupSyncTombstoneRecord>()
     for (t in mergedTombMap.values) {
         when (t.entityType) {
             LibraryRepository.SYNC_ENTITY_FAVORITE -> favoriteTombs[t.entityKey] = t
             LibraryRepository.SYNC_ENTITY_TAG -> tagTombs[t.entityKey] = t
             LibraryRepository.SYNC_ENTITY_MANGA_TAG -> mangaTagTombs[t.entityKey] = t
             LibraryRepository.SYNC_ENTITY_SMART_COLLECTION -> scTombs[t.entityKey] = t
+            LibraryRepository.SYNC_ENTITY_LOCAL_AGGREGATE -> aggregateTombs[t.entityKey] = t
         }
     }
 
-    // 1. 书架按 id 求并集
+    // 1. 书架按 id 求并集（先过滤已被有效墓碑删除的本地聚合书，避免聚合书在双端合并后复生）
+    val localAggregateMap = local.localAggregateBooks.associateBy { it.mangaId }
+    val remoteAggregateMap = remote.localAggregateBooks.associateBy { it.mangaId }
+    val deletedAggregateMangaIds = hashSetOf<String>()
+    for ((mid, aggTomb) in aggregateTombs) {
+        if (aggTomb.state != 0) continue
+        val latestAggUpdatedAt = maxOf(
+            localAggregateMap[mid]?.updatedAt ?: 0L,
+            remoteAggregateMap[mid]?.updatedAt ?: 0L,
+        )
+        if (aggTomb.updatedAt >= latestAggUpdatedAt) {
+            deletedAggregateMangaIds += mid
+        }
+    }
+
     val localMangaMap = local.manga.associateBy { it.id }
     val remoteMangaMap = remote.manga.associateBy { it.id }
     val allMangaIds = (localMangaMap.keys + remoteMangaMap.keys)
@@ -341,6 +376,11 @@ internal fun mergeBackupSnapshots(
     for (id in allMangaIds) {
         val l = localMangaMap[id]
         val r = remoteMangaMap[id]
+        if (id in deletedAggregateMangaIds) {
+            if (l != null) updatedLocalMeta = true
+            if (r != null) updatedRemoteMeta = true
+            continue
+        }
         val favTomb = favoriteTombs[id]
         when {
             l != null && r == null -> {
@@ -417,6 +457,8 @@ internal fun mergeBackupSnapshots(
     for (cid in allChapterIds) {
         val l = localChapterMap[cid]
         val r = remoteChapterMap[cid]
+        val ownerMangaId = l?.mangaId ?: r?.mangaId
+        if (ownerMangaId != null && ownerMangaId in deletedAggregateMangaIds) continue
         when {
             l != null && r == null -> {
                 mergedChapters += l
@@ -460,6 +502,7 @@ internal fun mergeBackupSnapshots(
     var updatedRemoteProgress = 0
 
     for (mid in allProgressMangaIds) {
+        if (mid in deletedAggregateMangaIds) continue
         val l = localProgressMap[mid]
         val r = remoteProgressMap[mid]
         when {
@@ -541,9 +584,11 @@ internal fun mergeBackupSnapshots(
         .sortedWith(compareBy<BackupCategoryRecord> { it.sortOrder }.thenBy { it.createdAt })
 
     val localCatLinks = local.mangaCategories
+        .filterNot { it.mangaId in deletedAggregateMangaIds }
         .map { BackupMangaCategoryRecord(it.mangaId, localCatIdRemap[it.categoryId] ?: it.categoryId) }
         .toSet()
     val remoteCatLinks = remote.mangaCategories
+        .filterNot { it.mangaId in deletedAggregateMangaIds }
         .map { BackupMangaCategoryRecord(it.mangaId, remoteCatIdRemap[it.categoryId] ?: it.categoryId) }
         .toSet()
     val mergedCatLinks = (localCatLinks + remoteCatLinks).toList()
@@ -553,6 +598,7 @@ internal fun mergeBackupSnapshots(
     val bookmarkMap = linkedMapOf<BookmarkKey, BackupBookmarkRecord>()
     val localBookmarkKeys = HashSet<BookmarkKey>(local.bookmarks.size)
     for (bm in local.bookmarks) {
+        if (bm.mangaId in deletedAggregateMangaIds) continue
         val k = BookmarkKey(bm.mangaId, bm.chapterId, bm.page)
         localBookmarkKeys += k
         bookmarkMap[k] = bm
@@ -561,6 +607,7 @@ internal fun mergeBackupSnapshots(
     var addedRemoteBookmarks = 0
     val remoteBookmarkKeys = HashSet<BookmarkKey>(remote.bookmarks.size)
     for (bm in remote.bookmarks) {
+        if (bm.mangaId in deletedAggregateMangaIds) continue
         val k = BookmarkKey(bm.mangaId, bm.chapterId, bm.page)
         remoteBookmarkKeys += k
         val existing = bookmarkMap[k]
@@ -589,6 +636,7 @@ internal fun mergeBackupSnapshots(
     var updatedLocalOverrides = 0
     var updatedRemoteOverrides = 0
     for (mid in allOverrideIds) {
+        if (mid in deletedAggregateMangaIds) continue
         val l = localOverrideMap[mid]
         val r = remoteOverrideMap[mid]
         when {
@@ -612,6 +660,45 @@ internal fun mergeBackupSnapshots(
                 }
             }
         }
+    }
+
+    // 5.5b 本地多单行本聚合配置按 updatedAt 较新者胜，并应用删除墓碑
+    val survivingMangaIds = mergedManga.mapTo(HashSet(mergedManga.size)) { it.id }
+    val allAggregateIds = (localAggregateMap.keys + remoteAggregateMap.keys)
+    val mergedAggregates = ArrayList<BackupLocalAggregateBookRecord>(allAggregateIds.size)
+    var updatedLocalAggregates = 0
+    var updatedRemoteAggregates = 0
+    for (mid in allAggregateIds) {
+        val l = localAggregateMap[mid]
+        val r = remoteAggregateMap[mid]
+        val winner = when {
+            l != null && r == null -> {
+                updatedRemoteAggregates++
+                l
+            }
+            l == null && r != null -> {
+                updatedLocalAggregates++
+                r
+            }
+            l != null && r != null -> {
+                if (r.updatedAt > l.updatedAt) {
+                    updatedLocalAggregates++
+                    r
+                } else {
+                    if (l.updatedAt > r.updatedAt) updatedRemoteAggregates++
+                    l
+                }
+            }
+            else -> continue
+        }
+        val aggTomb = aggregateTombs[mid]
+        if (aggTomb != null && aggTomb.state == 0 && aggTomb.updatedAt >= winner.updatedAt) {
+            if (l != null) updatedLocalAggregates++
+            if (r != null) updatedRemoteAggregates++
+            continue
+        }
+        if (mid !in survivingMangaIds) continue
+        mergedAggregates += winner
     }
 
     // 5.6 统一纯粹标签按 normalizedName 去重合并，分端独立重映射并应用同步墓碑（O(N) 哈希查重）
@@ -778,6 +865,36 @@ internal fun mergeBackupSnapshots(
         !isSensitiveOrDeviceLocalPref(k, v) && remote.prefs[k] != v
     }
 
+    // 7. 每日作品级阅读日志合并（按 (day, mangaId) 逐字段取 MAX，幂等不翻倍）
+    val localDailyByKey = local.dailyReadingLogs.associateBy { it.day to it.mangaId }
+    val remoteDailyByKey = remote.dailyReadingLogs.associateBy { it.day to it.mangaId }
+    val allDailyKeys = linkedSetOf<Pair<String, String>>().apply {
+        addAll(localDailyByKey.keys)
+        addAll(remoteDailyByKey.keys)
+    }
+    var dailyLogsChangedForLocal = false
+    var dailyLogsChangedForRemote = false
+    val mergedDailyReadingLogs = allDailyKeys.map { key ->
+        val l = localDailyByKey[key]
+        val r = remoteDailyByKey[key]
+        val merged = when {
+            l == null -> r!!
+            r == null -> l
+            else -> BackupDailyReadingLogRecord(
+                day = key.first,
+                mangaId = key.second,
+                seconds = maxOf(l.seconds, r.seconds),
+                pagesRead = maxOf(l.pagesRead, r.pagesRead),
+                chaptersCompleted = maxOf(l.chaptersCompleted, r.chaptersCompleted),
+                lastReadAt = maxOf(l.lastReadAt, r.lastReadAt),
+                updatedAt = maxOf(l.updatedAt, r.updatedAt),
+            )
+        }
+        if (l != merged) dailyLogsChangedForLocal = true
+        if (r != merged) dailyLogsChangedForRemote = true
+        merged
+    }.sortedWith(compareByDescending<BackupDailyReadingLogRecord> { it.day }.thenByDescending { it.seconds }.thenBy { it.mangaId })
+
     val needsLocalApply = addedLocalManga > 0 ||
         updatedLocalProgress > 0 ||
         newlyReadForLocal > 0 ||
@@ -791,7 +908,9 @@ internal fun mergeBackupSnapshots(
         tagLinksChangedForLocal ||
         updatedLocalSc > 0 ||
         tombstonesChangedForLocal ||
-        prefsChangedForLocal
+        prefsChangedForLocal ||
+        dailyLogsChangedForLocal ||
+        updatedLocalAggregates > 0
 
     val needsRemotePush = addedRemoteManga > 0 ||
         updatedRemoteProgress > 0 ||
@@ -806,7 +925,9 @@ internal fun mergeBackupSnapshots(
         tagLinksChangedForRemote ||
         updatedRemoteSc > 0 ||
         tombstonesChangedForRemote ||
-        prefsChangedForRemote
+        prefsChangedForRemote ||
+        dailyLogsChangedForRemote ||
+        updatedRemoteAggregates > 0
 
     val mergedVersion = maxOf(local.version, remote.version)
     val mergedMinCompat = maxOf(
@@ -842,6 +963,8 @@ internal fun mergeBackupSnapshots(
             mangaTags = mergedTagLinks,
             smartCollections = mergedSmartCollections.sortedWith(compareBy<BackupSmartCollectionRecord> { it.sortOrder }.thenByDescending { it.updatedAt }),
             syncTombstones = mergedTombstones,
+            dailyReadingLogs = mergedDailyReadingLogs,
+            localAggregateBooks = mergedAggregates,
             minCompatibleVersion = mergedMinCompat,
             compatBaseline = mergedCompatBaseline,
             sourceAppVersion = mergedSourceAppVersion,
@@ -883,6 +1006,8 @@ private val RESERVED_SNAPSHOT_KEYS = setOf(
     "mangaTags",
     "smartCollections",
     "syncTombstones",
+    "dailyReadingLogs",
+    "localAggregateBooks",
 )
 
 private val KNOWN_SECTION_KEYS = setOf(
@@ -898,6 +1023,8 @@ private val KNOWN_SECTION_KEYS = setOf(
     "mangaTags",
     "smartCollections",
     "syncTombstones",
+    "dailyReadingLogs",
+    "localAggregateBooks",
 )
 
 internal fun encodeBackupSnapshotJson(snapshot: BackupSnapshot): ByteArray {
@@ -1034,6 +1161,29 @@ internal fun encodeBackupSnapshotJson(snapshot: BackupSnapshot): ByteArray {
                     put("entityKey", t.entityKey)
                     put("state", t.state)
                     put("updatedAt", t.updatedAt)
+                })
+            }
+        }
+        if (snapshot.dailyReadingLogs.isNotEmpty()) {
+            putJsonArray("dailyReadingLogs") {
+                for (log in snapshot.dailyReadingLogs) add(buildJsonObject {
+                    put("day", log.day)
+                    put("mangaId", log.mangaId)
+                    put("seconds", log.seconds)
+                    put("pagesRead", log.pagesRead)
+                    put("chaptersCompleted", log.chaptersCompleted)
+                    put("lastReadAt", log.lastReadAt)
+                    put("updatedAt", log.updatedAt)
+                })
+            }
+        }
+        if (snapshot.localAggregateBooks.isNotEmpty()) {
+            putJsonArray("localAggregateBooks") {
+                for (agg in snapshot.localAggregateBooks) add(buildJsonObject {
+                    put("mangaId", agg.mangaId)
+                    put("title", agg.title)
+                    put("volumeSourcesJson", agg.volumeSourcesJson)
+                    put("updatedAt", agg.updatedAt)
                 })
             }
         }
@@ -1213,6 +1363,32 @@ internal fun parseBackupSnapshotJson(jsonText: String): BackupSnapshot {
             updatedAt = updatedAt,
         )
     }
+    val dailyReadingLogs = root.arr("dailyReadingLogs").mapNotNull { el ->
+        val o = el as? JsonObject ?: return@mapNotNull null
+        val day = o.str("day") ?: return@mapNotNull null
+        val mangaId = o.str("mangaId") ?: return@mapNotNull null
+        BackupDailyReadingLogRecord(
+            day = day,
+            mangaId = mangaId,
+            seconds = (o.long("seconds") ?: 0L).coerceAtLeast(0L),
+            pagesRead = (o.long("pagesRead") ?: 0L).coerceAtLeast(0L),
+            chaptersCompleted = (o.long("chaptersCompleted") ?: 0L).coerceAtLeast(0L),
+            lastReadAt = (o.long("lastReadAt") ?: 0L).coerceAtLeast(0L),
+            updatedAt = (o.long("updatedAt") ?: 0L).coerceAtLeast(0L),
+        )
+    }
+    val localAggregateBooks = root.arr("localAggregateBooks").mapNotNull { el ->
+        val o = el as? JsonObject ?: return@mapNotNull null
+        val mangaId = o.str("mangaId") ?: return@mapNotNull null
+        val title = o.str("title") ?: return@mapNotNull null
+        val volumeSourcesJson = o.str("volumeSourcesJson") ?: return@mapNotNull null
+        BackupLocalAggregateBookRecord(
+            mangaId = mangaId,
+            title = title,
+            volumeSourcesJson = volumeSourcesJson,
+            updatedAt = o.long("updatedAt") ?: 0L,
+        )
+    }
     return BackupSnapshot(
         format = BackupManager.FORMAT_NAME,
         version = version,
@@ -1229,6 +1405,8 @@ internal fun parseBackupSnapshotJson(jsonText: String): BackupSnapshot {
         mangaTags = mangaTags,
         smartCollections = smartCollections,
         syncTombstones = syncTombstones,
+        dailyReadingLogs = dailyReadingLogs,
+        localAggregateBooks = localAggregateBooks,
         minCompatibleVersion = minCompatibleVersion,
         compatBaseline = compatBaseline,
         sourceAppVersion = sourceAppVersion,

@@ -185,7 +185,8 @@ class CopymangaSource(
     private val apiLock = Mutex()
     private class SearchGate(val mutex: Mutex = Mutex(), var users: Int = 0)
     private val searchGates = mutableMapOf<String, SearchGate>()
-    private val detailLock = Mutex()
+    private val detailGates = mutableMapOf<String, SearchGate>()
+    private val detailMetaLock = Any()
     private var restrictionCount = 0
     private val detailAt = mutableMapOf<String, Long>()
     private val completedLoads = java.util.concurrent.atomic.AtomicLong()
@@ -333,62 +334,87 @@ class CopymangaSource(
         return result.chapters.takeIf { result.chaptersComplete }.orEmpty()
     }
 
+    private fun cachedDetail(
+        mangaId: String,
+        forceRefresh: Boolean,
+        requestedRevision: Long,
+    ): Pair<SourceManga, List<SourceChapter>>? = synchronized(detailMetaLock) {
+        val cached = detailCache[mangaId] ?: return null
+        val at = detailAt[mangaId] ?: 0L
+        val complete = cached.second.isNotEmpty() && cached.second.none { c -> c.navigationOnly }
+        val ttl = if (complete) SEARCH_TTL_MS else 15_000L
+        val fresh = !forceRefresh && clock() - at < ttl
+        val newer = (detailRevision[mangaId] ?: 0L) > requestedRevision
+        if (fresh || newer) cached else null
+    }
+
     private suspend fun detailWithChapters(
         mangaId: String,
         forceRefresh: Boolean = false,
     ): Pair<SourceManga, List<SourceChapter>>? {
+        currentCoroutineContext().ensureActive()
         val requestedRevision = completedLoads.get()
-        return detailLock.withLock {
-            currentCoroutineContext().ensureActive()
-            val cached = detailCache[mangaId]
-            val at = detailAt[mangaId] ?: 0L
-            val complete = cached?.second?.let { it.isNotEmpty() && it.none { c -> c.navigationOnly } } == true
-            val ttl = if (complete) SEARCH_TTL_MS else 15_000L
-            // 同一时刻排队的强刷共享刚完成的结果；其余强刷始终访问远端。
-            if (cached != null && ((!forceRefresh && clock() - at < ttl) || (detailRevision[mangaId] ?: 0L) > requestedRevision)) {
-                return@withLock cached
-            }
-            guard.checkOrThrow()
-            val native = tryApi {
-                val detailJson = getWithFallback("/api/v3/comic/${pathEncode(mangaId)}")
-                val manga = parseCopymangaDetail(detailJson)
-                if (manga == null) null else {
-                    val chapters = readDirectory(mangaId, detailJson)
-                    chapters.takeIf { it.isNotEmpty() }?.let { manga to it }
-                }
-            }
-            val result = native ?: run {
-                val started = clock()
-                val json = if (detailReader != null) {
-                    sourceOrNull { detailReader.invoke(mangaId) }
-                } else {
-                    copyProbeOrNull {
-                        BrowserProbe.evalJson(
-                            url = webBase + path("detail", "id" to pathEncode(mangaId)),
-                            expression = COPYMANGA_DETAIL_DOM_JS,
-                            timeoutMs = 40_000,
-                            expectHost = webHost,
-                            settleMs = 3_500,
-                            stableRoundsRequired = 3,
-                            beforeNavigate = ::admitBrowserNavigation,
-                        )
+        // CONSTRAINT: 非强刷命中缓存时直接返回，且仅按 mangaId 粒度互斥，避免单本慢请求阻塞其他作品详情。
+        if (!forceRefresh) {
+            cachedDetail(mangaId, forceRefresh = false, requestedRevision = requestedRevision)?.let { return it }
+        }
+        val gate = synchronized(detailGates) {
+            detailGates.getOrPut(mangaId) { SearchGate() }.also { it.users++ }
+        }
+        try {
+            return gate.mutex.withLock {
+                currentCoroutineContext().ensureActive()
+                // 同一时刻排队的强刷共享刚完成的结果；其余强刷始终访问远端。
+                cachedDetail(mangaId, forceRefresh = forceRefresh, requestedRevision = requestedRevision)
+                    ?.let { return@withLock it }
+                guard.checkOrThrow()
+                val native = tryApi {
+                    val detailJson = getWithFallback("/api/v3/comic/${pathEncode(mangaId)}")
+                    val manga = parseCopymangaDetail(detailJson)
+                    if (manga == null) null else {
+                        val chapters = readDirectory(mangaId, detailJson)
+                        chapters.takeIf { it.isNotEmpty() }?.let { manga to it }
                     }
                 }
-                json?.let(::copyBlockedSignal)?.let { (kind, sec) ->
-                    guard.report(kind, sec)
-                    guard.checkOrThrow()
+                val result = native ?: run {
+                    val started = clock()
+                    val json = if (detailReader != null) {
+                        sourceOrNull { detailReader.invoke(mangaId) }
+                    } else {
+                        copyProbeOrNull {
+                            BrowserProbe.evalJson(
+                                url = webBase + path("detail", "id" to pathEncode(mangaId)),
+                                expression = COPYMANGA_DETAIL_DOM_JS,
+                                timeoutMs = 40_000,
+                                expectHost = webHost,
+                                settleMs = 3_500,
+                                stableRoundsRequired = 3,
+                                beforeNavigate = ::admitBrowserNavigation,
+                            )
+                        }
+                    }
+                    json?.let(::copyBlockedSignal)?.let { (kind, sec) ->
+                        guard.report(kind, sec)
+                        guard.checkOrThrow()
+                    }
+                    val parsed = json?.let { parseCopymangaDetailDom(it, mangaId) }
+                    AppLog.i("Copy", "detail single load (${clock() - started}ms) $mangaId chapters=${parsed?.second?.size ?: 0} named=${parsed?.second?.count { !it.navigationOnly } ?: 0}")
+                    parsed
                 }
-                val parsed = json?.let { parseCopymangaDetailDom(it, mangaId) }
-                AppLog.i("Copy", "detail single load (${clock() - started}ms) $mangaId chapters=${parsed?.second?.size ?: 0} named=${parsed?.second?.count { !it.navigationOnly } ?: 0}")
-                parsed
+                currentCoroutineContext().ensureActive()
+                result?.also {
+                    synchronized(detailMetaLock) {
+                        detailCache[mangaId] = it
+                        detailAt.keys.retainAll(detailCache.keys.toSet())
+                        detailAt[mangaId] = clock()
+                        detailRevision.keys.retainAll(detailCache.keys.toSet())
+                        detailRevision[mangaId] = completedLoads.incrementAndGet()
+                    }
+                }
             }
-            currentCoroutineContext().ensureActive()
-            result?.also {
-                detailCache[mangaId] = it
-                detailAt.keys.retainAll(detailCache.keys.toSet())
-                detailAt[mangaId] = clock()
-                detailRevision.keys.retainAll(detailCache.keys.toSet())
-                detailRevision[mangaId] = completedLoads.incrementAndGet()
+        } finally {
+            synchronized(detailGates) {
+                if (--gate.users == 0) detailGates.remove(mangaId)
             }
         }
     }
@@ -432,9 +458,7 @@ class CopymangaSource(
         } ?: throw CopyApiFailure("directory-budget")
 
     override suspend fun pages(chapterId: String): List<PageImage> {
-        // 安全拆解「path_word#uuid」复合 id：畸形 id（不含 # / 多段）时返回空，
-        // 不让解构抛 IndexOutOfBounds 把整章下载拖成 FAILED（mp-diagnosing-bugs
-        // 自查发现）。正常 id 的契约见类注释。
+        // 安全拆解「path_word#uuid」复合 id：畸形 id（不含 # / 多段）时返回空，避免越界导致整章失败。
         val parts = chapterId.split("#")
         if (parts.size != 2 || parts[0].isBlank() || parts[1].isBlank()) return emptyList()
         guard.checkOrThrow()
@@ -533,10 +557,7 @@ class CopymangaSource(
                     // 反复求值直到结果长度稳定：搜索结果是 JS 异步渲染的
                     evaluateOnce = false,
                     expectHost = webHost,
-                    // 实测」：日志里出现 `search via DOM ok hits=0`
-                    // 而页面明明已经渲染出结果卡 —— 根因是 600ms 的 settle 太短，
-                    // 首两次求值都还是空数组（长度一样 → 判「稳定」→ 提前返回 []）。
-                    // 现在等 1.2s 起评、并且要连续 3 轮一样才收工。
+                    // CONSTRAINT: 搜索结果由 JS 异步渲染，600ms 过短易连续测得空数组误判稳定，需 1.2s 起评并连续稳定后再收工。
                     settleMs = 1_200,
                     stableRoundsRequired = 3,
                     beforeNavigate = ::admitBrowserNavigation,

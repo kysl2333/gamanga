@@ -45,17 +45,9 @@ import java.awt.Frame
 import javax.swing.SwingUtilities
 
 /**
- * 阅读器**独立窗口**管理（实测）。
+ * 阅读器独立窗口管理：主界面可同时打开多个阅读器窗口，各窗口状态互不干扰。
  *
- * ## 为什么从「覆盖层」改成「独立窗口」
- *
- * 这是 UI-SPEC 0.1 第 9 条的原始口径（「点阅读 → 打开**独立阅读器窗口**」），
- * 阶段 4 先落成了覆盖层（省事、不用管多窗口生命周期），用户现在明确要回来：
- * **主界面可以同时开多个阅读器，各窗口的阅读操作互不干扰**。
- *
- * 覆盖层做不到这一点——同一时刻只有一本，翻到别的书就把上一本挤掉了。
- *
- * ## 怎么实现
+ * ## 实现方式
  *
  * Compose Desktop 的 `application { }` 里可以放任意多个 `Window`。所以这里只维护
  * 一个**全局可观察列表** [open]：`main()` 在 `application` 作用域里遍历它，
@@ -203,8 +195,7 @@ fun ReaderWindowHost(entry: ReaderWindowEntry, repository: LibraryRepository) {
         title = "${entry.target.title} · Gaaa漫画",
         undecorated = true,
         transparent = true,
-        // 任务栏/Alt+Tab 的窗口图标（实测）。
-        // 与主窗口同一张 512 方图；不设的话 Windows 会给一个空白图标。
+        // 任务栏/Alt+Tab 窗口图标，与主窗口复用同一张 512 方图，避免 Windows 显示空白图标。
         icon = brandPainter("brand/logo-mark-512.png"),
         onPreviewKeyEvent = { e ->
             if (ShortcutStore.captureCallback == null && ShortcutStore.match(e) == ShortcutAction.BOSS_KEY) {

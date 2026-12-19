@@ -74,6 +74,7 @@ sealed class MediaRoute {
     data class HttpUrl(val url: String) : MediaRoute()
     data class LocalFile(val uri: String) : MediaRoute()
     data class LocalArchive(val uri: String) : MediaRoute()
+    data class WebDavMedia(val uri: String) : MediaRoute()
     data class Rejected(val reason: String) : MediaRoute()
 }
 
@@ -104,6 +105,7 @@ fun routeMediaRef(url: String?, access: MediaAccess): MediaRoute {
     return when {
         raw.startsWith("file:", ignoreCase = true) -> MediaRoute.LocalFile(raw)
         LocalArchiveImageReader.isLocalArchiveUri(raw) -> MediaRoute.LocalArchive(raw)
+        WebDavMediaReader.isWebDavMediaUri(raw) -> MediaRoute.WebDavMedia(raw)
         isHttpOrHttpsUrl(raw) -> MediaRoute.HttpUrl(raw)
         else -> MediaRoute.Rejected("unsupported scheme")
     }

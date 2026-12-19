@@ -351,7 +351,6 @@ fun BrowseScreen(
             Modifier
                 .fillMaxSize()
                 .dismissSearchFocusOnOutsidePress(searchBounds)
-                .padding(start = 20.dp, end = 20.dp)
         ) {
             SearchTopBar(
                 query = keyword,

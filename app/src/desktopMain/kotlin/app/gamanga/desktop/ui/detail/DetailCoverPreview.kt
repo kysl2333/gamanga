@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
@@ -130,10 +131,9 @@ internal object CoverPreviewTransform {
         viewportWidth: Float,
         viewportHeight: Float,
     ): Offset {
-        if (scale <= MIN_SCALE + SNAP_TO_FIT_EPSILON) return Offset.Zero
         val scaledW = fitWidth * scale
         val scaledH = fitHeight * scale
-        // 未超出视口时也允许在视口内自由拖动，并保证至少保留一部分画面在视口内不至于拖丢
+        // 未超出视口或 100% 原始比例时也允许在视口内自由拖动，并保证至少保留一部分画面在视口内不至于拖丢
         val maxPanX = maxOf(
             (scaledW - viewportWidth) / 2f,
             (viewportWidth - scaledW) / 2f,
@@ -214,26 +214,37 @@ private fun Modifier.consumeSurfacePointer(): Modifier = pointerInput(Unit) {
 fun DetailCoverPreview(
     request: CoverPreviewRequest,
     onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+    initialImage: androidx.compose.ui.graphics.ImageBitmap? = null,
+    customLoader: (suspend () -> androidx.compose.ui.graphics.ImageBitmap?)? = null,
+    customSave: (suspend (java.io.File) -> Result<Unit>)? = null,
+    saveDialogTitle: String = "保存封面图片",
 ) {
     val loadUrl = remember(request) { request.displayUrl.ifBlank { request.rawCoverUrl } }
     val mediaAccess = remember(loadUrl, request.sourceType) {
         CoverCache.mediaAccessFor(loadUrl, request.sourceType)
     }
-    var image by remember(loadUrl, mediaAccess) {
+    var image by remember(loadUrl, mediaAccess, initialImage) {
         mutableStateOf(
-            ImageCache.peek(loadUrl, mediaAccess = mediaAccess)
+            initialImage
+                ?: ImageCache.peek(loadUrl, mediaAccess = mediaAccess)
                 ?: ImageCache.peek(loadUrl, maxSide = ImageCache.COVER_MAX_SIDE, mediaAccess = mediaAccess)
         )
     }
     var loading by remember(loadUrl, mediaAccess) { mutableStateOf(true) }
     LaunchedEffect(loadUrl, mediaAccess) {
         loading = true
-        ImageCache.load(
-            url = loadUrl,
-            foreground = true,
-            retryFailed = true,
-            mediaAccess = mediaAccess,
-        )?.let { image = it }
+        val loaded = if (customLoader != null) {
+            customLoader()
+        } else {
+            ImageCache.load(
+                url = loadUrl,
+                foreground = true,
+                retryFailed = true,
+                mediaAccess = mediaAccess,
+            )
+        }
+        loaded?.let { image = it }
         loading = false
     }
 
@@ -365,7 +376,7 @@ fun DetailCoverPreview(
     LaunchedEffect(viewportSize, renderedImageSize) {
         val vw = viewportSize.width.toFloat()
         val vh = viewportSize.height.toFloat()
-        if (vw > 0f && vh > 0f && scale > CoverPreviewTransform.MIN_SCALE + CoverPreviewTransform.SNAP_TO_FIT_EPSILON) {
+        if (vw > 0f && vh > 0f && (scale > CoverPreviewTransform.MIN_SCALE + CoverPreviewTransform.SNAP_TO_FIT_EPSILON || offset != Offset.Zero)) {
             val (fitW, fitH) = currentRenderedDimensions()
             val clamped = CoverPreviewTransform.clampOffset(offset, scale, fitW, fitH, vw, vh)
             if (clamped != offset) applyTransformImmediate(scale, clamped)
@@ -373,9 +384,10 @@ fun DetailCoverPreview(
     }
 
     val zoomed = scale > CoverPreviewTransform.MIN_SCALE + CoverPreviewTransform.SNAP_TO_FIT_EPSILON
+    val transformed = zoomed || offset.getDistance() > 0.5f
 
     Box(
-        Modifier
+        modifier
             .fillMaxSize()
             .onSizeChanged { viewportSize = it }
             .onGloballyPositioned { rootOrigin = it.localToWindow(Offset.Zero) }
@@ -408,7 +420,7 @@ fun DetailCoverPreview(
                     else -> false
                 }
             }
-            .then(if (zoomed) Modifier.pointerHoverIcon(PointerIcon.Hand) else Modifier)
+            .pointerHoverIcon(PointerIcon.Hand)
             .pointerInput(loadUrl) {
                 awaitPointerEventScope {
                     var dragging = false
@@ -431,8 +443,11 @@ fun DetailCoverPreview(
                                 val deltaY = change.scrollDelta.y
                                 if (deltaY != 0f) {
                                     syncFromVisualState()
-                                    val factor = CoverPreviewTransform.WHEEL_STEP.pow(-deltaY)
-                                    zoomAt(pos, scale * factor, animate = false)
+                                    val atMinScale = scale <= CoverPreviewTransform.MIN_SCALE + CoverPreviewTransform.SNAP_TO_FIT_EPSILON
+                                    if (!(atMinScale && deltaY > 0f)) {
+                                        val factor = CoverPreviewTransform.WHEEL_STEP.pow(-deltaY)
+                                        zoomAt(pos, scale * factor, animate = false)
+                                    }
                                     e.changes.forEach { it.consume() }
                                 }
                             }
@@ -466,7 +481,7 @@ fun DetailCoverPreview(
                                         movedBeyondSlop = true
                                         syncFromVisualState()
                                     }
-                                    if (movedBeyondSlop && scale > CoverPreviewTransform.MIN_SCALE + CoverPreviewTransform.SNAP_TO_FIT_EPSILON) {
+                                    if (movedBeyondSlop) {
                                         val vw = viewportSize.width.toFloat()
                                         val vh = viewportSize.height.toFloat()
                                         val (fitW, fitH) = currentRenderedDimensions()
@@ -594,8 +609,12 @@ fun DetailCoverPreview(
                     fun saveTo(target: java.io.File) {
                         scope.launch {
                             try {
-                                val result = withContext(Dispatchers.IO) {
-                                    writeCoverTo(request.rawCoverUrl, request.sourceType, target)
+                                val result = if (customSave != null) {
+                                    customSave(target)
+                                } else {
+                                    withContext(Dispatchers.IO) {
+                                        writeCoverTo(request.rawCoverUrl, request.sourceType, target)
+                                    }
                                 }
                                 message = if (result.isSuccess) "图片已保存" else "保存失败，请重试"
                             } catch (e: CancellationException) {
@@ -609,7 +628,7 @@ fun DetailCoverPreview(
                         fileDialog.open(
                             AppFileDialogRequest(
                                 mode = AppFileDialogMode.SAVE_FILE,
-                                title = "保存封面图片",
+                                title = saveDialogTitle,
                                 confirmText = "保存图片",
                                 extensions = setOf("jpg", "jpeg", "png", "webp"),
                                 defaultFileName = defaultName,
@@ -668,8 +687,11 @@ fun DetailCoverPreview(
                 .padding(bottom = 20.dp, start = 24.dp, end = 24.dp)
                 .consumeSurfacePointer(),
         ) {
+            // CONSTRAINT: 底栏固定高度并常驻「重置」槽位，拖动或缩放时仅切换启用态，避免胶囊尺寸跳变或状态来回闪烁。
             Row(
-                Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                Modifier
+                    .height(36.dp)
+                    .padding(horizontal = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -688,20 +710,34 @@ fun DetailCoverPreview(
                     color = Color.White,
                     fontSize = 12.sp,
                 )
-                if (zoomed) {
-                    val resetInteraction = remember { MutableInteractionSource() }
-                    val resetHovered by resetInteraction.collectIsHoveredAsState()
-                    Box(
-                        Modifier
-                            .pressScale(resetInteraction, reduced)
-                            .clip(RoundedCornerShape(Tokens.Radius.Capsule))
-                            .background(if (resetHovered) Color(0x4DFFFFFF) else Color(0x2BFFFFFF))
-                            .hoverable(resetInteraction)
-                            .clickable(interactionSource = resetInteraction, indication = null) { resetTransform() }
-                            .padding(horizontal = 8.dp, vertical = 2.dp),
-                    ) {
-                        Text("重置", color = Color.White, fontSize = 11.5.sp)
-                    }
+                val resetInteraction = remember { MutableInteractionSource() }
+                val resetHovered by resetInteraction.collectIsHoveredAsState()
+                Box(
+                    Modifier
+                        .height(22.dp)
+                        .then(if (transformed) Modifier.pressScale(resetInteraction, reduced) else Modifier)
+                        .clip(RoundedCornerShape(Tokens.Radius.Capsule))
+                        .background(
+                            when {
+                                !transformed -> Color(0x14FFFFFF)
+                                resetHovered -> Color(0x4DFFFFFF)
+                                else -> Color(0x2BFFFFFF)
+                            }
+                        )
+                        .hoverable(resetInteraction, enabled = transformed)
+                        .clickable(
+                            enabled = transformed,
+                            interactionSource = resetInteraction,
+                            indication = null,
+                        ) { resetTransform() }
+                        .padding(horizontal = 8.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        "重置",
+                        color = if (transformed) Color.White else Color(0x66FFFFFF),
+                        fontSize = 11.5.sp,
+                    )
                 }
                 Text("滚轮缩放 · 拖动查看 · Esc 关闭", color = Color(0xCCFFFFFF), fontSize = 12.sp)
             }

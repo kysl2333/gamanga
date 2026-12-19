@@ -46,7 +46,7 @@ class SourceHealthTest {
 
     @Test
     fun `status text avoids speculation words`() {
-        // UI-SPEC §7.1：不出现「可能/大概/建议」
+        // 状态文案不得出现模糊猜测词（如「可能/大概/建议」）
         val detail = SourceHealth.report(SourceType.MANGABZ, 0, 1).detail
         assertFalse(detail.contains("可能"), "自检文案不能用「可能」：$detail")
     }

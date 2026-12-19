@@ -692,7 +692,7 @@ object Http {
             var redirects = 0
             while (true) {
                 val req = buildJdkRequest(currentUrl, currentMethod, currentHeaders, currentBody, Duration.ofMillis(timeoutMillis))
-                val resp = sendAsyncCancellable(managed.client, req, discardBody, maxBodyBytes)
+                val resp = sendAsyncCancellable(managed.client, req, discardBody, maxBodyBytes, timeoutMillis)
                 val status = resp.status
                 if (followRedirects && redirects < MAX_REDIRECTS) {
                     val loc = resp.firstHeader("Location")
@@ -726,45 +726,22 @@ object Http {
         req: HttpRequest,
         discardBody: Boolean,
         maxBodyBytes: Long = Long.MAX_VALUE,
-    ): RawHttpResponse = kotlinx.coroutines.suspendCancellableCoroutine { continuation ->
+        timeoutMillis: Long = 30_000L,
+    ): RawHttpResponse {
         if (discardBody) {
-            val future = client.sendAsync(req, HttpResponse.BodyHandlers.discarding())
-            continuation.invokeOnCancellation { future.cancel(true) }
-            future.whenComplete { response, error ->
-                if (!continuation.isActive) return@whenComplete
-                if (error != null) {
-                    continuation.resumeWith(Result.failure(error.cause ?: error))
-                } else {
-                    continuation.resumeWith(
-                        Result.success(
-                            RawHttpResponse(
-                                status = response.statusCode(),
-                                body = ByteArray(0),
-                                headers = response.headers().map(),
-                            )
-                        )
-                    )
-                }
-            }
-        } else {
-            val future = client.sendAsync(req, HttpResponse.BodyHandlers.ofByteArray())
-            continuation.invokeOnCancellation { future.cancel(true) }
-            future.whenComplete { response, error ->
-                if (!continuation.isActive) return@whenComplete
-                if (error != null) {
-                    continuation.resumeWith(Result.failure(error.cause ?: error))
-                } else {
-                    val bytes = response.body() ?: ByteArray(0)
-                    if (bytes.size.toLong() > maxBodyBytes) {
-                        continuation.resumeWith(
-                            Result.failure(IOException("响应体超过允许上限（>${maxBodyBytes} 字节）"))
-                        )
+            return kotlinx.coroutines.suspendCancellableCoroutine { continuation ->
+                val future = client.sendAsync(req, HttpResponse.BodyHandlers.discarding())
+                continuation.invokeOnCancellation { future.cancel(true) }
+                future.whenComplete { response, error ->
+                    if (!continuation.isActive) return@whenComplete
+                    if (error != null) {
+                        continuation.resumeWith(Result.failure(error.cause ?: error))
                     } else {
                         continuation.resumeWith(
                             Result.success(
                                 RawHttpResponse(
                                     status = response.statusCode(),
-                                    body = bytes,
+                                    body = ByteArray(0),
                                     headers = response.headers().map(),
                                 )
                             )
@@ -773,6 +750,57 @@ object Http {
                 }
             }
         }
+        // CONSTRAINT: 必须通过流式 BodyHandlers.ofInputStream() 边读边校验 maxBodyBytes，
+        // 禁止先用 ofByteArray() 整包落堆再检查大小，否则恶意或异常大响应会直接触发 OOM。
+        val pendingResp = java.util.concurrent.atomic.AtomicReference<HttpResponse<InputStream>?>(null)
+        val response = try {
+            kotlinx.coroutines.suspendCancellableCoroutine<HttpResponse<InputStream>> { continuation ->
+                val future = client.sendAsync(req, HttpResponse.BodyHandlers.ofInputStream())
+                continuation.invokeOnCancellation {
+                    future.cancel(true)
+                    pendingResp.getAndSet(null)?.let { runCatching { it.body().close() } }
+                }
+                future.whenComplete { resp, error ->
+                    if (error != null) {
+                        if (continuation.isActive) {
+                            continuation.resumeWith(Result.failure(error.cause ?: error))
+                        }
+                    } else {
+                        pendingResp.set(resp)
+                        if (continuation.isActive) {
+                            continuation.resumeWith(Result.success(resp))
+                        } else {
+                            pendingResp.getAndSet(null)?.let { runCatching { it.body().close() } }
+                        }
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            pendingResp.getAndSet(null)?.let { runCatching { it.body().close() } }
+            throw t
+        }
+        val contentLength = response.headers().firstValueAsLong("Content-Length").orElse(-1L)
+        if (contentLength > maxBodyBytes) {
+            runCatching { response.body().close() }
+            throw IOException("响应体超过允许上限（>${maxBodyBytes} 字节）")
+        }
+        val bytes = withContext(Dispatchers.IO) {
+            response.body().use { s ->
+                val out = ByteArrayOutputStream()
+                copyStreamCancellable(
+                    stream = s,
+                    maxBytes = maxBodyBytes,
+                    idleTimeoutMs = timeoutMillis,
+                    totalTimeoutMs = timeoutMillis,
+                ) { chunk, n -> out.write(chunk, 0, n) }
+                out.toByteArray()
+            }
+        }
+        return RawHttpResponse(
+            status = response.statusCode(),
+            body = bytes,
+            headers = response.headers().map(),
+        )
     }
 
     private suspend fun <T> openStreamViaHttpClient(

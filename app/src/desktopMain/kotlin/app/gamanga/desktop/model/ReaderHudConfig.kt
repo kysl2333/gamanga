@@ -151,9 +151,9 @@ object ReaderHudStore {
     }
 
     private fun persist(repository: LibraryRepository, value: ReaderHudSettings) {
-        repository.setPref(ReaderHudSettings.KEY_SEEK_BAR, if (value.showSeekBar) "1" else "0")
-        repository.setPref(ReaderHudSettings.KEY_SEEK_THUMBNAIL, if (value.showSeekThumbnail) "1" else "0")
-        repository.setPref(ReaderHudSettings.KEY_TOOLBAR_ORDER, value.encodeOrder())
-        repository.setPref(ReaderHudSettings.KEY_TOOLBAR_HIDDEN, value.encodeHidden())
+        repository.setPrefAsync(ReaderHudSettings.KEY_SEEK_BAR, if (value.showSeekBar) "1" else "0")
+        repository.setPrefAsync(ReaderHudSettings.KEY_SEEK_THUMBNAIL, if (value.showSeekThumbnail) "1" else "0")
+        repository.setPrefAsync(ReaderHudSettings.KEY_TOOLBAR_ORDER, value.encodeOrder())
+        repository.setPrefAsync(ReaderHudSettings.KEY_TOOLBAR_HIDDEN, value.encodeHidden())
     }
 }

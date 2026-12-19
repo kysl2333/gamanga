@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::Instant;
 
+use crate::panel::{DetectPanelsMemRequest, PanelBox, PanelPipeline};
 use crate::pipeline::{init_ort_runtime, load_session_with_fallback, OcrPipeline};
 use crate::upscale::{
     compute_downscale_target, decode_input_bytes, decode_input_image, resize_rgb_simd,
@@ -131,6 +132,10 @@ pub struct WorkerResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub regions: Option<Vec<DetectedRegion>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub panels: Option<Vec<PanelBox>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggested_rtl: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub output_width: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_height: Option<u32>,
@@ -170,12 +175,14 @@ impl WorkerResponse {
 pub struct WorkerState {
     pub ocr: Option<OcrPipeline>,
     pub upscale: Option<UpscalePipeline>,
+    pub panel: Option<PanelPipeline>,
 }
 
 impl WorkerState {
     pub fn unload_all(&mut self) {
         self.ocr = None;
         self.upscale = None;
+        self.panel = None;
         crate::upscale::reset_thread_resizer();
     }
 
@@ -184,6 +191,7 @@ impl WorkerState {
             .as_ref()
             .map(|p| p.provider_label.clone())
             .or_else(|| self.upscale.as_ref().map(|p| p.provider_label.clone()))
+            .or_else(|| self.panel.as_ref().map(|p| p.provider_label.clone()))
     }
 
     fn ensure_ocr(&mut self) -> Result<&mut OcrPipeline> {
@@ -198,6 +206,13 @@ impl WorkerState {
             self.upscale = Some(UpscalePipeline::new()?);
         }
         Ok(self.upscale.as_mut().expect("upscale initialized"))
+    }
+
+    fn ensure_panel(&mut self) -> Result<&mut PanelPipeline> {
+        if self.panel.is_none() {
+            self.panel = Some(PanelPipeline::new()?);
+        }
+        Ok(self.panel.as_mut().expect("panel initialized"))
     }
 }
 
@@ -339,6 +354,8 @@ pub fn handle_upscale_mem_locked(
         provider: Some(provider),
         elapsed_ms: Some(started.elapsed().as_millis()),
         regions: None,
+        panels: None,
+        suggested_rtl: None,
         output_width: Some(ow),
         output_height: Some(oh),
         input_width: Some(in_w),
@@ -348,6 +365,75 @@ pub fn handle_upscale_mem_locked(
         error: None,
     };
     (serialize_response(&resp), Some(rgba))
+}
+
+/// In-memory zero-disk manga panel detection for Guided View.
+pub fn handle_detect_panels_mem_locked(
+    state_mutex: &Mutex<WorkerState>,
+    raw_json: &str,
+    img_bytes: &[u8],
+) -> String {
+    let started = Instant::now();
+    let req: DetectPanelsMemRequest = match serde_json::from_str(raw_json) {
+        Ok(r) => r,
+        Err(e) => {
+            return serialize_response(&WorkerResponse::err(
+                Some(started.elapsed().as_millis()),
+                format!("Invalid detect_panels_mem JSON: {}", e),
+            ));
+        }
+    };
+    let rgb = match decode_input_bytes(img_bytes) {
+        Ok(i) => i,
+        Err(e) => {
+            return serialize_response(&WorkerResponse::err(
+                Some(started.elapsed().as_millis()),
+                e.to_string(),
+            ));
+        }
+    };
+    let trimmed = req.model_path.trim();
+    if trimmed.is_empty() || !Path::new(trimmed).is_file() {
+        let mut panels = crate::panel::detect_panels_classic(&rgb, req.max_side);
+        crate::panel::sort_panels_reading_order(&mut panels, req.rtl);
+        let resp = WorkerResponse {
+            panels: Some(panels),
+            ..WorkerResponse::ok(
+                Some("classic".to_string()),
+                Some(started.elapsed().as_millis()),
+            )
+        };
+        return serialize_response(&resp);
+    }
+    let mut guard = lock_worker_state(state_mutex);
+    let p = match guard.ensure_panel() {
+        Ok(p) => p,
+        Err(e) => {
+            return serialize_response(&WorkerResponse::err(
+                Some(started.elapsed().as_millis()),
+                e.to_string(),
+            ));
+        }
+    };
+    let resp = match p.detect_panels(
+        &rgb,
+        &req.model_path,
+        req.gpu,
+        req.rtl,
+        req.confidence_threshold,
+        req.max_side,
+    ) {
+        Ok(out) => WorkerResponse {
+            panels: Some(out.panels),
+            suggested_rtl: out.suggested_rtl,
+            ..WorkerResponse::ok(
+                Some(p.provider_label.clone()),
+                Some(started.elapsed().as_millis()),
+            )
+        },
+        Err(e) => WorkerResponse::err(Some(started.elapsed().as_millis()), e.to_string()),
+    };
+    serialize_response(&resp)
 }
 
 /// In-memory zero-disk OCR analysis: decodes image bytes outside the inference mutex.
@@ -713,6 +799,9 @@ fn handle_parsed_command(state: &mut WorkerState, cmd: WorkerCommand) -> (String
                 }
                 "ocr" => {
                     state.ocr = None;
+                }
+                "panel" => {
+                    state.panel = None;
                 }
                 _ => {
                     state.unload_all();

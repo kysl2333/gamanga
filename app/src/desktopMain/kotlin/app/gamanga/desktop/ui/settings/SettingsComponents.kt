@@ -93,7 +93,7 @@ import java.io.File
 
 private val SettingsCardShape = RoundedCornerShape(16.dp)
 
-/** 设置页右侧内容统一外框：居中 + 最大宽度 760dp。 */
+/** 设置页右侧内容统一外框：居中 + 最大宽度 840dp。 */
 @Composable
 internal fun SettingsContentFrame(
     scroll: ScrollState,
@@ -101,11 +101,11 @@ internal fun SettingsContentFrame(
 ) {
     Column(
         Modifier.fillMaxSize().verticalScroll(scroll)
-            .padding(horizontal = 32.dp)
-            .padding(top = 28.dp, bottom = 110.dp),
+            .padding(horizontal = 36.dp)
+            .padding(top = 36.dp, bottom = 110.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Column(Modifier.widthIn(max = 760.dp).fillMaxWidth(), content = content)
+        Column(Modifier.widthIn(max = 840.dp).fillMaxWidth(), content = content)
     }
 }
 

@@ -357,10 +357,7 @@ private fun ExpandBadge(hidden: Int, onClick: () -> Unit) {
 }
 
 /**
- * 伪搜索骨架：两排「还没拿到封面的空卡」，用**明度呼吸**表示在等数据。
- *
- * 「增加一个伪搜索的动效图案，就是那种等待搜索出封面的感觉」。
- * UI-SPEC 第 5 节明令**禁止转圈 loading**，所以这里用呼吸（alpha 0.45↔0.85，1400ms 一周期）。
+ * 伪搜索骨架：两排等待封面的空卡，用明度呼吸（alpha 0.45↔0.85，1400ms 周期）表示加载中。
  */
 @Composable
 private fun SkeletonGrid(columns: Int) {

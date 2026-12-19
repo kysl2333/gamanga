@@ -64,6 +64,8 @@ object SettingsSectionDefaults {
         AppModeSettings.KEY_SHOW_SHELF_CATEGORIES to "1",
         AppModeSettings.KEY_SHOW_FAVORITES to "1",
         AppModeSettings.KEY_SEARCH_AS_SECONDARY_PAGE to "0",
+        AppModeSettings.KEY_DOCK_HIDDEN_ITEMS to "",
+        AppModeSettings.KEY_DOCK_ORDER to "",
         AppMotionStore.PREF_MOTION_MODE to MotionMode.SYSTEM.key,
         AppThemeStore.PREF_THEME_MODE to AppThemeMode.SYSTEM.key,
         AppThemeStore.PREF_ACCENT_PALETTE to AppAccentPalette.SKY_BLUE.key,
@@ -132,6 +134,8 @@ object SettingsConfigCodec {
         add(AppModeSettings.KEY_SHOW_SHELF_CATEGORIES)
         add(AppModeSettings.KEY_SHOW_FAVORITES)
         add(AppModeSettings.KEY_SEARCH_AS_SECONDARY_PAGE)
+        add(AppModeSettings.KEY_DOCK_HIDDEN_ITEMS)
+        add(AppModeSettings.KEY_DOCK_ORDER)
         add(UpdateChecker.PREF_AUTO_CHECK)
         // 书库与缓存参数（不含本机路径）
         add(PageDiskCache.PREF_MAX_MB)
@@ -154,6 +158,11 @@ object SettingsConfigCodec {
         add(ReaderSettings.KEY_COVER_OFFSET)
         add(ReaderSettings.KEY_DOUBLE_PAGE_GAP)
         add(ReaderSettings.KEY_ANTI_MOIRE)
+        add(ReaderSettings.KEY_GUIDED_VIEW)
+        add(ReaderSettings.KEY_GUIDED_DIRECTION)
+        add(ReaderSettings.KEY_GUIDED_WHEEL_MODE)
+        add(ReaderSettings.KEY_GUIDED_DIM_MASK)
+        add(ReaderSettings.KEY_GUIDED_FULL_PAGE_FIRST)
         add(ReaderCropSettings.KEY_CROP_MODE)
         add(ReaderCropSettings.KEY_CROP_MANUAL_H)
         add(ReaderCropSettings.KEY_CROP_MANUAL_V)
@@ -362,6 +371,8 @@ private val APP_MODE_KEYS = setOf(
     AppModeSettings.KEY_SHOW_SHELF_CATEGORIES,
     AppModeSettings.KEY_SHOW_FAVORITES,
     AppModeSettings.KEY_SEARCH_AS_SECONDARY_PAGE,
+    AppModeSettings.KEY_DOCK_HIDDEN_ITEMS,
+    AppModeSettings.KEY_DOCK_ORDER,
 )
 
 private val APP_MOTION_KEYS = setOf(

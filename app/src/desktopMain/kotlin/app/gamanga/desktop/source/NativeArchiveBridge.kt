@@ -451,7 +451,11 @@ internal object NativeArchiveBridge {
 
             val resolvedDir = binDirs.firstOrNull { dir ->
                 File(dir, "gamanga_archive_core.dll").isFile
-            } ?: return null
+            }
+            if (resolvedDir == null) {
+                loadAttempted = true
+                return null
+            }
 
             val coreDll = File(resolvedDir, "gamanga_archive_core.dll")
             val pdfiumDll = File(resolvedDir, "pdfium.dll")

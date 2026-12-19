@@ -15,9 +15,8 @@ import kotlinx.serialization.json.jsonPrimitive
 import java.net.URLEncoder
 
 /**
- * GoDa 源适配（M4）——包子漫画系。实测 `baozimh.org`(包子漫畫) / `godamh.com`(G站漫畫) /
- * `m.g-mh.org`(G社漫畫) 是**同一套 CMS 的三个换皮域名**，路径结构完全一致（`/s?q=`、
- * `/manga/<slug>`、`data-mid`、`v2.apikk.top` 接口都一样），改 [base] 即可切源。
+ * GoDa 源适配（包子漫画系）。`baozimh.org` / `godamh.com` / `m.g-mh.org` 共用同一套 CMS 路径结构
+ * （`/s/<关键词>`、`/manga/<slug>`、`data-mid`、`v2.apikk.top`），修改 [base] 即可切换线路。
  *
  * 默认用 `m.g-mh.org`：baozimh.org 会把漫画页重定向到 `/chapterlist/`，且广告脚本会把人
  * 跳到 `tsyndicate.com`；G社这边实测更干净。
@@ -81,8 +80,7 @@ class GodaSource(
     override val displayName: String = "包子漫画"
 
     override suspend fun search(keyword: String, page: Int, pageSize: Int): List<SourceManga> {
-        // 站点改版（Nuxt→Astro）后搜索从「/s?q=查询串」变成「/s/<关键词>」路径式：
-        // 旧写法服务端直接忽略 q，对任意关键词都返回同一份默认列表（        // 用户感知「第二次搜索还是第一次的结果」）。卡片结构没变，CARD 正则仍适用。
+        // 站点改版后搜索改为「/s/<关键词>」路径式（旧写法 /s?q= 会被服务端忽略并返回默认列表）；卡片结构未变。
         val html = getHtml(path("search", "kw" to pathEncode(keyword)))
         // 卡片：<a href="/manga/slug">…<img src="cover">…<h3 class="cardtitle">标题</h3>
         return CARD.findAll(html).map { m ->

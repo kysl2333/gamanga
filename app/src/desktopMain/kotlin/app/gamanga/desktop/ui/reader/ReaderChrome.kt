@@ -136,12 +136,7 @@ import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.platform.testTag
 
 /**
- * 阅读器「外壳」层（阶段 3.2 从 ReaderScreen.kt 拆出）。
- *
- * 这里只有顶栏与底部悬浮控件：**不碰状态存储、不碰手势判定**。
- * 状态全在 `ReaderScreen`，这一层只负责把值画出来、把点击回传。
- *
- * ## 第二批重排（用户：菜单栏用白色风格 · 子菜单居中对齐 · 舒适动效）
+ * 阅读器外壳层：仅负责顶栏与底部悬浮控件渲染与交互回传，不持有状态存储或手势判定。
  *
  * | 元素 | 位置 | 风格 |
  * |---|---|---|
@@ -183,6 +178,7 @@ internal fun ReaderBar(
     onPageEditingChanged: (Boolean) -> Unit = {},
     showBrowser: Boolean = true,
     onOpenLocalFolder: (() -> Unit)? = null,
+    onCopyWebDavAddress: (() -> Unit)? = null,
 ) {
     val barBorderColor = Tokens.Color.ReaderSurfaceBorder
     Row(
@@ -338,11 +334,16 @@ internal fun ReaderBar(
         WindowDragHandle(Modifier.weight(1f).padding(horizontal = 18.dp), height = 42.dp, onDoubleClick = onDoubleClickDrag)
         val actionTooltip = when {
             showBrowser -> "在浏览器查看"
+            onCopyWebDavAddress != null -> "复制 WebDAV 地址"
             onOpenLocalFolder != null -> "打开本地文件夹"
             else -> null
         }
-        val actionIcon = if (showBrowser) DockIcons.Globe else DockIcons.Folder
-        val actionHandler = if (showBrowser) onBrowser else onOpenLocalFolder
+        val actionIcon = if (showBrowser || onCopyWebDavAddress != null) DockIcons.Globe else DockIcons.Folder
+        val actionHandler = when {
+            showBrowser -> onBrowser
+            onCopyWebDavAddress != null -> onCopyWebDavAddress
+            else -> onOpenLocalFolder
+        }
         if (actionTooltip != null && actionHandler != null) {
             TooltipArea(
                 tooltip = {
@@ -429,15 +430,7 @@ private fun ReaderIconButton(
 }
 
 /**
- * 阅读器**底部正中**的悬浮按钮组（实测）。
- *
- * 一个胶囊里放三件事：上一话 / 下一话 / 阅读设置入口。
- * 第二批：**从深色半透明换成白色卡片**（用户「菜单栏用白色风格」）——
- * 白底 + 6% 黑细边 + 18dp 淡投影，和书架 dock 同一套几何；深色画面上这块白
- * 就是「浮起来的一条控制栏」，比原来的半透明黑更清楚，也不会糊在漫画上。
- *
- * 为什么不拆成三个独立圆钮：需要「**按钮组**」，而且三个圆钮在画面上
- * 会散成三个孤点；一个胶囊读起来才是「一条控制栏」。
+ * 阅读器底部正中悬浮按钮组（上一话 / 下一话 / 阅读设置入口），采用统一白色胶囊卡片以在深色画布上保持清晰对比。
  */
 @Composable
 internal fun ReaderBottomGroup(
@@ -1194,16 +1187,8 @@ private fun ReaderPillAiButton(
 }
 
 /**
- * 阅读设置二级面板（实测；第二批重做为白卡 + 居中选项）。
- *
- * 第二批追加：「调整条漫单双页的子菜单居中对齐」。
- *
- * **对齐方式**（这是本轮视觉重点）：每一行 = 左侧固定宽度标签 + 右侧**等宽均分**的
- * 选项组。三选一（阅读方式）每颗占 1/3、二选一（翻页方向）每颗占 1/2，于是三行
- * 的选项**左右两端对齐、组中心也都在同一条竖线上**——这就是"居中对齐"。
- * 旧实现是「左对齐 + 内容自适应宽度」，三行右边缘参差不齐，看起来像没对齐。
- *
- * 面板从底部往上弹（调用方用 spring slide），位置在按钮组正上方居中。
+ * 阅读设置二级面板：采用白色卡片与等宽均分选项行（左侧固定宽度标签 + 右侧均分居中选项组），
+ * 位于底部控制栏正上方居中弹出。
  */
 @Composable
 internal fun ReaderSettingsPanel(
@@ -1339,6 +1324,20 @@ internal fun ReaderSettingsPanel(
                         }
                     }
                 }
+                if (settings.mode == ReaderMode.SINGLE) {
+                    ReaderSettingRow(label = "分镜导览（实验性）") {
+                        ReaderChoice(
+                            text = "关闭",
+                            selected = !settings.guidedView,
+                            modifier = Modifier.weight(1f),
+                        ) { onSettings(settings.copy(guidedView = false)) }
+                        ReaderChoice(
+                            text = "开启",
+                            selected = settings.guidedView,
+                            modifier = Modifier.weight(1f),
+                        ) { onSettings(settings.copy(guidedView = true)) }
+                    }
+                }
                 if (settings.mode == ReaderMode.DOUBLE) {
                     ReaderSettingRow(label = "首页单页") {
                         ReaderChoice(
@@ -1391,9 +1390,14 @@ internal fun ReaderSettingsPanel(
                         },
                     )
                 }
+                val guidedZoomActive = settings.mode == ReaderMode.SINGLE && settings.guidedView
                 ReaderStyleDSlider(
-                    label = "缩放",
-                    valueText = "${(settings.zoom * 100).roundToInt()}%",
+                    label = if (guidedZoomActive) "缩放（分镜倍率）" else "缩放",
+                    valueText = if (guidedZoomActive) {
+                        "×${(settings.zoom * 100).roundToInt()}%"
+                    } else {
+                        "${(settings.zoom * 100).roundToInt()}%"
+                    },
                     isDefaultValue = abs(settings.zoom - 1.0f) < 0.005f,
                     value = settings.zoom.coerceIn(ReaderSettings.ZOOM_MIN, ReaderSettings.ZOOM_MAX),
                     valueRange = ReaderSettings.ZOOM_MIN..ReaderSettings.ZOOM_MAX,
@@ -2487,11 +2491,7 @@ private fun ReaderChoice(
 }
 
 /**
- * 右下角全屏 / 恢复窗口切换（实测；第二批改白底）。
- *
- * 所以这里**没有胶囊、没有描边文字**，只有一颗白色圆钮 + 裸图标。
- * 为什么不能像原来那样"裸图标无底"：底色是深色画布，深色图标会整个消失；
- * 白底圆钮既保证可见，又和顶栏/悬浮组同色，读起来是同一套 chrome。
+ * 右下角全屏 / 恢复窗口切换按钮：采用白底圆钮加图标，确保在深色画布上清晰可见。
  */
 @Composable
 internal fun ReaderFullscreenButton(

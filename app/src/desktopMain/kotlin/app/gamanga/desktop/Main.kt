@@ -87,11 +87,7 @@ import kotlin.math.roundToInt
 import kotlin.system.exitProcess
 
 /**
- * 窗口外观（阶段 4）。
- *
- * 无系统边框 + 自绘圆角。**没有外阴影**——实测反馈：「窗口边缘有一层不应该有的
- * 阴影，选中对齐的是那个阴影而不是倒角的边框」，所以把 `Modifier.shadow` 和它需要的透明边距
- * 一起去掉了，窗口现在贴着内容边缘结束。
+ * 窗口外观：无系统边框 + 自绘圆角，圆角与内边距与主容器保持一致。
  */
 private object Chrome {
     /** 初始宽高比（只在**没有保存过窗口尺寸**时用来算初始高度）。 */
@@ -472,18 +468,13 @@ fun main(args: Array<String>) {
             //
             // 做法：四周留 **4dp 透明边距**给阴影落脚，内容是**静态** shadow(4dp) + 1dp 描边。
             // - 不能用动画/模糊：静态阴影由 Skia 一次性光栅化，零每帧成本；
-            // - 4dp 是刻意压窄的：那次被否掉是因为阴影铺得太宽（12dp+），
-            //   用户看到的是「选中对齐的是阴影不是边框」。4dp 只做过渡，不抢边框。
+            // 4dp 外边距用于承载贴边圆角阴影，避免过宽阴影影响视觉边界。
             Box(
                 Modifier
                     .fillMaxSize()
                     .padding(4.dp)
                     .shadow(
-                        // 用户三轮反馈收敛到：①要有阴影 ②要加深 ③**四角太明显像方形**
-                        //
-                        // 为什么 6dp 会「像方形」：Skia 的阴影在大 blur 半径下，12dp 圆角会被
-                        // 模糊摊平，四个角就堆出一块方形暗影。所以**不能靠加大 elevation 加深**。
-                        // 现在改成 3dp（阴影贴边、圆角保形）+ 更深的两层色，靠不透明度而不是半径加深。
+                        // CONSTRAINT: Skia 大 blur 半径会摊平 12dp 圆角导致四角偏方，因此保持 3dp 贴边阴影并靠双层透明度控制深浅。
                         elevation = 3.dp,
                         shape = RoundedCornerShape(Chrome.CornerRadius),
                         clip = false,
@@ -494,9 +485,7 @@ fun main(args: Array<String>) {
                     .background(Tokens.Color.BgBase)
                     .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(Chrome.CornerRadius))
             ) {
-                // 页面内容。**拖拽把手不再放在这里**——它现在属于壳层（`NormalShell`）和
-                // 阅读器顶栏各自的布局带里，见 `ui/shell/WindowDrag.kt` 的三轮方案说明。
-                // 放在这里（窗口层）会盖住阅读器顶栏按钮，且与滚动容器抢垂直拖拽。
+                // CONSTRAINT: 拖拽把手归属各壳层（NormalShell 与阅读器顶栏），不可放窗口根层以免遮挡顶栏按钮或抢占滚动手势。
                 LaunchGate { GamangaApp(repository, onClose = ::onWindowCloseRequest) }
                 if (exitingSyncOverlay) {
                     Box(
@@ -604,36 +593,17 @@ private const val SplashWobbleMs = 1100
 /**
  * 抖动跑完到揭幕之间的停顿。
  *
- * **删掉了原来 1600ms 的长停留**：用户要「logo 动画结束就进主菜单」。
- * 120ms 只是让最后一帧停稳，不是展示时长。
+ * 120ms 仅用于让最后一帧停稳后直接进入主界面。
  */
 private const val SplashSettlePauseMs = 120L
 
-/** logo 直径。原 136dp，实测60%」→ 217.6 ≈ **218dp**。 */
+/** 启动闪屏 logo 直径。 */
 private val SplashLogoSize = 218.dp
 
 /**
- * 启动闪屏（开源版简化）。
+ * 启动闪屏：仅展示居中 logo 弹入与轻微摆动，完成后短暂停顿 120ms 揭幕进入主界面。
  *
- * ## 实测）
- *
- * - 「移除万圣节的错峰进场」→ 横幅整段删掉，闪屏只剩一枚居中的 logo。
- * - 「要等主图标动画结束再进主菜单，应该会比带横幅的快」→ 删掉 1600ms 长停留。
- * - 「logo 动效不变，现在 logo 是 100% 的话 logo 大小要放大到 160%」→ 136dp → 218dp，曲线不动。
- * - 「logo 出现后开抖动，而不是像以前要等横幅出现才跟着一起抖」→ **只把抖动起点提前**，
- *   动效本身（30dp 升起 + spring 弹入 + 4° 摆动 + 6dp 浮动）一点不改。
- * - 中途试过「从上方 200dp 弹簧掉落」，用户否决：「还是不对，就用以前的动效去掉横幅，
- *   把 logo 抖动提前就行了」→ 已回滚到原动效。
- *
- * ## 节奏
- *
- * 弹入与抖动同时开始，**两段都跑完**（约 1.1s）→ 停顿 120ms → 揭幕 630ms，
- * 整段约 1.85s，比带横幅的约 2.4s 快四分之一。
- *
- * ## 性能约定
- *
- * 主界面**在闪屏期间就已经完成布局**（只是透明），所以揭幕时不会有一帧空窗 ——
- * 这是「加快出现主菜单」的关键：缩短的是遮挡时间，不是加载时间。
+ * 性能约定：主界面在闪屏期间已完成透明布局，揭幕时无空窗闪烁。
  */
 @Composable
 private fun LaunchGate(content: @Composable () -> Unit) {

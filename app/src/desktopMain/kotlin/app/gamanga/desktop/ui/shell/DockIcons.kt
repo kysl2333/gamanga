@@ -11,9 +11,8 @@ import androidx.compose.ui.unit.dp
 /**
  * 壳层矢量图标。
  *
- * **为什么自己写而不引 `material-icons-extended`**：那一套约 10MB，而我们只需要 7 个图标；
- * 且 Material 图标是 2px 实心/描边混合风，与 UI-SPEC 要求的「统一 1.6~1.8px 描边、20px 网格」
- * 不一致。这里内联了统一 20px 网格与 1.6~1.8px 描边的 SVG path，
+ * **为什么自己写而不引 `material-icons-extended`**：那一套约 10MB，而我们只需要少量图标；
+ * 且 Material 图标是 2px 实心/描边混合风，与统一 1.6~1.8px 描边、20px 网格风格不一致。这里内联了统一 20px 网格与 1.6~1.8px 描边的 SVG path，
  * 用 [PathParser] 解析成 [ImageVector]，调图标只需修改此处路径数据。
  * 以后调图标只改这一处字符串，不用重新对图。
  *
@@ -168,8 +167,7 @@ internal object DockIcons {
     /**
      * 刷新（圆环 + 右上箭头）：书架「全部漫画」标题右侧的章节刷新按钮用。
      *
-     * 只在**刷新中**转圈，静态时是一颗普通图标——不引转圈 loading（UI-SPEC 第 5 节禁转圈），
-     * 用 `graphicsLayer.rotationZ` 驱动。
+     * 只在刷新中通过 `graphicsLayer.rotationZ` 旋转，静态时保持普通图标形态。
      */
     val Refresh: ImageVector = strokeIcon(
         "Refresh",
@@ -412,7 +410,7 @@ internal object DockIcons {
     /**
      * 把若干段 SVG path 合成一个描边 [ImageVector]（24×24 视口）。
      *
-     * 描边宽度 1.8 对应原型 `stroke-width:1.8`（UI-SPEC 第 8 节：统一 1.6~1.8px）。
+     * 描边宽度统一为 1.8px（1.6~1.8px 风格约束）。
      * 颜色写死黑色，靠 `Icon(tint=)` 的 ColorFilter 上色——**不要**在这里传业务色，
      * 否则同一图标在不同状态（选中/未选中）就要建两份。
      */
@@ -456,6 +454,17 @@ internal object DockIcons {
         }
         return builder.build()
     }
+
+    /** 统计：三根圆角柱状图 + 底线。 */
+    val Stats: ImageVector by lazy {
+        strokeIcon(
+            "Stats",
+            "M4 19.5H20",
+            "M7 16V12",
+            "M12 16V7.5",
+            "M17 16V10",
+        )
+    }
 }
 
 /** [NavItem] → 对应图标。集中在这里，加导航项时编译器会提醒补映射。 */
@@ -468,5 +477,6 @@ internal val NavItem.icon: ImageVector
         NavItem.BROWSE -> DockIcons.Browse
         NavItem.HISTORY -> DockIcons.History
         NavItem.DOWNLOADS -> DockIcons.Download
+        NavItem.STATS -> DockIcons.Stats
         NavItem.SETTINGS -> DockIcons.Settings
     }

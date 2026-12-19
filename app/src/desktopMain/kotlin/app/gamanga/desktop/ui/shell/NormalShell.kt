@@ -33,6 +33,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -57,6 +58,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.gamanga.desktop.core.AppModeSettings
 import app.gamanga.desktop.core.visibleDockItemsFor
+import app.gamanga.desktop.ui.library.LocalShelfDragDrop
+import app.gamanga.desktop.ui.library.ShelfDropTarget
 import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.Tokens
 import kotlinx.coroutines.delay
@@ -455,8 +458,8 @@ private fun BottomDock(
             }
         }
         }
-        // 正常模式下在 dock 框外最右侧保留独立的本地书库圆钮；纯本地模式已将本地书库内嵌进 dock
-        if (!appMode.pureLocalMode) {
+        // 正常模式下在 dock 框外最右侧保留独立的本地书库圆钮（可在设置中隐藏）；纯本地模式已将本地书库内嵌进 dock
+        if (app.gamanga.desktop.core.isLocalLibraryDockButtonVisible(appMode)) {
             LocalLibraryDockButton(
                 active = localLibraryOpen,
                 onClick = onOpenLocalLibrary,
@@ -675,6 +678,22 @@ private fun DockButton(
     val pressed by interaction.collectIsPressedAsState()
 
     val reduced = LocalReduceMotion.current
+    val dragController = LocalShelfDragDrop.current
+    val isFavoriteTarget = item == NavItem.FAVORITES
+    val isDropAvailable = isFavoriteTarget && dragController?.isDragging == true
+    val isDropHovered = isFavoriteTarget && dragController?.hoveredTarget == ShelfDropTarget.FavoriteDock
+    if (isFavoriteTarget) {
+        DisposableEffect(dragController) {
+            onDispose {
+                dragController?.unregisterTarget(ShelfDropTarget.FavoriteDock)
+            }
+        }
+    }
+    val dropScale by animateFloatAsState(
+        targetValue = if (isDropHovered && !reduced) 1.12f else 1f,
+        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
+        label = "dockDropScale",
+    )
     val flooded = active || pressed
     val level by animateFloatAsState(
         targetValue = when {
@@ -778,6 +797,7 @@ private fun DockButton(
     val tint by animateColorAsState(
         // done 时整颗按钮被绿底淹满，图标必须转白；选中态跟随 OnAccent 适配薄荷绿等高明度主色
         targetValue = when {
+            isDropHovered -> FavoriteActiveTint
             done -> Color.White
             flooded -> Tokens.Color.OnAccent
             else -> Tokens.Color.TextSecondary
@@ -811,17 +831,60 @@ private fun DockButton(
         label = "dockIconSwap",
     )
 
+    val dropBgColor by animateColorAsState(
+        targetValue = if (isDropHovered) FavoriteActiveTint.copy(alpha = 0.18f) else Color.Transparent,
+        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
+        label = "dockDropBg",
+    )
+    val dropBorderColor by animateColorAsState(
+        targetValue = when {
+            isDropHovered -> FavoriteActiveTint
+            isDropAvailable -> FavoriteActiveTint.copy(alpha = 0.35f)
+            else -> Color.Transparent
+        },
+        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
+        label = "dockDropBorder",
+    )
+
+    // CONSTRAINT: 热区采集放在外层无变换 Box 上，避免内层 graphicsLayer 缩放触发 onGloballyPositioned 重注册与边缘抖动；
+    // 拖拽期间禁用 hoverable 防止常规水波悬停动画与收藏投放高亮互相抢占导致闪烁。
     Box(
         Modifier
             .size(DockButtonSize)
-            .clip(CircleShape)
             .then(
-                if (reduced) {
+                if (isFavoriteTarget && dragController != null) {
+                    Modifier.onGloballyPositioned { coords ->
+                        dragController.registerTarget(ShelfDropTarget.FavoriteDock, coords.boundsInRoot())
+                    }
+                } else {
+                    Modifier
+                }
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    scaleX = dropScale
+                    scaleY = dropScale
+                }
+                .clip(CircleShape)
+                .background(dropBgColor)
+                .then(
+                    if (dropBorderColor.alpha > 0.001f) {
+                        Modifier.border(1.5.dp, dropBorderColor, CircleShape)
+                    } else {
+                        Modifier
+                    }
+                )
+            .then(
+                if (reduced && !isDropHovered) {
                     val staticBg = when {
                         done -> Tokens.Color.Success
                         flooded -> Tokens.Color.Accent
                         busy -> Tokens.Color.AccentSoft
-                        hovered -> Tokens.Color.HoverNeutral
+                        hovered && !isDropAvailable -> Tokens.Color.HoverNeutral
                         else -> Color.Transparent
                     }
                     Modifier.background(staticBg)
@@ -829,7 +892,7 @@ private fun DockButton(
                     Modifier
                 }
             )
-            .hoverable(interaction)
+            .then(if (!isDropAvailable) Modifier.hoverable(interaction) else Modifier)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
@@ -867,6 +930,7 @@ private fun DockButton(
                     imageVector = if (done) DockIcons.Check else item.icon,
                     contentDescription = item.label,
                     tint = when {
+                        isDropHovered -> FavoriteActiveTint
                         done -> Color.White
                         flooded -> Tokens.Color.OnAccent
                         busy -> Tokens.Color.Indicator
@@ -912,6 +976,7 @@ private fun DockButton(
                 }
             }
         }
+    }
     }
 }
 

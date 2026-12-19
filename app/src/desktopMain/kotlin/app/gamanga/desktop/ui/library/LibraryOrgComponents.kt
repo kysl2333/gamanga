@@ -248,11 +248,32 @@ internal fun DrawerTagChip(
         dragging || hovered -> Tokens.Color.TextPrimary
         else -> Tokens.Color.TextSecondary
     }
+    val capsuleShape = RoundedCornerShape(Tokens.Radius.Capsule)
     Row(
         modifier
             .then(if (!manageMode) Modifier.pressScale(interaction, reduced) else Modifier)
-            .clip(RoundedCornerShape(Tokens.Radius.Capsule))
+            .then(
+                if (dragging) {
+                    Modifier.shadow(
+                        elevation = Tokens.Elevation.Overlay,
+                        shape = capsuleShape,
+                        clip = false,
+                        ambientColor = Color(0x18000000),
+                        spotColor = Color(0x28000000),
+                    )
+                } else {
+                    Modifier
+                }
+            )
+            .clip(capsuleShape)
             .background(bg)
+            .then(
+                if (dragging) {
+                    Modifier.border(1.dp, Tokens.Color.Indicator.copy(alpha = 0.55f), capsuleShape)
+                } else {
+                    Modifier
+                }
+            )
             .hoverable(interaction)
             .then(
                 if (!manageMode) {

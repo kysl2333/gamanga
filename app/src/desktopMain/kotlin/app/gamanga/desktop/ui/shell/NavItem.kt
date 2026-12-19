@@ -9,5 +9,6 @@ internal enum class NavItem(val label: String) {
     BROWSE("浏览"),
     HISTORY("历史"),
     DOWNLOADS("下载"),
+    STATS("统计"),
     SETTINGS("设置"),
 }

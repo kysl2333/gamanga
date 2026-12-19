@@ -457,7 +457,7 @@ impl OcrPipeline {
         if !Path::new(image_path).is_file() {
             return Err(anyhow!("Image file not found: {}", image_path));
         }
-        let rgb = image::open(image_path)?.to_rgb8();
+        let rgb = crate::upscale::decode_input_image(image_path)?;
         self.analyze_rgb(
             &rgb,
             detector_model,

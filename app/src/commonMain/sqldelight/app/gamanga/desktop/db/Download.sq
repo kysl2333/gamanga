@@ -1,4 +1,4 @@
--- R-04 下载：章节图片「真落盘」+ 任务状态。
+-- 下载：章节图片落盘与任务状态。
 --
 -- 与 PageCache（进程内 LRU）的分工：下载把图片**字节**写到磁盘，阅读器优先读
 -- 本地文件，不再调 adapter.pages()——Komiic 每次取图烧一份每日配额、G社 每次
@@ -26,9 +26,7 @@ CREATE TABLE downloadChapter (
 CREATE INDEX downloadChapter_mangaId ON downloadChapter(mangaId);
 CREATE INDEX downloadChapter_status_createdAt ON downloadChapter(status, createdAt);
 
--- 下载管理页：按漫画分组要书名，join manga 拿 title（不冗余存标题）。
--- 排序按 createdAt（入队序）——updatedAt 每页进度都变，按它排任务会来回跳
--- （用户实测「正在下载的两个任务在列表中来回跳动」）。
+-- 下载管理页：按漫画分组 join manga 拿 title，按 createdAt 入队序稳定排序（updatedAt 随进度变动会导致列表跳动）。
 selectDownloadsWithTitle:
 SELECT d.*, m.title AS mangaTitle
 FROM downloadChapter d
@@ -58,7 +56,6 @@ DELETE FROM downloadChapter WHERE id = ?;
 deleteDownloadsByManga:
 DELETE FROM downloadChapter WHERE mangaId = ?;
 
--- 「清除所有数据」用（2026-10-27 第五轮）：下载**记录**清掉，
--- 磁盘上已下载的图片文件不在这里删（由 DownloadManager 的孤儿清理按需回收）。
+-- 清除所有数据时清理下载记录；磁盘上已下载的图片文件由 DownloadManager 孤儿清理按需回收。
 clearAllDownloads:
 DELETE FROM downloadChapter;

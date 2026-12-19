@@ -1,7 +1,7 @@
 package app.gamanga.desktop.data.backup
 
 /**
- * 极简 protobuf wire format 读取器（：导入 mihon 备份用）。
+ * 极简 protobuf wire format 读取器，用于导入 mihon 备份（`.tachibk`）。
  *
  * 为什么不引 protobuf 库：mihon 备份（`.tachibk` = gzip + protobuf）里我们只关心
  * 漫画条目和章节进度，字段号是固定的（见下）。手写 varint/length-delimited 解析
@@ -133,12 +133,9 @@ internal fun List<ProtoField>.float(number: Int): Float? =
         }
     }
 
-// ---- 「多候选字段号」取值：旧版本备份的字段号可能挪过位 ----
-//
-// 问「很早之前的 mihon 备份，代码还能用吗」。字段号在 Tachiyomi/mihon
-// 历代里大体稳定，但个别版本挪过（缩略图 9/13、章节 16/12 都出现过）。
-// 这里按候选顺序取第一个有值的，取不到再退到原来的单号读取——**宽容读、严格校验**：
-// 只要 url + title 还在，这一部就能救回来。
+// ---- 多候选字段号取值：兼容不同历史版本备份的字段号迁移 ----
+// 字段号在 Tachiyomi/mihon 历史版本中大体稳定，但个别版本存在位移（如缩略图 9/13、章节 16/12）。
+// 按候选顺序取第一个有值的字段，确保包含 url 与 title 的旧备份仍可恢复。
 
 internal fun List<ProtoField>.stringAny(vararg numbers: Int): String? {
     for (n in numbers) string(n)?.let { return it }

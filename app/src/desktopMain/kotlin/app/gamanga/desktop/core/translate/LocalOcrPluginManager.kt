@@ -87,10 +87,29 @@ object LocalOcrPluginManager {
     fun totalInstalledBytes(): Long =
         LocalOcrPackId.entries.sumOf(::installedBytes)
 
+    internal fun unloadTargetForPack(packId: LocalOcrPackId): String = when (packId) {
+        LocalOcrPackId.BASE_RUNTIME -> "all"
+        LocalOcrPackId.PANEL_DETECTOR -> "panel"
+        else -> "ocr"
+    }
+
+    internal fun unloadTargetForArtifactFile(target: File): String {
+        if (target.name.endsWith(".dll", ignoreCase = true)) return "all"
+        val normalized = "/${target.path.replace('\\', '/')}"
+        return if (
+            normalized.contains("/models/panel/", ignoreCase = true) ||
+            target.name.equals("panel_detector.onnx", ignoreCase = true)
+        ) {
+            "panel"
+        } else {
+            "ocr"
+        }
+    }
+
     /** 卸载指定插件包并清理空目录。 */
     suspend fun uninstallPack(packId: LocalOcrPackId): Result<Long> = withContext(Dispatchers.IO) {
         // CONSTRAINT: Windows 下 ONNX Runtime 会内存映射已加载的模型文件，卸载前必须在维护门禁内等待原生会话释放完成。
-        val unloadTarget = if (packId == LocalOcrPackId.BASE_RUNTIME) "all" else "ocr"
+        val unloadTarget = unloadTargetForPack(packId)
         LocalOcrClient.withMaintenanceGate(target = unloadTarget) { unloaded ->
             if (!unloaded) {
                 return@withMaintenanceGate Result.failure(
@@ -299,7 +318,7 @@ object LocalOcrPluginManager {
         expectedSha256: String,
         expectedApproxBytes: Long = 0L,
         replaceExisting: suspend (partFile: File, targetFile: File) -> Unit = { staged, dst ->
-            val unloadTarget = if (dst.name.endsWith(".dll", ignoreCase = true)) "all" else "ocr"
+            val unloadTarget = unloadTargetForArtifactFile(dst)
             LocalOcrClient.withMaintenanceGate(target = unloadTarget) { unloaded ->
                 if (!unloaded) {
                     throw IllegalStateException("无法释放正在使用的旧模型会话：${dst.name}")

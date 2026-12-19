@@ -37,6 +37,7 @@ object CefRuntime {
     internal const val CACHE_MARKER_NAME = ".gamanga-cef-cache"
 
     private val started = AtomicBoolean(false)
+    @Volatile
     private var pump: Timer? = null
 
     // CONSTRAINT: 必须拆分为 starting/started 两态并用受锁保护的可重置 readyLatch 同步；
@@ -630,7 +631,7 @@ object CefRuntime {
         if (isStarted) return
         val dir = bundleDir()
         if (!hasNativeLib(dir)) return
-        println("[cef] 预热：${dir.absolutePath} 内核已存在，后台启动")
+        AppLog.i("Cef", "预热：内核已存在，后台启动")
         runCatching { ensureStarted() }
             .onFailure { AppLog.w("Cef", "预热失败（点开浏览器时会重试一次）", it) }
     }
@@ -638,8 +639,18 @@ object CefRuntime {
     /** 停泵并关闭 CEF（进程退出/测试收尾用）。 */
     fun dispose() {
         if (!started.getAndSet(false)) return
-        runCatching { pump?.stop() }
-        pump = null
-        runCatching { CefApp.getInstance().dispose() }
+        val shutdownAction = Runnable {
+            runCatching { pump?.stop() }
+            pump = null
+            runCatching { CefApp.getInstance().dispose() }
+        }
+        // CONSTRAINT: 消息泵与 CefApp 销毁必须在 Swing EDT 串行执行，避免与 doMessageLoopWork(0L) 竞态导致原生崩溃。
+        if (SwingUtilities.isEventDispatchThread()) {
+            shutdownAction.run()
+        } else {
+            runCatching { SwingUtilities.invokeAndWait(shutdownAction) }.onFailure {
+                shutdownAction.run()
+            }
+        }
     }
 }

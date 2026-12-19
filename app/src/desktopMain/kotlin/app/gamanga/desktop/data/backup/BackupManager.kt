@@ -111,6 +111,7 @@ class BackupManager(
         val allMangaCategoryRows = queries.selectAllMangaCategories().executeAsList()
         val allBookmarkRows = queries.selectAllBookmarks().executeAsList()
         val allMetaOverrideRows = queries.selectAllMangaMetaOverrides().executeAsList()
+        val allAggregateRows = queries.selectAllLocalAggregateBooks().executeAsList()
         val allMangaTagRows = queries.selectAllMangaTags().executeAsList()
         val allProgressRows = queries.selectAllProgress().executeAsList()
 
@@ -123,6 +124,12 @@ class BackupManager(
             .map { it.mangaId }
             .toHashSet()
         val overrideMangaIds = allMetaOverrideRows.mapTo(HashSet(allMetaOverrideRows.size)) { it.mangaId }
+        val aggregateMangaIds = HashSet<String>(allAggregateRows.size * 3)
+        allAggregateRows.forEach { row ->
+            aggregateMangaIds += row.mangaId
+            app.gamanga.desktop.data.LocalAggregateStore.decodeVolumesJson(row.volumeSourcesJson)
+                .forEach { ref -> aggregateMangaIds += ref.originalMangaId }
+        }
         val bookmarkMangaIds = allBookmarkRows.mapTo(HashSet(allBookmarkRows.size)) { it.mangaId }
 
         val mangaRows = allMangaRows.filter { m ->
@@ -131,6 +138,7 @@ class BackupManager(
                 m.id in tagMangaIds ||
                 m.id in catMangaIds ||
                 m.id in overrideMangaIds ||
+                m.id in aggregateMangaIds ||
                 m.id in bookmarkMangaIds
         }
         val memberIds = mangaRows.mapTo(HashSet(mangaRows.size)) { it.id }
@@ -152,6 +160,7 @@ class BackupManager(
         val tombstoneCutoff = if (now > SYNC_TOMBSTONE_TTL_MS) now - SYNC_TOMBSTONE_TTL_MS else 0L
         val tombstoneRows = queries.selectAllSyncTombstones().executeAsList()
             .filter { tombstoneCutoff <= 0L || it.updatedAt <= 0L || it.updatedAt >= tombstoneCutoff }
+        val dailyReadingLogRows = queries.selectAllDailyReadingLogs().executeAsList()
 
         BackupSnapshot(
             format = FORMAT_NAME,
@@ -212,6 +221,16 @@ class BackupManager(
                     updatedAt = ov.updatedAt,
                 )
             },
+            localAggregateBooks = allAggregateRows
+                .filter { it.mangaId in memberIds }
+                .map { agg ->
+                    BackupLocalAggregateBookRecord(
+                        mangaId = agg.mangaId,
+                        title = agg.title,
+                        volumeSourcesJson = agg.volumeSourcesJson,
+                        updatedAt = agg.updatedAt,
+                    )
+                },
             tags = tagRows.map { t ->
                 BackupTagRecord(t.id, t.name, t.normalizedName, t.createdAt)
             },
@@ -223,6 +242,17 @@ class BackupManager(
             },
             syncTombstones = tombstoneRows.map { tb ->
                 BackupSyncTombstoneRecord(tb.entityType, tb.entityKey, tb.state.toInt(), tb.updatedAt)
+            },
+            dailyReadingLogs = dailyReadingLogRows.map { log ->
+                BackupDailyReadingLogRecord(
+                    day = log.day,
+                    mangaId = log.mangaId,
+                    seconds = log.seconds,
+                    pagesRead = log.pagesRead,
+                    chaptersCompleted = log.chaptersCompleted,
+                    lastReadAt = log.lastReadAt,
+                    updatedAt = log.updatedAt,
+                )
             },
         )
     }
@@ -294,7 +324,15 @@ class BackupManager(
                 }
 
             // 顺序即外键依赖：manga → chapter / progress / category / bookmark；prefs 无依赖放最后
+            val snapshotAggregateUpdatedAt = snapshot.localAggregateBooks.associate { it.mangaId to it.updatedAt }
             for (m in snapshot.manga) {
+                if (applyDeletions) {
+                    val aggTomb = effectiveTombstones[LibraryRepository.SYNC_ENTITY_LOCAL_AGGREGATE to m.id]
+                    val aggUpdatedAt = snapshotAggregateUpdatedAt[m.id] ?: m.addedAt
+                    if (aggTomb != null && aggTomb.state == 0 && aggTomb.updatedAt >= aggUpdatedAt) {
+                        continue
+                    }
+                }
                 val cleanCoverUrl = m.coverUrl?.let(Http::stripSensitiveQueryParams)
                 queries.insertLocalManga(
                     id = m.id,
@@ -444,6 +482,59 @@ class BackupManager(
                     updatedAt = ov.updatedAt,
                 )
             }
+            for (agg in snapshot.localAggregateBooks) {
+                if (agg.mangaId !in knownMangaIds) continue
+                if (applyDeletions) {
+                    val aggTomb = effectiveTombstones[LibraryRepository.SYNC_ENTITY_LOCAL_AGGREGATE to agg.mangaId]
+                    if (aggTomb != null && aggTomb.state == 0 && aggTomb.updatedAt >= agg.updatedAt) continue
+                }
+                val existing = queries.selectLocalAggregateBookByManga(agg.mangaId).executeAsOneOrNull()
+                if (existing == null || existing.updatedAt < agg.updatedAt) {
+                    queries.upsertLocalAggregateBook(
+                        mangaId = agg.mangaId,
+                        title = agg.title,
+                        volumeSourcesJson = agg.volumeSourcesJson,
+                        updatedAt = agg.updatedAt,
+                    )
+                }
+                if (!applyDeletions) {
+                    markRestoredActive(LibraryRepository.SYNC_ENTITY_LOCAL_AGGREGATE, agg.mangaId)
+                }
+            }
+            if (applyDeletions) {
+                // CONSTRAINT: 双向同步必须对本地残留的已删除聚合书执行真实删除，避免聚合书与僵尸 manga 行复生。
+                for (existingAgg in queries.selectAllLocalAggregateBooks().executeAsList()) {
+                    val aggTomb = effectiveTombstones[LibraryRepository.SYNC_ENTITY_LOCAL_AGGREGATE to existingAgg.mangaId]
+                    if (aggTomb != null && aggTomb.state == 0 && aggTomb.updatedAt >= existingAgg.updatedAt) {
+                        queries.deleteLocalAggregateBook(existingAgg.mangaId)
+                        queries.deleteProgressByManga(existingAgg.mangaId)
+                        queries.deleteChaptersByManga(existingAgg.mangaId)
+                        queries.deleteMangaCategoryByManga(existingAgg.mangaId)
+                        queries.deleteMangaTagByManga(existingAgg.mangaId)
+                        queries.deleteMangaReaderPref(existingAgg.mangaId)
+                        queries.deleteMangaMetaOverride(existingAgg.mangaId)
+                        queries.deleteBookmarksByManga(existingAgg.mangaId)
+                        queries.deletePref("chapterKinds.${existingAgg.mangaId}")
+                        queries.deleteManga(existingAgg.mangaId)
+                    }
+                }
+                for (existingManga in queries.selectAllMangaRows().executeAsList()) {
+                    if (!app.gamanga.desktop.data.LocalAggregateStore.isAggregateSourceId(existingManga.sourceMangaId)) continue
+                    val aggTomb = effectiveTombstones[LibraryRepository.SYNC_ENTITY_LOCAL_AGGREGATE to existingManga.id]
+                    if (aggTomb != null && aggTomb.state == 0 && aggTomb.updatedAt >= existingManga.addedAt) {
+                        queries.deleteLocalAggregateBook(existingManga.id)
+                        queries.deleteProgressByManga(existingManga.id)
+                        queries.deleteChaptersByManga(existingManga.id)
+                        queries.deleteMangaCategoryByManga(existingManga.id)
+                        queries.deleteMangaTagByManga(existingManga.id)
+                        queries.deleteMangaReaderPref(existingManga.id)
+                        queries.deleteMangaMetaOverride(existingManga.id)
+                        queries.deleteBookmarksByManga(existingManga.id)
+                        queries.deletePref("chapterKinds.${existingManga.id}")
+                        queries.deleteManga(existingManga.id)
+                    }
+                }
+            }
             val tagIdRemap = hashMapOf<String, String>()
             for (tag in snapshot.tags) {
                 val cleanName = tag.name.trim()
@@ -589,6 +680,38 @@ class BackupManager(
                     }
                 }
             }
+            if (snapshot.dailyReadingLogs.isNotEmpty()) {
+                val touchedDays = linkedSetOf<String>()
+                for (log in snapshot.dailyReadingLogs) {
+                    if (log.day.isBlank() || log.mangaId.isBlank()) continue
+                    queries.ensureDailyReadingLogRow(log.day, log.mangaId)
+                    queries.mergeDailyReadingLogRow(
+                        seconds = log.seconds.coerceAtLeast(0L),
+                        pagesRead = log.pagesRead.coerceAtLeast(0L),
+                        chaptersCompleted = log.chaptersCompleted.coerceAtLeast(0L),
+                        lastReadAt = log.lastReadAt.coerceAtLeast(0L),
+                        updatedAt = log.updatedAt.coerceAtLeast(0L),
+                        day = log.day,
+                        mangaId = log.mangaId,
+                    )
+                    touchedDays += log.day
+                }
+                if (touchedDays.isNotEmpty()) {
+                    val minDay = touchedDays.min()
+                    val maxDay = touchedDays.max()
+                    val summedByDay = queries.selectDailyReadingLogsInRange(minDay, maxDay)
+                        .executeAsList()
+                        .groupBy { it.day }
+                        .mapValues { (_, rows) -> rows.sumOf { it.seconds } }
+                    for (day in touchedDays) {
+                        val dayTotal = summedByDay[day] ?: 0L
+                        if (dayTotal > 0L) {
+                            queries.ensureReadingDay(day)
+                            queries.mergeReadingSecondsOfDay(dayTotal, day)
+                        }
+                    }
+                }
+            }
             for ((key, value) in snapshot.prefs) {
                 if (skipDeviceLocalPrefs && isSensitiveOrDeviceLocalPref(key, value)) continue
                 val effectiveValue = if (key == app.gamanga.desktop.data.PREF_TAG_ORDER) {
@@ -634,18 +757,23 @@ class BackupManager(
         val maxMangaAdded = queries.selectAllMangaRows().executeAsList().maxOfOrNull { it.addedAt } ?: 0L
         val maxBookmarkCreated = queries.selectAllBookmarks().executeAsList().maxOfOrNull { it.createdAt } ?: 0L
         val maxOverrideUpdated = queries.selectAllMangaMetaOverrides().executeAsList().maxOfOrNull { it.updatedAt } ?: 0L
+        val maxAggregateUpdated = queries.selectAllLocalAggregateBooks().executeAsList().maxOfOrNull { it.updatedAt } ?: 0L
         val maxTagCreated = queries.selectAllTags().executeAsList().maxOfOrNull { it.createdAt } ?: 0L
         val maxScUpdated = queries.selectAllSmartCollections().executeAsList().maxOfOrNull { it.updatedAt } ?: 0L
         val maxTombstoneUpdated = queries.selectAllSyncTombstones().executeAsList().maxOfOrNull { it.updatedAt } ?: 0L
+        val maxDailyReadingLogUpdated = queries.selectAllDailyReadingLogs().executeAsList()
+            .maxOfOrNull { maxOf(it.updatedAt, it.lastReadAt) } ?: 0L
         val dbLatest = maxOf(
             maxProgress,
             maxChapterOpened,
             maxMangaAdded,
             maxBookmarkCreated,
             maxOverrideUpdated,
+            maxAggregateUpdated,
             maxTagCreated,
             maxScUpdated,
             maxTombstoneUpdated,
+            maxDailyReadingLogUpdated,
         )
         return maxOf(fileModifiedAt, dbLatest)
     }
@@ -962,7 +1090,7 @@ class BackupManager(
     }
 
     /**
-     * 流式版换源搜索（用户：「搜索速度太慢，搜索到的优先发出来」）。
+     * 流式换源搜索：并发请求各源并流式 emit 结果，避免慢源拖住整体响应。
      *
      * 与 [searchMihonCandidates] 的差别只有两点，但决定体感：
      * 1. **并发**：五个源同时打，谁先回来先发（原来是 for 循环串行，总耗时 = 最慢那个源）；

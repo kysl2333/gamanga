@@ -97,6 +97,8 @@ internal fun SourceAndNetworkSection(
     repository: LibraryRepository,
     say: (String, Boolean) -> Unit,
 ) {
+    var resetVersion by remember { mutableStateOf(0) }
+
     SettingsPageHeader(
         title = "源站与网络",
         help = "统一管理书架刷新时机、安全限速与 Komiic 配额、内置与自建源站线路，以及全局与分源代理。",
@@ -104,6 +106,7 @@ internal fun SourceAndNetworkSection(
             SettingsTextButton(
                 onClick = {
                     app.gamanga.desktop.data.backup.SettingsSectionDefaults.resetSourceNetwork(repository)
+                    resetVersion++
                     say("已恢复「源站与网络」默认刷新与限速设置（不影响已保存代理与自建书库）", false)
                 },
             ) {
@@ -113,10 +116,10 @@ internal fun SourceAndNetworkSection(
     )
 
     Spacer(Modifier.height(16.dp))
-    ChapterRefreshCard(repository = repository, say = say)
+    ChapterRefreshCard(repository = repository, resetVersion = resetVersion, say = say)
 
     Spacer(Modifier.height(12.dp))
-    RateLimitCard(repository = repository, say = say)
+    RateLimitCard(repository = repository, resetVersion = resetVersion, say = say)
 
     Spacer(Modifier.height(12.dp))
     KomiicQuotaCard(repository = repository, say = say)
@@ -131,13 +134,14 @@ internal fun SourceAndNetworkSection(
 @Composable
 private fun ChapterRefreshCard(
     repository: LibraryRepository,
+    resetVersion: Int,
     say: (String, Boolean) -> Unit,
 ) {
-    var mode by remember { mutableStateOf(ChapterRefresh.mode(repository)) }
+    var mode by remember(resetVersion) { mutableStateOf(ChapterRefresh.mode(repository)) }
     var refreshing by remember { mutableStateOf(false) }
     var lastRun by remember { mutableStateOf(ChapterRefresh.lastRun(repository)) }
     var result by remember { mutableStateOf<String?>(null) }
-    var allowCopymangaDownload by remember { mutableStateOf(repository.isCopymangaDownloadAllowed()) }
+    var allowCopymangaDownload by remember(resetVersion) { mutableStateOf(repository.isCopymangaDownloadAllowed()) }
     val scope = rememberCoroutineScope()
     val pending by ChapterRefresh.pending.collectAsState()
     val modeLabel = ChapterRefresh.MODE_LABELS.firstOrNull { it.first == mode }?.second ?: "手动"
@@ -235,9 +239,10 @@ private fun ChapterRefreshCard(
 @Composable
 private fun RateLimitCard(
     repository: LibraryRepository,
+    resetVersion: Int,
     say: (String, Boolean) -> Unit,
 ) {
-    var rateLimitOn by remember { mutableStateOf(repository.isRateLimitEnabled()) }
+    var rateLimitOn by remember(resetVersion) { mutableStateOf(repository.isRateLimitEnabled()) }
 
     SettingsCollapsibleCard(
         title = "安全请求限制",

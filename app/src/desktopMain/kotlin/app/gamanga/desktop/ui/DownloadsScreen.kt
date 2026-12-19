@@ -7,7 +7,6 @@ import app.gamanga.desktop.ui.theme.pressScale
 import app.gamanga.desktop.ui.shell.DockIcons
 import app.gamanga.desktop.ui.shell.TextAction
 import app.gamanga.desktop.ui.shell.DockReservedHeight
-import app.gamanga.desktop.ui.shell.DragStripHeight
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.TooltipArea
 import androidx.compose.foundation.background
@@ -47,6 +46,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -148,7 +148,7 @@ fun DownloadsScreen(
         )
     }
 
-    Box(Modifier.fillMaxSize()) {
+    Box(Modifier.fillMaxSize().background(Tokens.Color.BgBase), contentAlignment = Alignment.TopCenter) {
         DownloadsContent(
             repository = repository,
             downloadManager = downloadManager,
@@ -436,7 +436,7 @@ private fun DownloadsContent(
             }
         }.filter { it.second.isNotEmpty() }
     }
-    Column(Modifier.fillMaxSize().background(Tokens.Color.BgBase).padding(horizontal = 40.dp).padding(top = DragStripHeight + Tokens.Space.Lg)) {
+    Column(Modifier.widthIn(max = 1280.dp).fillMaxSize().padding(horizontal = 40.dp).padding(top = 36.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             MixText("下载", color = Tokens.Color.TextPrimary, fontSize = Tokens.Type.Title.size, style = Tokens.Type.Title.toTextStyle())
         }
@@ -1002,7 +1002,20 @@ internal fun DownloadGroupHeader(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    val localCover = remember(coverUrl) { app.gamanga.desktop.data.CoverCache.localUri(coverUrl) }
+    var localCover by remember(coverUrl) {
+        mutableStateOf(app.gamanga.desktop.data.CoverCache.peekLocalUri(coverUrl))
+    }
+    LaunchedEffect(coverUrl, sourceType) {
+        if (localCover == null && !coverUrl.isNullOrBlank()) {
+            localCover = if (sourceType != null) {
+                app.gamanga.desktop.data.CoverCache.resolve(coverUrl, sourceType)
+            } else {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    app.gamanga.desktop.data.CoverCache.localUri(coverUrl)
+                }
+            }
+        }
+    }
     val reduced = LocalReduceMotion.current
     val chevronRotation by animateFloatAsState(
         targetValue = if (expanded) 180f else 0f,

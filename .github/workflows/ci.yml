@@ -13,6 +13,8 @@ concurrency:
 jobs:
   rust-sidecar:
     runs-on: windows-latest
+    env:
+      CARGO_INCREMENTAL: "0"
     defaults:
       run:
         working-directory: sidecar
@@ -26,6 +28,18 @@ jobs:
         with:
           toolchain: 1.100.1
           components: clippy, rustfmt
+
+      - name: Cache Cargo Registry and Target
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            sidecar/target
+          key: ${{ runner.os }}-cargo-1.100.1-ci-v1-${{ hashFiles('sidecar/Cargo.lock', 'sidecar/Cargo.toml', 'sidecar/*/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-1.100.1-ci-v1-
 
       - name: Ensure Native Build Tools for BoringSSL (CMake / Ninja / NASM / LLVM)
         run: |
@@ -47,6 +61,9 @@ jobs:
         run: cargo test --locked --workspace
 
       - name: Build Rust Release Artifacts (3 DLLs + fallback CLI)
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: |
           cargo build --locked --workspace --release --lib --bin gamanga-ocr-worker
           foreach ($f in @("target/release/gamanga_ai_core.dll", "target/release/gamanga_archive_core.dll", "target/release/gamanga_plugin_core.dll", "target/release/gamanga-ocr-worker.exe")) {

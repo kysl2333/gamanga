@@ -670,10 +670,12 @@ class MangaUpscaleTest {
         assertFalse(cpuRequested.useGpu)
         assertFalse(cpuRequested.vramFallback)
 
-        // 8. Live Windows DXGI query sanity check (must never throw)
+        // 8. Live Windows DXGI query sanity check (must never throw; allows 0-byte dedicated UMA / virtual adapters)
         val liveVram = app.gamanga.desktop.core.Win32FfmInterop.queryPrimaryGpuVramInfo()
         if (liveVram != null) {
-            assertTrue(liveVram.dedicatedTotalBytes > 0L)
+            assertTrue(liveVram.dedicatedTotalBytes >= 0L)
+            assertTrue(liveVram.sharedSystemBytes >= 0L)
+            assertTrue(liveVram.dedicatedTotalBytes > 0L || liveVram.sharedSystemBytes > 0L)
             assertTrue(liveVram.availableBytes >= 0L)
         }
     }

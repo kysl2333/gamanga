@@ -32,13 +32,51 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import app.gamanga.desktop.core.UpdateChecker
 import app.gamanga.desktop.plugin.PluginManagerEngine
 import app.gamanga.desktop.plugin.PluginRepositoryEntry
 import app.gamanga.desktop.ui.SmoothLoadingArc
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.awt.Desktop
+import java.awt.Toolkit
+import java.awt.datatransfer.DataFlavor
+import java.net.URI
+
+/**
+ * 从剪贴板提取合法的插件仓库索引 `.json` 地址（纯协议中立校验，拒绝控制字符、凭据与本机回环地址）。
+ */
+internal fun extractClipboardRepoIndexUrl(rawClipboard: String?): String? {
+    val trimmed = rawClipboard?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    if (trimmed.length > 2048 || trimmed.any { it.isWhitespace() || it.code < 0x20 || it.code == 0x7F }) {
+        return null
+    }
+    val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
+    if (uri.rawUserInfo != null) return null
+    if (!app.gamanga.desktop.plugin.PluginSandboxPolicy.isSafeExternalUrlSyntax(trimmed)) return null
+    val path = uri.rawPath?.trim()?.lowercase(java.util.Locale.ROOT).orEmpty()
+    if (!path.endsWith(".json")) return null
+    return trimmed
+}
+
+private suspend fun readSystemClipboardText(): String? = withContext(Dispatchers.IO) {
+    runCatching {
+        val clipboard = Toolkit.getDefaultToolkit().systemClipboard
+        if (!clipboard.isDataFlavorAvailable(DataFlavor.stringFlavor)) return@runCatching null
+        clipboard.getData(DataFlavor.stringFlavor) as? String
+    }.getOrNull()
+}
+
+private fun openExternalDiscussionsUrl(url: String) {
+    if (!Desktop.isDesktopSupported() || !Desktop.getDesktop().isSupported(Desktop.Action.BROWSE)) {
+        throw IllegalStateException("当前环境不支持打开系统浏览器")
+    }
+    Desktop.getDesktop().browse(URI(url))
+}
 
 @Composable
 internal fun PluginRepositoryDialog(
@@ -47,13 +85,23 @@ internal fun PluginRepositoryDialog(
     onRemoveRepository: ((String) -> Unit)? = null,
     onFetchIndex: suspend (String) -> List<PluginRepositoryEntry>,
     onInstallEntry: suspend (PluginRepositoryEntry) -> Unit,
+    readClipboardText: suspend () -> String? = ::readSystemClipboardText,
+    onOpenCommunityDiscussions: (() -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     var indexUrl by remember { mutableStateOf(savedRepositories.firstOrNull().orEmpty()) }
+    var clipboardCandidate by remember { mutableStateOf<String?>(null) }
+    val latestIndexUrl = androidx.compose.runtime.rememberUpdatedState(indexUrl)
     LaunchedEffect(savedRepositories) {
         if (indexUrl.isBlank() && savedRepositories.isNotEmpty()) {
             indexUrl = savedRepositories.first()
+        }
+    }
+    LaunchedEffect(Unit) {
+        val candidate = extractClipboardRepoIndexUrl(readClipboardText())
+        if (candidate != null && candidate != latestIndexUrl.value.trim()) {
+            clipboardCandidate = candidate
         }
     }
     var loading by remember { mutableStateOf(false) }
@@ -157,6 +205,46 @@ internal fun PluginRepositoryDialog(
                     modifier = Modifier.testTag("plugin-repo-fetch"),
                 ) {
                     MixText(if (loading) "拉取中..." else "拉取列表", fontSize = 12.5.sp)
+                }
+            }
+
+            val clipUrl = clipboardCandidate
+            if (clipUrl != null && clipUrl != indexUrl.trim()) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .testTag("plugin-repo-clipboard-banner")
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Tokens.Color.AccentSoft)
+                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    MixText(
+                        text = "检测到剪贴板索引：$clipUrl",
+                        color = Tokens.Color.AccentText,
+                        fontSize = 11.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    SettingsTextButton(
+                        enabled = !dialogBusy,
+                        onClick = {
+                            clipboardCandidate = null
+                            triggerFetch(clipUrl)
+                        },
+                        modifier = Modifier.testTag("plugin-repo-clipboard-apply"),
+                    ) {
+                        MixText("填入并拉取", color = Tokens.Color.AccentText, fontSize = 11.5.sp)
+                    }
+                    SettingsTextButton(
+                        enabled = !dialogBusy,
+                        onClick = { clipboardCandidate = null },
+                        modifier = Modifier.testTag("plugin-repo-clipboard-dismiss"),
+                    ) {
+                        MixText("忽略", color = Tokens.Color.TextTertiary, fontSize = 11.sp)
+                    }
                 }
             }
 
@@ -382,6 +470,44 @@ internal fun PluginRepositoryDialog(
                         }
                         }
                     }
+                }
+            }
+
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                MixText(
+                    text = "兼容 Venera 规范 index.json 索引，主程序不内置任何第三方源。",
+                    color = Tokens.Color.TextTertiary,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                SettingsTextButton(
+                    enabled = !dialogBusy,
+                    onClick = {
+                        if (onOpenCommunityDiscussions != null) {
+                            onOpenCommunityDiscussions()
+                        } else {
+                            scope.launch {
+                                try {
+                                    withContext(Dispatchers.IO) {
+                                        openExternalDiscussionsUrl(UpdateChecker.DISCUSSIONS_PAGE_URL)
+                                    }
+                                } catch (ce: CancellationException) {
+                                    throw ce
+                                } catch (t: Throwable) {
+                                    errorMsg = "无法打开系统浏览器：${t.message ?: "未知错误"}"
+                                }
+                            }
+                        }
+                    },
+                    modifier = Modifier.testTag("plugin-repo-discussions"),
+                ) {
+                    MixText("社区讨论 ↗", color = Tokens.Color.AccentText, fontSize = 11.5.sp)
                 }
             }
         }

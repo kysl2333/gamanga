@@ -340,7 +340,7 @@ class PluginManagerUiTest {
         val settingsSnap = app.gamanga.desktop.plugin.PluginSettingsSnapshot(
             key = "tip_src",
             name = "Tooltip Source",
-            defaultBaseUrl = "https://example.org",
+            defaultUrl = "https://example.org",
             customBaseUrl = "",
             schema = emptyList(),
             values = emptyMap(),
@@ -377,5 +377,62 @@ class PluginManagerUiTest {
         rule.onNodeWithTag("plugin-account-tip_src").performMouseInput { moveTo(center) }
         rule.waitForIdle()
         rule.onNodeWithText("登录账号").assertIsDisplayed()
+    }
+
+    @Test
+    fun extractClipboardRepoIndexUrlValidatesIndexUrlsAndRejectsNoise() {
+        assertEquals(
+            "https://example.org/plugins/index.json",
+            app.gamanga.desktop.ui.settings.extractClipboardRepoIndexUrl("  https://example.org/plugins/index.json  "),
+        )
+        assertEquals(
+            "https://example.org/plugins/index.json?v=1",
+            app.gamanga.desktop.ui.settings.extractClipboardRepoIndexUrl("https://example.org/plugins/index.json?v=1"),
+        )
+        assertEquals(null, app.gamanga.desktop.ui.settings.extractClipboardRepoIndexUrl("https://example.org/plugins/"))
+        assertEquals(null, app.gamanga.desktop.ui.settings.extractClipboardRepoIndexUrl("https://example.org/a.json\nextra"))
+        assertEquals(null, app.gamanga.desktop.ui.settings.extractClipboardRepoIndexUrl("file:///C:/temp/index.json"))
+        assertEquals(null, app.gamanga.desktop.ui.settings.extractClipboardRepoIndexUrl("http://localhost/index.json"))
+        assertEquals(null, app.gamanga.desktop.ui.settings.extractClipboardRepoIndexUrl("http://127.0.0.1/index.json"))
+        assertEquals(null, app.gamanga.desktop.ui.settings.extractClipboardRepoIndexUrl("http://127.0.0.2/index.json"))
+        assertEquals(null, app.gamanga.desktop.ui.settings.extractClipboardRepoIndexUrl("http://192.168.1.1/index.json"))
+        assertEquals(null, app.gamanga.desktop.ui.settings.extractClipboardRepoIndexUrl("http://[::ffff:127.0.0.1]/index.json"))
+        assertEquals(null, app.gamanga.desktop.ui.settings.extractClipboardRepoIndexUrl("https://user:pass@example.org/index.json"))
+        assertEquals(null, app.gamanga.desktop.ui.settings.extractClipboardRepoIndexUrl("https://@example.org/index.json"))
+    }
+
+    @Test
+    fun repositoryDialogDetectsClipboardIndexAndOpensDiscussions() {
+        val clipUrl = "https://example.org/community/index.json"
+        var fetchedUrl: String? = null
+        var openedDiscussions = false
+
+        rule.setContent {
+            MaterialTheme {
+                Box(Modifier.size(860.dp, 720.dp)) {
+                    app.gamanga.desktop.ui.settings.PluginRepositoryDialog(
+                        installedVersions = emptyMap(),
+                        readClipboardText = { clipUrl },
+                        onOpenCommunityDiscussions = { openedDiscussions = true },
+                        onFetchIndex = { url ->
+                            fetchedUrl = url
+                            emptyList()
+                        },
+                        onInstallEntry = {},
+                        onDismiss = {},
+                    )
+                }
+            }
+        }
+
+        rule.waitForIdle()
+        rule.onNodeWithTag("plugin-repo-clipboard-banner").assertIsDisplayed()
+        rule.onNodeWithTag("plugin-repo-clipboard-apply").performMouseInput { click() }
+        rule.waitForIdle()
+        rule.runOnIdle { assertEquals(clipUrl, fetchedUrl) }
+        rule.onNodeWithTag("plugin-repo-clipboard-banner").assertDoesNotExist()
+
+        rule.onNodeWithTag("plugin-repo-discussions").performMouseInput { click() }
+        rule.runOnIdle { assertTrue(openedDiscussions) }
     }
 }

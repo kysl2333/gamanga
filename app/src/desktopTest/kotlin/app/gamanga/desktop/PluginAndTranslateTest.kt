@@ -571,7 +571,7 @@ class PluginAndTranslateTest {
         val regions19 = (1..19).map { idx ->
             report.regions.first().copy(index = idx, text = "EN_$idx")
         }
-        val embeddedTail = (4..19).joinToString("") { idx -> """, \"$idx\": \"译文$idx""" }
+        val embeddedTail = (4..19).joinToString("") { idx -> """\", \"$idx\": \"译文$idx""" }
         val escapedBundleJson = """{"1":"译文1\", \"2\": \"译文2","3":"译文3$embeddedTail"}"""
         val parsed19 = AiTranslateClient.parseOcrTranslationOnce(
             raw = escapedBundleJson,

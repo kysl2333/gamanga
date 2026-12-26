@@ -146,6 +146,7 @@ object UpdateChecker {
     const val GITHUB_OWNER = "kysl2333"
     const val GITHUB_REPO = "gamanga"
     const val RELEASES_PAGE_URL = "https://github.com/$GITHUB_OWNER/$GITHUB_REPO/releases"
+    const val DISCUSSIONS_PAGE_URL = "https://github.com/$GITHUB_OWNER/$GITHUB_REPO/discussions"
     const val LATEST_RELEASE_API = "https://api.github.com/repos/$GITHUB_OWNER/$GITHUB_REPO/releases/latest"
 
     const val PREF_LAST_CHECK_AT = "update.lastCheckAt"

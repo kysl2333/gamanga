@@ -1062,7 +1062,7 @@ object AiTranslateClient {
                 regions.forEach { r -> put(r.index.toString(), r.text) }
             }.toString()
             val glossaryEn = AiTranslateRules.formatGlossaryPrompt(matchedGlossary, english = true)
-            val prompt = "Translate every value in the following JSON object into natural, colloquial ${settings.targetLang.englishName} (${settings.targetLang.promptName}) manga dialogue. Keep all numeric keys strictly unchanged, wrap EVERY translated string value in standard ASCII double quotes \"...\" even when the dialogue contains 「」 or quotation marks (escape inner \" as \\\"), and output ONLY valid JSON.$glossaryEn\n\n$flatJson"
+            val prompt = "Translate every value in the following JSON object into natural, colloquial ${settings.targetLang.englishName} (${settings.targetLang.promptName}) manga dialogue. Keep all numeric keys strictly unchanged, wrap EVERY translated string value in standard ASCII double quotes \"...\" without escaping key/value separator quotes (use 「」 for quotes inside dialogue), and output ONLY valid JSON.$glossaryEn\n\n$flatJson"
             buildJsonObject {
                 put("model", modelName)
                 put("stream", true)
@@ -1136,8 +1136,16 @@ object AiTranslateClient {
             var includeEffort = !settings.isFreeMode
             var includeEnableThinking = !settings.isFreeMode && supportsEnableThinkingParam(settings.provider)
             var temperature = if (isBilibiliIndex) 0.0 else 0.2
+            data class OcrAttemptFallback(
+                val matchedCount: Int,
+                val cleanContent: String,
+                val parsedOcr: ParsedOcrTranslation,
+                val finishReason: String,
+                val thinking: String,
+            )
             var repetitionRetried = false
             var malformedRetried = false
+            var bestFallback: OcrAttemptFallback? = null
             var attempt = 0
             while (attempt < 3) {
                 attempt++
@@ -1189,6 +1197,7 @@ object AiTranslateClient {
                                     includeMaxTokens = true
                                     repetitionRetried = false
                                     malformedRetried = false
+                                    bestFallback = null
                                     attempt = 0
                                     return@openStream null
                                 }
@@ -1209,6 +1218,7 @@ object AiTranslateClient {
                         }
 
                         val contentType = resp.firstHeader("Content-Type").orEmpty().lowercase()
+                        val validRegionIndices = regions.mapTo(HashSet(regions.size)) { it.index }
                         var lastPartialCount = 0
                         val parts = consumeOpenAiSseOrJsonStream(
                             stream = resp.body,
@@ -1216,7 +1226,11 @@ object AiTranslateClient {
                             firstContentTimeoutMs = if (isBilibili9b) bilibili9bFirstByteTimeoutMsForTest else SSE_IDLE_TIMEOUT_MS,
                             onProgress = onProgress,
                             onIncrementalContent = { cleanC ->
-                                val partialMap = extractIncrementalOcrMap(cleanC, alreadySplitThink = true)
+                                val partialMap = extractIncrementalOcrMap(
+                                    raw = cleanC,
+                                    alreadySplitThink = true,
+                                    validIndices = validRegionIndices,
+                                )
                                 if (partialMap.size > lastPartialCount) {
                                     lastPartialCount = partialMap.size
                                     val partialItems = regions.mapNotNull { r ->
@@ -1242,14 +1256,19 @@ object AiTranslateClient {
                         val combinedThinking = listOf(parts.reasoning.trim(), inlineThink)
                             .filter { it.isNotEmpty() }
                             .joinToString("\n\n")
-                        val validRegionIndices = regions.mapTo(HashSet(regions.size)) { it.index }
                         val parsedOcr = parseOcrTranslationOnce(
                             raw = cleanContent,
                             alreadySplitThink = true,
                             validIndices = validRegionIndices,
                         )
+                        val matchedCount = if (parsedOcr.flatMap.isNotEmpty()) {
+                            parsedOcr.flatMap.keys.count { it in validRegionIndices }
+                        } else {
+                            parsedOcr.items.asSequence().map { it.index }.filter { it in validRegionIndices }.distinct().count()
+                        }
                         val hasStructured = parsedOcr.hasUsableMatch
                         val isIncompleteTruncation = !parsedOcr.hasClosedObject && parsedOcr.flatMap.size < regions.size
+                        val isSevereUndercoverage = regions.size >= 4 && matchedCount * 2 < regions.size
                         if (parts.finishReason == "repetition_abort" && !hasStructured && !repetitionRetried && attempt < 3) {
                             // CONSTRAINT: 触发重复循环熔断且未截得有效 JSON 时，关闭思考参数并提高采样温度重试一次跳出贪心死循环。
                             repetitionRetried = true
@@ -1258,41 +1277,62 @@ object AiTranslateClient {
                             temperature = 0.55
                             return@openStream null
                         }
-                        if ((!hasStructured || isIncompleteTruncation) && parts.finishReason != "repetition_abort" && !malformedRetried && attempt < 3) {
-                            // CONSTRAINT: temperature=0.0 时损坏/截断 JSON 重试仍可能原样复现，需适度升温打破确定性输出。
-                            AppLog.w("AiTranslate", "本地 OCR 协同翻译未解析出完整结构化译文，升温重试一次 model=$activeModel")
+                        val attemptFinishReason = if (isIncompleteTruncation && !parts.finishReason.equals("length", ignoreCase = true)) {
+                            "length"
+                        } else {
+                            parts.finishReason
+                        }
+                        if ((!hasStructured || isIncompleteTruncation || isSevereUndercoverage) &&
+                            parts.finishReason != "repetition_abort" &&
+                            !malformedRetried &&
+                            attempt < 3
+                        ) {
+                            val prevFallback = bestFallback
+                            if (prevFallback == null || matchedCount > prevFallback.matchedCount) {
+                                bestFallback = OcrAttemptFallback(
+                                    matchedCount = matchedCount,
+                                    cleanContent = cleanContent,
+                                    parsedOcr = parsedOcr,
+                                    finishReason = attemptFinishReason,
+                                    thinking = combinedThinking,
+                                )
+                            }
+                            // CONSTRAINT: temperature=0.0 时损坏/截断/严重漏翻重试仍可能原样复现，需适度升温打破确定性输出。
+                            AppLog.w("AiTranslate", "本地 OCR 协同翻译未解析出完整结构化译文（命中 $matchedCount/${regions.size}），升温重试一次 model=$activeModel")
                             malformedRetried = true
                             includeEffort = false
                             includeEnableThinking = false
                             temperature = maxOf(temperature, 0.35)
                             return@openStream null
                         }
-                        if (!hasStructured && (parsedOcr.looksMalformed || cleanContent.isBlank())) {
-                            val errMsg = if (cleanContent.isBlank()) {
+                        val fallback = bestFallback
+                        val useFallback = fallback != null && matchedCount < fallback.matchedCount
+                        val finalCleanContent = if (useFallback) fallback.cleanContent else cleanContent
+                        val finalParsedOcr = if (useFallback) fallback.parsedOcr else parsedOcr
+                        val finalThinking = if (useFallback) fallback.thinking else combinedThinking
+                        val effectiveFinishReason = if (useFallback) fallback.finishReason else attemptFinishReason
+                        val finalHasStructured = finalParsedOcr.hasUsableMatch
+                        if (!finalHasStructured && (finalParsedOcr.looksMalformed || finalCleanContent.isBlank())) {
+                            val errMsg = if (finalCleanContent.isBlank()) {
                                 "模型返回空译文，请重试或切换模型"
                             } else {
                                 "模型返回格式异常，未能解析出有效译文，请重试或切换模型"
                             }
                             return@openStream Result.failure(IllegalStateException(errMsg))
                         }
-                        onProgress(combinedThinking, clipStreamPreview(cleanContent))
-                        val mergedItems = mergeOcrTranslationsFromParsed(regions, cleanContent, parsedOcr)
+                        onProgress(finalThinking, clipStreamPreview(finalCleanContent))
+                        val mergedItems = mergeOcrTranslationsFromParsed(regions, finalCleanContent, finalParsedOcr)
                         val elapsed = (System.currentTimeMillis() - started + ocrElapsedMs).coerceAtLeast(1L)
                         val modelLabel = if (fallbackFromModel != null) {
                             "$activeModel (自动回退) + OCR($providerLabel)"
                         } else {
                             "$activeModel + OCR($providerLabel)"
                         }
-                        val effectiveFinishReason = if (isIncompleteTruncation && !parts.finishReason.equals("length", ignoreCase = true)) {
-                            "length"
-                        } else {
-                            parts.finishReason
-                        }
                         Result.success(
                             AiTranslateResult(
                                 items = mergedItems,
-                                rawText = if (cleanContent.isNotBlank()) cleanContent else if (combinedThinking.isNotEmpty()) "" else parts.content,
-                                thinking = combinedThinking,
+                                rawText = if (finalCleanContent.isNotBlank()) finalCleanContent else if (finalThinking.isNotEmpty() || useFallback) "" else parts.content,
+                                thinking = finalThinking,
                                 finishReason = effectiveFinishReason,
                                 elapsedMs = elapsed,
                                 model = modelLabel,
@@ -1324,6 +1364,7 @@ object AiTranslateClient {
                             includeMaxTokens = true
                             repetitionRetried = false
                             malformedRetried = false
+                            bestFallback = null
                             attempt = 0
                             null
                         } else {
@@ -1401,7 +1442,11 @@ object AiTranslateClient {
     }
 
     /** 增量扫描 SSE 文本中已完整闭合的 OCR 译文键值（兼容扁平 `{"1":"..."}` 与 `{"items":[{"index":1,"translated":"..."}]}`）。 */
-    internal fun extractIncrementalOcrMap(raw: String, alreadySplitThink: Boolean = false): Map<Int, String> {
+    internal fun extractIncrementalOcrMap(
+        raw: String,
+        alreadySplitThink: Boolean = false,
+        validIndices: Set<Int>? = null,
+    ): Map<Int, String> {
         val withoutThink = if (alreadySplitThink) raw else splitThinkTags(raw).second
         val candidate = stripCodeFence(withoutThink.trim())
         if (candidate.isEmpty()) return emptyMap()
@@ -1476,7 +1521,7 @@ object AiTranslateClient {
                 while (i < n && candidate[i] != ',' && candidate[i] != '}') i++
             }
         }
-        return out
+        return recoverEmbeddedNumberedPairs(out, validIndices)
     }
 
     /** 增量扫描视觉直译 SSE 文本中 `"items"` 数组内已完整闭合的单个气泡对象。 */
@@ -1630,7 +1675,7 @@ object AiTranslateClient {
     ): ParsedOcrTranslation {
         val withoutThink = if (alreadySplitThink) raw else splitThinkTags(raw).second
         val candidate = stripFirstCodeFence(withoutThink)
-        val flatResult = parseFlatNumberedJsonCandidate(candidate)
+        val flatResult = parseFlatNumberedJsonCandidate(candidate, validIndices)
         val items = if (flatResult.map.isEmpty()) {
             parseJsonItemsArray(candidate, cropRect = null, preserveExplicitIndex = true).orEmpty()
         } else {
@@ -1670,7 +1715,7 @@ object AiTranslateClient {
         return parseFlatNumberedJsonCandidate(candidate).map
     }
 
-    private fun parseFlatNumberedJsonCandidate(candidate: String): FlatParseResult {
+    private fun parseFlatNumberedJsonCandidate(candidate: String, validIndices: Set<Int>? = null): FlatParseResult {
         val objStart = candidate.indexOf('{')
         val objEnd = candidate.lastIndexOf('}')
         if (objStart >= 0 && objEnd > objStart) {
@@ -1687,12 +1732,120 @@ object AiTranslateClient {
                     val text = prim.contentOrNull?.trim().orEmpty()
                     if (idx > 0 && text.isNotEmpty()) out[idx] = text
                 }
-                return FlatParseResult(out, hasClosedObject = true)
+                return FlatParseResult(recoverEmbeddedNumberedPairs(out, validIndices), hasClosedObject = true)
             }
         }
         val tolerant = parseTolerantNumberedJsonMap(candidate)
         val hasClose = objStart >= 0 && objEnd > objStart
-        return FlatParseResult(tolerant, hasClosedObject = hasClose)
+        return FlatParseResult(recoverEmbeddedNumberedPairs(tolerant, validIndices), hasClosedObject = hasClose)
+    }
+
+    /**
+     * 线性 O(N) 拆解单条译文中被小模型误转义或漏闭合后吞入的 `", "N": "` 键值边界。
+     * CONSTRAINT: 严禁使用含嵌套量词的正则以防回溯卡死；仅拆解命中有效编号集合且不与既有键冲突的边界。
+     */
+    internal fun recoverEmbeddedNumberedPairs(
+        map: Map<Int, String>,
+        validIndices: Set<Int>? = null,
+    ): Map<Int, String> {
+        if (map.isEmpty()) return map
+        val out = LinkedHashMap<Int, String>(map.size)
+        map.forEach { (key, rawValue) ->
+            if (key <= 0) return@forEach
+            val n = rawValue.length
+            fun consumeQuote(pos: Int): Int = when {
+                pos < n && rawValue[pos] == '"' -> pos + 1
+                pos + 1 < n && rawValue[pos] == '\\' && rawValue[pos + 1] == '"' -> pos + 2
+                else -> -1
+            }
+            var curKey = key
+            var segStart = 0
+            var foundAny = false
+            var i = 0
+            while (i < n) {
+                var p = consumeQuote(i)
+                if (p < 0) {
+                    i++
+                    continue
+                }
+                while (p < n && rawValue[p].isWhitespace()) p++
+                if (p >= n || rawValue[p] != ',') {
+                    i++
+                    continue
+                }
+                p++
+                while (p < n && rawValue[p].isWhitespace()) p++
+                p = consumeQuote(p)
+                if (p < 0) {
+                    i++
+                    continue
+                }
+                val numStart = p
+                var acc = 0L
+                while (p < n && rawValue[p] in '0'..'9') {
+                    acc = acc * 10L + (rawValue[p] - '0')
+                    if (acc > Int.MAX_VALUE) break
+                    p++
+                }
+                if (p == numStart || acc <= 0L || acc > Int.MAX_VALUE) {
+                    i++
+                    continue
+                }
+                val nextKey = acc.toInt()
+                p = consumeQuote(p)
+                if (p < 0) {
+                    i++
+                    continue
+                }
+                while (p < n && rawValue[p].isWhitespace()) p++
+                if (p >= n || rawValue[p] != ':') {
+                    i++
+                    continue
+                }
+                p++
+                while (p < n && rawValue[p].isWhitespace()) p++
+                val valStart = consumeQuote(p)
+                if (valStart < 0) {
+                    i++
+                    continue
+                }
+                val validNext = nextKey != curKey &&
+                    nextKey !in out &&
+                    nextKey !in map &&
+                    (validIndices == null || nextKey in validIndices)
+                if (!validNext) {
+                    i++
+                    continue
+                }
+                foundAny = true
+                val piece = cleanEmbeddedSegment(rawValue.substring(segStart, i))
+                if (piece.isNotEmpty() && curKey !in out) {
+                    out[curKey] = piece
+                }
+                curKey = nextKey
+                segStart = valStart
+                i = valStart
+            }
+            if (!foundAny) {
+                if (key !in out) out[key] = rawValue
+            } else {
+                val tail = cleanEmbeddedSegment(rawValue.substring(segStart))
+                if (tail.isNotEmpty() && curKey !in out) {
+                    out[curKey] = tail
+                }
+            }
+        }
+        return out
+    }
+
+    private fun cleanEmbeddedSegment(fragment: String): String {
+        var s = fragment.trim()
+        if (s.endsWith("\\\"") && s.count { it == '"' } % 2 == 1) {
+            s = s.substring(0, s.length - 2).trim()
+        } else if (s.endsWith('"') && s.count { it == '"' } % 2 == 1) {
+            s = s.substring(0, s.length - 1).trim()
+        }
+        return s
     }
 
     /**

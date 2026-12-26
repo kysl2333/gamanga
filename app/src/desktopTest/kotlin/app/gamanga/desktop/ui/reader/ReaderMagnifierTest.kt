@@ -300,4 +300,37 @@ class ReaderMagnifierTest {
         )
         kotlin.test.assertTrue(kotlin.math.abs(endFrame.x - firstFrame.x) > 1f)
     }
+
+    @Test
+    fun `liveZoomState clamps range locks first anchor and ignores external sync during drag`() {
+        val state = ReaderLiveZoomState(initialZoom = 1.2f)
+        state.beginDragZoom(1.2f)
+        kotlin.test.assertTrue(state.isDragZooming)
+        val seq = state.dragSessionSeq
+        assertEquals(1L, seq)
+
+        // 拖拽中外部设置同步不得覆盖当前手势倍率
+        state.syncFromSettings(2.0f)
+        assertEquals(1.2f, state.liveZoom, 1e-4f)
+
+        // 锁定首次锚点并钳制上下限
+        val z1 = state.applyDragZoomDelta(+0.5f, Offset(320f, 240f))
+        assertEquals(1.7f, z1, 1e-4f)
+        assertEquals(Offset(320f, 240f), state.dragAnchor)
+
+        val z2 = state.applyDragZoomDelta(+10f, Offset(500f, 100f))
+        assertEquals(app.gamanga.desktop.model.ReaderSettings.ZOOM_MAX, z2, 1e-4f)
+        assertEquals(Offset(320f, 240f), state.dragAnchor)
+
+        val z3 = state.applyDragZoomDelta(-20f, Offset(100f, 800f))
+        assertEquals(app.gamanga.desktop.model.ReaderSettings.ZOOM_MIN, z3, 1e-4f)
+
+        val finalZoom = state.endDragZoom()
+        kotlin.test.assertFalse(state.isDragZooming)
+        assertEquals(app.gamanga.desktop.model.ReaderSettings.ZOOM_MIN, finalZoom, 1e-4f)
+
+        // 结束拖拽后恢复外部同步
+        state.syncFromSettings(1.5f)
+        assertEquals(1.5f, state.liveZoom, 1e-4f)
+    }
 }

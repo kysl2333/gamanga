@@ -64,6 +64,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
@@ -764,6 +765,8 @@ object ImageCache {
     private val coverPool = Pool(COVER_BUDGET_BYTES, notifyGcOnEvict = false)
     private val seekThumbPool = Pool(SEEK_THUMB_BUDGET_BYTES, notifyGcOnEvict = false)
     private val lastGcAt = java.util.concurrent.atomic.AtomicLong(0L)
+    private val idleReclaimLock = Any()
+    private var idleReclaimJob: Job? = null
 
     // CONSTRAINT: ImageBitmap 持有 Skia Native 像素，JVM 堆对象极小，大量淘汰后需节流触发 GC 释放堆外内存。
     private fun maybeScheduleNativeReclaim() {
@@ -771,6 +774,30 @@ object ImageCache {
         val prev = lastGcAt.get()
         if (now - prev >= 6000L && lastGcAt.compareAndSet(prev, now)) {
             decodeScope.launch { System.gc() }
+        }
+    }
+
+    /** 取消待执行的空闲 Native 回收，防止快速重新打开阅读器后误触发 GC 与工作集收缩。 */
+    internal fun cancelIdleNativeReclaim() {
+        synchronized(idleReclaimLock) {
+            idleReclaimJob?.cancel()
+            idleReclaimJob = null
+        }
+    }
+
+    /** 阅读器全部关闭后的无节流空闲回收：延迟等待退场树释放引用，执行 GC 并提示系统收缩工作集。 */
+    internal fun scheduleIdleNativeReclaim() {
+        synchronized(idleReclaimLock) {
+            idleReclaimJob?.cancel()
+            idleReclaimJob = decodeScope.launch {
+                kotlinx.coroutines.delay(350L)
+                if (app.gamanga.desktop.ui.reader.ReaderWindows.open.isNotEmpty()) return@launch
+                lastGcAt.set(System.currentTimeMillis())
+                System.gc()
+                kotlinx.coroutines.delay(150L)
+                if (app.gamanga.desktop.ui.reader.ReaderWindows.open.isNotEmpty()) return@launch
+                Win32FfmInterop.trimCurrentProcessWorkingSet()
+            }
         }
     }
 
@@ -1190,19 +1217,15 @@ object ImageCache {
             recentRawBytes.clear()
             recentRawTotalBytes = 0L
         }
-        val hadPages = synchronized(pagePool) {
-            val nonEmpty = pagePool.entries.isNotEmpty()
+        synchronized(pagePool) {
             pagePool.clearLocked()
-            nonEmpty
         }
-        val hadSeekThumbs = synchronized(seekThumbPool) {
-            val nonEmpty = seekThumbPool.entries.isNotEmpty()
+        synchronized(seekThumbPool) {
             seekThumbPool.clearLocked()
-            nonEmpty
         }
         cancelOrphanFlightsForPool(pagePool)
         app.gamanga.desktop.ui.reader.GuidedViewService.clearCache()
-        if (hadPages || hadSeekThumbs) maybeScheduleNativeReclaim()
+        scheduleIdleNativeReclaim()
     }
 
     /** 源配置重建时清理进程内图片池与失败记录，防止旧源或旧凭据在内存池继续命中。 */

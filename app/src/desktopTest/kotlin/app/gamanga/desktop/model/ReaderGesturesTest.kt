@@ -358,4 +358,31 @@ class AutoScrollDtSmoothingTest {
         assertTrue(app.gamanga.desktop.ui.reader.shouldDebouncePrefetch(previousStart = 5, nextStart = 7, elapsedMs = 10L, isLocal = true))
         assertTrue(app.gamanga.desktop.ui.reader.shouldDebouncePrefetch(previousStart = 5, nextStart = 15, elapsedMs = 10L, isLocal = true))
     }
+
+    @Test
+    fun `isPageWheelTurnDebounced blocks same-direction bursts and passes opposite immediately`() {
+        assertFalse(isPageWheelTurnDebounced(lastStepAtMs = 0L, lastForward = true, nowMs = 50L, forward = true))
+        assertTrue(isPageWheelTurnDebounced(lastStepAtMs = 1000L, lastForward = true, nowMs = 1050L, forward = true))
+        assertTrue(isPageWheelTurnDebounced(lastStepAtMs = 1000L, lastForward = true, nowMs = 1109L, forward = true))
+        assertFalse(isPageWheelTurnDebounced(lastStepAtMs = 1000L, lastForward = true, nowMs = 1110L, forward = true))
+        assertFalse(isPageWheelTurnDebounced(lastStepAtMs = 1000L, lastForward = true, nowMs = 1010L, forward = false))
+        assertTrue(
+            isPageWheelTurnDebounced(
+                lastStepAtMs = 1000L,
+                lastForward = true,
+                nowMs = 1150L,
+                forward = true,
+                minIntervalMs = GUIDED_WHEEL_MIN_INTERVAL_MS,
+            ),
+        )
+        assertFalse(
+            isPageWheelTurnDebounced(
+                lastStepAtMs = 1000L,
+                lastForward = true,
+                nowMs = 1160L,
+                forward = true,
+                minIntervalMs = GUIDED_WHEEL_MIN_INTERVAL_MS,
+            ),
+        )
+    }
 }

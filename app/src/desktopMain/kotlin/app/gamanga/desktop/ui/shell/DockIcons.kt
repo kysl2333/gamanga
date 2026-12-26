@@ -63,6 +63,13 @@ internal object DockIcons {
             "a1.6 1.6 0 0 0-1.5 1z",
     )
 
+    /** 账号：简洁人像轮廓。 */
+    val Account: ImageVector = strokeIcon(
+        "Account",
+        "M12 4a3.6 3.6 0 1 0 0 7.2a3.6 3.6 0 1 0 0-7.2",
+        "M5 19.5a7 7 0 0 1 14 0",
+    )
+
     /** 窗口关闭键（右上角 X）。 */
     val Close: ImageVector = strokeIcon(
         "Close",

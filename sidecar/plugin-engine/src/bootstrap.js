@@ -2018,7 +2018,7 @@
     if (method === "loadInfo" || method === "detail") {
       return function (args) {
         if (src.comic && typeof src.comic.loadInfo === "function") {
-          return src.comic.loadInfo(String(args.id || ""));
+          return src.comic.loadInfo(String(args.id || ""), Boolean(args.forceRefresh));
         }
         throw new Error("Plugin does not implement comic.loadInfo");
       };

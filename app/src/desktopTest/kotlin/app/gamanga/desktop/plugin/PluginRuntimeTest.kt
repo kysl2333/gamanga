@@ -2386,4 +2386,85 @@ class PluginRuntimeTest {
         }
         assertEquals(0L, NativePluginBridge.liveAllocs())
     }
+
+    @Test
+    fun loadInfoForwardsForceRefreshFlagToNativePlugins(): Unit = runBlocking {
+        val script = """
+            class ForceRefreshDemoSource extends ComicSource {
+              name = "ForceRefreshDemo";
+              key = "force_refresh_demo";
+              version = "1.0.0";
+              url = "https://web.example.com";
+              _count = 0;
+              _cache = null;
+              comic = {
+                loadInfo: async (id, forceRefresh) => {
+                  if (!forceRefresh && this._cache) {
+                    return this._cache;
+                  }
+                  this._count += 1;
+                  const details = new ComicDetails({
+                    id: id,
+                    title: "T#" + this._count + ":" + Boolean(forceRefresh),
+                    cover: "",
+                    chapters: { "c1": "第" + this._count + "话" },
+                  });
+                  this._cache = details;
+                  return details;
+                }
+              };
+            }
+            new ForceRefreshDemoSource();
+        """.trimIndent()
+        val adapter = JsPluginSourceAdapter.load(scriptSource = script)
+        try {
+            val first = adapter.loadDetails("m1", forceRefresh = false)
+            assertEquals("T#1:false", first.manga?.title)
+            val cached = adapter.loadDetails("m1", forceRefresh = false)
+            assertEquals("T#1:false", cached.manga?.title)
+            val refreshed = adapter.loadDetails("m1", forceRefresh = true)
+            assertEquals("T#2:true", refreshed.manga?.title)
+            assertEquals("第2话", refreshed.chapters.firstOrNull()?.name)
+        } finally {
+            adapter.close()
+        }
+        assertEquals(0L, NativePluginBridge.liveAllocs())
+    }
+
+    @Test
+    fun loadEpForwardsPositiveImageDimensionsToPageImage(): Unit = runBlocking {
+        val script = """
+            class ImageDimsDemoSource extends ComicSource {
+              name = "ImageDimsDemo";
+              key = "image_dims_demo";
+              version = "1.0.0";
+              url = "https://web.example.com";
+              comic = {
+                loadInfo: async () => ({ title: "T", cover: "", chapters: { "c1": "第1话" } }),
+                loadEp: async () => ({
+                  images: [
+                    { url: "https://img.example.com/1.webp", width: 800, height: 1200 },
+                    { url: "https://img.example.com/2.webp", width: -10, height: 0 },
+                    "https://img.example.com/3.webp",
+                  ]
+                })
+              };
+            }
+            new ImageDimsDemoSource();
+        """.trimIndent()
+        val adapter = JsPluginSourceAdapter.load(scriptSource = script)
+        try {
+            val pages = adapter.pages("c1")
+            assertEquals(3, pages.size)
+            assertEquals(800, pages[0].width)
+            assertEquals(1200, pages[0].height)
+            assertEquals(0, pages[1].width)
+            assertEquals(0, pages[1].height)
+            assertEquals(0, pages[2].width)
+            assertEquals(0, pages[2].height)
+        } finally {
+            adapter.close()
+        }
+        assertEquals(0L, NativePluginBridge.liveAllocs())
+    }
 }

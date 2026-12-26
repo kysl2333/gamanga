@@ -689,6 +689,8 @@ class JsPluginSourceAdapter private constructor(
             val safeUrl: String,
             val headers: Map<String, String>,
             val referer: String?,
+            val width: Int = 0,
+            val height: Int = 0,
         )
         val baseUrl = effectiveBaseUrl()
         val parsed = mutableListOf<ParsedImageEntry>()
@@ -708,7 +710,18 @@ class JsPluginSourceAdapter private constructor(
             } else {
                 null
             }
-            parsed.add(ParsedImageEntry(safeUrl = safeUrl, headers = headers, referer = referer))
+            val rawW = if (el is JsonObject) el["width"].asIntOrNull() else null
+            val rawH = if (el is JsonObject) el["height"].asIntOrNull() else null
+            val validDims = rawW != null && rawH != null && rawW in 1..65536 && rawH in 1..65536
+            parsed.add(
+                ParsedImageEntry(
+                    safeUrl = safeUrl,
+                    headers = headers,
+                    referer = referer,
+                    width = if (validDims) rawW else 0,
+                    height = if (validDims) rawH else 0,
+                ),
+            )
         }
         if (parsed.isEmpty()) {
             val externalUrl = (raw as? JsonObject)?.let { obj ->
@@ -797,6 +810,8 @@ class JsPluginSourceAdapter private constructor(
                     url = finalUrl,
                     referer = referer,
                     headers = headers,
+                    width = item.width,
+                    height = item.height,
                     mediaAccess = MediaAccess.REMOTE_HTTP_ONLY,
                 ),
             )

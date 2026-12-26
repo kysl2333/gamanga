@@ -610,7 +610,7 @@ internal fun Modifier.readerWheelInput(
                         lastPageWheelAtMs = nowMs
                         controller.interruptMotion()
                         val (steps, nextAccum) = accumulatePageWheel(pageWheelAccum, dy)
-                        pageWheelAccum = nextAccum
+                        pageWheelAccum = if (steps != 0) 0f else nextAccum
                         if (steps != 0) {
                             onPageWheelState(steps > 0)
                         }

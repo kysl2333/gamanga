@@ -53,6 +53,10 @@ internal const val PAGE_WHEEL_ACCUM_THRESHOLD = 0.8f
 internal const val WHEEL_ZOOM_PAGE_GUARD_MS = 280L
 /** 页模式分数滚轮累积静置归零时间（ms），避免零星微幅杂散滚动跨长时间慢慢累加触发翻页。 */
 internal const val PAGE_WHEEL_ACCUM_RESET_MS = 450L
+/** 页模式普通同向滚轮防连跳最小间隔（ms），避免高精度超分单帧卡顿时积压滚轮连跳两页。 */
+internal const val PAGE_WHEEL_MIN_INTERVAL_MS = 110L
+/** 分镜模式同向滚轮防连跳最小间隔（ms）。 */
+internal const val GUIDED_WHEEL_MIN_INTERVAL_MS = 160L
 
 internal fun flingDecayFactor(frictionPerSecond: Float, dtSeconds: Float): Float =
     frictionPerSecond.coerceIn(0f, 1f).pow(dtSeconds.coerceAtLeast(0f))
@@ -201,6 +205,20 @@ internal fun accumulatePageWheel(
         else -> 0 to next
     }
 }
+
+/**
+ * 判断页模式滚轮是否处于同向防抖窗口内（反向滚动 0ms 放行）。
+ */
+internal fun isPageWheelTurnDebounced(
+    lastStepAtMs: Long,
+    lastForward: Boolean?,
+    nowMs: Long,
+    forward: Boolean,
+    minIntervalMs: Long = PAGE_WHEEL_MIN_INTERVAL_MS,
+): Boolean =
+    lastStepAtMs > 0L &&
+        lastForward == forward &&
+        nowMs - lastStepAtMs in 0L until minIntervalMs
 
 internal fun wheelPageTurnTarget(current: Int, pageCount: Int, spread: Int, forward: Boolean): Int =
     if (forward) (current + spread).coerceAtMost(lastSpreadStart(pageCount, spread))

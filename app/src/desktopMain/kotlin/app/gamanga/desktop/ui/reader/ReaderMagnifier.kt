@@ -62,7 +62,9 @@ internal fun computeMagnifierCenter(
 internal fun ReaderMagnifierHost(
     enabled: Boolean = true,
     action: ReaderRightClickAction = ReaderRightClickAction.MAGNIFIER,
+    onDragZoomStart: () -> Unit = {},
     onDragZoomStepAt: (delta: Float, anchor: Offset) -> Unit = { _, _ -> },
+    onDragZoomEnd: () -> Unit = {},
     zoom: Float = 2.2f,
     lensDiameter: Dp = 220.dp,
     backdropColor: Color = Color(0xFF141416),
@@ -71,7 +73,9 @@ internal fun ReaderMagnifierHost(
 ) {
     var pointerPos by remember(enabled, action) { mutableStateOf<Offset?>(null) }
     var dragZoomPos by remember(enabled, action) { mutableStateOf<Offset?>(null) }
+    val latestOnDragZoomStart by rememberUpdatedState(onDragZoomStart)
     val latestOnDragZoom by rememberUpdatedState(onDragZoomStepAt)
+    val latestOnDragZoomEnd by rememberUpdatedState(onDragZoomEnd)
     val layer = rememberGraphicsLayer()
     val lensPath = remember { Path() }
     val density = LocalDensity.current
@@ -84,57 +88,74 @@ internal fun ReaderMagnifierHost(
                 if (!enabled || action == ReaderRightClickAction.OFF) return@pointerInput
                 var lastDragY: Float? = null
                 var dragAnchorPos: Offset? = null
-                awaitPointerEventScope {
-                    while (true) {
-                        val event = awaitPointerEvent(PointerEventPass.Initial)
-                        val change = event.changes.firstOrNull() ?: continue
-                        val secondaryOnly = event.buttons.isSecondaryPressed && !event.buttons.isPrimaryPressed
-                        when (action) {
-                            ReaderRightClickAction.MAGNIFIER -> {
-                                if (secondaryOnly) {
-                                    pointerPos = change.position
-                                    event.changes.forEach { it.consume() }
-                                } else if (pointerPos != null) {
-                                    pointerPos = null
-                                    event.changes.forEach { it.consume() }
+                var dragZoomActive = false
+                try {
+                    awaitPointerEventScope {
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                            val change = event.changes.firstOrNull() ?: continue
+                            val secondaryOnly = event.buttons.isSecondaryPressed && !event.buttons.isPrimaryPressed
+                            when (action) {
+                                ReaderRightClickAction.MAGNIFIER -> {
+                                    if (secondaryOnly) {
+                                        pointerPos = change.position
+                                        event.changes.forEach { it.consume() }
+                                    } else if (pointerPos != null) {
+                                        pointerPos = null
+                                        event.changes.forEach { it.consume() }
+                                    }
                                 }
-                            }
-                            ReaderRightClickAction.DRAG_ZOOM -> {
-                                if (secondaryOnly) {
-                                    if (event.type == PointerEventType.Press || event.type == PointerEventType.Move) {
-                                        val prevY = lastDragY
-                                        val cur = change.position
-                                        // CONSTRAINT: 锁定右键按下时的初始位置作为本次缩放锚点，
-                                        // 避免向上拖拽放大时锚点随光标上移把画幅顶部不断向下顶出视口。
-                                        val anchor = dragAnchorPos ?: cur.also {
-                                            dragAnchorPos = it
-                                            dragZoomPos = it
-                                        }
-                                        if (prevY == null) {
-                                            lastDragY = cur.y
-                                        } else if (event.type == PointerEventType.Move) {
-                                            val dy = prevY - cur.y
-                                            if (abs(dy) > 0.5f) {
-                                                lastDragY = cur.y
-                                                val delta = (dy / 84f) * ReaderSettings.ZOOM_STEP
-                                                latestOnDragZoom(delta, anchor)
+                                ReaderRightClickAction.DRAG_ZOOM -> {
+                                    if (secondaryOnly) {
+                                        if (event.type == PointerEventType.Press || event.type == PointerEventType.Move) {
+                                            val prevY = lastDragY
+                                            val cur = change.position
+                                            // CONSTRAINT: 锁定右键按下时的初始位置作为本次缩放锚点，
+                                            // 避免向上拖拽放大时锚点随光标上移把画幅顶部不断向下顶出视口。
+                                            val anchor = dragAnchorPos ?: cur.also {
+                                                dragAnchorPos = it
+                                                dragZoomPos = it
                                             }
+                                            if (prevY == null) {
+                                                lastDragY = cur.y
+                                            } else if (event.type == PointerEventType.Move) {
+                                                val dy = prevY - cur.y
+                                                if (abs(dy) > 0.5f) {
+                                                    if (!dragZoomActive) {
+                                                        dragZoomActive = true
+                                                        latestOnDragZoomStart()
+                                                    }
+                                                    lastDragY = cur.y
+                                                    val delta = (dy / 84f) * ReaderSettings.ZOOM_STEP
+                                                    latestOnDragZoom(delta, anchor)
+                                                }
+                                            }
+                                            event.changes.forEach { it.consume() }
+                                        }
+                                    } else if (event.buttons.isSecondaryPressed) {
+                                        // CONSTRAINT: 右键按住期间叠加左键仅暂停缩放并清零纵向采样点，
+                                        // 不清空已锁定的 dragAnchorPos，防止松开左键后锚点中途跳变。
+                                        lastDragY = null
+                                    } else if (lastDragY != null || dragAnchorPos != null || dragZoomPos != null) {
+                                        lastDragY = null
+                                        dragAnchorPos = null
+                                        dragZoomPos = null
+                                        if (dragZoomActive) {
+                                            dragZoomActive = false
+                                            latestOnDragZoomEnd()
                                         }
                                         event.changes.forEach { it.consume() }
                                     }
-                                } else if (event.buttons.isSecondaryPressed) {
-                                    // CONSTRAINT: 右键按住期间叠加左键仅暂停缩放并清零纵向采样点，
-                                    // 不清空已锁定的 dragAnchorPos，防止松开左键后锚点中途跳变。
-                                    lastDragY = null
-                                } else if (lastDragY != null || dragAnchorPos != null || dragZoomPos != null) {
-                                    lastDragY = null
-                                    dragAnchorPos = null
-                                    dragZoomPos = null
-                                    event.changes.forEach { it.consume() }
                                 }
+                                ReaderRightClickAction.OFF -> Unit
                             }
-                            ReaderRightClickAction.OFF -> Unit
                         }
+                    }
+                } finally {
+                    if (dragZoomActive) {
+                        dragZoomActive = false
+                        dragZoomPos = null
+                        latestOnDragZoomEnd()
                     }
                 }
             }

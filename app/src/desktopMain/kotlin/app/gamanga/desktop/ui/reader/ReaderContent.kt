@@ -25,6 +25,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -59,6 +60,7 @@ import app.gamanga.desktop.model.CropRect
 import app.gamanga.desktop.model.READER_DISPLAY_MAX_PIXELS
 import app.gamanga.desktop.model.READER_DISPLAY_MAX_SIDE
 import app.gamanga.desktop.model.ReaderCropSettings
+import app.gamanga.desktop.model.ReaderSettings
 import app.gamanga.desktop.model.inCenterTapBand
 import app.gamanga.desktop.model.panLimit
 import app.gamanga.desktop.source.PageImage
@@ -109,6 +111,7 @@ internal fun PageSpread(
     zoomAnchor: Offset? = null,
     zoomAnchorSeq: Long = 0L,
     zoomInputKind: ReaderZoomInputKind = ReaderZoomInputKind.STEP,
+    liveZoomState: ReaderLiveZoomState? = null,
 ) {
     val indices = (0 until count).mapNotNull { offset ->
         val idx = startIndex + offset
@@ -235,7 +238,7 @@ internal fun PageSpread(
             animationSpec = when {
                 reduceMotion -> snap()
                 guidedTransform != null && !manualPanOverride -> spring(dampingRatio = 0.86f, stiffness = 380f)
-                zoomInputKind == ReaderZoomInputKind.DRAG -> spring(dampingRatio = 1.0f, stiffness = 2200f, visibilityThreshold = 0.001f)
+                zoomInputKind == ReaderZoomInputKind.DRAG -> snap()
                 zoomInputKind == ReaderZoomInputKind.WHEEL -> spring(dampingRatio = 1.0f, stiffness = 260f, visibilityThreshold = 0.0005f)
                 else -> spring(dampingRatio = 1.0f, stiffness = 420f, visibilityThreshold = 0.001f)
             },
@@ -300,6 +303,9 @@ internal fun PageSpread(
         // （仅读非 Snapshot 的 lastZoom/lastPan，不订阅动画状态），绘制阶段同步计算锚点平移与边界钳制，既零重组又无首帧旧锚点抖动。
         val isGuidedNow = guidedTransform != null
         remember(targetZoom, zoomAnchorSeq, isGuidedNow) {
+            if (liveZoomState?.isDragZooming == true && !isGuidedNow) {
+                return@remember Unit
+            }
             if (isGuidedNow != zoomPanSync.wasGuided) {
                 zoomPanSync.wasGuided = isGuidedNow
                 if (!isGuidedNow) {
@@ -348,6 +354,17 @@ internal fun PageSpread(
         val onTapNextState by rememberUpdatedState(onTapNext)
         val onTapPrevState by rememberUpdatedState(onTapPrev)
         val onTapCenterState by rememberUpdatedState(onTapCenter)
+
+        // CONSTRAINT: 拖拽缩放期间仅在按下/松开时各翻转 1 次 isDragZoomingNow，
+        // 拖拽全程绝不在组合阶段读取 liveZoom，与左键拖拽共享零重组 Draw 阶段矩阵管线。
+        val targetZoomState by rememberUpdatedState(targetZoom)
+        val zoomInputKindState by rememberUpdatedState(zoomInputKind)
+        val isDragZoomingNow = liveZoomState?.isDragZooming == true && guidedTransform == null
+        val pageFilterQuality = if (isDragZoomingNow && (upscaleModel != null || orderedIndices.size > 1)) {
+            FilterQuality.Low
+        } else {
+            FilterQuality.High
+        }
 
         Box(
             Modifier
@@ -426,7 +443,32 @@ internal fun PageSpread(
                     .graphicsLayer {
                         compositingStrategy = CompositingStrategy.Auto
                         clip = false
-                        val z = zoomAnimState.value
+                        val useLiveDragZoom = liveZoomState != null &&
+                            liveZoomState.isDragZooming &&
+                            !(guidedActiveState && !manualPanOverride)
+                        val z = when {
+                            useLiveDragZoom -> {
+                                val seq = liveZoomState.dragSessionSeq
+                                if (seq != zoomPanSync.lastDragSessionSeq) {
+                                    zoomPanSync.lastDragSessionSeq = seq
+                                    zoomPanSync.beginZoomTarget(
+                                        currentRenderedZoom = zoomPanSync.lastZoom,
+                                        currentRenderedPan = zoomPanSync.lastPan,
+                                        newTargetZoom = liveZoomState.liveZoom,
+                                        newAnchor = liveZoomState.dragAnchor,
+                                        newAnchorSeq = zoomPanSync.lastAnchorSeq,
+                                    )
+                                } else if (zoomPanSync.anchorCursor == null && liveZoomState.dragAnchor != null) {
+                                    zoomPanSync.anchorCursor = liveZoomState.dragAnchor
+                                }
+                                liveZoomState.liveZoom
+                            }
+                            // CONSTRAINT: animateFloatAsState(snap()) 的 targetValue 变更在异步 LaunchedEffect 中才生效，
+                            // 松手同帧若读 zoomAnimState.value 会闪回旧倍率并引发反向锚点跳动。
+                            zoomInputKindState == ReaderZoomInputKind.DRAG && !(guidedActiveState && !manualPanOverride) ->
+                                targetZoomState
+                            else -> zoomAnimState.value
+                        }
                         // CONSTRAINT: 必须无条件读取 pan，确保滚轮缩放结束后左键拖拽能立即触发 graphicsLayer 重绘；
                         // 平移基准统一取 zoomPanSync.resolveManualPan（保留 anchorStartPan），
                         // 防止连续滚轮或右键拖拽缩放首帧（z == anchorStartZoom）回退陈旧 pan 归零引发闪烁与抽动。
@@ -478,8 +520,19 @@ internal fun PageSpread(
                     val latestOnPageBoundsChanged by rememberUpdatedState(onPageBoundsChanged)
                     LaunchedEffect(actualIdx) {
                         snapshotFlow {
-                            listOf(zoomAnimState.value, pan, guidedPanAnimState.value, latestRatio, latestPageAlignment)
-                        }.collect {
+                            val dragging = liveZoomState?.isDragZooming == true
+                            if (dragging) {
+                                null
+                            } else {
+                                val effectiveZoom = if (zoomInputKindState == ReaderZoomInputKind.DRAG && !(guidedActiveState && !manualPanOverride)) {
+                                    targetZoomState
+                                } else {
+                                    zoomAnimState.value
+                                }
+                                listOf(effectiveZoom, pan, guidedPanAnimState.value, latestRatio, latestPageAlignment)
+                            }
+                        }.collect { snapshot ->
+                            if (snapshot == null) return@collect
                             val coords = pageCoordsRef[0]
                             if (coords != null && coords.isAttached) {
                                 latestOnPageBoundsChanged(
@@ -515,7 +568,7 @@ internal fun PageSpread(
                             modifier = Modifier.fillMaxSize(),
                             contentScale = ContentScale.Fit,
                             alignment = pageAlignment,
-                            filterQuality = FilterQuality.High,
+                            filterQuality = pageFilterQuality,
                             headers = page.requestHeaders(),
                             loadDelayMillis = loadDelayMillis,
                             maxDecodeSide = READER_DISPLAY_MAX_SIDE,
@@ -679,12 +732,53 @@ internal object ReaderZoomMath {
     }
 }
 
+/**
+ * 单页/双页连续右键拖拽缩放的零重组状态：
+ * `liveZoom` 仅在 Draw 阶段（graphicsLayer）读取，拖拽过程中不写入顶层 ReaderSettings。
+ */
+internal class ReaderLiveZoomState(initialZoom: Float) {
+    var liveZoom by mutableFloatStateOf(initialZoom.coerceIn(ReaderSettings.ZOOM_MIN, ReaderSettings.ZOOM_MAX))
+        private set
+    var isDragZooming by mutableStateOf(false)
+        private set
+    var dragSessionSeq: Long = 0L
+        private set
+    var dragAnchor: Offset? = null
+        private set
+
+    fun syncFromSettings(zoom: Float) {
+        if (!isDragZooming) {
+            liveZoom = zoom.coerceIn(ReaderSettings.ZOOM_MIN, ReaderSettings.ZOOM_MAX)
+        }
+    }
+
+    fun beginDragZoom(currentZoom: Float) {
+        liveZoom = currentZoom.coerceIn(ReaderSettings.ZOOM_MIN, ReaderSettings.ZOOM_MAX)
+        dragAnchor = null
+        dragSessionSeq++
+        isDragZooming = true
+    }
+
+    fun applyDragZoomDelta(delta: Float, anchor: Offset): Float {
+        if (dragAnchor == null) dragAnchor = anchor
+        val next = (liveZoom + delta).coerceIn(ReaderSettings.ZOOM_MIN, ReaderSettings.ZOOM_MAX)
+        liveZoom = next
+        return next
+    }
+
+    fun endDragZoom(): Float {
+        isDragZooming = false
+        return liveZoom
+    }
+}
+
 internal class ZoomPanSyncState(
     var lastZoom: Float,
     var lastAnchorSeq: Long,
     var lastPan: Offset = Offset.Zero,
 ) {
     var wasGuided: Boolean = false
+    var lastDragSessionSeq: Long = 0L
     var lastTargetZoom: Float = lastZoom
     var anchorStartZoom: Float = lastZoom
     var anchorStartPan: Offset = lastPan

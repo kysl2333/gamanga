@@ -567,6 +567,36 @@ class PluginAndTranslateTest {
         assertEquals("おほっ！", flatMerged[0].translated)
         assertEquals("新しい流行り？", flatMerged[1].translated)
 
+        // 合法 JSON 中 #1 与 #3 吞入误转义的内嵌键值对时，应无损拆解回全部 19 个独立气泡
+        val regions19 = (1..19).map { idx ->
+            report.regions.first().copy(index = idx, text = "EN_$idx")
+        }
+        val embeddedTail = (4..19).joinToString("") { idx -> """, \"$idx\": \"译文$idx""" }
+        val escapedBundleJson = """{"1":"译文1\", \"2\": \"译文2","3":"译文3$embeddedTail"}"""
+        val parsed19 = AiTranslateClient.parseOcrTranslationOnce(
+            raw = escapedBundleJson,
+            validIndices = (1..19).toSet(),
+        )
+        assertEquals(19, parsed19.flatMap.size)
+        val merged19 = AiTranslateClient.mergeOcrTranslations(regions19, escapedBundleJson)
+        (1..19).forEach { idx ->
+            assertEquals("译文$idx", merged19[idx - 1].translated)
+            assertFalse(merged19[idx - 1].translated.contains("\", \""))
+        }
+
+        // 流式增量解析与正常标点防误拆
+        val incremental = AiTranslateClient.extractIncrementalOcrMap(
+            raw = escapedBundleJson,
+            validIndices = (1..19).toSet(),
+        )
+        assertEquals(19, incremental.size)
+        assertEquals("译文19", incremental[19])
+        val normalPunct = """{"1":"「等一下，2:00前必须到！」她说，然后笑了。","2":"好吧，没问题"}"""
+        val safeNormal = AiTranslateClient.parseOcrTranslationOnce(normalPunct, validIndices = setOf(1, 2))
+        assertEquals(2, safeNormal.flatMap.size)
+        assertEquals("「等一下，2:00前必须到！」她说，然后笑了。", safeNormal.flatMap[1])
+        assertEquals("好吧，没问题", safeNormal.flatMap[2])
+
         val fakeOpenAiKey = "sk-" + "test1234567890abcdef"
         val fakeTokenPlanKey = "tp-" + "abcdef1234567890"
         val redacted = app.gamanga.desktop.core.sanitizeText(

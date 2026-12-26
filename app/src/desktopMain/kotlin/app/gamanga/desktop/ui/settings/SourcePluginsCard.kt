@@ -1,8 +1,12 @@
 package app.gamanga.desktop.ui.settings
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,6 +21,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -29,13 +34,25 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.input.pointer.pointerHoverIcon
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupProperties
 import app.gamanga.desktop.model.SourceId
 import app.gamanga.desktop.plugin.InstalledPluginRecord
 import app.gamanga.desktop.plugin.JsPluginSourceAdapter
@@ -52,6 +69,7 @@ import app.gamanga.desktop.source.SourceRestrictionKind
 import app.gamanga.desktop.ui.common.AppFileDialogMode
 import app.gamanga.desktop.ui.common.AppFileDialogRequest
 import app.gamanga.desktop.ui.common.LocalFileDialogState
+import app.gamanga.desktop.ui.shell.DockIcons
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
 import kotlinx.coroutines.CancellationException
@@ -589,17 +607,24 @@ private fun PluginItemRow(
                     fg = Tokens.Color.TextSecondary,
                 )
                 if (availableUpdate != null) {
-                    // CONSTRAINT: 「有更新」提示保持无边框纯文字样式，避免视觉噪音。
+                    // CONSTRAINT: 「点击更新」提示保持无边框纯文字样式，统一使用粉色更新令牌。
                     MixText(
-                        text = "有更新",
-                        color = Tokens.Color.TextPrimary,
+                        text = "点击更新",
+                        color = Tokens.Color.UpdatePink,
                         fontSize = 11.5.sp,
                         style = Tokens.Type.Body.toTextStyle().copy(fontWeight = FontWeight.Medium),
                         modifier = Modifier
                             .testTag("plugin-update-hint-${plugin.key}")
                             .then(
                                 if (controlsEnabled && onUpdatePlugin != null) {
-                                    Modifier.primaryPress(onClick = onUpdatePlugin)
+                                    Modifier
+                                        .pointerHoverIcon(PointerIcon.Hand)
+                                        .clickable(
+                                            interactionSource = remember { MutableInteractionSource() },
+                                            indication = null,
+                                            role = Role.Button,
+                                            onClick = onUpdatePlugin,
+                                        )
                                 } else {
                                     Modifier
                                 },
@@ -609,14 +634,6 @@ private fun PluginItemRow(
                 if (plugin.requiresBrowser) {
                     MixText(
                         text = "需浏览器",
-                        color = Tokens.Color.AccentText,
-                        fontSize = 11.5.sp,
-                        style = Tokens.Type.Body.toTextStyle().copy(fontWeight = FontWeight.Medium),
-                    )
-                }
-                if (plugin.isLogged) {
-                    MixText(
-                        text = "已登录",
                         color = Tokens.Color.AccentText,
                         fontSize = 11.5.sp,
                         style = Tokens.Type.Body.toTextStyle().copy(fontWeight = FontWeight.Medium),
@@ -678,26 +695,25 @@ private fun PluginItemRow(
                 )
             }
             if (canManageAccount) {
-                SettingsTextButton(
+                PluginActionIconButton(
+                    icon = DockIcons.Account,
+                    tooltip = if (plugin.isLogged) "账号（已登录）" else "登录账号",
+                    tint = if (plugin.isLogged) Tokens.Color.Success else Tokens.Color.AccentText,
                     enabled = controlsEnabled,
                     onClick = onManageAccount,
                     modifier = Modifier.testTag("plugin-account-${plugin.key}"),
-                ) {
-                    MixText(
-                        text = if (plugin.isLogged) "账号" else "登录",
-                        color = if (plugin.isLogged) Tokens.Color.Success else Tokens.Color.AccentText,
-                        fontSize = 12.sp,
-                    )
-                }
+                )
             }
             if (canConfigure) {
-                SettingsTextButton(
+                PluginActionIconButton(
+                    icon = DockIcons.Sliders,
+                    tooltip = "插件配置",
+                    tint = Tokens.Color.AccentText,
                     enabled = controlsEnabled,
                     onClick = onConfigure,
+                    showTooltip = false,
                     modifier = Modifier.testTag("plugin-configure-${plugin.key}"),
-                ) {
-                    MixText("配置", color = Tokens.Color.AccentText, fontSize = 12.sp)
-                }
+                )
             }
             SettingsSwitch(
                 checked = plugin.enabled,
@@ -711,6 +727,82 @@ private fun PluginItemRow(
             ) {
                 MixText("卸载", color = Tokens.Color.Danger, fontSize = 12.sp)
             }
+        }
+    }
+}
+
+@Composable
+private fun PluginActionIconButton(
+    icon: ImageVector,
+    tooltip: String,
+    tint: Color,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    showTooltip: Boolean = true,
+    modifier: Modifier = Modifier,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val focused by interaction.collectIsFocusedAsState()
+    val density = LocalDensity.current
+    val idleBg = Tokens.Color.BgElevatedSolid
+    val hoverBg = Tokens.Color.HoverNeutral.compositeOver(idleBg)
+    val buttonShape = RoundedCornerShape(7.dp)
+
+    Box(contentAlignment = Alignment.Center) {
+        if (showTooltip && hovered && enabled) {
+            val bubbleShape = RoundedCornerShape(6.dp)
+            val bubbleBg = if (Tokens.Color.IsDark) Tokens.Color.BgSunken else Tokens.Color.TextPrimary
+            val bubbleFg = if (Tokens.Color.IsDark) Tokens.Color.TextPrimary else Color.White
+            Popup(
+                alignment = Alignment.TopCenter,
+                offset = IntOffset(0, with(density) { (-34).dp.roundToPx() }),
+                properties = PopupProperties(focusable = false),
+            ) {
+                Box(
+                    Modifier
+                        .shadow(6.dp, bubbleShape, clip = false)
+                        .clip(bubbleShape)
+                        .background(bubbleBg)
+                        .border(1.dp, Tokens.Color.BorderHairline, bubbleShape)
+                        .padding(horizontal = 7.dp, vertical = 3.dp),
+                ) {
+                    MixText(
+                        text = tooltip,
+                        color = bubbleFg,
+                        fontSize = Tokens.Type.Micro.size,
+                        style = Tokens.Type.Micro.toTextStyle(),
+                    )
+                }
+            }
+        }
+        Box(
+            modifier = modifier
+                .size(28.dp)
+                .clip(buttonShape)
+                .background(if (hovered && enabled) hoverBg else idleBg)
+                .then(
+                    if (focused && enabled) Modifier.border(1.dp, Tokens.Color.Indicator, buttonShape)
+                    else Modifier,
+                )
+                .graphicsLayer { alpha = if (enabled) 1f else 0.45f }
+                .hoverable(interaction, enabled = enabled)
+                .then(if (enabled) Modifier.pointerHoverIcon(PointerIcon.Hand) else Modifier)
+                .clickable(
+                    interactionSource = interaction,
+                    indication = null,
+                    enabled = enabled,
+                    role = Role.Button,
+                    onClick = onClick,
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = tooltip,
+                tint = tint,
+                modifier = Modifier.size(15.dp),
+            )
         }
     }
 }

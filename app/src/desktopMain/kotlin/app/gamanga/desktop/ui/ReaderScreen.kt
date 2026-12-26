@@ -122,6 +122,9 @@ import app.gamanga.desktop.data.CoverCache
 import app.gamanga.desktop.data.DownloadManager
 import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.model.ChapterEdge
+import app.gamanga.desktop.model.GUIDED_WHEEL_MIN_INTERVAL_MS
+import app.gamanga.desktop.model.PAGE_WHEEL_MIN_INTERVAL_MS
+import app.gamanga.desktop.model.isPageWheelTurnDebounced
 import app.gamanga.desktop.model.CropMode
 import app.gamanga.desktop.model.CropRect
 import app.gamanga.desktop.model.GuidedDirectionMode
@@ -667,10 +670,7 @@ fun ReaderScreen(
     DisposableEffect(Unit) {
         onDispose {
             if (ReaderWindows.open.isEmpty()) {
-                MangaUpscaleService.clearCache()
-                app.gamanga.desktop.ui.reader.InpaintPatchBitmapCache.clear()
-                LocalOcrClient.shutdown()
-                ImageCache.requestNativeReclaim()
+                ReaderWindows.onAllReadersClosedCleanup()
             }
         }
     }
@@ -1543,6 +1543,27 @@ fun ReaderScreen(
     var lastZoomInputKind by remember {
         mutableStateOf(app.gamanga.desktop.ui.reader.ReaderZoomInputKind.STEP)
     }
+    val liveZoomState = remember { app.gamanga.desktop.ui.reader.ReaderLiveZoomState(settings.zoom) }
+    fun commitLiveDragZoomIfActive() {
+        if (!liveZoomState.isDragZooming) return
+        val finalZoom = liveZoomState.endDragZoom()
+        if (abs(finalZoom - latestSettings.zoom) > 0.0001f) {
+            lastZoomAnchor = liveZoomState.dragAnchor
+            lastZoomInputKind = app.gamanga.desktop.ui.reader.ReaderZoomInputKind.DRAG
+            lastZoomAnchorSeq++
+            updateSettings(latestSettings.copy(zoom = finalZoom))
+        }
+    }
+    LaunchedEffect(settings.mode, settings.guidedView) {
+        if (settings.mode == ReaderMode.VERTICAL || settings.guidedView) {
+            commitLiveDragZoomIfActive()
+        }
+    }
+    LaunchedEffect(settings.zoom, index, settings.mode) {
+        if (!liveZoomState.isDragZooming) {
+            liveZoomState.syncFromSettings(settings.zoom)
+        }
+    }
     data class ZoomDeltaEvent(
         val delta: Float,
         val anchor: Offset?,
@@ -1550,17 +1571,29 @@ fun ReaderScreen(
     )
     val zoomDeltas = remember { Channel<ZoomDeltaEvent>(Channel.UNLIMITED) }
     LaunchedEffect(Unit) {
-        for (first in zoomDeltas) {
+        var carryOver: ZoomDeltaEvent? = null
+        while (true) {
+            val first = carryOver ?: zoomDeltas.receive()
+            carryOver = null
             var acc = first.delta
             var anchor = first.anchor
-            var kind = first.kind
+            val kind = first.kind
+            // CONSTRAINT: 条漫模式右键拖拽缩放需重排 LazyColumn 列宽，按单帧合批高回报率鼠标事件，避免同帧重复重组。
+            if (kind == app.gamanga.desktop.ui.reader.ReaderZoomInputKind.DRAG &&
+                latestSettings.mode == ReaderMode.VERTICAL
+            ) {
+                withFrameNanos { }
+            }
             while (true) {
                 val r = zoomDeltas.tryReceive()
                 if (r.isSuccess) {
                     val next = r.getOrNull() ?: continue
+                    if (next.kind != kind) {
+                        carryOver = next
+                        break
+                    }
                     acc += next.delta
                     anchor = next.anchor
-                    kind = next.kind
                 } else {
                     break
                 }
@@ -2137,7 +2170,7 @@ fun ReaderScreen(
     // CONSTRAINT: 切模式页码对齐与页码收集必须留在同一 effect 按顺序执行，
     // 否则页模式收集器先读旧 pageIndex=0 会把 currentPage 冲成 0。
     var lastMode by remember { mutableStateOf(settings.mode) }
-    LaunchedEffect(streamSessionKey, chapterLoadState.readyGeneration, pages.size, settings.mode) {
+    LaunchedEffect(streamSessionKey, chapterLoadState.readyGeneration, pages.isNotEmpty(), settings.mode) {
         val localId = target.localMangaId
         if (!chapterLoadState.canPersistProgress(chapter?.id, pages.size)) {
             return@LaunchedEffect
@@ -2434,8 +2467,8 @@ fun ReaderScreen(
     var guidedEnterFromLast by remember(index) { mutableStateOf(false) }
     var guidedEngineLabel by remember(index) { mutableStateOf("") }
     var guidedSuggestedRtl by remember(index) { mutableStateOf<Boolean?>(null) }
-    var lastGuidedWheelStepMs by remember(index) { mutableStateOf(0L) }
-    var lastGuidedWheelForward by remember(index) { mutableStateOf<Boolean?>(null) }
+    var lastPageWheelStepMs by remember(index) { mutableStateOf(0L) }
+    var lastPageWheelForward by remember(index) { mutableStateOf<Boolean?>(null) }
 
     LaunchedEffect(settings.mode, settings.guidedView, effectiveGuidedRtl, guidedFullPageFirst, pageIndex, pages) {
         if (settings.mode != ReaderMode.SINGLE || !settings.guidedView || pageIndex !in pages.indices) {
@@ -2654,32 +2687,27 @@ fun ReaderScreen(
     fun wheelPageTurn(forward: Boolean, fromWheel: Boolean = false) {
         if (pages.isEmpty()) return
         val now = System.currentTimeMillis()
-        rapidPageTurn = now - lastPageTurnAtMs in 1L..130L
-        lastPageTurnAtMs = now
         val stepPanels = !fromWheel || currentGuidedWheelMode == GuidedWheelMode.STEP_PANEL
         val guidedWheelActive = stepPanels && currentSettings.mode == ReaderMode.SINGLE && currentSettings.guidedView
-        // CONSTRAINT: 分镜模式同向滚轮防抖必须位于 guidedPanelsPageIndex 校验之前，
-        // 避免跨页瞬间（尤其上滚切上一页且新页分镜尚未检出时）在 160ms 内连发两次滚轮导致连跳两页。
-        if (guidedWheelActive && fromWheel && lastGuidedWheelForward == forward &&
-            now - lastGuidedWheelStepMs in 0L until 160L
-        ) {
+        // CONSTRAINT: 同向滚轮防抖覆盖普通单页/双页与分镜模式（反向 0ms 放行），
+        // 避免高精度超分单帧卡顿造成积压事件或跨页瞬间连发两次滚轮导致连跳两页。
+        val debounceMs = if (guidedWheelActive) GUIDED_WHEEL_MIN_INTERVAL_MS else PAGE_WHEEL_MIN_INTERVAL_MS
+        if (fromWheel && isPageWheelTurnDebounced(lastPageWheelStepMs, lastPageWheelForward, now, forward, debounceMs)) {
             return
         }
+        if (fromWheel) {
+            lastPageWheelStepMs = now
+            lastPageWheelForward = forward
+        }
+        rapidPageTurn = now - lastPageTurnAtMs in 1L..130L
+        lastPageTurnAtMs = now
         if (guidedWheelActive && guidedPanelsPageIndex == pageIndex && guidedPanels.size > 1) {
             val step = stepGuidedPanel(guidedPanelIndex, guidedPanels.size, forward = forward)
             if (step is GuidedStepResult.StayOnPage) {
-                if (fromWheel) {
-                    lastGuidedWheelStepMs = now
-                    lastGuidedWheelForward = forward
-                }
                 scrollController.edgeAccum = 0f
                 guidedPanelIndex = step.panelIndex
                 return
             }
-        }
-        if (guidedWheelActive && fromWheel) {
-            lastGuidedWheelStepMs = now
-            lastGuidedWheelForward = forward
         }
         val edge = spreadChapterEdge(currentSpreads, pageIndex, forward)
         if (edge == ChapterEdge.NONE) {
@@ -3124,10 +3152,27 @@ fun ReaderScreen(
                 ReaderMagnifierHost(
                     enabled = pages.isNotEmpty() && error == null && detail.selected == null && !settingsOpen && !chaptersOpen,
                     action = rightClickAction,
+                    onDragZoomStart = {
+                        if (latestSettings.mode != ReaderMode.VERTICAL && !latestSettings.guidedView) {
+                            liveZoomState.beginDragZoom(latestSettings.zoom)
+                        }
+                    },
                     onDragZoomStepAt = { delta, anchor ->
-                        zoomDeltas.trySend(
-                            ZoomDeltaEvent(delta, anchor, app.gamanga.desktop.ui.reader.ReaderZoomInputKind.DRAG),
-                        )
+                        if (latestSettings.mode == ReaderMode.VERTICAL || latestSettings.guidedView) {
+                            commitLiveDragZoomIfActive()
+                            zoomDeltas.trySend(
+                                ZoomDeltaEvent(delta, anchor, app.gamanga.desktop.ui.reader.ReaderZoomInputKind.DRAG),
+                            )
+                        } else if (liveZoomState.isDragZooming) {
+                            liveZoomState.applyDragZoomDelta(delta, anchor)
+                        } else {
+                            zoomDeltas.trySend(
+                                ZoomDeltaEvent(delta, anchor, app.gamanga.desktop.ui.reader.ReaderZoomInputKind.DRAG),
+                            )
+                        }
+                    },
+                    onDragZoomEnd = {
+                        commitLiveDragZoomIfActive()
                     },
                     backdropColor = Color(visual.bgPreset.argb),
                     modifier = Modifier.fillMaxSize(),
@@ -3672,6 +3717,7 @@ fun ReaderScreen(
                             zoomAnchor = lastZoomAnchor,
                             zoomAnchorSeq = lastZoomAnchorSeq,
                             zoomInputKind = lastZoomInputKind,
+                            liveZoomState = liveZoomState,
                             doublePageGapDp = settings.doublePageGapDp,
                             loadDelayMillis = if (visibleOnly) imageLoadDelay else if (rapidPageTurn) 45L else 0L,
                             knownRatios = pageRatios,

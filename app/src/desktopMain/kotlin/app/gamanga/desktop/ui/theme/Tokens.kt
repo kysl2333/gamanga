@@ -193,6 +193,11 @@ object Tokens {
             @Composable @ReadOnlyComposable
             get() = LocalGamangaColors.current.dangerSoft
 
+        /** 插件/内容更新提示统一粉色（对齐樱花粉规范色）。 */
+        val UpdatePink: androidx.compose.ui.graphics.Color
+            @Composable @ReadOnlyComposable
+            get() = if (IsDark) Color(0xFFFB7299) else Color(0xFFF7477F)
+
         // ---- 阅读器深色画布静态语义令牌（不随界面主题变白） ----
 
         /** 阅读器整页底 —— #111111。 */

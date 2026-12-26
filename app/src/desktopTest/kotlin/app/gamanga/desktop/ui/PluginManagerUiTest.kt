@@ -9,11 +9,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performMouseInput
 import androidx.compose.ui.test.click
+import androidx.compose.ui.test.moveTo
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.unit.dp
 import app.gamanga.desktop.plugin.InstalledPluginRecord
@@ -225,7 +227,7 @@ class PluginManagerUiTest {
         }
 
         rule.onNodeWithTag("plugin-account-acct_src").assertIsDisplayed()
-        rule.onNodeWithText("登录").assertIsDisplayed()
+        rule.onNodeWithContentDescription("登录账号").assertIsDisplayed()
         rule.onNodeWithTag("plugin-account-acct_src").performMouseInput { click() }
         rule.waitForIdle()
 
@@ -243,8 +245,8 @@ class PluginManagerUiTest {
             assertEquals("secret123", submittedPwd)
         }
 
-        rule.onNodeWithText("已登录").assertIsDisplayed()
-        rule.onNodeWithText("账号").assertIsDisplayed()
+        rule.onNodeWithText("已登录").assertDoesNotExist()
+        rule.onNodeWithContentDescription("账号（已登录）").assertIsDisplayed()
         rule.onNodeWithTag("plugin-account-acct_src").performMouseInput { click() }
         rule.waitForIdle()
         rule.onNodeWithTag("plugin-account-logout").performMouseInput { click() }
@@ -309,7 +311,7 @@ class PluginManagerUiTest {
         rule.runOnIdle { assertTrue(checkedUpdates) }
 
         rule.onNodeWithTag("plugin-update-hint-upd_src").assertIsDisplayed()
-        rule.onNodeWithText("有更新").assertIsDisplayed()
+        rule.onNodeWithText("点击更新").assertIsDisplayed()
         rule.onNodeWithTag("plugin-update-hint-upd_src").performMouseInput { click() }
         rule.waitForIdle()
         rule.runOnIdle { assertEquals("upd_src", updatedKey) }
@@ -318,5 +320,62 @@ class PluginManagerUiTest {
         rule.onNodeWithTag("plugin-saved-repo-0").performMouseInput { click() }
         rule.waitForIdle()
         rule.onNodeWithText("标识：upd_src · 更新：2026-12-20").assertIsDisplayed()
+    }
+
+    @Test
+    fun configIconOmitsHoverTooltipWhileAccountIconKeepsIt() {
+        val sample = InstalledPluginRecord(
+            key = "tip_src",
+            name = "Tooltip Source",
+            version = "1.0.0",
+            url = "https://example.org",
+            sha256 = "d".repeat(64),
+            enabled = true,
+            loaded = true,
+            requiresBrowser = false,
+            installedAtMs = 1_000L,
+            hasAccount = true,
+            isLogged = false,
+        )
+        val settingsSnap = app.gamanga.desktop.plugin.PluginSettingsSnapshot(
+            key = "tip_src",
+            name = "Tooltip Source",
+            defaultBaseUrl = "https://example.org",
+            customBaseUrl = "",
+            schema = emptyList(),
+            values = emptyMap(),
+        )
+        rule.setContent {
+            MaterialTheme {
+                Box(Modifier.size(860.dp, 620.dp)) {
+                    SourcePluginsCardContent(
+                        plugins = listOf(sample),
+                        onImportLocal = {},
+                        onToggleEnabled = { _, _ -> },
+                        onUninstall = {},
+                        onFetchRepository = { emptyList() },
+                        onInstallFromRepository = {},
+                        onLoadSettings = { settingsSnap },
+                        onSaveSettings = { _, _, _ -> },
+                        onLoadAccount = {
+                            PluginAccountSnapshot(
+                                key = "tip_src",
+                                name = "Tooltip Source",
+                                isLogged = false,
+                                schema = PluginAccountSchema(hasLogin = true, hasLogout = true),
+                            )
+                        },
+                    )
+                }
+            }
+        }
+
+        rule.onNodeWithTag("plugin-configure-tip_src").performMouseInput { moveTo(center) }
+        rule.waitForIdle()
+        rule.onNodeWithText("插件配置").assertDoesNotExist()
+
+        rule.onNodeWithTag("plugin-account-tip_src").performMouseInput { moveTo(center) }
+        rule.waitForIdle()
+        rule.onNodeWithText("登录账号").assertIsDisplayed()
     }
 }

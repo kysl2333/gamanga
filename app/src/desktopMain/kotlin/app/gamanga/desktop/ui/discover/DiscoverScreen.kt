@@ -2292,19 +2292,26 @@ private fun SingleSourceDiscoverContent(
         }
     }
 
-    LazyColumn(
-        modifier = Modifier
-            .fillMaxSize()
-            .testTag("discover-single-source-${adapter.id.raw}"),
-        contentPadding = PaddingValues(
-            start = 40.dp,
-            end = 40.dp,
-            top = topContentPadding,
-            bottom = DockReservedHeight + 28.dp,
-        ),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(18.dp),
-    ) {
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val contentWidth = minOf((maxWidth - 80.dp).coerceAtLeast(0.dp), BentoMaxWidth)
+        val flatCols = ((contentWidth + 18.dp) / 174.dp).toInt().coerceIn(2, 6)
+        val flatRows = remember(loadState, flatCols) {
+            (loadState as? DiscoverLoadState.Ready)?.page?.comics?.chunked(flatCols).orEmpty()
+        }
+
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .testTag("discover-single-source-${adapter.id.raw}"),
+            contentPadding = PaddingValues(
+                start = 40.dp,
+                end = 40.dp,
+                top = topContentPadding,
+                bottom = DockReservedHeight + 28.dp,
+            ),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(18.dp),
+        ) {
         item(key = "discover-header") {
             headerContent()
         }
@@ -2541,51 +2548,66 @@ private fun SingleSourceDiscoverContent(
                     )
                 }
 
-                // 单源平铺列表：直接无框铺开自适应封面墙
-                if (page.comics.isNotEmpty()) {
-                    item(key = "flat-comics") {
-                        Column(
+                // 单源平铺列表：按行虚拟化渲染，仅加载视口可见行封面，避免一次性发射全量请求
+                if (flatRows.isNotEmpty()) {
+                    itemsIndexed(
+                        items = flatRows,
+                        key = { rowIdx, row -> "flat-row-$rowIdx-${row.firstOrNull()?.sourceId.orEmpty()}" },
+                    ) { _, rowItems ->
+                        Row(
                             modifier = Modifier
                                 .widthIn(max = BentoMaxWidth)
                                 .fillMaxWidth(),
-                            verticalArrangement = Arrangement.spacedBy(18.dp),
+                            horizontalArrangement = Arrangement.spacedBy(18.dp),
                         ) {
-                            DiscoverResponsiveCoverGrid(
-                                comics = page.comics,
-                                sourceId = adapter.id,
-                                onOpenDetail = onOpenDetail,
-                            )
-                            if (page.hasMore) {
-                                Column(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    if (!loadState.loadMoreError.isNullOrBlank()) {
-                                        MixText(
-                                            text = "加载更多失败：${loadState.loadMoreError}",
-                                            color = Tokens.Color.TextTertiary,
-                                            fontSize = 12.sp,
-                                            style = Tokens.Type.Caption.toTextStyle(),
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                    DiscoverActionPill(
-                                        label = if (loadState.loadingMore) "正在加载更多…" else if (loadState.loadMoreError != null) "重试加载更多" else "加载更多",
-                                        primary = false,
-                                        enabled = !loadState.loadingMore,
-                                        onClick = {
-                                            scope.launch {
-                                                fetchPage(
-                                                    pageNum = loadState.currentPage + 1,
-                                                    cursor = page.nextCursor,
-                                                    appendTo = page,
-                                                )
-                                            }
-                                        },
+                            rowItems.forEachIndexed { colIdx, manga ->
+                                key("${manga.sourceId}_$colIdx") {
+                                    DiscoverComicCard(
+                                        manga = manga,
+                                        sourceId = adapter.id,
+                                        onClick = { onOpenDetail(manga) },
+                                        modifier = Modifier.weight(1f),
                                     )
                                 }
+                            }
+                            repeat(flatCols - rowItems.size) {
+                                Spacer(Modifier.weight(1f))
+                            }
+                        }
+                    }
+                    if (page.hasMore) {
+                        item(key = "flat-load-more") {
+                            Column(
+                                modifier = Modifier
+                                    .widthIn(max = BentoMaxWidth)
+                                    .fillMaxWidth(),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                if (!loadState.loadMoreError.isNullOrBlank()) {
+                                    MixText(
+                                        text = "加载更多失败：${loadState.loadMoreError}",
+                                        color = Tokens.Color.TextTertiary,
+                                        fontSize = 12.sp,
+                                        style = Tokens.Type.Caption.toTextStyle(),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                DiscoverActionPill(
+                                    label = if (loadState.loadingMore) "正在加载更多…" else if (loadState.loadMoreError != null) "重试加载更多" else "加载更多漫画",
+                                    primary = false,
+                                    enabled = !loadState.loadingMore,
+                                    onClick = {
+                                        scope.launch {
+                                            fetchPage(
+                                                pageNum = loadState.currentPage + 1,
+                                                cursor = page.nextCursor,
+                                                appendTo = page,
+                                            )
+                                        }
+                                    },
+                                )
                             }
                         }
                     }
@@ -2613,6 +2635,7 @@ private fun SingleSourceDiscoverContent(
                     }
                 }
             }
+        }
         }
     }
 }

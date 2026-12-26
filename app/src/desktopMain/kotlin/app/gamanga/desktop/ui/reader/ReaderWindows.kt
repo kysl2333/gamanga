@@ -138,6 +138,7 @@ object ReaderWindows {
         originWindow: java.awt.Window? = null,
         onOpenBrowser: (url: String, domain: String) -> Unit,
     ): Long {
+        ImageCache.cancelIdleNativeReclaim()
         val entry = ReaderWindowEntry(nextId++, target, onOpenBrowser, onReturnToShelf, originWindow)
         open += entry
         return entry.id
@@ -151,14 +152,25 @@ object ReaderWindows {
         return closedOrigin?.takeIf { it.isDisplayable && it.isVisible }
     }
 
+    /**
+     * 全部阅读器窗口关闭后的统一内存卸载收口。
+     * CONSTRAINT: 保留 PageCache（保护限额插件源的每日图片票据配额）与 coverPool（书架封面秒开）。
+     */
+    internal fun onAllReadersClosedCleanup() {
+        app.gamanga.desktop.core.upscale.MangaUpscaleService.clearCache()
+        InpaintPatchBitmapCache.clear()
+        app.gamanga.desktop.core.translate.LocalOcrClient.shutdown()
+        ImageCache.trimPagesForIdle()
+        LocalArchiveContainer.trimForIdleAsync()
+    }
+
     fun close(id: Long) {
         lastClosedAtNanos = System.nanoTime()
         activeChapterIdsByWindow.remove(id)
         val idx = open.indexOfFirst { it.id == id }
         val closedEntry = if (idx >= 0) open.removeAt(idx) else null
         if (open.isEmpty()) {
-            ImageCache.trimPagesForIdle()
-            LocalArchiveContainer.trimForIdleAsync()
+            onAllReadersClosedCleanup()
             if (closedEntry != null) {
                 val restoreOrigin = resolvePostCloseWindow(closedEntry.originWindow, open.size)
                 if (restoreOrigin != null) {
@@ -174,8 +186,7 @@ object ReaderWindows {
         lastClosedAtNanos = System.nanoTime()
         activeChapterIdsByWindow.clear()
         open.clear()
-        ImageCache.trimPagesForIdle()
-        LocalArchiveContainer.trimForIdleAsync()
+        onAllReadersClosedCleanup()
     }
 
     /**

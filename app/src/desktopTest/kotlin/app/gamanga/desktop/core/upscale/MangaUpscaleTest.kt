@@ -678,6 +678,9 @@ class MangaUpscaleTest {
             assertTrue(liveVram.dedicatedTotalBytes > 0L || liveVram.sharedSystemBytes > 0L)
             assertTrue(liveVram.availableBytes >= 0L)
         }
+
+        // 9. Working set trim call sanity check (must never throw)
+        app.gamanga.desktop.core.Win32FfmInterop.trimCurrentProcessWorkingSet()
     }
 
     @Test

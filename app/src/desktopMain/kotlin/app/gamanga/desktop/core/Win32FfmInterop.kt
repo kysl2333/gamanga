@@ -532,6 +532,40 @@ internal object Win32FfmInterop {
         )
     }
 
+    private val getCurrentProcessHandle: MethodHandle by lazy {
+        val sym = kernel32Lookup.find("GetCurrentProcess")
+            .orElseThrow { UnsatisfiedLinkError("GetCurrentProcess not found in kernel32.dll") }
+        linker.downcallHandle(
+            sym,
+            FunctionDescriptor.of(ValueLayout.ADDRESS),
+        )
+    }
+
+    private val setProcessWorkingSetSizeExHandle: MethodHandle by lazy {
+        val sym = kernel32Lookup.find("SetProcessWorkingSetSizeEx")
+            .orElseThrow { UnsatisfiedLinkError("SetProcessWorkingSetSizeEx not found in kernel32.dll") }
+        linker.downcallHandle(
+            sym,
+            FunctionDescriptor.of(
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+                ValueLayout.JAVA_LONG,
+                ValueLayout.JAVA_LONG,
+                ValueLayout.JAVA_INT,
+            ),
+        )
+    }
+
+    /** 提示 Windows 收缩当前进程不再活跃的物理工作集页（不破坏已提交内存，下次访问按需换入）。 */
+    fun trimCurrentProcessWorkingSet(): Boolean {
+        if (!isWindows()) return false
+        return runCatching {
+            val proc = getCurrentProcessHandle.invokeExact() as MemorySegment
+            if (proc == MemorySegment.NULL) return false
+            (setProcessWorkingSetSizeExHandle.invokeExact(proc, -1L, -1L, 0) as Int) != 0
+        }.getOrDefault(false)
+    }
+
     private val cryptProtectDataHandle: MethodHandle by lazy {
         val sym = crypt32Lookup.find("CryptProtectData")
             .orElseThrow { UnsatisfiedLinkError("CryptProtectData not found in crypt32.dll") }

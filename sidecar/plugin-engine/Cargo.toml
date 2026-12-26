@@ -1,0 +1,36 @@
+[package]
+name = "gamanga-plugin-engine"
+version = "0.1.0"
+edition = "2021"
+description = "Sandboxed QuickJS-NG plugin runtime, HTML/CSS parser, crypto and image descrambling core for Gamanga"
+license = "Apache-2.0"
+
+[lib]
+name = "gamanga_plugin_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+aes = "0.8"
+base64 = "0.22"
+cbc = "0.1"
+cipher = { version = "0.4", features = ["block-padding"] }
+ecb = "0.1"
+encoding_rs = "0.8"
+flate2 = "1.0"
+futures-util = "0.3"
+hex = "0.4"
+hickory-resolver = "0.26"
+hmac = "0.12"
+http = "1"
+md-5 = "0.10"
+rquickjs = { version = "0.15", features = ["rust-alloc"] }
+scraper = "0.29"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha1 = "0.10"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "fs", "io-util", "sync", "macros"] }
+tokio-util = "0.7"
+url = "2"
+wreq = { version = "6.0.0-rc.31", features = ["socks", "gzip", "brotli", "zstd", "deflate", "stream", "hickory-dns"] }
+wreq-util = { version = "3.0.0-rc.14", features = ["emulation"] }

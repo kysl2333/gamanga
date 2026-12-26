@@ -1,0 +1,115 @@
+Gaaa漫画 (Gamanga)
+Copyright 2026 The Gamanga Authors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+--------------------------------------------------------------------------
+归属声明与再分发
+--------------------------------------------------------------------------
+
+依 Apache License 2.0 第 4(c) 条：任何再分发（包括修改后的版本）都必须保留本
+NOTICE 文件中的上述归属声明，即注明本项目为原始来源。
+
+项目名称「Gamanga」「Gaaa漫画」及程序图标不在源代码许可范围内（参见 Apache
+License 2.0 第 6 条，该许可证不授予商标权）。基于本项目制作的衍生版本请使用
+不同的名称与图标，避免让使用者误认其为本项目官方发布。
+
+--------------------------------------------------------------------------
+NOTICE — 第三方组件
+--------------------------------------------------------------------------
+
+本程序在运行时链接、打包或以其它方式使用下列第三方组件。各组件的著作权归其各自
+权利人所有，本程序不主张对它们的任何权利。完整许可条文见各组件的官方仓库。
+
+## 界面与语言
+
+  Compose Multiplatform            Apache License 2.0    https://github.com/JetBrains/compose-multiplatform
+  Kotlin / kotlinx.coroutines      Apache License 2.0    https://github.com/JetBrains/kotlin
+  kotlinx-serialization            Apache License 2.0    https://github.com/Kotlin/kotlinx.serialization
+  kotlinx-datetime                 Apache License 2.0    https://github.com/Kotlin/kotlinx-datetime
+  AndroidX Lifecycle / SavedState  Apache License 2.0    https://developer.android.com/jetpack
+  Skiko (Skia 绑定)                Apache License 2.0    https://github.com/JetBrains/skiko
+  Skia                             BSD 3-Clause          https://skia.org
+
+## 数据、网络与归档
+
+  SQLDelight                       Apache License 2.0    https://github.com/sqldelight/sqldelight
+  sqlite-jdbc                      Apache License 2.0    https://github.com/xerial/sqlite-jdbc
+  SQLite                           Public Domain         https://www.sqlite.org
+  Apache Commons Compress          Apache License 2.0    https://commons.apache.org/proper/commons-compress
+  XZ for Java                      Public Domain         https://tukaani.org/xz/java.html
+  Apache PDFBox                    Apache License 2.0    https://pdfbox.apache.org
+  junrar                           UnRAR License（仅限解压）https://github.com/junrar/junrar
+
+## 原生三核（Rust）与 AI 推理
+
+  ONNX Runtime                     MIT License           https://github.com/microsoft/onnxruntime
+  DirectML                         Microsoft DirectML Redistributable
+                                                         https://github.com/microsoft/DirectML
+  ort (Rust ONNX Runtime 绑定)     MIT / Apache 2.0      https://github.com/pykeio/ort
+  image                            MIT / Apache 2.0      https://github.com/image-rs/image
+  fast_image_resize                MIT / Apache 2.0      https://github.com/cykooz/fast_image_resize
+  serde / serde_json / anyhow      MIT / Apache 2.0      https://serde.rs
+  rquickjs (QuickJS-NG 绑定)       MIT License           https://github.com/DelSkayn/rquickjs
+  wreq / wreq-util                 Apache License 2.0    https://github.com/0x676e67/wreq
+  hickory-resolver                 MIT / Apache 2.0      https://github.com/hickory-dns/hickory-dns
+  scraper                          ISC License           https://github.com/rust-scraper/scraper
+  tokio                            MIT License           https://github.com/tokio-rs/tokio
+  pdfium-render                    MIT / Apache 2.0      https://github.com/ajrcarey/pdfium-render
+  PDFium（按需加载）                Apache 2.0 / BSD 3-Clause
+                                                         https://pdfium.googlesource.com/pdfium
+  zip (zip-rs)                     MIT License           https://github.com/zip-rs/zip2
+  sevenz-rust2                     Apache License 2.0    https://github.com/hasenbanck/sevenz-rust
+  jxl-oxide                        MIT / Apache 2.0      https://github.com/tirr-c/jxl-oxide
+  avif-parse                       MPL 2.0               https://github.com/kornelski/avif-parse
+  rav1d                            BSD 2-Clause          https://github.com/memorysafety/rav1d
+  yuv                              BSD 3-Clause / Apache 2.0
+                                                         https://github.com/awxkee/yuvutils-rs
+  zune-jpeg / zune-core            MIT / Apache 2.0 / Zlib
+                                                         https://github.com/etemesi254/zune-image
+  blake3                           CC0-1.0 / Apache 2.0  https://github.com/BLAKE3-team/BLAKE3
+  quick-xml                        MIT License           https://github.com/tafia/quick-xml
+  rayon                            MIT / Apache 2.0      https://github.com/rayon-rs/rayon
+  encoding_rs                      (Apache 2.0 / MIT) & BSD 3-Clause
+                                                         https://github.com/hsivonen/encoding_rs
+  windows-sys                      MIT / Apache 2.0      https://github.com/microsoft/windows-rs
+
+## AI 预训练模型（完整版随包附带或按需下载）
+
+  RT-DETR v2 气泡检测模型          Apache License 2.0    https://github.com/lyuwenyu/RT-DETR
+  RF-DETR 分镜检测模型（按需下载）  Apache License 2.0    https://huggingface.co/forkger/manga-panel-rfdetr
+  PaddleOCR (PP-OCRv6)             Apache License 2.0    https://github.com/PaddlePaddle/PaddleOCR
+  LaMa 背景修复模型（按需下载）     Apache License 2.0    https://github.com/advimman/lama
+  ArtCNN 2× 轻量超分辨率模型        MIT License           https://github.com/Artoriuz/ArtCNN
+  SPAN 2× 超分辨率模型             Apache License 2.0    https://github.com/hongyuanyu/SPAN
+  Real-CUGAN v3 2× 超分辨率模型    MIT License           https://github.com/bilibili/ailab
+
+## 内嵌浏览器
+
+  JCEF / jcefmaven                BSD 3-Clause          https://github.com/jcefmaven/jcefmaven
+  Chromium Embedded Framework      BSD 3-Clause          https://bitbucket.org/chromiumembedded/cef
+  Chromium                         BSD 3-Clause + 第三方   https://www.chromium.org
+  JOGL / GlueGen                   BSD 3-Clause          https://jogamp.org
+
+  Chromium 及其依赖的完整许可清单随内核一起分发，见 jcef-bundle/LICENSE.txt
+  以及运行时的 runtime/legal/ 目录。
+
+## 字体
+
+  Inter                            SIL Open Font License 1.1（随包见 resources/fonts/Inter-OFL.txt）
+                                                         https://github.com/rsms/inter
+  得意黑 Smiley Sans               SIL Open Font License 1.1（随包见 resources/fonts/SmileySans-OFL.txt）
+                                                         https://github.com/atelier-anchor/smiley-sans
+  MiSans                           小米《MiSans 字体知识产权许可协议》（免费商用，非开源，不适用 Apache 2.0）
+                                   本软件使用了 MiSans 字体；禁止改编或单独提取字体文件再分发。
+                                                         https://hyperos.mi.com/font/
+
+## 元数据
+
+  推荐页的漫画条目元数据来自 Bangumi（bgm.tv）公开 API，版权归 Bangumi 及各作品权利人所有。
+  本程序仅做展示，不缓存、不再分发这些数据。
+
+--------------------------------------------------------------------------
+
+本程序不包含任何第三方漫画内容。用户通过自行安装的插件或配置的书库获取的内容，其版权归
+各权利人所有，与本程序无关。

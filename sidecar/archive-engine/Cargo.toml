@@ -1,0 +1,45 @@
+[package]
+name = "gamanga-archive-engine"
+version = "0.1.0"
+edition = "2021"
+description = "Native PDFium rasterizer and streaming archive engine for Gamanga"
+license = "Apache-2.0"
+
+[lib]
+name = "gamanga_archive_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+anyhow = "1.0"
+avif-parse = "2.1"
+blake3 = "1.8"
+encoding_rs = "0.8"
+fast_image_resize = "6"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+image-webp = "0.2"
+jxl-oxide = "0.12"
+pdfium-render = { version = "0.8", features = ["thread_safe"] }
+png = "0.18"
+quick-xml = "0.43"
+rav1d = { version = "1.1", default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
+rayon = "1.12"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sevenz-rust2 = { version = "0.27", default-features = false, features = ["bzip2", "zstd"] }
+yuv = "0.8"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+zune-core = "0.5"
+zune-jpeg = "0.5.19"
+
+[dev-dependencies]
+sevenz-rust2 = { version = "0.27", default-features = false, features = ["bzip2", "zstd", "compress", "util"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.52", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_NetManagement",
+    "Win32_NetworkManagement_WNet",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Memory",
+] }

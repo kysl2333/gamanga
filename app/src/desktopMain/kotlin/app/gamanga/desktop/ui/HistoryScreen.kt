@@ -59,6 +59,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import app.gamanga.desktop.core.filterHistoryForMode
 import app.gamanga.desktop.core.suspendRunCatching
 import app.gamanga.desktop.data.AppGraph
 import app.gamanga.desktop.data.CoverCache
@@ -137,8 +138,13 @@ fun HistoryScreen(
     onOpenBrowser: (url: String, domain: String) -> Unit,
     /** 下载管理器：详情面板的「已缓存」标记与选章下载都读它。 */
     downloadManager: DownloadManager = AppGraph.downloadManager,
+    /** 纯本地看书模式下仅展示并清理本地与局域网自建书库历史，不触碰线上源记录。 */
+    pureLocalMode: Boolean = false,
 ) {
-    val entries by repository.history.collectAsState()
+    val rawEntries by repository.history.collectAsState()
+    val entries = remember(rawEntries, pureLocalMode) {
+        filterHistoryForMode(rawEntries, pureLocalMode)
+    }
     var period by remember { mutableStateOf("全部记录") }
     val visibleEntries = remember(entries, period) {
         val now = System.currentTimeMillis()
@@ -398,7 +404,11 @@ fun HistoryScreen(
                             .primaryPress {
                                 showClearAllConfirm = false
                                 val coverUrls = entries.mapNotNull { it.coverUrl }.filter { it.isNotBlank() }
-                                repository.clearAllProgress()
+                                if (pureLocalMode) {
+                                    entries.forEach { repository.deleteProgress(it.mangaId) }
+                                } else {
+                                    repository.clearAllProgress()
+                                }
                                 if (coverUrls.isNotEmpty()) {
                                     scope.launch {
                                         withContext(Dispatchers.IO) {

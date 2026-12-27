@@ -864,7 +864,7 @@ class MangaUpscaleTest {
         assertEquals(192, d2g.tileSize)
         assertTrue(d2g.lowVramPacing)
 
-        // 512 MB UMA：共享内存充裕时保留 GPU 推理但收敛 tile=192 并开启 lowVramPacing；极低共享预算时安全熔断
+        // 512 MB UMA：共享内存充裕时保留 GPU 推理并收敛 tile=192、严格串行且开放安全 1 页预取；极低共享预算时安全熔断并禁预取
         val dUma = LocalOcrClient.decideUpscaleExecution(
             requestedGpu = true,
             requestedTileSize = 0,
@@ -888,6 +888,7 @@ class MangaUpscaleTest {
         )
         assertFalse(dUmaLow.useGpu)
         assertTrue(dUmaLow.vramFallback)
+        assertTrue(dUmaLow.disablePrefetch)
         assertFalse(dUmaLow.allowCpuFallback)
 
         // 3072 MB 独显：Real-CUGAN 上限 256 并开启 lowVramPacing
@@ -1035,7 +1036,7 @@ class MangaUpscaleTest {
             ),
         )
 
-        // 2. AMD 2GB UMA + 15253MB 共享预算：ArtCNN 保持 512 流畅；Real-CUGAN 严格串行+禁预取+禁 CPU 死算
+        // 2. AMD 2GB UMA + 15253MB 共享预算：ArtCNN 保持 512 流畅；Real-CUGAN 严格串行、健康时放行 1 页预取并禁 CPU 死算
         val amdArt = LocalOcrClient.decideUpscaleExecution(
             requestedGpu = true,
             requestedTileSize = 0,
@@ -1069,7 +1070,7 @@ class MangaUpscaleTest {
         assertFalse(amdHeavy.allowCpuFallback)
         assertNull(amdHeavy.availableVramMb)
 
-        // 3. 共享预算低于 1536 MiB 时核显高精度触发熔断但不回退 CPU
+        // 3. 共享预算低于 1536 MiB 时核显高精度触发熔断、禁用预取且不回退 CPU
         val amdHeavyLow = LocalOcrClient.decideUpscaleExecution(
             requestedGpu = true,
             requestedTileSize = 0,
@@ -1081,7 +1082,24 @@ class MangaUpscaleTest {
         )
         assertFalse(amdHeavyLow.useGpu)
         assertTrue(amdHeavyLow.vramFallback)
+        assertTrue(amdHeavyLow.disablePrefetch)
         assertFalse(amdHeavyLow.allowCpuFallback)
+
+        // 3b. 核显高精度预取：健康时放行（由 ReaderScreen 限 1 页 + 串行锁保护），进入显存/驱动节流冷却后立即禁用
+        LocalOcrClient.resetUpscaleVramCooldownForTest()
+        try {
+            LocalOcrClient.setIntegratedGpuDetectedForTest(true)
+            assertFalse(MangaUpscaleService.isPrefetchBlocked(UpscaleModelId.REAL_CUGAN_2X))
+            assertFalse(MangaUpscaleService.isPrefetchBlocked(UpscaleModelId.ARTCNN_C4F32_2X))
+            LocalOcrClient.recordUpscaleVramFallbackForTest(
+                cooldownMs = 60_000L,
+                requiredMinMb = LocalOcrClient.requiredMinVramMb(range255 = true, isUltraLight = false),
+            )
+            assertTrue(MangaUpscaleService.isPrefetchBlocked(UpscaleModelId.REAL_CUGAN_2X))
+            assertFalse(MangaUpscaleService.isPrefetchBlocked(UpscaleModelId.ARTCNN_C4F32_2X))
+        } finally {
+            LocalOcrClient.resetUpscaleVramCooldownForTest()
+        }
 
         // 4. 全性能设备自适应内存池与渲染后端三态及软渲染旁路抗摩尔纹
         assertEquals(112L * mib, MangaUpscaleService.computeAdaptiveUpscaleCacheBytes(8L * gib))
@@ -1121,5 +1139,69 @@ class MangaUpscaleTest {
                 softwareRender = false,
             ),
         )
+    }
+
+    @Test
+    fun highPrecisionUpscaleRequiresGpuAndVulkanRunnerGuardsBlackwellAndCircuitBreaker() {
+        assertTrue(UpscaleModelId.REAL_CUGAN_2X.requiresGpu)
+        assertFalse(UpscaleModelId.ARTCNN_C4F32_2X.requiresGpu)
+
+        assertTrue(
+            MangaUpscalePluginManager.isHighPrecisionGpuAvailable(
+                gpuAcceleration = true,
+                cpuSafeMode = false,
+                hasHardwareGpu = true,
+            ),
+        )
+        assertFalse(
+            MangaUpscalePluginManager.isHighPrecisionGpuAvailable(
+                gpuAcceleration = false,
+                cpuSafeMode = false,
+                hasHardwareGpu = true,
+            ),
+        )
+        assertFalse(
+            MangaUpscalePluginManager.isHighPrecisionGpuAvailable(
+                gpuAcceleration = true,
+                cpuSafeMode = true,
+                hasHardwareGpu = true,
+            ),
+        )
+        assertFalse(
+            MangaUpscalePluginManager.isHighPrecisionGpuAvailable(
+                gpuAcceleration = true,
+                cpuSafeMode = false,
+                hasHardwareGpu = false,
+            ),
+        )
+
+        assertTrue(RealCuganVulkanRunner.isNvidiaBlackwell50Series("NVIDIA GeForce RTX 5090"))
+        assertTrue(RealCuganVulkanRunner.isNvidiaBlackwell50Series("NVIDIA GeForce RTX 5070 Ti"))
+        assertFalse(RealCuganVulkanRunner.isNvidiaBlackwell50Series("NVIDIA RTX 5000 Ada Generation"))
+        assertFalse(RealCuganVulkanRunner.isNvidiaBlackwell50Series("NVIDIA GeForce RTX 4070 Ti"))
+        assertFalse(RealCuganVulkanRunner.isNvidiaBlackwell50Series("AMD Radeon(TM) Graphics"))
+        assertFalse(RealCuganVulkanRunner.isNvidiaBlackwell50Series(null))
+
+        assertTrue(RealCuganVulkanRunner.isAmdIntegratedApu("AMD Radeon(TM) Graphics"))
+        assertTrue(RealCuganVulkanRunner.isAmdIntegratedApu("AMD Radeon 780M Graphics"))
+        assertTrue(RealCuganVulkanRunner.isAmdIntegratedApu("AMD Radeon 890M Graphics"))
+        assertTrue(RealCuganVulkanRunner.isAmdIntegratedApu("AMD Radeon(TM) 8060S Graphics"))
+        assertTrue(RealCuganVulkanRunner.isAmdIntegratedApu("AMD Radeon(TM) Vega 8 Graphics"))
+        assertFalse(RealCuganVulkanRunner.isAmdIntegratedApu("AMD Radeon RX 6600"))
+        assertFalse(RealCuganVulkanRunner.isAmdIntegratedApu("AMD Radeon RX 6600 Graphics"))
+        assertFalse(RealCuganVulkanRunner.isAmdIntegratedApu("AMD Radeon RX 7800 XT"))
+        assertFalse(RealCuganVulkanRunner.isAmdIntegratedApu("AMD Radeon RX Vega 56"))
+        assertFalse(RealCuganVulkanRunner.isAmdIntegratedApu("NVIDIA GeForce RTX 4070 Ti"))
+        assertFalse(RealCuganVulkanRunner.isAmdIntegratedApu(null))
+
+        assertEquals(200, RealCuganVulkanRunner.resolveTileSize(isIntegratedUma = true))
+        assertEquals(0, RealCuganVulkanRunner.resolveTileSize(isIntegratedUma = false))
+
+        RealCuganVulkanRunner.resetCircuitBreakerForTest()
+        assertFalse(RealCuganVulkanRunner.isCircuitBroken())
+        RealCuganVulkanRunner.tripCircuitBreaker("test failure")
+        assertTrue(RealCuganVulkanRunner.isCircuitBroken())
+        RealCuganVulkanRunner.resetCircuitBreakerForTest()
+        assertFalse(RealCuganVulkanRunner.isCircuitBroken())
     }
 }

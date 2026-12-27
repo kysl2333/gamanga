@@ -44,11 +44,11 @@ cargo build --locked --workspace --release --lib --bin gamanga-ocr-worker
 <PluginRoot>\translate\bin\gamanga-ocr-worker.exe
 ```
 
-完成后在 Gamanga「设置 → 插件 → 本地 OCR 与智能擦除」点击「刷新」即可识别就绪。
+完成后在 Gamanga「设置 → 扩展 → AI 与扩展 → 本地 OCR 与智能擦除」点击「刷新」即可识别就绪。
 
 ## 杀毒软件兼容与防闪退加固机制
 
 1. **进程内 DLL 零子进程架构（已默认启用）**：应用优先通过 Panama FFM 加载 `gamanga_ai_core.dll`，不再派生外部 `.exe` 子进程或使用 stdin/stdout 管道，从根源消除 360 安全卫士等 HIPS 的「Java Webshell / 异常子进程」启发式误报。
 2. **DLL 搜索路径与多 GPU 执行提供程序探测**：加载前调用 Win32 `SetDllDirectoryW` 并预加载同目录 `DirectML.dll` / `onnxruntime_providers_shared.dll` / 可选 `onnxruntime_providers_nv_tensorrt_rtx.dll`，避免命中 `System32` 旧版 DLL；默认按 `DirectML → WebGPU → CPU` 顺序探测（显式启用 `.error_on_failure()` 防止 ORT 静默回退 CPU 误报 GPU），支持通过环境变量 `GAMANGA_ORT_GPU_EP`（`directml` / `webgpu` / `nvrtx` / `auto`）自定义优先序。
 3. **FFI Panic 隔离与 GPU 闪退熔断哨兵**：Rust 所有 `extern "C"` 导出入口均由 `std::panic::catch_unwind` 包裹并带 Mutex 中毒自愈，绝不跨 FFI 拖垮 JVM；首次 GPU 推理前写入 `plugins/translate/gpu_inflight.flag` 并在返回后立即清除，若遇异常显卡驱动导致硬崩溃，下次启动自动切入 CPU 兼容模式（`gpu_safe_mode.flag`）避免陷入打开即闪退的死循环。
-4. **ABI v3 零磁盘内存缓冲与分格导览通道**：`gamanga_ai_abi_version()` 当前为 `3`，在保留 ABI v1 `gamanga_ai_call` 文件协议与 ABI v2 `gamanga_ai_upscale_mem` / `gamanga_ai_analyze_mem` / `gamanga_ai_free_buf` / `gamanga_ai_debug_live_buf_allocs` 向后兼容的基础上，新增 `gamanga_ai_detect_panels_mem`，支持编码原图内存直传分格检测：优先加载可选模型 `<PluginRoot>\translate\models\panel\panel_detector.onnx`（原生支持 RF-DETR `dets`/`labels` 双输出并基于文字框纵横比推断 `suggested_rtl`，同时兼容标准 YOLO 单张量输出），未安装模型或检测为空时自动回退内置泛洪轮廓 + X-Y 缝隙切分算法，并按 RTL / LTR 翻页方向完成递归 XY-Cut 与拓扑阅读序排序。
+4. **ABI v4 零磁盘内存缓冲、可取消超分与 DirectML 独立异步计算队列**：`gamanga_ai_abi_version()` 当前为 `4`，在保留 ABI v1 `gamanga_ai_call` 文件协议、ABI v2 `gamanga_ai_upscale_mem` / `gamanga_ai_analyze_mem` / `gamanga_ai_free_buf` / `gamanga_ai_debug_live_buf_allocs` 与 ABI v3 `gamanga_ai_detect_panels_mem`（可选 RF-DETR `panel_detector.onnx` 双输出 + 泛洪轮廓/XY-Cut 回退）向后兼容的基础上，新增协作取消入口 `gamanga_ai_cancel_upscale` 与 `dml_compute.rs`（纯 Win64 COM FFI 经 `OrtDmlApi::SessionOptionsAppendExecutionProvider_DML1` 将 DirectML 会话挂载到独立硬件 `D3D12_COMMAND_LIST_TYPE_COMPUTE` 异步计算队列，隔离 Windows DWM/Skiko/RDP 3D 渲染管线并防核显驱动 TDR，失败时自动无损回退默认 DirectML EP）。

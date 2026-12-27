@@ -1,3 +1,4 @@
+pub mod dml_compute;
 pub mod dxgi;
 pub mod onnx_dml_fix;
 pub mod panel;

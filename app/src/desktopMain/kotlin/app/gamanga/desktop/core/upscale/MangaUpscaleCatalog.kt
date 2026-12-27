@@ -8,13 +8,14 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
-/** 漫画超分辨率内置模型选项（2 档 2× ONNX DirectML/CPU 模型，按轻到重排列）。 */
+/** 漫画超分辨率内置模型选项（轻量 ArtCNN 2× + 高精度 Real-CUGAN 2× Vulkan/DirectML）。 */
 enum class UpscaleModelId(
     val id: String,
     val label: String,
     val shortLabel: String,
     val range255: Boolean,
     val isUltraLight: Boolean = false,
+    val requiresGpu: Boolean = false,
 ) {
     ARTCNN_C4F32_2X(
         id = "artcnn_c4f32_2x",
@@ -22,6 +23,7 @@ enum class UpscaleModelId(
         shortLabel = "轻量",
         range255 = false,
         isUltraLight = true,
+        requiresGpu = false,
     ),
     REAL_CUGAN_2X(
         id = "real_cugan_2x",
@@ -29,6 +31,7 @@ enum class UpscaleModelId(
         shortLabel = "高精度",
         range255 = true,
         isUltraLight = false,
+        requiresGpu = true,
     );
 
     companion object {
@@ -75,9 +78,9 @@ object MangaUpscalePluginCatalog {
         UpscaleModelSpec(
             id = UpscaleModelId.REAL_CUGAN_2X,
             title = "高精度（Real-CUGAN 2×）",
-            badge = "画质优先",
-            description = "百万级动漫数据训练的经典 U-Net 超分（Real-CUGAN v3 2×），线条锐利且保留原画风与黑白网点，速度与画质均衡。",
-            approxSizeLabel = "5.2 MB",
+            badge = "GPU 加速",
+            description = "百万级动漫数据训练的经典 U-Net 超分（Real-CUGAN 2×），独显与兼容显卡优先走 NCNN + Vulkan，AMD 核显自动走 DirectML 独立异步计算队列防卡死（纯 CPU 模式禁用）。",
+            approxSizeLabel = "5.2–9.2 MB",
             artifact = PluginFileArtifact(
                 relativePath = "models/Real-CUGAN_v3_2x_fp32.onnx",
                 hfRepo = "lingxin07/QualityScaler-Go_models",

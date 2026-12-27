@@ -41,15 +41,37 @@ object MangaUpscalePluginManager {
 
     fun isModelInstalled(modelId: UpscaleModelId): Boolean {
         val f = resolveModelFile(modelId)
-        return f.isFile && f.length() > 0L
+        val onnxReady = f.isFile && f.length() > 0L
+        return if (modelId == UpscaleModelId.REAL_CUGAN_2X) {
+            RealCuganVulkanRunner.isInstalled(upscaleDir()) || onnxReady
+        } else {
+            onnxReady
+        }
     }
 
-    fun isModelReady(modelId: UpscaleModelId): Boolean =
-        isRuntimeReady() && isModelInstalled(modelId)
+    fun isModelReady(modelId: UpscaleModelId): Boolean {
+        if (modelId == UpscaleModelId.REAL_CUGAN_2X && RealCuganVulkanRunner.isReadyAndAllowed(upscaleDir())) {
+            return true
+        }
+        val onnxFile = resolveModelFile(modelId)
+        return isRuntimeReady() && onnxFile.isFile && onnxFile.length() > 0L
+    }
+
+    /** 高精度超分仅支持 GPU 加速（Vulkan 主力 / DirectML 兜底），纯 CPU 环境下直接禁用。 */
+    fun isHighPrecisionGpuAvailable(
+        gpuAcceleration: Boolean,
+        cpuSafeMode: Boolean,
+        hasHardwareGpu: Boolean = LocalOcrClient.cachedHardwareGpuAvailable(),
+    ): Boolean = gpuAcceleration && !cpuSafeMode && hasHardwareGpu
 
     fun installedBytes(modelId: UpscaleModelId): Long {
         val f = resolveModelFile(modelId)
-        return if (f.isFile) f.length() else 0L
+        val onnxBytes = if (f.isFile) f.length() else 0L
+        return if (modelId == UpscaleModelId.REAL_CUGAN_2X) {
+            onnxBytes + RealCuganVulkanRunner.installedBytes(upscaleDir())
+        } else {
+            onnxBytes
+        }
     }
 
     fun totalInstalledBytes(): Long =

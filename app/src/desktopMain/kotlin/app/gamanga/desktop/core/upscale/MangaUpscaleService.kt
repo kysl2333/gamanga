@@ -3,6 +3,8 @@ package app.gamanga.desktop.core.upscale
 import app.gamanga.desktop.core.AppLog
 import app.gamanga.desktop.core.translate.LocalOcrClient
 import app.gamanga.desktop.core.translate.LocalOcrNativeBridge
+import app.gamanga.desktop.core.translate.LocalOcrPackId
+import app.gamanga.desktop.core.translate.LocalOcrPluginManager
 import app.gamanga.desktop.model.DECODE_MAX_PIXELS
 import app.gamanga.desktop.model.DECODE_MAX_SIDE
 import app.gamanga.desktop.source.MediaAccess
@@ -102,6 +104,7 @@ object MangaUpscaleService {
         if (err is app.gamanga.desktop.core.translate.UpscaleGpuThrottledException) {
             clearProcessingStatus(sKey, expectedCacheGen = startCacheGen)
             reportVramFallback(model, err.availableVramMb, expectedCacheGen = startCacheGen, isGpuThrottled = true)
+            cancelPrefetchJobs()
             return
         }
         AppLog.w("Upscale", "超分推理失败 model=${model.id}: ${err.message}")
@@ -347,7 +350,9 @@ object MangaUpscaleService {
                 var jobRef: Job? = null
                 val job = scope.launch {
                     try {
-                        val useLowVramQueue = LocalOcrClient.isUpscaleLowVramPacing() || LocalOcrClient.isUpscaleVramConstrained()
+                        val useLowVramQueue = LocalOcrClient.isUpscaleLowVramPacing() ||
+                            LocalOcrClient.isUpscaleVramConstrained() ||
+                            (!model.isUltraLight && model.range255 && LocalOcrClient.cachedIntegratedGpuDetected())
                         if (useLowVramQueue) {
                             kotlinx.coroutines.delay(80L)
                         }
@@ -660,7 +665,50 @@ object MangaUpscaleService {
         promotedToForeground: AtomicBoolean,
         mediaAccess: MediaAccess,
     ): PageBitmapPayload? = withContext(Dispatchers.IO) {
+        // CONSTRAINT: 高精度（Real-CUGAN）禁止纯 CPU 推理；纯 CPU 环境直接跳过并保持原图。
+        if (model.requiresGpu) {
+            val gpuUsable = MangaUpscalePluginManager.isHighPrecisionGpuAvailable(
+                gpuAcceleration = gpuAcceleration,
+                cpuSafeMode = LocalOcrNativeBridge.gpuSentinel.isCpuSafeMode(),
+                hasHardwareGpu = LocalOcrClient.probeHardwareGpuAvailable(),
+            )
+            if (!gpuUsable) {
+                clearProcessingStatus(sKey, expectedCacheGen = startCacheGen)
+                return@withContext null
+            }
+        }
         updateStatus(sKey, UpscalePageStatus.Processing, expectedCacheGen = startCacheGen)
+        // CONSTRAINT: 高精度（Real-CUGAN）优先走 NCNN + Vulkan FP16 独立计算队列，
+        // 若 Vulkan 不可用、受硬件黑名单（如 RTX 50 系）跳过或运行时失败，则自动无缝回退 DirectML。
+        if (model == UpscaleModelId.REAL_CUGAN_2X &&
+            RealCuganVulkanRunner.isReadyAndAllowed(adapterName = RealCuganVulkanRunner.probePrimaryAdapterName())
+        ) {
+            when (
+                val attempt = tryRunRealCuganVulkan(
+                    url = url,
+                    headers = headers,
+                    model = model,
+                    allowVerticalTiling = allowVerticalTiling,
+                    maxSide = maxSide,
+                    maxPixels = maxPixels,
+                    key = key,
+                    sKey = sKey,
+                    startCacheGen = startCacheGen,
+                    mediaAccess = mediaAccess,
+                )
+            ) {
+                is VulkanAttempt.Done -> return@withContext attempt.payload
+                VulkanAttempt.Abort -> return@withContext null
+                VulkanAttempt.FallbackToDirectMl -> {
+                    if (!LocalOcrPluginManager.isPackInstalled(LocalOcrPackId.BASE_RUNTIME) ||
+                        !MangaUpscalePluginManager.resolveModelFile(model).isFile
+                    ) {
+                        updateStatus(sKey, UpscalePageStatus.Failed, expectedCacheGen = startCacheGen)
+                        return@withContext null
+                    }
+                }
+            }
+        }
         // CONSTRAINT: ABI v2+ 进程内 DLL 走全内存零磁盘通道（Rust 侧直接解码、SIMD 预降采样并直出 RGBA8888），
         // 旧版 ABI v1 DLL 或外部 .exe 回退原有临时文件通道以保持 100% 兼容。
         try {
@@ -761,6 +809,89 @@ object MangaUpscaleService {
             AppLog.w("Upscale", "超分处理异常 model=${model.id}: ${t.message}")
             updateStatus(sKey, UpscalePageStatus.Failed, expectedCacheGen = startCacheGen)
             null
+        }
+    }
+
+    private sealed interface VulkanAttempt {
+        data class Done(val payload: PageBitmapPayload) : VulkanAttempt
+        data object Abort : VulkanAttempt
+        data object FallbackToDirectMl : VulkanAttempt
+    }
+
+    private suspend fun tryRunRealCuganVulkan(
+        url: String,
+        headers: Map<String, String>,
+        model: UpscaleModelId,
+        allowVerticalTiling: Boolean,
+        maxSide: Int,
+        maxPixels: Long,
+        key: String,
+        sKey: String,
+        startCacheGen: Long,
+        mediaAccess: MediaAccess,
+    ): VulkanAttempt {
+        val tmpDir = File(System.getProperty("java.io.tmpdir"), "gamanga-upscale-tmp").apply { mkdirs() }
+        val token = UUID.randomUUID().toString().replace("-", "").take(12)
+        val prepared = prepareInputFile(url, headers, mediaAccess, tmpDir, token)
+        val ready = when (prepared) {
+            is PreparedUpscaleInput.Ready -> prepared
+            PreparedUpscaleInput.Unavailable -> {
+                updateStatus(sKey, UpscalePageStatus.Failed, expectedCacheGen = startCacheGen)
+                return VulkanAttempt.Abort
+            }
+        }
+        val inFile = ready.file
+        val outFile = File(tmpDir, "vk_out_$token.png")
+        return try {
+            val isUma = LocalOcrClient.isIntegratedGpuDetected()
+            val report = RealCuganVulkanRunner.upscaleImage(
+                inputFile = inFile,
+                outputFile = outFile,
+                expectedInputDims = ready.dims,
+                isIntegratedUma = isUma,
+            ).getOrElse { err ->
+                AppLog.w("Upscale", "NCNN-Vulkan 执行失败，将回退 DirectML：${err.message}")
+                return VulkanAttempt.FallbackToDirectMl
+            }
+            val decoded = ImageCache.decodePayloadForUpscaleFile(
+                file = outFile,
+                maxSide = maxOf(maxSide, 4096),
+                maxPixels = maxOf(maxPixels, 16_000_000L),
+                allowVerticalTiling = allowVerticalTiling,
+            )
+            if (!putCacheIfFresh(key, decoded, startCacheGen)) return VulkanAttempt.Abort
+            val downscaledFrom = ready.downscaledFrom
+            val finalStatus = if (downscaledFrom != null) {
+                UpscalePageStatus.AppliedDownscaled(
+                    origWidth = downscaledFrom.first,
+                    origHeight = downscaledFrom.second,
+                    targetWidth = ready.dims.first,
+                    targetHeight = ready.dims.second,
+                )
+            } else {
+                UpscalePageStatus.Applied
+            }
+            updateStatus(sKey, finalStatus, expectedCacheGen = startCacheGen)
+            clearVramFallback(model, expectedCacheGen = startCacheGen)
+            val sizeDesc = if (downscaledFrom != null) {
+                "downscale=${downscaledFrom.first}x${downscaledFrom.second}->${ready.dims.first}x${ready.dims.second}->${report.width}x${report.height}"
+            } else {
+                "${ready.dims.first}x${ready.dims.second}->${report.width}x${report.height}"
+            }
+            AppLog.i(
+                "Upscale",
+                "model=${model.id} provider=${report.providerUsed} $sizeDesc elapsedMs=${report.elapsedMs}",
+            )
+            VulkanAttempt.Done(decoded)
+        } catch (e: CancellationException) {
+            clearProcessingStatus(sKey, expectedCacheGen = startCacheGen)
+            throw e
+        } catch (t: Exception) {
+            AppLog.w("Upscale", "NCNN-Vulkan 结果解码失败，将回退 DirectML：${t.message}")
+            VulkanAttempt.FallbackToDirectMl
+        } finally {
+            runCatching { inFile.delete() }
+            runCatching { outFile.delete() }
         }
     }
 

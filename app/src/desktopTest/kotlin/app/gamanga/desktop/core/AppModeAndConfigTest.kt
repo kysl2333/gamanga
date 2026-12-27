@@ -43,6 +43,16 @@ class AppModeAndConfigTest {
             listOf(NavItem.LIBRARY, NavItem.FAVORITES, NavItem.LOCAL_LIBRARY, NavItem.DOWNLOADS, NavItem.STATS, NavItem.SETTINGS),
             local,
         )
+        // 纯本地模式下菜单栏定制包含「历史」候选，但默认关闭隐藏；开启后与底部 Dock 联动展示
+        assertTrue(NavItem.HISTORY in orderedDockCandidatesFor(AppModeSettings(pureLocalMode = true)))
+        assertTrue(isDockItemHidden(NavItem.HISTORY, AppModeSettings(pureLocalMode = true)))
+        val localWithHistory = visibleDockItemsFor(
+            AppModeSettings(pureLocalMode = true, pureLocalShowHistory = true),
+        )
+        assertEquals(
+            listOf(NavItem.LIBRARY, NavItem.FAVORITES, NavItem.LOCAL_LIBRARY, NavItem.HISTORY, NavItem.DOWNLOADS, NavItem.STATS, NavItem.SETTINGS),
+            localWithHistory,
+        )
 
         val localNoFav = visibleDockItemsFor(
             AppModeSettings(pureLocalMode = true, dockHiddenItems = setOf(NavItem.FAVORITES.name)),
@@ -89,6 +99,10 @@ class AppModeAndConfigTest {
         assertEquals(NavItem.LIBRARY, sanitizeNavForMode(NavItem.BROWSE, pureLocal))
         assertEquals(NavItem.LIBRARY, sanitizeNavForMode(NavItem.DISCOVER, pureLocal))
         assertEquals(NavItem.LIBRARY, sanitizeNavForMode(NavItem.HISTORY, pureLocal))
+        assertEquals(
+            NavItem.HISTORY,
+            sanitizeNavForMode(NavItem.HISTORY, pureLocal.copy(pureLocalShowHistory = true)),
+        )
         assertEquals(NavItem.FAVORITES, sanitizeNavForMode(NavItem.FAVORITES, pureLocal))
         assertEquals(NavItem.DOWNLOADS, sanitizeNavForMode(NavItem.DOWNLOADS, pureLocal))
         assertEquals(NavItem.LOCAL_LIBRARY, sanitizeNavForMode(NavItem.LOCAL_LIBRARY, pureLocal))

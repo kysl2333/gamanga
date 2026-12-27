@@ -110,4 +110,151 @@ class UpdateCheckerTest {
         assertIs<UpdateCheckOutcome.Failed>(offline)
         assertEquals(UpdateChecker.RELEASES_PAGE_URL, offline.releasesUrl)
     }
+
+    @Test
+    fun `selectUpdatePackage picks slim overlay for compatible full installs and full on schema bump`() {
+        val shaSlim = "a".repeat(64)
+        val shaFull = "b".repeat(64)
+        val manifestJson = """
+            {
+              "schema_version": 1,
+              "version": "1.7.0",
+              "compat": { "jcef_compat": 2, "ort_compat": 1, "model_compat": 1 },
+              "silent_install_args": ["/VERYSILENT", "/LAUNCHAFTERUPDATE=1"],
+              "packages": {
+                "slim-setup": { "filename": "Gamanga-1.7.0-windows-x64-slim-setup.exe", "size": 75000000, "sha256": "$shaSlim" },
+                "full-setup": { "filename": "Gamanga-1.7.0-windows-x64-full-setup.exe", "size": 520000000, "sha256": "$shaFull" }
+              }
+            }
+        """.trimIndent()
+        val manifest = requireNotNull(parseReleaseUpdateManifest(manifestJson))
+        assertEquals("1.7.0", manifest.version)
+
+        val slimInstall = requireNotNull(
+            selectUpdatePackage(installedHasFullBundles = false, installedCompat = null, manifest = manifest)
+        )
+        assertEquals(UpdatePackageTier.SLIM_SETUP, slimInstall.tier)
+        assertEquals(shaSlim, slimInstall.entry.sha256)
+
+        val fullCompat = requireNotNull(
+            selectUpdatePackage(
+                installedHasFullBundles = true,
+                installedCompat = BundleCompat(jcefCompat = 2, ortCompat = 1, modelCompat = 1),
+                manifest = manifest,
+            )
+        )
+        assertEquals(UpdatePackageTier.SLIM_SETUP, fullCompat.tier)
+
+        val fullDrift = requireNotNull(
+            selectUpdatePackage(
+                installedHasFullBundles = true,
+                installedCompat = BundleCompat(jcefCompat = 1, ortCompat = 1, modelCompat = 1),
+                manifest = manifest,
+            )
+        )
+        assertEquals(UpdatePackageTier.FULL_SETUP, fullDrift.tier)
+        assertEquals(shaFull, fullDrift.entry.sha256)
+
+        val fullUnknown = requireNotNull(
+            selectUpdatePackage(installedHasFullBundles = true, installedCompat = null, manifest = manifest)
+        )
+        assertEquals(UpdatePackageTier.FULL_SETUP, fullUnknown.tier)
+    }
+
+    @Test
+    fun `parseReleaseUpdateManifest enforces schema version silent arg allowlist safe filename and bom`() {
+        val sha = "c".repeat(64)
+        val badSchema = """
+            {
+              "schema_version": 2,
+              "version": "1.7.0",
+              "compat": { "jcef_compat": 1, "ort_compat": 1, "model_compat": 1 },
+              "packages": { "full-setup": { "filename": "ok.exe", "size": 10, "sha256": "$sha" } }
+            }
+        """.trimIndent()
+        assertEquals(null, parseReleaseUpdateManifest(badSchema))
+
+        val badSilentArg = """
+            {
+              "schema_version": 1,
+              "version": "1.7.0",
+              "compat": { "jcef_compat": 1, "ort_compat": 1, "model_compat": 1 },
+              "silent_install_args": ["/VERYSILENT", "/DIR=C:\\Evil"],
+              "packages": { "full-setup": { "filename": "ok.exe", "size": 10, "sha256": "$sha" } }
+            }
+        """.trimIndent()
+        assertEquals(null, parseReleaseUpdateManifest(badSilentArg))
+
+        val badFilename = """
+            {
+              "schema_version": 1,
+              "version": "1.7.0",
+              "compat": { "jcef_compat": 1, "ort_compat": 1, "model_compat": 1 },
+              "packages": { "full-setup": { "filename": "C:evil.exe", "size": 10, "sha256": "$sha" } }
+            }
+        """.trimIndent()
+        assertEquals(null, parseReleaseUpdateManifest(badFilename))
+
+        val fullOnly = requireNotNull(
+            parseReleaseUpdateManifest(
+                """
+                {
+                  "schema_version": 1,
+                  "version": "1.7.0",
+                  "compat": { "jcef_compat": 1, "ort_compat": 1, "model_compat": 1 },
+                  "packages": { "full-setup": { "filename": "Gamanga-full-setup.exe", "size": 100, "sha256": "$sha" } }
+                }
+                """.trimIndent()
+            )
+        )
+        val compatFallback = requireNotNull(
+            selectUpdatePackage(
+                installedHasFullBundles = true,
+                installedCompat = BundleCompat(1, 1, 1),
+                manifest = fullOnly,
+            )
+        )
+        assertEquals("slim_missing_fallback_full", compatFallback.reason)
+
+        val bomCompat = parseBundleCompat("\uFEFF{\"jcef_compat\":1,\"ort_compat\":1,\"model_compat\":1}")
+        assertEquals(BundleCompat(1, 1, 1), bomCompat)
+
+        val reservedDevice = """
+            {
+              "schema_version": 1,
+              "version": "1.7.0",
+              "compat": { "jcef_compat": 1, "ort_compat": 1, "model_compat": 1 },
+              "packages": { "full-setup": { "filename": "NUL.exe", "size": 10, "sha256": "$sha" } }
+            }
+        """.trimIndent()
+        assertEquals(null, parseReleaseUpdateManifest(reservedDevice))
+
+        val reservedDeviceSpaced = """
+            {
+              "schema_version": 1,
+              "version": "1.7.0",
+              "compat": { "jcef_compat": 1, "ort_compat": 1, "model_compat": 1 },
+              "packages": { "full-setup": { "filename": "NUL .exe", "size": 10, "sha256": "$sha" } }
+            }
+        """.trimIndent()
+        assertEquals(null, parseReleaseUpdateManifest(reservedDeviceSpaced))
+
+        val stringCompat = parseBundleCompat("""{"jcef_compat":"1","ort_compat":1,"model_compat":1}""")
+        assertEquals(null, stringCompat)
+
+        val nullSilentArgs = requireNotNull(
+            parseReleaseUpdateManifest(
+                """
+                {
+                  "schema_version": 1,
+                  "version": "1.7.0",
+                  "compat": { "jcef_compat": 1, "ort_compat": 1, "model_compat": 1 },
+                  "silent_install_args": null,
+                  "packages": { "full-setup": { "filename": "Gamanga-full-setup.exe", "size": 100, "sha256": "$sha" } }
+                }
+                """.trimIndent()
+            )
+        )
+        assertEquals(emptyList(), nullSilentArgs.silentInstallArgs)
+    }
 }

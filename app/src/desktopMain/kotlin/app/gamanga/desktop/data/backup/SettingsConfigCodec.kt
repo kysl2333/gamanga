@@ -66,6 +66,7 @@ object SettingsSectionDefaults {
         AppModeSettings.KEY_SEARCH_AS_SECONDARY_PAGE to "0",
         AppModeSettings.KEY_DOCK_HIDDEN_ITEMS to "",
         AppModeSettings.KEY_DOCK_ORDER to "",
+        AppModeSettings.KEY_PURE_LOCAL_SHOW_HISTORY to "0",
         AppMotionStore.PREF_MOTION_MODE to MotionMode.OFF.key,
         AppThemeStore.PREF_THEME_MODE to AppThemeMode.SYSTEM.key,
         AppThemeStore.PREF_ACCENT_PALETTE to AppAccentPalette.SKY_BLUE.key,
@@ -145,6 +146,7 @@ object SettingsConfigCodec {
         add(AppModeSettings.KEY_SEARCH_AS_SECONDARY_PAGE)
         add(AppModeSettings.KEY_DOCK_HIDDEN_ITEMS)
         add(AppModeSettings.KEY_DOCK_ORDER)
+        add(AppModeSettings.KEY_PURE_LOCAL_SHOW_HISTORY)
         add(UpdateChecker.PREF_AUTO_CHECK)
         // 书库与缓存参数（不含本机路径）
         add(PageDiskCache.PREF_MAX_MB)
@@ -405,6 +407,7 @@ private val APP_MODE_KEYS = setOf(
     AppModeSettings.KEY_SEARCH_AS_SECONDARY_PAGE,
     AppModeSettings.KEY_DOCK_HIDDEN_ITEMS,
     AppModeSettings.KEY_DOCK_ORDER,
+    AppModeSettings.KEY_PURE_LOCAL_SHOW_HISTORY,
 )
 
 private val APP_MOTION_KEYS = setOf(

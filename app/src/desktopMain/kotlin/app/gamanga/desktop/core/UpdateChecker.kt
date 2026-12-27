@@ -4,12 +4,18 @@ import app.gamanga.desktop.source.Http
 import app.gamanga.desktop.source.HttpException
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.longOrNull
 import java.awt.Desktop
+import java.io.File
 import java.net.URI
+import java.util.Locale
 
 sealed interface UpdateCheckOutcome {
     data class UpToDate(
@@ -44,6 +50,174 @@ data class ConditionalUpdateResult(
     val outcome: UpdateCheckOutcome,
     val etag: String? = null,
 )
+
+data class BundleCompat(
+    val jcefCompat: Int,
+    val ortCompat: Int,
+    val modelCompat: Int,
+)
+
+data class UpdatePackageEntry(
+    val filename: String,
+    val size: Long,
+    val sha256: String,
+)
+
+data class ReleaseUpdateManifest(
+    val version: String,
+    val compat: BundleCompat,
+    val packages: Map<String, UpdatePackageEntry>,
+    val silentInstallArgs: List<String>,
+)
+
+enum class UpdatePackageTier {
+    SLIM_SETUP,
+    FULL_SETUP,
+}
+
+data class UpdatePackageSelection(
+    val tier: UpdatePackageTier,
+    val entry: UpdatePackageEntry,
+    val reason: String,
+)
+
+private val SHA256_HEX_REGEX = Regex("^[0-9a-fA-F]{64}$")
+private val INVALID_WIN_FILENAME_CHARS = Regex("[<>:\"|?*\\u0000-\\u001F]")
+private val WIN_RESERVED_DEVICE_NAMES = setOf(
+    "CON", "PRN", "AUX", "NUL",
+    "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+    "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+)
+private val ALLOWED_SILENT_INSTALL_ARGS = setOf(
+    "/VERYSILENT",
+    "/SUPPRESSMSGBOXES",
+    "/NORESTART",
+    "/CLOSEAPPLICATIONS",
+    "/SP-",
+    "/LAUNCHAFTERUPDATE=1",
+    "/LAUNCHAFTERUPDATE=0",
+)
+
+private fun JsonObject.strictInt(key: String): Int? {
+    val prim = this[key] as? JsonPrimitive ?: return null
+    if (prim.isString) return null
+    return prim.intOrNull
+}
+
+private fun JsonObject.strictLong(key: String): Long? {
+    val prim = this[key] as? JsonPrimitive ?: return null
+    if (prim.isString) return null
+    return prim.longOrNull
+}
+
+private fun isSafePackageFilename(filename: String): Boolean {
+    if (filename.isBlank()) return false
+    if (filename.contains('/') || filename.contains('\\') || filename.contains("..")) return false
+    if (INVALID_WIN_FILENAME_CHARS.containsMatchIn(filename)) return false
+    if (filename.endsWith('.') || filename.endsWith(' ')) return false
+    val baseName = filename.substringBefore('.').trimEnd(' ').uppercase(Locale.ROOT)
+    if (baseName in WIN_RESERVED_DEVICE_NAMES) return false
+    return true
+}
+
+internal fun parseBundleCompat(jsonText: String): BundleCompat? {
+    val clean = jsonText.removePrefix("\uFEFF")
+    val root = runCatching { Json.parseToJsonElement(clean).jsonObject }.getOrNull() ?: return null
+    val jcef = root.strictInt("jcef_compat") ?: return null
+    val ort = root.strictInt("ort_compat") ?: return null
+    val model = root.strictInt("model_compat") ?: return null
+    if (jcef <= 0 || ort <= 0 || model <= 0) return null
+    return BundleCompat(jcefCompat = jcef, ortCompat = ort, modelCompat = model)
+}
+
+internal fun parseReleaseUpdateManifest(jsonText: String): ReleaseUpdateManifest? {
+    val clean = jsonText.removePrefix("\uFEFF")
+    val root = runCatching { Json.parseToJsonElement(clean).jsonObject }.getOrNull() ?: return null
+    if (root.strictInt("schema_version") != 1) return null
+    val version = root.str("version") ?: return null
+    val compatObj = root["compat"] as? JsonObject ?: return null
+    val jcef = compatObj.strictInt("jcef_compat") ?: return null
+    val ort = compatObj.strictInt("ort_compat") ?: return null
+    val model = compatObj.strictInt("model_compat") ?: return null
+    if (jcef <= 0 || ort <= 0 || model <= 0) return null
+
+    val pkgsObj = root["packages"] as? JsonObject ?: return null
+    val parsedPackages = buildMap {
+        for ((key, el) in pkgsObj) {
+            val obj = el as? JsonObject ?: continue
+            val filename = obj.str("filename") ?: continue
+            if (!isSafePackageFilename(filename)) continue
+            val size = obj.strictLong("size") ?: continue
+            val sha256 = obj.str("sha256")?.lowercase() ?: continue
+            if (size <= 0L || !SHA256_HEX_REGEX.matches(sha256)) continue
+            put(key, UpdatePackageEntry(filename = filename, size = size, sha256 = sha256))
+        }
+    }
+    if (parsedPackages.isEmpty()) return null
+
+    // CONSTRAINT: 远端 silent_install_args 必须逐项命中本地白名单，严禁透传未知 Inno Setup 指令（如 /DIR= 或 /LOADINF=）。
+    val silentArgsEl = root["silent_install_args"]
+    val silentArgs = if (silentArgsEl == null || silentArgsEl is JsonNull) {
+        emptyList()
+    } else {
+        val arr = silentArgsEl as? JsonArray ?: return null
+        val validated = ArrayList<String>(arr.size)
+        for (item in arr) {
+            val prim = item as? JsonPrimitive ?: return null
+            if (!prim.isString) return null
+            val arg = prim.contentOrNull?.trim().orEmpty()
+            if (arg !in ALLOWED_SILENT_INSTALL_ARGS) return null
+            validated.add(arg)
+        }
+        validated
+    }
+
+    return ReleaseUpdateManifest(
+        version = version,
+        compat = BundleCompat(jcefCompat = jcef, ortCompat = ort, modelCompat = model),
+        packages = parsedPackages,
+        silentInstallArgs = silentArgs,
+    )
+}
+
+/**
+ * 为精简版与完整版统一选择最小安全安装包：
+ * - 精简版安装优先使用 `slim-setup`；
+ * - 完整版安装当本地 `bundle-compat.json` 与远端 `compat` 完全一致时，直接用 `slim-setup` 原地覆盖；
+ * - 完整版底座版本缺失或任一兼容号升级时，自动回退 `full-setup` 防止 ABI/模型漂移。
+ */
+internal fun selectUpdatePackage(
+    installedHasFullBundles: Boolean,
+    installedCompat: BundleCompat?,
+    manifest: ReleaseUpdateManifest,
+): UpdatePackageSelection? {
+    val slim = manifest.packages["slim-setup"]
+    val full = manifest.packages["full-setup"]
+    if (!installedHasFullBundles) {
+        if (slim != null) {
+            return UpdatePackageSelection(UpdatePackageTier.SLIM_SETUP, slim, "slim_in_place")
+        }
+        return full?.let { UpdatePackageSelection(UpdatePackageTier.FULL_SETUP, it, "slim_missing_fallback_full") }
+    }
+    if (installedCompat != null && installedCompat == manifest.compat) {
+        if (slim != null) {
+            return UpdatePackageSelection(UpdatePackageTier.SLIM_SETUP, slim, "full_compat_slim_overlay")
+        }
+        return full?.let { UpdatePackageSelection(UpdatePackageTier.FULL_SETUP, it, "slim_missing_fallback_full") }
+    }
+    return full?.let { UpdatePackageSelection(UpdatePackageTier.FULL_SETUP, it, "full_compat_changed_or_unknown") }
+}
+
+internal fun detectInstalledFullBundles(appDir: File): Boolean =
+    File(appDir, "jcef-bundle/libcef.dll").isFile ||
+        File(appDir, "plugins/translate/bin/onnxruntime.dll").isFile
+
+internal fun readInstalledBundleCompat(appDir: File): BundleCompat? {
+    val file = File(appDir, "bundle-compat.json")
+    if (!file.isFile) return null
+    val text = runCatching { file.readText(Charsets.UTF_8) }.getOrNull() ?: return null
+    return parseBundleCompat(text)
+}
 
 /**
  * 语义化版本比较：`target > current` 返回正数，相等返回 0，`target < current` 返回负数。

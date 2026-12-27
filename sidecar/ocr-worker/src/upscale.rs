@@ -41,12 +41,13 @@ const ULTRA_LIGHT_UMA_MIN_SHARED_BYTES: u64 = 768 * MIB;
 const GPU_FIRST_TILE_THRASH_MS: u128 = 5500;
 const GPU_SUBSEQUENT_TILE_THRASH_MS: u128 = 2500;
 const GPU_PAGE_CUMULATIVE_THRASH_MS: u128 = 9000;
-const GPU_UMA_HEAVY_FIRST_TILE_THRASH_MS: u128 = 1900;
-const GPU_UMA_HEAVY_SLOW_TILE_MS: u128 = 900;
-const GPU_UMA_HEAVY_HARD_TILE_MS: u128 = 1600;
+const GPU_UMA_HEAVY_FIRST_TILE_THRASH_MS: u128 = 1600;
+const GPU_UMA_HEAVY_SLOW_TILE_MS: u128 = 850;
+const GPU_UMA_HEAVY_HARD_TILE_MS: u128 = 1350;
 const GPU_UMA_HEAVY_PAGE_MIN_MS: u128 = 8000;
 const GPU_UMA_HEAVY_PAGE_PER_TILE_MS: u128 = 180;
 const GPU_UMA_HEAVY_PAGE_MAX_MS: u128 = 24000;
+const UMA_HEAVY_REAL_CUGAN_TILE: u32 = 192;
 const GPU_SMALL_TILE_YIELD_MS: u64 = 12;
 const GPU_VRAM_PRECHECK_COOLDOWN_SECS: u64 = 30;
 const GPU_THRASH_COOLDOWN_SECS: u64 = 60;
@@ -202,11 +203,9 @@ pub(crate) fn compute_uma_heavy_page_budget_ms(total_tiles: usize) -> u128 {
 }
 
 pub(crate) fn compute_adaptive_uma_yield_ms(tile_ms: u128) -> u64 {
-    if tile_ms < 60 {
-        0
-    } else {
-        (tile_ms / 8).clamp(4, 24) as u64
-    }
+    // CONSTRAINT: Keep a light inter-tile yield on UMA heavy models even when DirectML runs on
+    // the hardware Async Compute queue so shared DDR bandwidth never starves DWM/RDP or Skiko.
+    (tile_ms / 10).clamp(2, 12) as u64
 }
 
 pub(crate) fn is_gpu_tile_thrashing_for(
@@ -502,7 +501,7 @@ impl UpscalePipeline {
                 tile = tile.min(cap);
             }
             if integrated_heavy {
-                tile = tile.min(192);
+                tile = tile.min(UMA_HEAVY_REAL_CUGAN_TILE);
             }
         }
         let pad = tile_pad.clamp(4, 32);
@@ -2661,21 +2660,23 @@ mod tests {
         // Non-UMA GPU uses 5500 / 2500 / 9000 thresholds
         assert!(!is_gpu_tile_thrashing_for(1, 1500, 3000, true, false, 16, 1));
         assert!(is_gpu_tile_thrashing_for(1, 2600, 3000, true, false, 16, 1));
-        // UMA heavy tolerates single 950ms spike, trips on 2 consecutive slow tiles or >1600ms
-        assert!(!is_gpu_tile_thrashing_for(1, 950, 1500, true, true, 70, 1));
-        assert!(is_gpu_tile_thrashing_for(2, 950, 2500, true, true, 70, 2));
-        assert!(is_gpu_tile_thrashing_for(1, 1650, 2500, true, true, 70, 1));
-        assert!(!is_gpu_tile_thrashing_for(0, 1800, 1800, true, true, 70, 0));
-        assert!(is_gpu_tile_thrashing_for(0, 1950, 1950, true, true, 70, 0));
-        // Dynamic page budget scales with tile count without prematurely killing normal 70-tile pages
+        // UMA heavy tolerates single 900ms spike, trips on 2 consecutive slow tiles or >1350ms
+        assert!(!is_gpu_tile_thrashing_for(1, 900, 1500, true, true, 120, 1));
+        assert!(is_gpu_tile_thrashing_for(2, 900, 2500, true, true, 120, 2));
+        assert!(is_gpu_tile_thrashing_for(1, 1400, 2500, true, true, 120, 1));
+        assert!(!is_gpu_tile_thrashing_for(0, 1500, 1500, true, true, 120, 0));
+        assert!(is_gpu_tile_thrashing_for(0, 1650, 1650, true, true, 120, 0));
+        // Dynamic page budget scales with tile count without prematurely killing normal pages
         assert_eq!(compute_uma_heavy_page_budget_ms(70), 12_600);
+        assert_eq!(compute_uma_heavy_page_budget_ms(150), 24_000);
         assert!(!is_gpu_tile_thrashing_for(60, 150, 9_000, true, true, 70, 0));
         assert!(is_gpu_tile_thrashing_for(60, 150, 13_000, true, true, 70, 0));
         assert!(!is_gpu_tile_thrashing_for(60, 150, 13_000, false, true, 70, 0));
-        // Adaptive yield skips sleep for sub-60ms tiles and caps at 24ms
-        assert_eq!(compute_adaptive_uma_yield_ms(40), 0);
-        assert_eq!(compute_adaptive_uma_yield_ms(80), 10);
-        assert_eq!(compute_adaptive_uma_yield_ms(400), 24);
+        // Adaptive yield keeps a light 2-12ms DDR bandwidth breather without excessive sleep overhead
+        assert_eq!(compute_adaptive_uma_yield_ms(15), 2);
+        assert_eq!(compute_adaptive_uma_yield_ms(50), 5);
+        assert_eq!(compute_adaptive_uma_yield_ms(80), 8);
+        assert_eq!(compute_adaptive_uma_yield_ms(400), 12);
     }
 
     #[test]

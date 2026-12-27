@@ -25,6 +25,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.gamanga.desktop.core.translate.LocalOcrClient
 import app.gamanga.desktop.core.translate.LocalOcrNativeBridge
 import app.gamanga.desktop.core.translate.PluginDownloadMirror
 import app.gamanga.desktop.core.upscale.MangaUpscalePluginCatalog
@@ -64,7 +65,9 @@ internal fun UpscaleSettingsCard(
         val runtimeReady: Boolean = false,
         val installedByModel: Map<UpscaleModelId, Boolean> = emptyMap(),
         val installedBytesByModel: Map<UpscaleModelId, Long> = emptyMap(),
+        val anyModelReady: Boolean = false,
         val cpuSafeMode: Boolean = false,
+        val hasHardwareGpu: Boolean = true,
     )
     val fsState by produceState(
         initialValue = UpscaleFsState(),
@@ -76,16 +79,24 @@ internal fun UpscaleSettingsCard(
             val bytesMap = UpscaleModelId.entries.associateWith { MangaUpscalePluginManager.installedBytes(it) }
             UpscaleFsState(
                 runtimeReady = MangaUpscalePluginManager.isRuntimeReady(),
-                installedByModel = bytesMap.mapValues { it.value > 0L },
+                installedByModel = UpscaleModelId.entries.associateWith { MangaUpscalePluginManager.isModelInstalled(it) },
                 installedBytesByModel = bytesMap,
+                anyModelReady = UpscaleModelId.entries.any { MangaUpscalePluginManager.isModelReady(it) },
                 cpuSafeMode = LocalOcrNativeBridge.gpuSentinel.isCpuSafeMode(),
+                hasHardwareGpu = LocalOcrClient.probeHardwareGpuAvailable(),
             )
         }
     }
     val runtimeReady = fsState.runtimeReady
     val installedByModel = fsState.installedByModel
     val anyModelInstalled = installedByModel.values.any { it }
+    val anyModelReady = fsState.anyModelReady
     val cpuSafeMode = fsState.cpuSafeMode
+    val highPrecisionGpuAvailable = MangaUpscalePluginManager.isHighPrecisionGpuAvailable(
+        gpuAcceleration = settings.gpuAcceleration,
+        cpuSafeMode = cpuSafeMode,
+        hasHardwareGpu = fsState.hasHardwareGpu,
+    )
 
     fun updateSettings(next: UpscaleSettings, toast: String? = null) {
         MangaUpscaleStore.save(next, repository)
@@ -98,10 +109,10 @@ internal fun UpscaleSettingsCard(
 
     val summaryText = when {
         settings.pluginEnabled && settings.enabled ->
-            "阅读器已开启 · ${settings.model.shortLabel} · ${if (settings.gpuAcceleration && !cpuSafeMode) "DirectML GPU" else "CPU 模式"}"
+            "阅读器已开启 · ${settings.model.shortLabel} · ${if (highPrecisionGpuAvailable) "Vulkan / DirectML GPU" else "CPU 模式"}"
         settings.pluginEnabled ->
             "总开关已开启（阅读器默认关闭，按需在 AI 面板启用）"
-        !runtimeReady -> "未启用（需先就绪 ONNX 推理底座）"
+        !runtimeReady && !anyModelReady -> "未启用（需先就绪推理底座或 Vulkan 引擎）"
         !anyModelInstalled -> "未启用（请展开下载超分模型）"
         else -> "未启用"
     }
@@ -119,7 +130,7 @@ internal fun UpscaleSettingsCard(
         headerTrailing = {
             SettingsSwitch(
                 checked = settings.pluginEnabled,
-                enabled = (runtimeReady && anyModelInstalled) || settings.pluginEnabled,
+                enabled = anyModelReady || settings.pluginEnabled,
                 onCheckedChange = { checked ->
                     val activeModel = when {
                         installedByModel[settings.model] == true -> settings.model
@@ -139,7 +150,7 @@ internal fun UpscaleSettingsCard(
     ) {
         SettingsRow(
             title = "当前使用模型",
-            help = "ArtCNN 2× 极轻适合核显；Real-CUGAN 2× 精度更高适合独显。阅读器 AI 面板也能随时切换。",
+            help = "ArtCNN 2× 极轻适合核显与 CPU；Real-CUGAN 2× 自动按显卡路由（独显优先 Vulkan、AMD 核显直连 DirectML 独立异步计算队列），纯 CPU 模式禁用。",
         ) {
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -147,12 +158,19 @@ internal fun UpscaleSettingsCard(
             ) {
                 UpscaleModelId.entries.forEach { model ->
                     val installed = installedByModel[model] == true
+                    val gpuBlocked = model.requiresGpu && !highPrecisionGpuAvailable
                     SettingsSegmented(
-                        label = if (installed) model.label else "${model.label}（未下载）",
-                        selected = settings.model == model,
+                        label = when {
+                            !installed -> "${model.label}（未下载）"
+                            gpuBlocked -> "${model.label}（需 GPU）"
+                            else -> model.label
+                        },
+                        selected = settings.model == model && !gpuBlocked,
                         onClick = {
                             if (!installed) {
                                 say("请先在下方下载「${model.label}」模型", true)
+                            } else if (gpuBlocked) {
+                                say("高精度超分仅支持 GPU 加速（Vulkan / DirectML），纯 CPU 模式请使用「轻量（ArtCNN）」", true)
                             } else {
                                 updateSettings(settings.copy(model = model), "已切换超分模型：${model.label}")
                             }
@@ -163,12 +181,16 @@ internal fun UpscaleSettingsCard(
         }
         SettingsDivider()
         SettingsRow(
-            title = "硬件加速（DirectML GPU）",
-            desc = if (cpuSafeMode) "已触发闪退保护，当前处于 CPU 兼容模式" else null,
+            title = "硬件加速（Vulkan / DirectML GPU）",
+            desc = when {
+                !fsState.hasHardwareGpu -> "未检测到可用硬件显卡，高精度超分已禁用"
+                cpuSafeMode -> "已触发闪退保护，当前处于 CPU 兼容模式（高精度已禁用）"
+                else -> null
+            },
             help = if (cpuSafeMode) {
                 "上次 GPU 推理异常中断，已自动回退 CPU；更新显卡驱动后重新开关即可恢复。"
             } else {
-                "优先用显卡加速，不可用时自动回退 CPU。"
+                "高精度按显卡自动路由（独显优先 Vulkan，AMD 核显直连 DirectML 独立异步计算队列防桌面卡死）；关闭后高精度超分不可用。"
             },
         ) {
             SettingsSwitch(
@@ -178,7 +200,18 @@ internal fun UpscaleSettingsCard(
                         LocalOcrNativeBridge.gpuSentinel.resetSafeMode()
                         refreshTick++
                     }
-                    updateSettings(settings.copy(gpuAcceleration = checked))
+                    val (nextSettings, toast) = if (!checked && settings.model.requiresGpu) {
+                        if (installedByModel[UpscaleModelId.ARTCNN_C4F32_2X] == true) {
+                            settings.copy(gpuAcceleration = false, model = UpscaleModelId.ARTCNN_C4F32_2X) to
+                                "已关闭硬件加速，高精度超分不可用，已自动切换为「轻量（ArtCNN）」"
+                        } else {
+                            settings.copy(gpuAcceleration = false, enabled = false) to
+                                "已关闭硬件加速，高精度超分不可用，已自动关闭阅读器超分"
+                        }
+                    } else {
+                        settings.copy(gpuAcceleration = checked) to null
+                    }
+                    updateSettings(nextSettings, toast)
                 },
             )
         }

@@ -524,7 +524,7 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
                         onOpenBrowser = { url, domain -> browserTarget = url to domain },
                         pendingOpenDetailId = pendingBookshelfDetailId,
                         onPendingOpenDetailConsumed = { pendingBookshelfDetailId = null },
-                        onSeeAllHistory = if (appMode.pureLocalMode) null else {
+                        onSeeAllHistory = if (appMode.pureLocalMode && app.gamanga.desktop.core.isDockItemHidden(NavItem.HISTORY, appMode)) null else {
                             { selected = NavItem.HISTORY }
                         },
                         onOpenRecommend = {
@@ -739,6 +739,7 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
                                 onRead = openReader,
                                 onOpenBrowser = { url, domain -> browserTarget = url to domain },
                                 downloadManager = AppGraph.downloadManager,
+                                pureLocalMode = appMode.pureLocalMode,
                             )
                         }
                     }

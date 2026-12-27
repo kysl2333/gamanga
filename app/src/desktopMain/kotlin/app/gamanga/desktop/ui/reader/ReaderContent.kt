@@ -395,7 +395,13 @@ internal fun PageSpread(
                             if (!moved && (abs(totalDx) > touchSlop || abs(totalDy) > touchSlop)) {
                                 moved = true
                             }
-                            val liveZoom = zoomAnimState.value
+                            val liveZoom = if (zoomInputKindState == ReaderZoomInputKind.DRAG &&
+                                !(guidedActiveState && !manualPanOverride)
+                            ) {
+                                targetZoomState
+                            } else {
+                                zoomAnimState.value
+                            }
                             val lx = panLimit(1f, baseContentWpxState * liveZoom, viewportWpxState)
                             val ly = panLimit(1f, baseContentHpxState * liveZoom, viewportHpxState)
                             if (lx > 0f || ly > 0f) {
@@ -414,7 +420,13 @@ internal fun PageSpread(
                                 swipeX += delta.x
                             }
                         }
-                        val liveZoom = zoomAnimState.value
+                        val liveZoom = if (zoomInputKindState == ReaderZoomInputKind.DRAG &&
+                            !(guidedActiveState && !manualPanOverride)
+                        ) {
+                            targetZoomState
+                        } else {
+                            zoomAnimState.value
+                        }
                         val lx = panLimit(1f, baseContentWpxState * liveZoom, viewportWpxState)
                         val ly = panLimit(1f, baseContentHpxState * liveZoom, viewportHpxState)
                         when {

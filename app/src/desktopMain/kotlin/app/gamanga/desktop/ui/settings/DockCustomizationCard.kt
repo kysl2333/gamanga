@@ -98,9 +98,13 @@ internal fun DockCustomizationCard(
     fun toggleVisibility(item: NavItem, visible: Boolean) {
         if (item in LOCKED_DOCK_ITEMS) return
         AppModeStore.update(repository) { current ->
-            val nextHidden = current.dockHiddenItems.toMutableSet()
-            if (visible) nextHidden.remove(item.name) else nextHidden.add(item.name)
-            current.copy(dockHiddenItems = nextHidden)
+            if (item == NavItem.HISTORY && current.pureLocalMode) {
+                current.copy(pureLocalShowHistory = visible)
+            } else {
+                val nextHidden = current.dockHiddenItems.toMutableSet()
+                if (visible) nextHidden.remove(item.name) else nextHidden.add(item.name)
+                current.copy(dockHiddenItems = nextHidden)
+            }
         }
         say(
             if (visible) "已在菜单栏显示「${item.label}」"
@@ -154,6 +158,7 @@ internal fun DockCustomizationCard(
                                 showRecommend = true,
                                 dockHiddenItems = emptySet(),
                                 dockOrder = emptyList(),
+                                pureLocalShowHistory = false,
                             )
                         }
                         say("已恢复菜单栏默认图标与排序", false)

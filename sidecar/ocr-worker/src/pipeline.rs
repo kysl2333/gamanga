@@ -143,6 +143,10 @@ fn resolve_ort_dll_path() -> Option<PathBuf> {
     None
 }
 
+pub(crate) fn resolve_ort_dll_dir() -> Option<PathBuf> {
+    resolve_ort_dll_path().and_then(|p| p.parent().map(Path::to_path_buf))
+}
+
 pub fn init_ort_runtime() -> Result<Environment> {
     let mut guard = SHARED_ORT_ENV
         .lock()
@@ -160,6 +164,29 @@ pub fn init_ort_runtime() -> Result<Environment> {
     Ok(env)
 }
 
+fn build_directml_default_session(
+    env: &Environment,
+) -> Option<ort::session::builder::SessionBuilder> {
+    let b = Session::builder(env).ok()?;
+    let b = b.with_config_entry("session.use_env_allocators", "1").ok()?;
+    let b = b
+        .with_config_entry("session.intra_op.allow_spinning", "0")
+        .ok()?;
+    let b = b.with_memory_pattern(false).ok()?;
+    let b = b.with_parallel_execution(false).ok()?;
+    let b = b
+        .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level2)
+        .ok()?;
+    b.with_execution_providers([
+        ort::ep::DirectML::default()
+            .with_device_filter(ort::ep::directml::DeviceFilter::Gpu)
+            .with_performance_preference(ort::ep::directml::PerformancePreference::HighPerformance)
+            .build()
+            .error_on_failure(),
+    ])
+    .ok()
+}
+
 // CONSTRAINT: DirectML requires memory_pattern=false and parallel_execution=false across
 // NVIDIA/AMD/Intel iGPU drivers; Level2 avoids Level3 layout transforms that reject opset 17/18 models.
 // Using `.error_on_failure()` ensures ORT never silently falls back to CPU while we report a GPU EP.
@@ -167,7 +194,7 @@ pub fn init_ort_runtime() -> Result<Environment> {
 fn build_gpu_session(
     env: &Environment,
     provider: ActiveProvider,
-) -> Option<ort::session::builder::SessionBuilder> {
+) -> Option<(ort::session::builder::SessionBuilder, bool)> {
     let b = Session::builder(env).ok()?;
     let b = b.with_config_entry("session.use_env_allocators", "1").ok()?;
     let b = b
@@ -177,19 +204,20 @@ fn build_gpu_session(
         ActiveProvider::DirectML => {
             let b = b.with_memory_pattern(false).ok()?;
             let b = b.with_parallel_execution(false).ok()?;
-            let b = b
+            let mut b = b
                 .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level2)
                 .ok()?;
-            b.with_execution_providers([
-                ort::ep::DirectML::default()
-                    .with_device_filter(ort::ep::directml::DeviceFilter::Gpu)
-                    .with_performance_preference(
-                        ort::ep::directml::PerformancePreference::HighPerformance,
-                    )
-                    .build()
-                    .error_on_failure(),
-            ])
-            .ok()
+            // CONSTRAINT: Prefer attaching DirectML over a dedicated D3D12_COMMAND_LIST_TYPE_COMPUTE
+            // queue (DML1) so heavy ML workloads never starve DWM/Skiko/RDP on the 3D/GFX queue.
+            // On failure, discard `b` and build a fresh default DirectML builder to avoid partial options state.
+            if crate::dml_compute::try_append_compute_queue_dml(
+                &mut b,
+                resolve_ort_dll_dir().as_deref(),
+            ) {
+                return Some((b, true));
+            }
+            drop(b);
+            build_directml_default_session(env).map(|b| (b, false))
         }
         ActiveProvider::WebGpu => {
             let b = b.with_memory_pattern(false).ok()?;
@@ -198,6 +226,7 @@ fn build_gpu_session(
                 .ok()?;
             b.with_execution_providers([ort::ep::WebGPU::default().build().error_on_failure()])
                 .ok()
+                .map(|b| (b, false))
         }
         ActiveProvider::NvRtx => {
             let b = b
@@ -205,6 +234,7 @@ fn build_gpu_session(
                 .ok()?;
             b.with_execution_providers([ort::ep::NVRTX::default().build().error_on_failure()])
                 .ok()
+                .map(|b| (b, false))
         }
         ActiveProvider::Cpu => None,
     }
@@ -257,17 +287,35 @@ pub(crate) fn load_session_with_fallback(
     if prefer_gpu && cfg!(target_os = "windows") {
         let probe = GpuEpPreference::from_env().probe_order();
         if let Some((&first_ep, rest_eps)) = probe.split_first() {
-            if let Some(mut b) = build_gpu_session(env, first_ep) {
+            let mut first_used_dml1 = false;
+            if let Some((mut b, used_dml1)) = build_gpu_session(env, first_ep) {
+                first_used_dml1 = used_dml1;
                 if let Ok(sess) = b.commit_from_file(path) {
                     return Ok((sess, first_ep));
+                }
+            }
+            if first_ep == ActiveProvider::DirectML && first_used_dml1 {
+                if let Some(mut b) = build_directml_default_session(env) {
+                    if let Ok(sess) = b.commit_from_file(path) {
+                        return Ok((sess, ActiveProvider::DirectML));
+                    }
                 }
             }
             if !rest_eps.is_empty() {
                 if let Ok(bytes) = std::fs::read(path) {
                     for &ep in rest_eps {
-                        if let Some(mut b) = build_gpu_session(env, ep) {
+                        let mut ep_used_dml1 = false;
+                        if let Some((mut b, used_dml1)) = build_gpu_session(env, ep) {
+                            ep_used_dml1 = used_dml1;
                             if let Ok(sess) = b.commit_from_memory(&bytes) {
                                 return Ok((sess, ep));
+                            }
+                        }
+                        if ep == ActiveProvider::DirectML && ep_used_dml1 {
+                            if let Some(mut b) = build_directml_default_session(env) {
+                                if let Ok(sess) = b.commit_from_memory(&bytes) {
+                                    return Ok((sess, ActiveProvider::DirectML));
+                                }
                             }
                         }
                     }
@@ -293,9 +341,18 @@ pub(crate) fn load_session_from_bytes_with_fallback(
 ) -> Result<(Session, ActiveProvider)> {
     if prefer_gpu && cfg!(target_os = "windows") {
         for &ep in GpuEpPreference::from_env().probe_order() {
-            if let Some(mut b) = build_gpu_session(env, ep) {
+            let mut ep_used_dml1 = false;
+            if let Some((mut b, used_dml1)) = build_gpu_session(env, ep) {
+                ep_used_dml1 = used_dml1;
                 if let Ok(sess) = b.commit_from_memory(bytes) {
                     return Ok((sess, ep));
+                }
+            }
+            if ep == ActiveProvider::DirectML && ep_used_dml1 {
+                if let Some(mut b) = build_directml_default_session(env) {
+                    if let Ok(sess) = b.commit_from_memory(bytes) {
+                        return Ok((sess, ActiveProvider::DirectML));
+                    }
                 }
             }
         }

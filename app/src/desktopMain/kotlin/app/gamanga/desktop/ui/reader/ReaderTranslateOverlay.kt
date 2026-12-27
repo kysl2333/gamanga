@@ -56,6 +56,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -1160,6 +1161,12 @@ internal fun ReaderTranslatePanel(
                                 contentDescription = if (upscaleEnabled) "已开启 · ${upscaleModel.shortLabel}" else "已关闭",
                             )
                         }
+                        val upscaleSettings by app.gamanga.desktop.core.upscale.MangaUpscaleStore.settings.collectAsState()
+                        val highPrecisionGpuOk = app.gamanga.desktop.core.upscale.MangaUpscalePluginManager
+                            .isHighPrecisionGpuAvailable(
+                                gpuAcceleration = upscaleSettings.gpuAcceleration,
+                                cpuSafeMode = app.gamanga.desktop.core.translate.LocalOcrNativeBridge.gpuSentinel.isCpuSafeMode(),
+                            )
                         Row(
                             Modifier
                                 .fillMaxWidth()
@@ -1176,19 +1183,20 @@ internal fun ReaderTranslatePanel(
                                 onClick = { onSelectUpscale(null) },
                             )
                             UpscaleModelId.entries.forEach { model ->
+                                val gpuBlocked = model.requiresGpu && !highPrecisionGpuOk
                                 AiSegmentOption(
-                                    label = model.shortLabel,
-                                    selected = upscaleEnabled && upscaleModel == model,
+                                    label = if (gpuBlocked) "${model.shortLabel}(需GPU)" else model.shortLabel,
+                                    selected = upscaleEnabled && upscaleModel == model && !gpuBlocked,
                                     modifier = Modifier.weight(1f),
                                     onClick = { onSelectUpscale(model) },
                                 )
                             }
                         }
                         Text(
-                            if (app.gamanga.desktop.core.translate.LocalOcrClient.cachedIntegratedGpuDetected()) {
-                                "检测到核显：推荐优先使用「轻量（ArtCNN）」，高精度适合静止单页；关闭翻译面板不会关闭超分。"
+                            if (!highPrecisionGpuOk) {
+                                "当前为纯 CPU 模式：高精度超分已禁用，请使用「轻量（ArtCNN）」。"
                             } else {
-                                "轻量（ArtCNN）专为核显极轻优化；关闭翻译面板不会关闭超分。"
+                                "高精度自动按显卡路由（独显优先 Vulkan，AMD 核显走 DirectML 独立异步计算队列）；关闭翻译面板不会关闭超分。"
                             },
                             color = Tokens.Color.ReaderInkSecondary,
                             fontSize = 11.sp,

@@ -31,6 +31,7 @@ data class AppModeSettings(
     val searchAsSecondaryPage: Boolean = false,
     val dockHiddenItems: Set<String> = emptySet(),
     val dockOrder: List<String> = emptyList(),
+    val pureLocalShowHistory: Boolean = false,
 ) {
     companion object {
         const val KEY_PURE_LOCAL_MODE = "ui.pureLocalMode"
@@ -40,6 +41,7 @@ data class AppModeSettings(
         const val KEY_SEARCH_AS_SECONDARY_PAGE = "ui.searchAsSecondaryPage"
         const val KEY_DOCK_HIDDEN_ITEMS = "ui.dockHiddenItems"
         const val KEY_DOCK_ORDER = "ui.dockOrder"
+        const val KEY_PURE_LOCAL_SHOW_HISTORY = "ui.pureLocalShowHistory"
     }
 }
 
@@ -51,6 +53,7 @@ internal fun defaultDockItemsFor(pureLocalMode: Boolean): List<NavItem> = if (pu
         NavItem.LIBRARY,
         NavItem.FAVORITES,
         NavItem.LOCAL_LIBRARY,
+        NavItem.HISTORY,
         NavItem.DOWNLOADS,
         NavItem.STATS,
         NavItem.SETTINGS,
@@ -86,6 +89,7 @@ internal fun orderedDockCandidatesFor(settings: AppModeSettings): List<NavItem> 
 
 internal fun isDockItemHidden(item: NavItem, settings: AppModeSettings): Boolean {
     if (item in LOCKED_DOCK_ITEMS) return false
+    if (item == NavItem.HISTORY && settings.pureLocalMode) return !settings.pureLocalShowHistory
     if (item == NavItem.FAVORITES && !settings.showFavorites) return true
     return item.name in settings.dockHiddenItems
 }
@@ -111,7 +115,8 @@ internal fun visibleDockItemsFor(settings: AppModeSettings): List<NavItem> =
 internal fun sanitizeNavForMode(current: NavItem, settings: AppModeSettings): NavItem = when {
     current == NavItem.RECOMMEND && !settings.showRecommend -> NavItem.LIBRARY
     current == NavItem.FAVORITES && isDockItemHidden(NavItem.FAVORITES, settings) -> NavItem.LIBRARY
-    settings.pureLocalMode && (current == NavItem.BROWSE || current == NavItem.DISCOVER || current == NavItem.HISTORY) -> NavItem.LIBRARY
+    settings.pureLocalMode && (current == NavItem.BROWSE || current == NavItem.DISCOVER) -> NavItem.LIBRARY
+    settings.pureLocalMode && current == NavItem.HISTORY && isDockItemHidden(NavItem.HISTORY, settings) -> NavItem.LIBRARY
     !settings.pureLocalMode && current == NavItem.LOCAL_LIBRARY -> NavItem.LIBRARY
     else -> current
 }
@@ -207,6 +212,7 @@ object AppModeStore {
             searchAsSecondaryPage = repository.getPref(AppModeSettings.KEY_SEARCH_AS_SECONDARY_PAGE) == "1",
             dockHiddenItems = rawHidden,
             dockOrder = rawOrder,
+            pureLocalShowHistory = repository.getPref(AppModeSettings.KEY_PURE_LOCAL_SHOW_HISTORY) == "1",
         )
     }
 
@@ -253,6 +259,10 @@ object AppModeStore {
         repository.setPrefAsync(
             AppModeSettings.KEY_DOCK_ORDER,
             next.dockOrder.joinToString(","),
+        )
+        repository.setPrefAsync(
+            AppModeSettings.KEY_PURE_LOCAL_SHOW_HISTORY,
+            if (next.pureLocalShowHistory) "1" else "0",
         )
         return next
     }

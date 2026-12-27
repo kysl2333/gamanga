@@ -139,6 +139,7 @@ object LocalOcrClient {
     @Volatile private var lastVramWarnAtMs: Long = 0L
     @Volatile private var lastUpscaleLowVramPacing: Boolean = false
     @Volatile private var lastIntegratedGpuDetected: Boolean? = null
+    @Volatile private var lastHardwareGpuAvailable: Boolean? = null
 
     private const val UPSCALE_VRAM_PRECHECK_COOLDOWN_MS = 30_000L
     private const val UPSCALE_VRAM_COOLDOWN_MS = 60_000L
@@ -155,6 +156,8 @@ object LocalOcrClient {
     private const val LOW_DEDICATED_VRAM_MIB = 3072L
     private const val VERY_LOW_DEDICATED_VRAM_MIB = 2304L
     private const val LOW_VRAM_REAL_CUGAN_TILE = 192
+    private const val UMA_HEAVY_REAL_CUGAN_TILE = 192
+    private const val UMA_HEAVY_INTER_PAGE_COOLDOWN_MS = 60L
     private const val MID_VRAM_REAL_CUGAN_TILE = 256
     private const val LOW_VRAM_STANDARD_TILE = 384
 
@@ -177,6 +180,22 @@ object LocalOcrClient {
 
     internal fun isUpscaleLowVramPacing(): Boolean = lastUpscaleLowVramPacing
 
+    /** 仅读取已完成探测的硬件 GPU 缓存（未探测前默认 true，避免冷启动误锁 UI）。 */
+    internal fun cachedHardwareGpuAvailable(): Boolean = lastHardwareGpuAvailable != false
+
+    /** 在 IO 线程探测是否存在非软件渲染的硬件 GPU，命中会话缓存后直接返回避免逐页重复枚举 DXGI。 */
+    internal fun probeHardwareGpuAvailable(): Boolean {
+        lastHardwareGpuAvailable?.let { return it }
+        val info = runCatching { Win32FfmInterop.queryPrimaryGpuVramInfo() }.getOrNull()
+        val hasGpu = if (Win32FfmInterop.isWindows()) info != null else true
+        lastHardwareGpuAvailable = hasGpu
+        if (info != null) {
+            lastIntegratedGpuDetected = info.isIntegratedUma
+            app.gamanga.desktop.core.upscale.RealCuganVulkanRunner.recordPrimaryAdapterName(info.adapterName)
+        }
+        return hasGpu
+    }
+
     /** 仅读取已完成探测的核显缓存，绝不在 Compose UI 线程发起同步 DXGI COM 调用。 */
     internal fun cachedIntegratedGpuDetected(): Boolean = lastIntegratedGpuDetected == true
 
@@ -190,21 +209,28 @@ object LocalOcrClient {
         val info = runCatching { Win32FfmInterop.queryPrimaryGpuVramInfo() }.getOrNull()
         if (info != null) {
             lastIntegratedGpuDetected = info.isIntegratedUma
+            app.gamanga.desktop.core.upscale.RealCuganVulkanRunner.recordPrimaryAdapterName(info.adapterName)
             return info.isIntegratedUma
         }
         lastIntegratedGpuProbeFailAtMs = now
         return false
     }
 
-    /** 核显高精度仅在已触发显存/GPU 过载冷却时阻断后台预超分；正常状态允许在当前页就绪后串行温和预取 1 页。 */
+    /** 核显跑高精度重模型（Real-CUGAN）仅在显存/驱动节流冷却期间禁预取；健康状态下放行严格串行 1 页预超分。 */
     internal fun isUpscalePrefetchDisabledFor(range255: Boolean, isUltraLight: Boolean): Boolean =
-        !isUltraLight && range255 && cachedIntegratedGpuDetected() && isUpscaleVramConstrained(REAL_CUGAN_MIN_VRAM_MIB)
+        !isUltraLight && range255 && cachedIntegratedGpuDetected() &&
+            isUpscaleVramConstrained(requiredMinVramMb(range255, isUltraLight))
+
+    internal fun setIntegratedGpuDetectedForTest(value: Boolean?) {
+        lastIntegratedGpuDetected = value
+    }
 
     internal fun resetUpscaleVramCooldownForTest() {
         upscaleVramCooldowns.set(emptyMap())
         lastVramWarnAtMs = 0L
         lastUpscaleLowVramPacing = false
         lastIntegratedGpuDetected = null
+        lastHardwareGpuAvailable = null
         lastIntegratedGpuProbeFailAtMs = 0L
     }
 
@@ -596,7 +622,7 @@ object LocalOcrClient {
             }
             val safeTile = when {
                 isUltraLight -> 512
-                heavyModel -> LOW_VRAM_REAL_CUGAN_TILE
+                heavyModel -> UMA_HEAVY_REAL_CUGAN_TILE
                 else -> LOW_VRAM_STANDARD_TILE
             }
             val resolved = if (requestedTileSize > 0) minOf(requestedTileSize, safeTile) else safeTile
@@ -734,7 +760,26 @@ object LocalOcrClient {
                     try {
                         lifecycleGeneration.incrementAndGet()
                         val sentinelGpu = LocalOcrNativeBridge.gpuSentinel.effectiveGpu(gpuAcceleration)
+                        if (!sentinelGpu && !isUltraLight && range255) {
+                            return@withSlotLock Result.failure(
+                                UpscaleGpuThrottledException(
+                                    "高精度超分仅支持 GPU 加速，当前处于纯 CPU 模式",
+                                    null,
+                                ),
+                            )
+                        }
                         val vramInfo = if (sentinelGpu) Win32FfmInterop.queryPrimaryGpuVramInfo() else null
+                        if (Win32FfmInterop.isWindows() && sentinelGpu) {
+                            lastHardwareGpuAvailable = vramInfo != null
+                            if (vramInfo == null && !isUltraLight && range255) {
+                                return@withSlotLock Result.failure(
+                                    UpscaleGpuThrottledException(
+                                        "未检测到可用硬件显卡，高精度超分仅支持 GPU 加速",
+                                        null,
+                                    ),
+                                )
+                            }
+                        }
                         if (vramInfo != null) lastIntegratedGpuDetected = vramInfo.isIntegratedUma
                         val alreadyCooling = isUpscaleVramConstrained(modelMinVramMb)
                         val decision = decideUpscaleExecution(
@@ -816,7 +861,15 @@ object LocalOcrClient {
                 }
             }
             if (!isUltraLight && range255 && isIntegratedGpuDetected()) {
-                heavyUpscaleSerialMutex.withLock { runBody() }
+                heavyUpscaleSerialMutex.withLock {
+                    val res = runBody()
+                    // CONSTRAINT: Brief inter-page breather on UMA iGPUs lets WDDM drain the DirectML
+                    // command queue and Skiko D3D12 upload the upscaled page before the next page starts.
+                    if (res.isSuccess) {
+                        kotlinx.coroutines.delay(UMA_HEAVY_INTER_PAGE_COOLDOWN_MS)
+                    }
+                    res
+                }
             } else {
                 runBody()
             }

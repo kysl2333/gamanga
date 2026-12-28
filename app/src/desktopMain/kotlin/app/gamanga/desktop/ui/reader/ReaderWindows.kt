@@ -38,6 +38,7 @@ import app.gamanga.desktop.ui.detail.DetailCoverPreview
 import app.gamanga.desktop.ui.detail.LocalCoverPreview
 import app.gamanga.desktop.ui.shell.LocalComposeWindow
 import app.gamanga.desktop.ui.theme.AppTheme
+import app.gamanga.desktop.ui.theme.BindMotionPacingWindow
 import app.gamanga.desktop.ui.theme.Tokens
 import app.gamanga.desktop.ui.theme.windowBorderShadow
 import java.awt.Dimension
@@ -265,6 +266,7 @@ fun ReaderWindowHost(entry: ReaderWindowEntry, repository: LibraryRepository) {
             }
         },
     ) {
+        BindMotionPacingWindow(window)
         androidx.compose.runtime.DisposableEffect(window) {
             onDispose { ReaderFullscreen.forget(window) }
         }

@@ -712,135 +712,96 @@ private fun BottomDock(
 private val DockItems = NavItem.entries.filter { it != NavItem.RECOMMEND }
 
 /**
- * 推荐按钮（实测）。
+ * 推荐按钮。
  *
  * | 状态 | 表现 |
  * |---|---|
- * | 常态 | 白底圆 + 细边，**没有波浪** |
+ * | 常态 | 浅底圆 + 细边，**没有波浪** |
  * | 点击 | 水位从**最底部**涨满（波浪形式） |
- * | 在推荐页 | 水位**常驻 1.0**，颜色固定在柔和色板里的一个色（= 搜索键按住时的效果） |
+ * | 在推荐页 | 水位**常驻 1.0**，颜色跟随当前主题色 `Tokens.Color.Accent` |
  */
 @Composable
 private fun RecommendButton(active: Boolean, onClick: () -> Unit) {
-    val interaction = remember { MutableInteractionSource() }
-    val hovered by interaction.collectIsHoveredAsState()
-    val pressed by interaction.collectIsPressedAsState()
-
-    val reduced = LocalReduceMotion.current
-    val levelState = rememberPacedFloatState(
-        targetValue = if (active || pressed) 1f else 0f,
-        durationMs = 525,
-        easing = Tokens.Motion.DrawerEasing,
-        reduced = reduced,
+    DockCircleWaveButton(
+        active = active,
+        pendingActive = false,
+        icon = DockIcons.Sparkle,
+        contentDescription = "推荐",
+        levelDurationMs = 525,
+        amplitudeDurationMs = 420,
+        fillDurationMs = 360,
+        onClick = onClick,
     )
-    val waveActive by remember(active, pressed, reduced) {
-        derivedStateOf { (active || pressed) && levelState.value < 0.99f && !reduced }
-    }
-    val amplitudeState = rememberPacedFloatState(
-        targetValue = if (waveActive) 0.04f else 0f,
-        durationMs = 420,
-        easing = Tokens.Motion.DrawerEasing,
-        reduced = reduced,
-    )
-    // CONSTRAINT: 悬停反馈改用节流 GPU graphicsLayer 缩放 + 静态高斯阴影，避免 240Hz 整窗重绘与 SkShadowUtils 重网格化。
-    val scaleState = rememberPacedFloatState(
-        targetValue = when {
-            reduced -> 1f
-            pressed -> 0.96f
-            hovered -> 1.05f
-            else -> 1f
-        },
-        durationMs = 180,
-        reduced = reduced,
-    )
-    val tint by rememberPacedColorState(
-        targetValue = when {
-            active && reduced -> Tokens.Color.OnAccent
-            active -> Color.White
-            else -> Tokens.Color.TextSecondary
-        },
-        durationMs = 180,
-        reduced = reduced,
-    )
-    val phaseState = rememberWavePhaseState(active = waveActive)
-    val fillState = rememberCyclingColorState(active = waveActive, stepMs = 1600L)
-    val fullyFilled by remember(active, pressed, reduced) {
-        derivedStateOf {
-            (reduced && (active || pressed)) || (!reduced && levelState.value >= 0.999f && amplitudeState.value <= 0.001f)
-        }
-    }
-
-    Box(
-        Modifier
-            .size(52.dp)
-            .graphicsLayer {
-                val s = scaleState.value
-                scaleX = s
-                scaleY = s
-            }
-            .softCircleShadow(
-                elevation = 6.dp,
-                color = Color(0x28000000),
-            )
-            .clip(CircleShape)
-            // CONSTRAINT: 满水态去掉底层深色 BgElevatedSolid 与细描边，防止深色模式下 Skia 圆形边缘抗锯齿渗出黑边。
-            .background(
-                when {
-                    fullyFilled -> Color.Transparent
-                    reduced && hovered && !active -> Tokens.Color.HoverNeutral
-                    else -> Tokens.Color.BgElevatedSolid
-                },
-            )
-            .border(1.dp, if (fullyFilled) Color.Transparent else Tokens.Color.BorderHairline, CircleShape)
-            .hoverable(interaction)
-            .clickable(interactionSource = interaction, indication = null, onClick = onClick),
-        contentAlignment = Alignment.Center,
-    ) {
-        if (reduced) {
-            if (active || pressed) {
-                Box(Modifier.fillMaxSize().background(Tokens.Color.Accent))
-            }
-        } else {
-            WaveFill(
-                level = 0f,
-                levelProvider = { levelState.value },
-                phase = 0f,
-                phaseProvider = { phaseState.value },
-                amplitude = 0f,
-                amplitudeProvider = { amplitudeState.value },
-                colorProvider = { fillState.value },
-                modifier = Modifier.fillMaxSize(),
-            )
-        }
-        Icon(
-            imageVector = DockIcons.Sparkle,
-            contentDescription = "推荐",
-            tint = tint,
-            modifier = Modifier.size(22.dp),
-        )
-    }
 }
 
-/** 底部栏最右侧独立的本地书库圆钮，视觉与动效完全镜像对齐左侧推荐按钮。 */
+/** 底部栏最右侧独立的本地书库圆钮，视觉对齐左侧推荐按钮，并缩短波浪时序以配合独立窗口打开。 */
 @Composable
 private fun LocalLibraryDockButton(active: Boolean, onClick: () -> Unit) {
+    val reduced = LocalReduceMotion.current
+    var pendingOpen by remember { mutableStateOf(false) }
+    LaunchedEffect(active) {
+        if (active) pendingOpen = false
+    }
+    LaunchedEffect(pendingOpen) {
+        if (!pendingOpen) return@LaunchedEffect
+        try {
+            delay(220)
+            if (!active) onClick()
+            // 等待 active 状态回传一帧，避免清零瞬间触发反向动画回弹
+            delay(80)
+        } finally {
+            pendingOpen = false
+        }
+    }
+    DockCircleWaveButton(
+        active = active,
+        pendingActive = pendingOpen,
+        icon = DockIcons.Folder,
+        contentDescription = "书库浏览器",
+        levelDurationMs = 280,
+        amplitudeDurationMs = 240,
+        fillDurationMs = 280,
+        onClick = {
+            if (active || reduced) {
+                onClick()
+            } else if (!pendingOpen) {
+                // CONSTRAINT: 新建独立 AWT Window + D3D12 SwapChain 会短暂占用共享 EDT；
+                // 先让波浪在主窗口走完主体涨潮，再打开书库窗，消除动画停在半途的卡顿观感。
+                pendingOpen = true
+            }
+        },
+    )
+}
+
+@Composable
+private fun DockCircleWaveButton(
+    active: Boolean,
+    pendingActive: Boolean,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    contentDescription: String,
+    levelDurationMs: Int,
+    amplitudeDurationMs: Int,
+    fillDurationMs: Int,
+    onClick: () -> Unit,
+) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val pressed by interaction.collectIsPressedAsState()
 
     val reduced = LocalReduceMotion.current
+    val engaged = active || pressed || pendingActive
     val levelState = rememberPacedFloatState(
-        targetValue = if (active || pressed) 1f else 0f,
-        durationMs = 525,
+        targetValue = if (engaged) 1f else 0f,
+        durationMs = levelDurationMs,
         easing = Tokens.Motion.DrawerEasing,
         reduced = reduced,
     )
-    val waveActive by remember(active, pressed, reduced) {
-        derivedStateOf { (active || pressed) && levelState.value < 0.99f && !reduced }
+    val waveActive by remember(engaged, reduced) {
+        derivedStateOf { engaged && levelState.value < 0.99f && !reduced }
     }
     val amplitudeState = rememberPacedFloatState(
         targetValue = if (waveActive) 0.04f else 0f,
-        durationMs = 420,
+        durationMs = amplitudeDurationMs,
         easing = Tokens.Motion.DrawerEasing,
         reduced = reduced,
     )
@@ -856,19 +817,21 @@ private fun LocalLibraryDockButton(active: Boolean, onClick: () -> Unit) {
         reduced = reduced,
     )
     val tint by rememberPacedColorState(
-        targetValue = when {
-            active && reduced -> Tokens.Color.OnAccent
-            active -> Color.White
-            else -> Tokens.Color.TextSecondary
-        },
+        targetValue = if (active || pendingActive) Tokens.Color.OnAccent else Tokens.Color.TextSecondary,
         durationMs = 180,
         reduced = reduced,
     )
+    val themeAccent = Tokens.Color.Accent
+    val risingTint = themeAccent.copy(alpha = 0.78f).compositeOver(Tokens.Color.BgElevatedSolid)
+    val fillState = rememberPacedColorState(
+        targetValue = if (engaged) themeAccent else risingTint,
+        durationMs = fillDurationMs,
+        reduced = reduced,
+    )
     val phaseState = rememberWavePhaseState(active = waveActive)
-    val fillState = rememberCyclingColorState(active = waveActive, stepMs = 1600L)
-    val fullyFilled by remember(active, pressed, reduced) {
+    val fullyFilled by remember(engaged, reduced) {
         derivedStateOf {
-            (reduced && (active || pressed)) || (!reduced && levelState.value >= 0.999f && amplitudeState.value <= 0.001f)
+            (reduced && engaged) || (!reduced && levelState.value >= 0.999f && amplitudeState.value <= 0.001f)
         }
     }
 
@@ -899,7 +862,7 @@ private fun LocalLibraryDockButton(active: Boolean, onClick: () -> Unit) {
         contentAlignment = Alignment.Center,
     ) {
         if (reduced) {
-            if (active || pressed) {
+            if (engaged) {
                 Box(Modifier.fillMaxSize().background(Tokens.Color.Accent))
             }
         } else {
@@ -915,8 +878,8 @@ private fun LocalLibraryDockButton(active: Boolean, onClick: () -> Unit) {
             )
         }
         Icon(
-            imageVector = DockIcons.Folder,
-            contentDescription = "书库浏览器",
+            imageVector = icon,
+            contentDescription = contentDescription,
             tint = tint,
             modifier = Modifier.size(22.dp),
         )

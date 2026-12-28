@@ -24,6 +24,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -292,9 +293,10 @@ internal fun rememberWavePhaseState(active: Boolean, periodMs: Int = 1600): Stat
     val reduced = LocalReduceMotion.current
     val effectiveActive = active && !reduced
     val phase = remember { mutableFloatStateOf(0f) }
+    val uiScope = rememberCoroutineScope()
     // CONSTRAINT: 挂入全局 MotionPacingClock，使波浪相位与水位、波幅、流色在同一帧快照内合拍提交，
     // 消除独立 delay 循环错拍导致的双倍整窗重绘，停滞时自动注销 0% GPU。
-    DisposableEffect(effectiveActive, periodMs) {
+    DisposableEffect(effectiveActive, periodMs, uiScope) {
         if (!effectiveActive) {
             return@DisposableEffect onDispose {}
         }
@@ -302,7 +304,7 @@ internal fun rememberWavePhaseState(active: Boolean, periodMs: Int = 1600): Stat
         val twoPi = (2.0 * PI).toFloat()
         val key = Any()
         var lastNanos = System.nanoTime()
-        MotionPacingClock.register(key) { nowNanos ->
+        MotionPacingClock.register(key, uiScope) { nowNanos ->
             val dtMs = ((nowNanos - lastNanos) / 1_000_000f).coerceIn(0f, WAVE_MAX_DT_MS)
             lastNanos = nowNanos
             var next = phase.floatValue + (dtMs / safePeriodMs) * twoPi

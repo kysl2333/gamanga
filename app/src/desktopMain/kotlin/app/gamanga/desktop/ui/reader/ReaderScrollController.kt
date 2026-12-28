@@ -9,6 +9,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.geometry.Offset
@@ -41,14 +42,13 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 
-// CONSTRAINT: 高刷屏下条漫滚轮/惯性/自动滚动以 16ms (~60 FPS) 节流推进并按真实 dt 积分，
-// 避免 144~240Hz 全屏 Mitchell 双三次大图重绘拉满 GPU，同时在 60Hz 屏保持零额外延迟。
-private const val READER_SCROLL_FRAME_MS = 16L
+// CONSTRAINT: 沿用 Compose MonotonicFrameClock (`withFrameNanos`) 驱动并在 15.5ms (~60 FPS) 门限节流，
+// 高刷屏（144~240Hz）避免全屏双三次大图重绘拉满 GPU，60Hz 屏与单测虚拟时钟（16ms/帧）每帧确定性推进。
+private const val READER_SCROLL_MIN_STEP_NANOS = 15_500_000L
 
 internal data class AutoScrollFrameStep(
     val effectiveDtSec: Double,
@@ -345,9 +345,9 @@ internal class ReaderScrollController(
 
                     isFastScrolling = abs(pendingWheelPx) > 900f || abs(flingVelocity) > 1500f
 
-                    delay(READER_SCROLL_FRAME_MS)
-                    val now = System.nanoTime()
+                    val now = withFrameNanos { it }
                     if (pendingDragX != 0f || pendingDragY != 0f) break
+                    if (lastNanos != 0L && now - lastNanos < READER_SCROLL_MIN_STEP_NANOS) continue
                     val dt = if (lastNanos == 0L) {
                         1f / 60f
                     } else {
@@ -427,11 +427,11 @@ internal class ReaderScrollController(
                     if (pendingWheelPx != 0f || flingVelocity != 0f) break
                     if (!autoScrollEnabled || autoScrollPaused || isEmpty()) break
 
-                    delay(READER_SCROLL_FRAME_MS)
-                    val now = System.nanoTime()
+                    val now = withFrameNanos { it }
                     if (pendingDragX != 0f || pendingDragY != 0f) break
                     if (pendingWheelPx != 0f || flingVelocity != 0f) break
                     if (!autoScrollEnabled || autoScrollPaused || isEmpty()) break
+                    if (lastNanos != 0L && now - lastNanos < READER_SCROLL_MIN_STEP_NANOS) continue
 
                     if (listState.layoutInfo.totalItemsCount == 0) {
                         lastNanos = now

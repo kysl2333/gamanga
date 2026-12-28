@@ -61,13 +61,14 @@ private object SoftShadowAtlas {
 
     fun getNinePatch(sigmaPx: Float, radiusPx: Float): BakedNinePatchShadow? {
         if (!sigmaPx.isFinite() || sigmaPx <= 0.25f) return null
-        val qSigmaHalf = (sigmaPx * 2f).roundToInt().coerceIn(1, 120)
-        val qRadius = radiusPx.coerceIn(0f, 96f).roundToInt()
-        val key = (qSigmaHalf.toLong() shl 16) or (qRadius.toLong() and 0xFFFFL)
+        // CONSTRAINT: 将阴影参数量化到 1px sigma / 2px radius 粒度，最大化全屏卡片与按钮间的纹理复用与 GPU 批处理。
+        val qSigma = sigmaPx.roundToInt().coerceIn(1, 64)
+        val qRadius2 = (radiusPx * 0.5f).roundToInt().coerceIn(0, 64)
+        val key = (qSigma.toLong() shl 16) or (qRadius2.toLong() and 0xFFFFL)
         synchronized(ninePatchCache) {
             ninePatchCache[key]?.let { if (!it.image.isClosed) return it }
         }
-        val baked = bakeNinePatch(qSigmaHalf * 0.5f, qRadius.toFloat()) ?: return null
+        val baked = bakeNinePatch(qSigma.toFloat(), qRadius2 * 2f) ?: return null
         synchronized(ninePatchCache) {
             ninePatchCache[key] = baked
         }
@@ -76,13 +77,13 @@ private object SoftShadowAtlas {
 
     fun getCircle(sigmaPx: Float, radiusPx: Float): BakedCircleShadow? {
         if (!sigmaPx.isFinite() || sigmaPx <= 0.25f || radiusPx <= 0.5f) return null
-        val qSigmaHalf = (sigmaPx * 2f).roundToInt().coerceIn(1, 120)
+        val qSigma = sigmaPx.roundToInt().coerceIn(1, 64)
         val qRadius2 = (radiusPx * 0.5f).roundToInt().coerceIn(1, 200)
-        val key = (qSigmaHalf.toLong() shl 16) or (qRadius2.toLong() and 0xFFFFL)
+        val key = (qSigma.toLong() shl 16) or (qRadius2.toLong() and 0xFFFFL)
         synchronized(circleCache) {
             circleCache[key]?.let { if (!it.image.isClosed) return it }
         }
-        val baked = bakeCircle(qSigmaHalf * 0.5f, qRadius2 * 2f) ?: return null
+        val baked = bakeCircle(qSigma.toFloat(), qRadius2 * 2f) ?: return null
         synchronized(circleCache) {
             circleCache[key] = baked
         }

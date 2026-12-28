@@ -57,6 +57,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.ExperimentalComposeUiApi
@@ -83,6 +84,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import app.gamanga.desktop.ui.SmoothLoadingArc
+import app.gamanga.desktop.ui.theme.BindMotionPacingWindow
 import app.gamanga.desktop.ui.theme.badgeCircleShadow
 import app.gamanga.desktop.ui.theme.rememberPacedFloatState
 import app.gamanga.desktop.ui.theme.softAnimatedDropShadow
@@ -269,12 +271,20 @@ fun LocalLibraryWindowLayer(repository: LibraryRepository) {
         transparent = true,
         icon = brandPainter("brand/logo-mark-512.png"),
     ) {
+        BindMotionPacingWindow(window)
         LaunchedEffect(window) {
             window.background = java.awt.Color(0, 0, 0, 0)
             window.minimumSize = Dimension(820, 560)
             LocalLibraryWindows.attachWindow(window)
             window.toFront()
             window.requestFocus()
+        }
+        // CONSTRAINT: 首帧仅挂载轻壳让 Win32 窗口与 D3D12 SwapChain 先落盘，次帧再挂载 LocalLibraryScreen，
+        // 避免新窗建链与重页面首次组合叠加阻塞共享 AWT EDT、卡死主窗口按钮动画。
+        var contentReady by remember { mutableStateOf(false) }
+        LaunchedEffect(Unit) {
+            withFrameNanos { }
+            contentReady = true
         }
         val fileDialogState = rememberAppFileDialogState()
         var coverPreview by remember { mutableStateOf<CoverPreviewRequest?>(null) }
@@ -294,13 +304,15 @@ fun LocalLibraryWindowLayer(repository: LibraryRepository) {
                         .background(Tokens.Color.BgBase)
                         .border(1.dp, Tokens.Color.BorderHairline, shape),
                 ) {
-                    LocalLibraryScreen(
-                        repository = repository,
-                        downloadManager = AppGraph.downloadManager,
-                        onRead = { LocalLibraryWindows.launchReader(it) },
-                        onOpenBrowser = { u, d -> LocalLibraryWindows.launchBrowser(u, d) },
-                        onCloseWindow = { LocalLibraryWindows.close() },
-                    )
+                    if (contentReady) {
+                        LocalLibraryScreen(
+                            repository = repository,
+                            downloadManager = AppGraph.downloadManager,
+                            onRead = { LocalLibraryWindows.launchReader(it) },
+                            onOpenBrowser = { u, d -> LocalLibraryWindows.launchBrowser(u, d) },
+                            onCloseWindow = { LocalLibraryWindows.close() },
+                        )
+                    }
                     coverPreview?.let { req ->
                         DetailCoverPreview(
                             request = req,

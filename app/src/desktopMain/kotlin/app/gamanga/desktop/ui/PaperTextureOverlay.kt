@@ -2,7 +2,6 @@ package app.gamanga.desktop.ui
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.ImageBitmap
@@ -26,18 +25,9 @@ import kotlin.math.sin
  */
 @Composable
 internal fun PaperTextureOverlay(modifier: Modifier = Modifier) {
-    val brush = remember {
-        ShaderBrush(
-            ImageShader(
-                image = PaperTextureCache.tile,
-                tileModeX = TileMode.Repeated,
-                tileModeY = TileMode.Repeated,
-            )
-        )
-    }
     Canvas(modifier = modifier) {
         drawRect(
-            brush = brush,
+            brush = PaperTextureCache.brush,
             alpha = 0.42f,
             blendMode = BlendMode.Multiply,
         )
@@ -48,6 +38,15 @@ private object PaperTextureCache {
     private const val TILE_SIZE = 128
 
     val tile: ImageBitmap by lazy { buildTile() }
+    val brush: ShaderBrush by lazy {
+        ShaderBrush(
+            ImageShader(
+                image = tile,
+                tileModeX = TileMode.Repeated,
+                tileModeY = TileMode.Repeated,
+            )
+        )
+    }
 
     private fun buildTile(): ImageBitmap {
         val pixels = ByteArray(TILE_SIZE * TILE_SIZE * 4)

@@ -7,6 +7,7 @@ import androidx.compose.ui.graphics.asSkiaColorFilter
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.skiaCanvas
+import org.jetbrains.skia.Canvas as SkiaCanvas
 import org.jetbrains.skia.FilterTileMode
 import org.jetbrains.skia.Image
 import org.jetbrains.skia.Paint
@@ -143,8 +144,12 @@ internal object AntiMoireShader {
         runCatching { RuntimeEffect.makeForShader(SKSL) }.getOrNull()
     }
 
-    fun drawFiltered(
-        scope: DrawScope,
+    private val threadPaint = ThreadLocal.withInitial {
+        Paint().apply { isAntiAlias = true }
+    }
+
+    fun renderToSkiaCanvas(
+        canvas: SkiaCanvas,
         image: ImageBitmap,
         sx: Int,
         sy: Int,
@@ -173,21 +178,23 @@ internal object AntiMoireShader {
                     builder.uniform("tapRadius", tapRadius)
                     builder.child("image", tex.imageShader)
                     builder.makeShader().use { outShader ->
-                        Paint().use { paint ->
-                            paint.shader = outShader
-                            paint.isAntiAlias = true
-                            colorFilter?.asSkiaColorFilter()?.let { paint.colorFilter = it }
-                            scope.drawIntoCanvas { canvas ->
-                                canvas.skiaCanvas.drawRect(
-                                    Rect.makeXYWH(
-                                        dstX.toFloat(),
-                                        dstY.toFloat(),
-                                        dstW.toFloat(),
-                                        dstH.toFloat(),
-                                    ),
-                                    paint,
-                                )
-                            }
+                        val paint = threadPaint.get()
+                        if (paint.isClosed) return false
+                        paint.shader = outShader
+                        paint.colorFilter = colorFilter?.asSkiaColorFilter()
+                        try {
+                            canvas.drawRect(
+                                Rect.makeXYWH(
+                                    dstX.toFloat(),
+                                    dstY.toFloat(),
+                                    dstW.toFloat(),
+                                    dstH.toFloat(),
+                                ),
+                                paint,
+                            )
+                        } finally {
+                            paint.shader = null
+                            paint.colorFilter = null
                         }
                     }
                 }
@@ -196,5 +203,41 @@ internal object AntiMoireShader {
             }
             true
         }.getOrDefault(false)
+    }
+
+    fun drawFiltered(
+        scope: DrawScope,
+        image: ImageBitmap,
+        sx: Int,
+        sy: Int,
+        sw: Int,
+        sh: Int,
+        dstX: Int,
+        dstY: Int,
+        dstW: Int,
+        dstH: Int,
+        tapRadius: Float,
+        colorFilter: ColorFilter?,
+        cachedTexture: AntiMoireTexture? = null,
+    ): Boolean {
+        var drew = false
+        scope.drawIntoCanvas { canvas ->
+            drew = renderToSkiaCanvas(
+                canvas = canvas.skiaCanvas,
+                image = image,
+                sx = sx,
+                sy = sy,
+                sw = sw,
+                sh = sh,
+                dstX = dstX,
+                dstY = dstY,
+                dstW = dstW,
+                dstH = dstH,
+                tapRadius = tapRadius,
+                colorFilter = colorFilter,
+                cachedTexture = cachedTexture,
+            )
+        }
+        return drew
     }
 }

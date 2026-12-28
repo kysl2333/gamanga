@@ -72,6 +72,7 @@ import app.gamanga.desktop.source.Sources
 import app.gamanga.desktop.ui.GamangaApp
 import app.gamanga.desktop.ui.shell.DragStripHeight
 import app.gamanga.desktop.ui.theme.AppTheme
+import app.gamanga.desktop.ui.theme.BindMotionPacingWindow
 import app.gamanga.desktop.ui.theme.Tokens
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -477,6 +478,7 @@ fun main(args: Array<String>) {
             }
         },
     ) {
+        BindMotionPacingWindow(window)
         var wasTrayHidden by remember { mutableStateOf(false) }
         LaunchedEffect(BossKeyTray.hidden, window) {
             if (BossKeyTray.hidden) {

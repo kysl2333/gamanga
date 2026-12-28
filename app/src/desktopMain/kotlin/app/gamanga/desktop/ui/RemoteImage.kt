@@ -27,10 +27,13 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asSkiaBitmap
+import androidx.compose.ui.graphics.asSkiaColorFilter
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toComposeImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -68,11 +71,13 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import java.lang.ref.WeakReference
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -476,6 +481,206 @@ fun RemoteImage(
     }
 }
 
+private data class CropRenderGeometry(
+    val sx: Int,
+    val sy: Int,
+    val sw: Int,
+    val sh: Int,
+    val dstW: Int,
+    val dstH: Int,
+    val rot: Int,
+    val quarterTurn: Boolean,
+    val tapRadius: Float,
+)
+
+private fun computeCropRenderGeometry(
+    image: ImageBitmap,
+    crop: CropRect,
+    contentScale: ContentScale,
+    rotationDegrees: Int,
+    antiMoire: Boolean,
+    cw: Float,
+    ch: Float,
+): CropRenderGeometry? {
+    if (cw <= 0f || ch <= 0f || image.width <= 0 || image.height <= 0) return null
+    // 向内取整（ceil 起点、floor 终点），防止缩放重采样把裁切框外 1px 白边混入边缘形成细白线
+    val sx = ceil(crop.left * image.width).toInt().coerceIn(0, image.width - 1)
+    val sy = ceil(crop.top * image.height).toInt().coerceIn(0, image.height - 1)
+    val ex = floor(crop.right * image.width).toInt().coerceIn(sx + 1, image.width)
+    val ey = floor(crop.bottom * image.height).toInt().coerceIn(sy + 1, image.height)
+    val sw = (ex - sx).coerceAtLeast(1)
+    val sh = (ey - sy).coerceAtLeast(1)
+    val rot = ((rotationDegrees % 360) + 360) % 360
+    val quarterTurn = rot == 90 || rot == 270
+    val targetW = if (quarterTurn) ch else cw
+    val targetH = if (quarterTurn) cw else ch
+    val (dstW, dstH) = when (contentScale) {
+        ContentScale.FillBounds -> targetW.roundToInt().coerceAtLeast(1) to targetH.roundToInt().coerceAtLeast(1)
+        ContentScale.FillWidth -> {
+            val scale = targetW / sw.toFloat()
+            targetW.roundToInt().coerceAtLeast(1) to (sh * scale).roundToInt().coerceAtLeast(1)
+        }
+        else -> {
+            val scale = minOf(targetW / sw.toFloat(), targetH / sh.toFloat())
+            (sw * scale).roundToInt().coerceAtLeast(1) to (sh * scale).roundToInt().coerceAtLeast(1)
+        }
+    }
+    val renderScale = minOf(dstW.toFloat() / sw.toFloat(), dstH.toFloat() / sh.toFloat())
+    val tapRadius = if (
+        app.gamanga.desktop.ui.reader.shouldApplyAntiMoire(
+            enabled = antiMoire,
+            upscaleActive = false,
+            renderScale = renderScale,
+        )
+    ) {
+        app.gamanga.desktop.ui.reader.computeAntiMoireTapRadiusPx(renderScale)
+    } else {
+        0f
+    }
+    return CropRenderGeometry(sx, sy, sw, sh, dstW, dstH, rot, quarterTurn, tapRadius)
+}
+
+private data class ViewportBakeKey(
+    val sourceIdentity: Int,
+    val sourceW: Int,
+    val sourceH: Int,
+    val sx: Int,
+    val sy: Int,
+    val sw: Int,
+    val sh: Int,
+    val dstW: Int,
+    val dstH: Int,
+    val filterQuality: FilterQuality,
+    val colorFilter: androidx.compose.ui.graphics.ColorFilter?,
+    val tapRadiusBits: Int,
+)
+
+private class ViewportBakeEntry(
+    val sourceRef: WeakReference<ImageBitmap>,
+    val baked: ImageBitmap,
+    val bytes: Long,
+)
+
+// CONSTRAINT: 阅读器静态阅读或叠加 HUD/AI 翻译胶囊动效时，每帧对整页高清漫画执行 16-tap Mitchell 双三次采样
+// 或 9-tap SkSL 抗摩尔纹着色器会把核显 GPU 长期推高；在窗口/缩放稳定后于后台线程 CPU 一次性烘焙 1:1 物理像素位图，
+// 渲染期退化为 1-tap FilterQuality.None 直拷，实现静态与叠层交互期近 0% 纹理重采样开销。
+private object ViewportPageBakeCache {
+    private const val MAX_ENTRIES = 12
+    private const val MAX_BYTES = 96L * 1024L * 1024L
+    private const val MIN_BAKE_SIDE = 128
+    private const val MAX_BAKE_SIDE = 3840
+    private const val MAX_BAKE_PIXELS = 8_000_000L
+
+    // CONSTRAINT: 限制离屏烘焙并发为 2，避免条漫多页/窗口 resize 稳定瞬间打满共享 Dispatchers.Default 与 RAM 峰值，
+    // 同时防止抢占 MotionPacingClock 帧节拍。
+    val bakeDispatcher = Dispatchers.Default.limitedParallelism(2)
+
+    private val lock = Any()
+    private var totalBytes = 0L
+    private val lru = LinkedHashMap<ViewportBakeKey, ViewportBakeEntry>(16, 0.75f, true)
+
+    fun shouldBake(
+        sw: Int,
+        sh: Int,
+        dstW: Int,
+        dstH: Int,
+        filterQuality: FilterQuality,
+        colorFilter: androidx.compose.ui.graphics.ColorFilter?,
+        tapRadius: Float,
+    ): Boolean {
+        if (dstW < MIN_BAKE_SIDE || dstH < MIN_BAKE_SIDE) return false
+        if (dstW > MAX_BAKE_SIDE || dstH > MAX_BAKE_SIDE) return false
+        if (dstW.toLong() * dstH.toLong() > MAX_BAKE_PIXELS) return false
+        return tapRadius > 0f ||
+            colorFilter != null ||
+            ((filterQuality == FilterQuality.High || filterQuality == FilterQuality.Medium) && (dstW != sw || dstH != sh))
+    }
+
+    fun get(key: ViewportBakeKey, source: ImageBitmap): ImageBitmap? = synchronized(lock) {
+        val entry = lru[key] ?: return null
+        if (entry.sourceRef.get() === source) {
+            entry.baked
+        } else {
+            lru.remove(key)?.let { totalBytes -= it.bytes }
+            null
+        }
+    }
+
+    fun bakeAndPut(
+        key: ViewportBakeKey,
+        source: ImageBitmap,
+        tapRadius: Float,
+    ): ImageBitmap? {
+        get(key, source)?.let { return it }
+        val baked = runCatching {
+            org.jetbrains.skia.Surface.makeRasterN32Premul(key.dstW, key.dstH).use { surface ->
+                val canvas = surface.canvas
+                canvas.clear(0)
+                val drewShader = tapRadius > 0f && app.gamanga.desktop.ui.reader.AntiMoireShader.renderToSkiaCanvas(
+                    canvas = canvas,
+                    image = source,
+                    sx = key.sx,
+                    sy = key.sy,
+                    sw = key.sw,
+                    sh = key.sh,
+                    dstX = 0,
+                    dstY = 0,
+                    dstW = key.dstW,
+                    dstH = key.dstH,
+                    tapRadius = tapRadius,
+                    colorFilter = key.colorFilter,
+                )
+                if (!drewShader) {
+                    val sampling = when (key.filterQuality) {
+                        FilterQuality.High -> org.jetbrains.skia.SamplingMode.MITCHELL
+                        FilterQuality.Medium, FilterQuality.Low -> org.jetbrains.skia.SamplingMode.LINEAR
+                        else -> org.jetbrains.skia.SamplingMode.DEFAULT
+                    }
+                    org.jetbrains.skia.Image.makeFromBitmap(source.asSkiaBitmap()).use { skiaImg ->
+                        org.jetbrains.skia.Paint().use { paint ->
+                            paint.isAntiAlias = true
+                            key.colorFilter?.asSkiaColorFilter()?.let { paint.colorFilter = it }
+                            canvas.drawImageRect(
+                                image = skiaImg,
+                                src = org.jetbrains.skia.Rect.makeXYWH(
+                                    key.sx.toFloat(),
+                                    key.sy.toFloat(),
+                                    key.sw.toFloat(),
+                                    key.sh.toFloat(),
+                                ),
+                                dst = org.jetbrains.skia.Rect.makeXYWH(
+                                    0f,
+                                    0f,
+                                    key.dstW.toFloat(),
+                                    key.dstH.toFloat(),
+                                ),
+                                samplingMode = sampling,
+                                paint = paint,
+                                strict = true,
+                            )
+                        }
+                    }
+                }
+                surface.makeImageSnapshot().use { it.toComposeImageBitmap() }
+            }
+        }.getOrNull() ?: return null
+
+        val bytes = key.dstW.toLong() * key.dstH.toLong() * 4L
+        synchronized(lock) {
+            lru.remove(key)?.let { totalBytes -= it.bytes }
+            lru[key] = ViewportBakeEntry(WeakReference(source), baked, bytes)
+            totalBytes += bytes
+            val iter = lru.entries.iterator()
+            while (iter.hasNext() && (lru.size > MAX_ENTRIES || totalBytes > MAX_BYTES)) {
+                val eldest = iter.next()
+                totalBytes -= eldest.value.bytes
+                iter.remove()
+            }
+        }
+        return baked
+    }
+}
+
 @Composable
 private fun CroppedImageCanvas(
     image: ImageBitmap,
@@ -494,37 +699,75 @@ private fun CroppedImageCanvas(
     androidx.compose.runtime.DisposableEffect(cachedAntiMoireTexture) {
         onDispose { cachedAntiMoireTexture?.close() }
     }
-    Canvas(modifier) {
+
+    var canvasSize by remember { mutableStateOf(IntSize.Zero) }
+    val bakeSpec = remember(image, crop, contentScale, filterQuality, colorFilter, rotationDegrees, antiMoire, canvasSize) {
+        val geom = computeCropRenderGeometry(
+            image = image,
+            crop = crop,
+            contentScale = contentScale,
+            rotationDegrees = rotationDegrees,
+            antiMoire = antiMoire,
+            cw = canvasSize.width.toFloat(),
+            ch = canvasSize.height.toFloat(),
+        ) ?: return@remember null
+        if (ViewportPageBakeCache.shouldBake(geom.sw, geom.sh, geom.dstW, geom.dstH, filterQuality, colorFilter, geom.tapRadius)) {
+            ViewportBakeKey(
+                sourceIdentity = System.identityHashCode(image),
+                sourceW = image.width,
+                sourceH = image.height,
+                sx = geom.sx,
+                sy = geom.sy,
+                sw = geom.sw,
+                sh = geom.sh,
+                dstW = geom.dstW,
+                dstH = geom.dstH,
+                filterQuality = filterQuality,
+                colorFilter = colorFilter,
+                tapRadiusBits = geom.tapRadius.toRawBits(),
+            ) to geom.tapRadius
+        } else {
+            null
+        }
+    }
+
+    var bakedPair by remember(image) { mutableStateOf<Pair<ViewportBakeKey, ImageBitmap>?>(null) }
+    LaunchedEffect(bakeSpec) {
+        val spec = bakeSpec ?: run {
+            bakedPair = null
+            return@LaunchedEffect
+        }
+        val (key, tapRadius) = spec
+        ViewportPageBakeCache.get(key, image)?.let { hit ->
+            bakedPair = key to hit
+            return@LaunchedEffect
+        }
+        // 缩放或窗口拖拽过程中跳过中间尺寸烘焙，稳定 120ms 后再在限流后台 CPU 线程一次性烘焙 1:1 位图
+        delay(120L)
+        val baked = withContext(ViewportPageBakeCache.bakeDispatcher) {
+            currentCoroutineContext().ensureActive()
+            ViewportPageBakeCache.bakeAndPut(key, image, tapRadius)
+        }
+        if (baked != null) {
+            bakedPair = key to baked
+        }
+    }
+
+    Canvas(modifier.onSizeChanged { if (canvasSize != it) canvasSize = it }) {
         val cw = size.width
         val ch = size.height
-        if (cw <= 0f || ch <= 0f || image.width <= 0 || image.height <= 0) return@Canvas
-        // 向内取整（ceil 起点、floor 终点），防止缩放重采样把裁切框外 1px 白边混入边缘形成细白线
-        val sx = ceil(crop.left * image.width).toInt().coerceIn(0, image.width - 1)
-        val sy = ceil(crop.top * image.height).toInt().coerceIn(0, image.height - 1)
-        val ex = floor(crop.right * image.width).toInt().coerceIn(sx + 1, image.width)
-        val ey = floor(crop.bottom * image.height).toInt().coerceIn(sy + 1, image.height)
-        val sw = (ex - sx).coerceAtLeast(1)
-        val sh = (ey - sy).coerceAtLeast(1)
-
-        val rot = ((rotationDegrees % 360) + 360) % 360
-        val quarterTurn = rot == 90 || rot == 270
-        val targetW = if (quarterTurn) ch else cw
-        val targetH = if (quarterTurn) cw else ch
-
-        val (dstW, dstH) = when (contentScale) {
-            ContentScale.FillBounds -> targetW.roundToInt().coerceAtLeast(1) to targetH.roundToInt().coerceAtLeast(1)
-            ContentScale.FillWidth -> {
-                val scale = targetW / sw.toFloat()
-                targetW.roundToInt().coerceAtLeast(1) to (sh * scale).roundToInt().coerceAtLeast(1)
-            }
-            else -> {
-                val scale = minOf(targetW / sw.toFloat(), targetH / sh.toFloat())
-                (sw * scale).roundToInt().coerceAtLeast(1) to (sh * scale).roundToInt().coerceAtLeast(1)
-            }
-        }
-        val dstX = ((cw - dstW) / 2f).roundToInt()
-        val dstY = ((ch - dstH) / 2f).roundToInt()
-        val visW = if (quarterTurn) dstH else dstW
+        val geom = computeCropRenderGeometry(
+            image = image,
+            crop = crop,
+            contentScale = contentScale,
+            rotationDegrees = rotationDegrees,
+            antiMoire = antiMoire,
+            cw = cw,
+            ch = ch,
+        ) ?: return@Canvas
+        val dstX = ((cw - geom.dstW) / 2f).roundToInt()
+        val dstY = ((ch - geom.dstH) / 2f).roundToInt()
+        val visW = if (geom.quarterTurn) geom.dstH else geom.dstW
         val shiftX = when (alignment) {
             Alignment.CenterEnd, Alignment.TopEnd, Alignment.BottomEnd -> (cw - visW) / 2f
             Alignment.CenterStart, Alignment.TopStart, Alignment.BottomStart -> -(cw - visW) / 2f
@@ -532,45 +775,46 @@ private fun CroppedImageCanvas(
         }
         withTransform({
             if (shiftX != 0f) translate(left = shiftX)
-            if (rot != 0) rotate(rot.toFloat(), pivot = Offset(cw / 2f, ch / 2f))
+            if (geom.rot != 0) rotate(geom.rot.toFloat(), pivot = Offset(cw / 2f, ch / 2f))
         }) {
-            val renderScale = minOf(dstW.toFloat() / sw.toFloat(), dstH.toFloat() / sh.toFloat())
-            val tapRadius = if (
-                app.gamanga.desktop.ui.reader.shouldApplyAntiMoire(
-                    enabled = antiMoire,
-                    upscaleActive = false,
-                    renderScale = renderScale,
-                )
-            ) {
-                app.gamanga.desktop.ui.reader.computeAntiMoireTapRadiusPx(renderScale)
-            } else {
-                0f
+            val activeBaked = bakedPair?.let { (k, bmp) ->
+                if (k == bakeSpec?.first && bmp.width == geom.dstW && bmp.height == geom.dstH) bmp else null
             }
-            val drewShader = tapRadius > 0f && app.gamanga.desktop.ui.reader.AntiMoireShader.drawFiltered(
-                scope = this,
-                image = image,
-                sx = sx,
-                sy = sy,
-                sw = sw,
-                sh = sh,
-                dstX = dstX,
-                dstY = dstY,
-                dstW = dstW,
-                dstH = dstH,
-                tapRadius = tapRadius,
-                colorFilter = colorFilter,
-                cachedTexture = cachedAntiMoireTexture,
-            )
-            if (!drewShader) {
+            if (activeBaked != null) {
                 drawImage(
-                    image = image,
-                    srcOffset = IntOffset(sx, sy),
-                    srcSize = IntSize(sw, sh),
+                    image = activeBaked,
                     dstOffset = IntOffset(dstX, dstY),
-                    dstSize = IntSize(dstW, dstH),
-                    filterQuality = filterQuality,
-                    colorFilter = colorFilter,
+                    dstSize = IntSize(geom.dstW, geom.dstH),
+                    filterQuality = FilterQuality.None,
+                    colorFilter = null,
                 )
+            } else {
+                val drewShader = geom.tapRadius > 0f && app.gamanga.desktop.ui.reader.AntiMoireShader.drawFiltered(
+                    scope = this,
+                    image = image,
+                    sx = geom.sx,
+                    sy = geom.sy,
+                    sw = geom.sw,
+                    sh = geom.sh,
+                    dstX = dstX,
+                    dstY = dstY,
+                    dstW = geom.dstW,
+                    dstH = geom.dstH,
+                    tapRadius = geom.tapRadius,
+                    colorFilter = colorFilter,
+                    cachedTexture = cachedAntiMoireTexture,
+                )
+                if (!drewShader) {
+                    drawImage(
+                        image = image,
+                        srcOffset = IntOffset(geom.sx, geom.sy),
+                        srcSize = IntSize(geom.sw, geom.sh),
+                        dstOffset = IntOffset(dstX, dstY),
+                        dstSize = IntSize(geom.dstW, geom.dstH),
+                        filterQuality = filterQuality,
+                        colorFilter = colorFilter,
+                    )
+                }
             }
         }
     }

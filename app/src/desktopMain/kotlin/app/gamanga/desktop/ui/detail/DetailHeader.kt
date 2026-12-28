@@ -83,8 +83,10 @@ import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
 import app.gamanga.desktop.ui.theme.pressScale
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
@@ -121,6 +123,8 @@ internal class CoverFloatDriver {
     private var targetY = 0f
     @Volatile
     private var attachedToClock = false
+    @Volatile
+    private var uiScope: CoroutineScope? = null
     @Volatile
     private var lastClockNanos = 0L
     private val registered = AtomicBoolean(false)
@@ -181,20 +185,23 @@ internal class CoverFloatDriver {
     }
 
     private fun scheduleTick() {
+        val scope = uiScope ?: return
         if (!registered.compareAndSet(false, true)) return
         lastClockNanos = System.nanoTime()
-        MotionPacingClock.register(this, tickCallback)
+        MotionPacingClock.register(this, scope, tickCallback)
     }
 
     suspend fun runLoop() {
+        uiScope = CoroutineScope(currentCoroutineContext())
         attachedToClock = true
-        if (x != targetX || y != targetY) {
-            scheduleTick()
-        }
         try {
+            if (x != targetX || y != targetY) {
+                scheduleTick()
+            }
             awaitCancellation()
         } finally {
             attachedToClock = false
+            uiScope = null
             registered.set(false)
             MotionPacingClock.unregister(this)
         }

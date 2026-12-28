@@ -179,9 +179,16 @@ object CefRuntime {
                     log_severity = org.cef.CefSettings.LogSeverity.LOGSEVERITY_WARNING
                 }
             }
-            // CONSTRAINT: G-Sync/VRR 设备上 OSR GPU 合成可能引起明暗闪烁，允许通过兼容开关切为软件合成。
-            if (System.getProperty("gamanga.compat") == "1" || System.getenv("GAMANGA_COMPAT") == "1") {
+            // CONSTRAINT: OSR 离屏渲染每帧均需通过 OnPaint 将像素回读到 CPU 内存再交给 Compose/Skia 上传；
+            // 若在 Chromium 侧额外开启 GPU 合成会导致「GPU 渲染 → 阻塞回读内存 → GLCanvas 上传 → Skia 二次上传」的重复 GPU 拷贝，
+            // 滑动网页时核显占用飙升至 40%+ 且在 VRR/G-Sync 屏上引起明暗闪烁。默认禁用 Chromium 侧 GPU 合成以大幅降 GPU 占用。
+            val requestGpuCompositing = System.getProperty("gamanga.cef.gpuCompositing") == "1" ||
+                System.getenv("GAMANGA_CEF_GPU_COMPOSITING") == "1"
+            if (!requestGpuCompositing) {
                 builder.addJcefArgs("--disable-gpu-compositing")
+            }
+            if (System.getProperty("gamanga.compat") == "1" || System.getenv("GAMANGA_COMPAT") == "1") {
+                if (requestGpuCompositing) builder.addJcefArgs("--disable-gpu-compositing")
                 startupStage = "兼容模式"
             }
             // CONSTRAINT: CEF 网络栈独立于原生 HttpClient，代理只能在 CefApp 启动参数注入（修改后需重启生效）。
@@ -230,10 +237,17 @@ object CefRuntime {
     private val activeHosts = java.util.concurrent.atomic.AtomicInteger(0)
     private val visibleHosts = java.util.concurrent.atomic.AtomicInteger(0)
     private val immediatePumpQueued = java.util.concurrent.atomic.AtomicBoolean(false)
+    @Volatile
+    private var lastPumpSoonNanos: Long = System.nanoTime() - 100_000_000L
+    @Volatile
+    private var lastInputActivityNanos: Long = System.nanoTime() - 2_000_000_000L
 
     internal fun onHostCreated(visible: Boolean = false) {
         activeHosts.incrementAndGet()
-        if (visible) visibleHosts.incrementAndGet()
+        if (visible) {
+            visibleHosts.incrementAndGet()
+            lastInputActivityNanos = System.nanoTime()
+        }
     }
 
     internal fun onHostClosed(visible: Boolean = false) {
@@ -241,10 +255,14 @@ object CefRuntime {
         if (visible) visibleHosts.updateAndGet { (it - 1).coerceAtLeast(0) }
     }
 
-    /** 输入事件到达后立即向 EDT 合并投递一次 CEF 消息泵，避免滚轮/按键干等下一个 Swing Timer 节拍。 */
+    /** 输入事件到达后按 8ms 节流合并投递一次 CEF 消息泵，兼顾滚轮/按键低延迟与避免高频事件打满 EDT。 */
     internal fun pumpSoon() {
         if (!started.get()) return
+        val now = System.nanoTime()
+        lastInputActivityNanos = now
+        if (now - lastPumpSoonNanos < 8_000_000L) return
         if (!immediatePumpQueued.compareAndSet(false, true)) return
+        lastPumpSoonNanos = now
         SwingUtilities.invokeLater {
             immediatePumpQueued.set(false)
             if (started.get()) pumpMessageLoopWorkOnce(pump)
@@ -269,9 +287,12 @@ object CefRuntime {
             if (!started.get()) return@Runnable
             var timer: Timer? = null
             timer = Timer(16) {
+                val now = System.nanoTime()
+                val recentlyActive = (now - lastInputActivityNanos) < 1_500_000_000L
                 val desiredDelay = when {
-                    visibleHosts.get() > 0 -> 8
-                    activeHosts.get() > 0 -> 16
+                    visibleHosts.get() > 0 && recentlyActive -> 16
+                    visibleHosts.get() > 0 -> 33
+                    activeHosts.get() > 0 -> 24
                     else -> 250
                 }
                 timer?.let { t ->

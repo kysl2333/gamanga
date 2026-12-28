@@ -41,19 +41,14 @@ internal fun ReaderViewportMotion(
         val height = constraints.maxHeight
         val header = measurables[0].measure(Constraints.fixedWidth(width).copy(maxHeight = height))
         val line = measurables[1].measure(Constraints.fixedWidth(width).copy(maxHeight = height))
-        val targetTop = if (visible) header.height else 0
-        val targetHeight = (height - targetTop - line.height).coerceAtLeast(1)
+        val targetHeight = height.coerceAtLeast(1)
         val body = measurables[2].measure(Constraints.fixed(width, targetHeight))
         layout(width, height) {
-            body.placeWithLayer(0, targetTop + line.height) {
-                val top = header.height * fraction.value
-                translationY = top - targetTop
-                val scale = (height - top - line.height).coerceAtLeast(1f) / targetHeight
-                scaleX = scale
-                scaleY = scale
-                transformOrigin = TransformOrigin(.5f, 0f)
+            // CONSTRAINT: 顶栏与加载条悬浮覆盖在完整阅读画布之上，切换显隐时画布零平移、零缩放、零尺寸重测，彻底消除点击画面抽动。
+            body.place(0, 0)
+            line.placeWithLayer(0, 0) {
+                translationY = header.height * fraction.value
             }
-            line.placeWithLayer(0, targetTop) { translationY = header.height * fraction.value - targetTop }
             if (showHeader) header.placeWithLayer(0, 0) {
                 translationY = -header.height * (1f - fraction.value)
                 alpha = fraction.value

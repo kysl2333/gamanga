@@ -46,9 +46,9 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 
-// CONSTRAINT: 沿用 Compose MonotonicFrameClock (`withFrameNanos`) 驱动并在 15.5ms (~60 FPS) 门限节流，
-// 高刷屏（144~240Hz）避免全屏双三次大图重绘拉满 GPU，60Hz 屏与单测虚拟时钟（16ms/帧）每帧确定性推进。
-private const val READER_SCROLL_MIN_STEP_NANOS = 15_500_000L
+// CONSTRAINT: 沿用 Compose MonotonicFrameClock (`withFrameNanos`) 驱动并在 6ms (~166 FPS) 门限节流，
+// 既避免 240Hz+ 超高刷屏过度空转，也绝不在 60/90/120Hz 垂直同步抖动下误丢帧导致惯性掉帧，且单测 16ms 虚拟时钟每帧确定性推进。
+private const val READER_SCROLL_MIN_STEP_NANOS = 6_000_000L
 
 internal data class AutoScrollFrameStep(
     val effectiveDtSec: Double,
@@ -171,8 +171,26 @@ internal class ReaderScrollController(
     private var pendingWheelPx = 0f
     private var flingVelocity = 0f
     private var flingElapsedMs = 0f
+    private var dragSessionActive = false
+    private var edgeTriggeredInDrag = false
+    private var edgeJitterAwayAccum = 0f
+    @Volatile
+    var lastEdgeUpdateNanos: Long = 0L
+        private set
     private var jumpAnimJob: Job? = null
     private val wakeup = Channel<Unit>(Channel.CONFLATED)
+
+    fun onDragGestureStart() {
+        dragSessionActive = true
+        edgeTriggeredInDrag = false
+        edgeJitterAwayAccum = 0f
+    }
+
+    fun onDragGestureEnd() {
+        dragSessionActive = false
+        edgeTriggeredInDrag = false
+        edgeJitterAwayAccum = 0f
+    }
 
     /** 指针按下或外部接管时立即终止惯性、平滑滚轮与跳页动画。 */
     fun interruptMotion() {
@@ -189,6 +207,9 @@ internal class ReaderScrollController(
         pendingDragX = 0f
         pendingDragY = 0f
         activeHScroll = null
+        dragSessionActive = false
+        edgeTriggeredInDrag = false
+        edgeJitterAwayAccum = 0f
         interruptMotion()
         if (clearEdge) edgeAccum = 0f
     }
@@ -331,6 +352,7 @@ internal class ReaderScrollController(
     private suspend fun runMotionFrames() {
         var lastNanos = 0L
         var flingFrame = 0
+        var flingCarryPx = 0.0
         try {
             listState.scroll {
                 while (currentCoroutineContext().isActive) {
@@ -343,7 +365,8 @@ internal class ReaderScrollController(
                     val useSmoothWheel = pendingWheelPx != 0f && smoothWheel()
                     if (!useSmoothWheel && flingVelocity == 0f) break
 
-                    isFastScrolling = abs(pendingWheelPx) > 900f || abs(flingVelocity) > 1500f
+                    val fastNow = abs(pendingWheelPx) > 900f || abs(flingVelocity) > 1500f
+                    if (isFastScrolling != fastNow) isFastScrolling = fastNow
 
                     val now = withFrameNanos { it }
                     if (pendingDragX != 0f || pendingDragY != 0f) break
@@ -356,6 +379,7 @@ internal class ReaderScrollController(
                     lastNanos = now
 
                     if (pendingWheelPx != 0f && smoothWheel()) {
+                        flingCarryPx = 0.0
                         val totalPending = pendingWheelPx
                         val step = stepSmoothWheel(totalPending, dt)
                         pendingWheelPx -= step
@@ -382,22 +406,33 @@ internal class ReaderScrollController(
                         if (flingElapsedMs > FLING_MAX_MS || abs(v) <= FLING_STOP_VELOCITY) {
                             log("fling STOP(limit) elapsed=%.0f v=%.0f".format(flingElapsedMs, v))
                             flingVelocity = 0f
+                            flingCarryPx = 0.0
                             break
                         }
                         val frame = stepFlingFrame(v, dt)
-                        val consumed = scrollBy(frame.scrollPx)
-                        if (flingFrame++ % 3 == 0) {
-                            log(
-                                "fling f%d step=%.0f con=%.0f pos=%d off=%d".format(
-                                    flingFrame, frame.scrollPx, consumed,
-                                    listState.firstVisibleItemIndex, listState.firstVisibleItemScrollOffset
-                                )
-                            )
+                        flingCarryPx += frame.scrollPx.toDouble()
+                        val intStep = if (flingCarryPx >= 0.0) {
+                            kotlin.math.floor(flingCarryPx).toFloat()
+                        } else {
+                            kotlin.math.ceil(flingCarryPx).toFloat()
                         }
-                        if (abs(consumed) < abs(frame.scrollPx) - 1f) {
-                            log("fling STOP(edge) step=%.0f con=%.0f".format(frame.scrollPx, consumed))
-                            flingVelocity = 0f
-                            break
+                        if (abs(intStep) >= 1f) {
+                            val consumed = scrollBy(intStep)
+                            flingCarryPx -= consumed.toDouble()
+                            if (flingFrame++ % 3 == 0) {
+                                log(
+                                    "fling f%d step=%.0f con=%.0f pos=%d off=%d".format(
+                                        flingFrame, intStep, consumed,
+                                        listState.firstVisibleItemIndex, listState.firstVisibleItemScrollOffset
+                                    )
+                                )
+                            }
+                            if (abs(consumed) == 0f || abs(consumed) + 0.5f < abs(intStep)) {
+                                log("fling STOP(edge) step=%.0f con=%.0f".format(intStep, consumed))
+                                flingVelocity = 0f
+                                flingCarryPx = 0.0
+                                break
+                            }
                         }
                         flingVelocity = if (abs(frame.nextVelocity) <= FLING_STOP_VELOCITY) 0f else frame.nextVelocity
                         continue
@@ -409,7 +444,7 @@ internal class ReaderScrollController(
         } catch (e: Throwable) {
             AppLog.w("Reader", "motion scroll failed", e)
         } finally {
-            isFastScrolling = false
+            if (isFastScrolling) isFastScrolling = false
         }
     }
 
@@ -516,7 +551,26 @@ internal class ReaderScrollController(
             if (edgeAccum > 0f) edgeAccum = 0f
             return
         }
-        edgeAccum = edgeOverscroll(edgeAccum, requested, edge)
+        // CONSTRAINT: 同一次连续左键拖拽已触发边界切话（含首话/末话提示）后锁存，
+        // 避免手指继续按住拖动时反复清零再蓄力导致顶部/底部提示气泡持续闪烁。
+        if (tag == "drag" && dragSessionActive && edgeTriggeredInDrag) {
+            return
+        }
+        // 拖拽过程中手指累计反向位移不足 10px 视为手抖，不立刻清零蓄力值，防止气泡单帧闪灭。
+        if (tag == "drag" && dragSessionActive && edge == ChapterEdge.NONE && edgeAccum != 0f) {
+            edgeJitterAwayAccum += abs(requested)
+            if (edgeJitterAwayAccum < 10f) {
+                return
+            }
+            edgeJitterAwayAccum = 0f
+        } else if (edge != ChapterEdge.NONE) {
+            edgeJitterAwayAccum = 0f
+        }
+        val nextAccum = edgeOverscroll(edgeAccum, requested, edge)
+        edgeAccum = nextAccum
+        if (nextAccum != 0f) {
+            lastEdgeUpdateNanos = System.nanoTime()
+        }
         if (edge != ChapterEdge.NONE) {
             log(
                 "$tag UNDER req=%.1f con=%.1f edge=%s accum=%.0f pos=%d canBack=%b canFwd=%b".format(
@@ -529,10 +583,12 @@ internal class ReaderScrollController(
         }
         when (edge) {
             ChapterEdge.PREV -> if (edgeAccum <= -EDGE_JUMP_ACCUM_PX) {
+                if (tag == "drag" && dragSessionActive) edgeTriggeredInDrag = true
                 edgeAccum = 0f
                 onJumpChapter(-1, ChapterEdge.PREV)
             }
             ChapterEdge.NEXT -> if (instantNextEdge() || edgeAccum >= EDGE_JUMP_ACCUM_PX) {
+                if (tag == "drag" && dragSessionActive) edgeTriggeredInDrag = true
                 edgeAccum = 0f
                 onJumpChapter(+1, ChapterEdge.NEXT)
             }
@@ -668,38 +724,47 @@ internal fun Modifier.readerVerticalDragAndTap(
             velocityTracker.addPosition(down.uptimeMillis, down.position)
 
             var upConsumed = false
-            while (true) {
-                val event = awaitPointerEvent(PointerEventPass.Initial)
-                val change = event.changes.firstOrNull { it.id == down.id } ?: continue
-                if (!change.pressed) {
-                    upConsumed = change.isConsumed
-                    if (!dragged && !upConsumed) {
-                        val finalEvent = awaitPointerEvent(PointerEventPass.Final)
-                        val finalChange = finalEvent.changes.firstOrNull { it.id == down.id }
-                        if (finalChange?.isConsumed == true) {
-                            upConsumed = true
+            try {
+                while (true) {
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                    val change = event.changes.firstOrNull { it.id == down.id } ?: continue
+                    if (!change.pressed) {
+                        upConsumed = change.isConsumed
+                        if (!dragged && !upConsumed) {
+                            val finalEvent = awaitPointerEvent(PointerEventPass.Final)
+                            val finalChange = finalEvent.changes.firstOrNull { it.id == down.id }
+                            if (finalChange?.isConsumed == true) {
+                                upConsumed = true
+                            }
                         }
+                        break
                     }
-                    break
+                    val delta = change.position - last
+                    if (delta == Offset.Zero) continue
+                    last = change.position
+                    totalDx += delta.x
+                    totalDy += delta.y
+                    velocityTracker.addPosition(change.uptimeMillis, change.position)
+                    if (!dragged && abs(totalDx) < touchSlop && abs(totalDy) < touchSlop) continue
+                    if (!dragged) {
+                        controller.onDragGestureStart()
+                        onDragStartLogState(if (horizontalNow) down.position.x else down.position.y)
+                    }
+                    dragged = true
+                    change.consume()
+                    val primaryDelta = if (horizontalNow) {
+                        if (reverseNow) -delta.x else delta.x
+                    } else {
+                        delta.y
+                    }
+                    val crossDelta = if (horizontalNow) delta.y else delta.x
+                    lastPrimaryDelta = primaryDelta
+                    controller.enqueueDrag(crossDelta, primaryDelta, hScrollNow)
                 }
-                val delta = change.position - last
-                if (delta == Offset.Zero) continue
-                last = change.position
-                totalDx += delta.x
-                totalDy += delta.y
-                velocityTracker.addPosition(change.uptimeMillis, change.position)
-                if (!dragged && abs(totalDx) < touchSlop && abs(totalDy) < touchSlop) continue
-                if (!dragged) onDragStartLogState(if (horizontalNow) down.position.x else down.position.y)
-                dragged = true
-                change.consume()
-                val primaryDelta = if (horizontalNow) {
-                    if (reverseNow) -delta.x else delta.x
-                } else {
-                    delta.y
+            } finally {
+                if (dragged) {
+                    controller.onDragGestureEnd()
                 }
-                val crossDelta = if (horizontalNow) delta.y else delta.x
-                lastPrimaryDelta = primaryDelta
-                controller.enqueueDrag(crossDelta, primaryDelta, hScrollNow)
             }
 
             if (dragged) {

@@ -187,7 +187,7 @@ fun GlobalSearchPane(
     // starving bottom sources whose short-TTL presigned cover URLs (e.g. 60s S3 links) would expire.
     val prewarmedCovers = remember(query) { java.util.Collections.synchronizedSet(mutableSetOf<String>()) }
     val prewarmedSources = remember(query) { mutableSetOf<SourceId>() }
-    val prewarmGlobalSem = remember(query) { Semaphore(4) }
+    val prewarmGlobalSem = remember(query) { Semaphore(6) }
     val prewarmSourceSems = remember(query) { mutableMapOf<SourceId, Semaphore>() }
     val prewarmScope = rememberCoroutineScope()
     val prewarmJob = remember(query) { SupervisorJob() }
@@ -202,7 +202,7 @@ fun GlobalSearchPane(
         for (type in completedSourceKeys) {
             if (type.isLocal || !prewarmedSources.add(type)) continue
             val items = (sourceStates[type] as? SourceSearchState.Success)?.items ?: continue
-            val sourceSem = prewarmSourceSems.getOrPut(type) { Semaphore(2) }
+            val sourceSem = prewarmSourceSems.getOrPut(type) { Semaphore(4) }
             for (manga in items.take(MaxCollapsedSearchItems)) {
                 val url = manga.coverUrl?.trim() ?: continue
                 if (!url.startsWith("http://", ignoreCase = true) && !url.startsWith("https://", ignoreCase = true)) {

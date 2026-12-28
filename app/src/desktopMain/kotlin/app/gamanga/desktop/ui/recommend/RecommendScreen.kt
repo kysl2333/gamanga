@@ -116,30 +116,28 @@ internal fun Chip(
 ) {
     val interaction = remember { MutableInteractionSource() }; val hover by interaction.collectIsHoveredAsState()
     val reduced = LocalReduceMotion.current
-    val bgState = rememberPacedColorState(
-        targetValue = when {
-            selected -> RecommendTokens.Pink
-            neutral -> if (hover && enabled) Tokens.Color.HoverNeutral.compositeOver(Color.White) else Color.White
-            else -> if (hover && enabled) RecommendTokens.Soft else RecommendTokens.Pale
-        },
-        durationMs = Tokens.Motion.HoverMs,
-        reduced = reduced,
-    )
-    val borderColorState = rememberPacedColorState(
-        targetValue = when {
-            !neutral -> Tokens.Color.BorderHairline.copy(alpha = 0f)
-            selected -> RecommendTokens.Pink
-            hover && enabled -> Color(0xFFD1D1D6)
-            else -> Tokens.Color.BorderHairline
-        },
-        durationMs = Tokens.Motion.HoverMs,
-        reduced = reduced,
-    )
-    val liftState = rememberPacedFloatState(
-        targetValue = if (hover && enabled && !reduced) -1f else 0f,
-        durationMs = Tokens.Motion.HoverMs,
-        reduced = reduced,
-    )
+    // CONSTRAINT: 详情页评分/状态/标签等密集胶囊改用瞬时悬停换色，避免鼠标横扫连续触发 60fps 整窗重绘拉满核显。
+    val instantHover = neutral || compact || reduced
+    val targetBg = when {
+        selected -> RecommendTokens.Pink
+        neutral -> if (hover && enabled) Tokens.Color.HoverNeutral.compositeOver(Color.White) else Color.White
+        else -> if (hover && enabled) RecommendTokens.Soft else RecommendTokens.Pale
+    }
+    val bgState = if (instantHover) {
+        null
+    } else {
+        rememberPacedColorState(
+            targetValue = targetBg,
+            durationMs = Tokens.Motion.HoverMs,
+            reduced = reduced,
+        )
+    }
+    val borderColor = when {
+        !neutral -> Color.Transparent
+        selected -> RecommendTokens.Pink
+        hover && enabled -> Color(0xFFD1D1D6)
+        else -> Tokens.Color.BorderHairline
+    }
     val textColor = when {
         !enabled -> RecommendTokens.Muted
         selected -> Color.White
@@ -148,29 +146,25 @@ internal fun Chip(
     }
     Box(
         Modifier
-            .graphicsLayer { translationY = liftState.value }
             .clip(RecommendTokens.Button)
             .drawWithCache {
                 val strokeW = 1.dp.toPx()
                 val halfStroke = strokeW * 0.5f
                 val stroke = androidx.compose.ui.graphics.drawscope.Stroke(width = strokeW)
                 onDrawBehind {
-                    drawRect(bgState.value)
-                    if (neutral) {
-                        val bc = borderColorState.value
-                        if (bc.alpha > 0.004f) {
-                            val r = size.height * 0.5f
-                            drawRoundRect(
-                                color = bc,
-                                topLeft = androidx.compose.ui.geometry.Offset(halfStroke, halfStroke),
-                                size = androidx.compose.ui.geometry.Size(
-                                    (size.width - strokeW).coerceAtLeast(0f),
-                                    (size.height - strokeW).coerceAtLeast(0f),
-                                ),
-                                cornerRadius = androidx.compose.ui.geometry.CornerRadius(r, r),
-                                style = stroke,
-                            )
-                        }
+                    drawRect(bgState?.value ?: targetBg)
+                    if (neutral && borderColor.alpha > 0.004f) {
+                        val r = size.height * 0.5f
+                        drawRoundRect(
+                            color = borderColor,
+                            topLeft = androidx.compose.ui.geometry.Offset(halfStroke, halfStroke),
+                            size = androidx.compose.ui.geometry.Size(
+                                (size.width - strokeW).coerceAtLeast(0f),
+                                (size.height - strokeW).coerceAtLeast(0f),
+                            ),
+                            cornerRadius = androidx.compose.ui.geometry.CornerRadius(r, r),
+                            style = stroke,
+                        )
                     }
                 }
             }

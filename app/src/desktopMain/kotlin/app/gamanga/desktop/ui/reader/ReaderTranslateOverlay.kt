@@ -1,7 +1,7 @@
 package app.gamanga.desktop.ui.reader
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -272,25 +272,30 @@ internal fun ReaderTranslateHost(
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
     initialTopPadding: Dp = 58.dp,
-    dragOffset: Offset? = null,
-    onDragOffsetChange: ((Offset) -> Unit)? = null,
+    expandedDragOffset: Offset? = null,
+    onExpandedDragOffsetChange: ((Offset) -> Unit)? = null,
+    collapsedDragOffset: Offset? = null,
+    onCollapsedDragOffsetChange: ((Offset) -> Unit)? = null,
     activePopover: AiIslandPopover? = null,
     onActivePopoverChange: ((AiIslandPopover?) -> Unit)? = null,
 ) {
-    var internalDragOffset by remember { mutableStateOf(Offset.Zero) }
+    var internalExpandedOffset by remember { mutableStateOf(Offset.Zero) }
+    var internalCollapsedOffset by remember { mutableStateOf<Offset?>(null) }
     var internalPopover by remember { mutableStateOf<AiIslandPopover?>(null) }
-    val currentDragOffset = dragOffset ?: internalDragOffset
+    val currentExpandedOffset = if (onExpandedDragOffsetChange != null) (expandedDragOffset ?: Offset.Zero) else internalExpandedOffset
+    val currentCollapsedOffset = if (onCollapsedDragOffsetChange != null) collapsedDragOffset else internalCollapsedOffset
     val currentPopover = if (onActivePopoverChange != null) activePopover else internalPopover
-    fun updateDragOffset(next: Offset) {
-        if (onDragOffsetChange != null) onDragOffsetChange(next) else internalDragOffset = next
+    fun updateExpandedOffset(next: Offset) {
+        if (onExpandedDragOffsetChange != null) onExpandedDragOffsetChange(next) else internalExpandedOffset = next
+    }
+    fun updateCollapsedOffset(next: Offset) {
+        if (onCollapsedDragOffsetChange != null) onCollapsedDragOffsetChange(next) else internalCollapsedOffset = next
     }
     fun updatePopover(next: AiIslandPopover?) {
         if (onActivePopoverChange != null) onActivePopoverChange(next) else internalPopover = next
     }
 
     var capsuleWidthPx by remember { mutableIntStateOf(0) }
-    val minimizeShiftXRef = remember { floatArrayOf(0f) }
-    val expandShiftXRef = remember { floatArrayOf(0f) }
     val lockedPopoverAboveRef = remember { booleanArrayOf(false) }
     val wasPopoverOpenRef = remember { booleanArrayOf(false) }
     val density = LocalDensity.current
@@ -328,13 +333,19 @@ internal fun ReaderTranslateHost(
         val ballPx = with(density) { 48.dp.toPx() }
         val clampW = if (minimized) ballPx else capsuleWidthPx.toFloat()
         if (clampW > 0f) {
-            val clampH = if (minimized) ballPx else capsuleHeightPx
-            val clamped = clampDragOffset(currentDragOffset, clampW, clampH)
-            if (clamped != currentDragOffset) updateDragOffset(clamped)
+            if (minimized) {
+                currentCollapsedOffset?.let { savedBall ->
+                    val clamped = clampDragOffset(savedBall, ballPx, ballPx)
+                    if (clamped != savedBall) updateCollapsedOffset(clamped)
+                }
+            } else {
+                val clamped = clampDragOffset(currentExpandedOffset, clampW, capsuleHeightPx)
+                if (clamped != currentExpandedOffset) updateExpandedOffset(clamped)
+            }
         }
     }
 
-    val capsuleTopY = initialTopPx + currentDragOffset.y
+    val capsuleTopY = initialTopPx + currentExpandedOffset.y
     val capsuleBottomY = capsuleTopY + capsuleHeightPx
     val spaceAbovePx = (capsuleTopY - marginPx).coerceAtLeast(0f)
     val spaceBelowPx = if (viewportSize.height > 0) {
@@ -377,7 +388,7 @@ internal fun ReaderTranslateHost(
         520.dp
     }
     val viewportWidthDp = if (viewportSize.width > 0) with(density) { viewportSize.width.toDp() } else 0.dp
-    val capsuleAnchorTopY = (initialTopPx + currentDragOffset.y).coerceAtLeast(marginPx)
+    val expandedTopY = (initialTopPx + currentExpandedOffset.y).coerceAtLeast(marginPx)
 
     Box(modifier = modifier) {
         if (!minimized && currentPopover != null) {
@@ -400,64 +411,48 @@ internal fun ReaderTranslateHost(
             )
         }
 
-        val dragHolder = remember {
+        val ballSizePx = with(density) { 48.dp.toPx() }
+        val topRightDockOffset = clampDragOffset(
+            Offset(
+                x = if (viewportSize.width > 0) ((viewportSize.width - ballSizePx) / 2f - marginPx).coerceAtLeast(0f) else 0f,
+                y = 0f,
+            ),
+            ballSizePx,
+            ballSizePx,
+        )
+        val effectiveCollapsedOffset = currentCollapsedOffset ?: topRightDockOffset
+        val expandedHolder = remember {
             object {
                 var value: Offset = Offset.Zero
             }
         }
-        dragHolder.value = currentDragOffset
-        val ballSizePx = with(density) { 48.dp.toPx() }
-        // 最小化按钮位于胶囊最右侧（关闭按钮左侧），中心距胶囊右缘 8 + 26 + 5 + 13 = 52dp
-        val rightMinimizeInsetPx = with(density) { 52.dp.toPx() }
-        val effectiveCapsuleW = if (capsuleWidthPx > 0) capsuleWidthPx.toFloat() else with(density) { 540.dp.toPx() }
-        val defaultShiftX = (effectiveCapsuleW / 2f - rightMinimizeInsetPx).coerceAtLeast(0f)
+        val collapsedHolder = remember {
+            object {
+                var value: Offset = Offset.Zero
+            }
+        }
+        expandedHolder.value = currentExpandedOffset
+        collapsedHolder.value = effectiveCollapsedOffset
         val handleMinimize = {
             updatePopover(null)
-            val baseOffset = dragHolder.value
-            val shifted = clampDragOffset(
-                Offset(baseOffset.x + defaultShiftX, baseOffset.y),
-                ballSizePx,
-                ballSizePx,
-            )
-            minimizeShiftXRef[0] = shifted.x - baseOffset.x
-            expandShiftXRef[0] = 0f
-            dragHolder.value = shifted
-            updateDragOffset(shifted)
             onToggleMinimized()
         }
         val handleExpand = {
-            val baseOffset = dragHolder.value
-            val restoreShiftX = if (minimizeShiftXRef[0] > 0f) minimizeShiftXRef[0] else defaultShiftX
-            val shifted = clampDragOffset(
-                Offset(baseOffset.x - restoreShiftX, baseOffset.y),
-                effectiveCapsuleW,
-                capsuleHeightPx,
-            )
-            expandShiftXRef[0] = baseOffset.x - shifted.x
-            minimizeShiftXRef[0] = 0f
-            dragHolder.value = shifted
-            updateDragOffset(shifted)
             onToggleMinimized()
         }
-        // CONSTRAINT: 单一容器连续形变（0=展开胶囊 → 1=右侧最小化键位置圆形球），避免 AnimatedContent 替换组件导致的跳变断层。
-        val morphProgressState = rememberPacedFloatState(
+        // CONSTRAINT: 使用与垂直同步对齐的 animateFloatAsState 驱动胶囊/气泡形变，
+        // 避免固定 delay(16ms) 与整窗重绘耗时叠加导致有效帧率跌至 ~20 FPS。
+        val morphProgressState = animateFloatAsState(
             targetValue = if (minimized) 1f else 0f,
-            durationMs = 280,
-            easing = FastOutSlowInEasing,
-            reduced = reduceMotion,
+            animationSpec = tween(
+                durationMillis = if (reduceMotion) 0 else if (minimized) Tokens.Motion.ExpandExitMs else Tokens.Motion.ExpandEnterMs,
+                easing = Tokens.Motion.FluidEasing,
+            ),
+            label = "aiIslandMorph",
         )
-        val expandedOffsetX = if (minimized) {
-            val backShift = if (minimizeShiftXRef[0] > 0f) minimizeShiftXRef[0] else defaultShiftX
-            currentDragOffset.x - backShift
-        } else {
-            currentDragOffset.x
-        }
-        val collapsedOffsetX = if (minimized) {
-            currentDragOffset.x
-        } else {
-            val fwdShift = if (expandShiftXRef[0] > 0f) expandShiftXRef[0] else defaultShiftX
-            currentDragOffset.x + fwdShift
-        }
+        val expandedOffsetX = currentExpandedOffset.x
+        val collapsedOffsetX = effectiveCollapsedOffset.x
+        val collapsedTopY = (initialTopPx + effectiveCollapsedOffset.y).coerceAtLeast(marginPx)
         ReaderTranslatePanel(
             settings = settings,
             pageSlots = pageSlots,
@@ -496,9 +491,9 @@ internal fun ReaderTranslateHost(
             onSaveGlossary = onSaveGlossary,
             onDrag = { delta ->
                 val w = if (capsuleWidthPx > 0) capsuleWidthPx.toFloat() else with(density) { 540.dp.toPx() }
-                val next = clampDragOffset(dragHolder.value + delta, w, capsuleHeightPx)
-                dragHolder.value = next
-                updateDragOffset(next)
+                val next = clampDragOffset(expandedHolder.value + delta, w, capsuleHeightPx)
+                expandedHolder.value = next
+                updateExpandedOffset(next)
             },
             onTranslateFullPage = onTranslateFullPage,
             onPauseContinuous = onPauseContinuous,
@@ -516,16 +511,16 @@ internal fun ReaderTranslateHost(
             viewportWidthDp = viewportWidthDp,
             anchoredCapsuleOffsetX = expandedOffsetX,
             anchoredBallOffsetX = collapsedOffsetX,
-            anchoredCapsuleTopY = capsuleAnchorTopY,
+            anchoredCapsuleTopY = expandedTopY,
+            anchoredBallTopY = collapsedTopY,
             anchoredMarginPx = marginPx,
             minimized = minimized,
             morphProgressState = morphProgressState,
             ballLoading = anyLoading,
             onBallDrag = { delta ->
-                minimizeShiftXRef[0] = 0f
-                val next = clampDragOffset(dragHolder.value + delta, ballSizePx, ballSizePx)
-                dragHolder.value = next
-                updateDragOffset(next)
+                val next = clampDragOffset(collapsedHolder.value + delta, ballSizePx, ballSizePx)
+                collapsedHolder.value = next
+                updateCollapsedOffset(next)
             },
             onBallExpand = handleExpand,
         )
@@ -590,6 +585,7 @@ internal fun ReaderTranslatePanel(
     anchoredCapsuleOffsetX: Float = 0f,
     anchoredBallOffsetX: Float = anchoredCapsuleOffsetX,
     anchoredCapsuleTopY: Float? = null,
+    anchoredBallTopY: Float? = anchoredCapsuleTopY,
     anchoredMarginPx: Float = 0f,
     minimized: Boolean = false,
     morphProgressState: State<Float>? = null,
@@ -736,14 +732,17 @@ internal fun ReaderTranslatePanel(
         } else {
             540.dp
         }
-        val isMorphing by remember(morphProgressState) {
-            derivedStateOf { (morphProgressState?.value ?: 0f).coerceIn(0f, 1f) > 0.001f }
-        }
         val showExpandedRow by remember(morphProgressState) {
             derivedStateOf { (morphProgressState?.value ?: 0f).coerceIn(0f, 1f) < 0.99f }
         }
         val showBall by remember(morphProgressState) {
             derivedStateOf { (morphProgressState?.value ?: 0f).coerceIn(0f, 1f) > 0.01f }
+        }
+        val isMorphing by remember(morphProgressState) {
+            derivedStateOf {
+                val p = (morphProgressState?.value ?: 0f).coerceIn(0f, 1f)
+                p > 0.001f && p < 0.999f
+            }
         }
 
         Box(
@@ -1107,19 +1106,12 @@ internal fun ReaderTranslatePanel(
     }
 
     val renderPopover: @Composable () -> Unit = {
-        val aboveAnchor = androidx.compose.ui.graphics.TransformOrigin(0.5f, 1f)
+        val popoverAnchor = androidx.compose.ui.graphics.TransformOrigin(0.5f, if (openPopoverAbove) 1f else 0f)
+        // CONSTRAINT: AI 子卡外侧带 18dp 软阴影，必须使用无裁剪的缩放+淡入转场，避免 expandVertically(clip=true) 在展开期间裁掉阴影、结束时闪现。
         AnimatedVisibility(
             visible = currentPopover != null,
-            enter = if (openPopoverAbove) {
-                Tokens.Motion.popoverEnter(reduceMotion, transformOrigin = aboveAnchor)
-            } else {
-                Tokens.Motion.fadeOrExpandEnter(reduceMotion)
-            },
-            exit = if (openPopoverAbove) {
-                Tokens.Motion.popoverExit(reduceMotion, transformOrigin = aboveAnchor)
-            } else {
-                Tokens.Motion.fadeOrShrinkExit(reduceMotion)
-            },
+            enter = Tokens.Motion.popoverEnter(reduceMotion, transformOrigin = popoverAnchor),
+            exit = Tokens.Motion.popoverExit(reduceMotion, transformOrigin = popoverAnchor),
         ) {
             val currentPop = currentPopover ?: renderedPopover ?: return@AnimatedVisibility
             val targetWidthDpState = rememberPacedFloatState(
@@ -2037,9 +2029,9 @@ internal fun ReaderTranslatePanel(
             val width = constraints.maxWidth
             val height = constraints.maxHeight
             val margin = anchoredMarginPx.roundToInt().coerceAtLeast(0)
-            val p = (morphProgressState?.value ?: 0f).coerceIn(0f, 1f)
             val expandedW = if (measuredExpandedWidthPx > 0) measuredExpandedWidthPx else capsulePlaceable.width
             val ballPx = 48.dp.roundToPx()
+            val barPx = 44.dp.roundToPx()
             val minExpX = margin.coerceAtMost((width - expandedW).coerceAtLeast(0))
             val maxExpX = (width - expandedW - margin).coerceAtLeast(minExpX)
             val expandedX = ((width - expandedW) / 2f + anchoredCapsuleOffsetX)
@@ -2048,15 +2040,18 @@ internal fun ReaderTranslatePanel(
             val maxBallX = (width - ballPx - margin).coerceAtLeast(minBallX)
             val collapsedX = ((width - ballPx) / 2f + anchoredBallOffsetX)
                 .coerceIn(minBallX.toFloat(), maxBallX.toFloat())
-            val minCapsuleX = margin.coerceAtMost((width - capsulePlaceable.width).coerceAtLeast(0))
-            val maxCapsuleX = (width - capsulePlaceable.width - margin).coerceAtLeast(minCapsuleX)
-            val capsuleX = (expandedX + (collapsedX - expandedX) * p)
-                .roundToInt()
-                .coerceIn(minCapsuleX, maxCapsuleX)
-            val maxCapsuleY = (height - capsulePlaceable.height).coerceAtLeast(0)
-            val verticalCenterShift = ((ballPx - 44.dp.roundToPx()) / 2f) * p
-            val capsuleY = (anchoredCapsuleTopY - verticalCenterShift).roundToInt().coerceIn(0, maxCapsuleY)
+            val targetBallTopY = anchoredBallTopY ?: anchoredCapsuleTopY
             layout(width, height) {
+                val p = (morphProgressState?.value ?: 0f).coerceIn(0f, 1f)
+                val minCapsuleX = margin.coerceAtMost((width - capsulePlaceable.width).coerceAtLeast(0))
+                val maxCapsuleX = (width - capsulePlaceable.width - margin).coerceAtLeast(minCapsuleX)
+                val capsuleX = (expandedX + (collapsedX - expandedX) * p)
+                    .roundToInt()
+                    .coerceIn(minCapsuleX, maxCapsuleX)
+                val maxCapsuleY = (height - capsulePlaceable.height).coerceAtLeast(0)
+                val verticalCenterShift = ((ballPx - barPx) / 2f) * p
+                val interpolatedTopY = anchoredCapsuleTopY + (targetBallTopY - anchoredCapsuleTopY) * p
+                val capsuleY = (interpolatedTopY - verticalCenterShift).roundToInt().coerceIn(0, maxCapsuleY)
                 capsulePlaceable.placeRelative(capsuleX, capsuleY)
                 if (popoverPlaceable.height > 0) {
                     val maxPopX = (width - popoverPlaceable.width - margin).coerceAtLeast(margin)

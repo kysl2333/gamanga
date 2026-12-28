@@ -25,7 +25,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableFloatState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -82,7 +85,7 @@ import app.gamanga.desktop.ui.theme.pressScale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.coroutineScope
+import kotlin.math.abs
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -277,15 +280,35 @@ fun DetailCoverPreview(
     var renderedImageSize by remember(loadUrl) { mutableStateOf(IntSize.Zero) }
     var message by remember { mutableStateOf<String?>(null) }
 
-    var scale by remember(loadUrl) { mutableFloatStateOf(CoverPreviewTransform.MIN_SCALE) }
-    var offset by remember(loadUrl) { mutableStateOf(Offset.Zero) }
+    // CONSTRAINT: 缩放与平移状态直接写入基础 FloatState，仅在 graphicsLayer 与底栏子组件内读取，
+    // 避免拖动/滚轮缩放时逐像素触发整页根容器重组与协程 snapTo 抖动。
+    val liveScale = remember(loadUrl) { mutableFloatStateOf(CoverPreviewTransform.MIN_SCALE) }
+    val liveOffsetX = remember(loadUrl) { mutableFloatStateOf(0f) }
+    val liveOffsetY = remember(loadUrl) { mutableFloatStateOf(0f) }
+    var interacting by remember(loadUrl) { mutableStateOf(false) }
     var lastTapTimeMs by remember { mutableLongStateOf(0L) }
     var lastTapPos by remember { mutableStateOf(Offset.Zero) }
-    var transformJob by remember(loadUrl) { mutableStateOf<Job?>(null) }
+    val transformJobRef = remember(loadUrl) { arrayOfNulls<Job>(1) }
+    val settleJobRef = remember(loadUrl) { arrayOfNulls<Job>(1) }
+    DisposableEffect(loadUrl) {
+        onDispose {
+            transformJobRef[0]?.cancel()
+            settleJobRef[0]?.cancel()
+        }
+    }
 
-    val animScale = remember(loadUrl) { Animatable(CoverPreviewTransform.MIN_SCALE) }
-    val animOffsetX = remember(loadUrl) { Animatable(0f) }
-    val animOffsetY = remember(loadUrl) { Animatable(0f) }
+    fun scheduleSettle() {
+        settleJobRef[0]?.cancel()
+        settleJobRef[0] = scope.launch {
+            delay(120L)
+            interacting = false
+        }
+    }
+
+    fun markInteracting() {
+        if (!interacting) interacting = true
+        scheduleSettle()
+    }
 
     val fileDialog = LocalFileDialogState.current
     val canCopyUrl = request.rawCoverUrl.startsWith("http://") || request.rawCoverUrl.startsWith("https://")
@@ -314,23 +337,20 @@ fun DetailCoverPreview(
     }
 
     fun syncFromVisualState() {
-        if (transformJob?.isActive == true) {
-            transformJob?.cancel()
-            transformJob = null
-            scale = animScale.value
-            offset = Offset(animOffsetX.value, animOffsetY.value)
+        val active = transformJobRef[0]
+        if (active?.isActive == true) {
+            active.cancel()
+            transformJobRef[0] = null
         }
     }
 
     fun applyTransformImmediate(newScale: Float, newOffset: Offset) {
-        transformJob?.cancel()
-        scale = newScale
-        offset = newOffset
-        transformJob = scope.launch {
-            animScale.snapTo(newScale)
-            animOffsetX.snapTo(newOffset.x)
-            animOffsetY.snapTo(newOffset.y)
-        }
+        transformJobRef[0]?.cancel()
+        transformJobRef[0] = null
+        liveScale.floatValue = newScale
+        liveOffsetX.floatValue = newOffset.x
+        liveOffsetY.floatValue = newOffset.y
+        markInteracting()
     }
 
     fun animateTransformTo(targetScale: Float, targetOffset: Offset) {
@@ -338,16 +358,36 @@ fun DetailCoverPreview(
             applyTransformImmediate(targetScale, targetOffset)
             return
         }
-        transformJob?.cancel()
-        scale = targetScale
-        offset = targetOffset
-        val spec = tween<Float>(durationMillis = 180, easing = FastOutSlowInEasing)
-        transformJob = scope.launch {
-            coroutineScope {
-                launch { animScale.animateTo(targetScale, spec) }
-                launch { animOffsetX.animateTo(targetOffset.x, spec) }
-                launch { animOffsetY.animateTo(targetOffset.y, spec) }
+        transformJobRef[0]?.cancel()
+        val startScale = liveScale.floatValue
+        val startX = liveOffsetX.floatValue
+        val startY = liveOffsetY.floatValue
+        if (abs(startScale - targetScale) < 0.0005f &&
+            abs(startX - targetOffset.x) < 0.5f &&
+            abs(startY - targetOffset.y) < 0.5f
+        ) {
+            liveScale.floatValue = targetScale
+            liveOffsetX.floatValue = targetOffset.x
+            liveOffsetY.floatValue = targetOffset.y
+            return
+        }
+        settleJobRef[0]?.cancel()
+        if (!interacting) interacting = true
+        transformJobRef[0] = scope.launch {
+            val anim = Animatable(0f)
+            anim.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+            ) {
+                val t = value
+                liveScale.floatValue = startScale + (targetScale - startScale) * t
+                liveOffsetX.floatValue = startX + (targetOffset.x - startX) * t
+                liveOffsetY.floatValue = startY + (targetOffset.y - startY) * t
             }
+            liveScale.floatValue = targetScale
+            liveOffsetX.floatValue = targetOffset.x
+            liveOffsetY.floatValue = targetOffset.y
+            scheduleSettle()
         }
     }
 
@@ -357,8 +397,8 @@ fun DetailCoverPreview(
         if (vw <= 0f || vh <= 0f) return
         val (fitW, fitH) = currentRenderedDimensions()
         val (nextScale, nextOffset) = CoverPreviewTransform.zoomAroundAnchor(
-            currentScale = scale,
-            currentOffset = offset,
+            currentScale = liveScale.floatValue,
+            currentOffset = Offset(liveOffsetX.floatValue, liveOffsetY.floatValue),
             targetScale = targetScale,
             anchorInViewport = anchorInViewport,
             viewportCenter = Offset(vw / 2f, vh / 2f),
@@ -379,15 +419,14 @@ fun DetailCoverPreview(
     LaunchedEffect(viewportSize, renderedImageSize) {
         val vw = viewportSize.width.toFloat()
         val vh = viewportSize.height.toFloat()
-        if (vw > 0f && vh > 0f && (scale > CoverPreviewTransform.MIN_SCALE + CoverPreviewTransform.SNAP_TO_FIT_EPSILON || offset != Offset.Zero)) {
+        val curScale = liveScale.floatValue
+        val curOffset = Offset(liveOffsetX.floatValue, liveOffsetY.floatValue)
+        if (vw > 0f && vh > 0f && (curScale > CoverPreviewTransform.MIN_SCALE + CoverPreviewTransform.SNAP_TO_FIT_EPSILON || curOffset != Offset.Zero)) {
             val (fitW, fitH) = currentRenderedDimensions()
-            val clamped = CoverPreviewTransform.clampOffset(offset, scale, fitW, fitH, vw, vh)
-            if (clamped != offset) applyTransformImmediate(scale, clamped)
+            val clamped = CoverPreviewTransform.clampOffset(curOffset, curScale, fitW, fitH, vw, vh)
+            if (clamped != curOffset) applyTransformImmediate(curScale, clamped)
         }
     }
-
-    val zoomed = scale > CoverPreviewTransform.MIN_SCALE + CoverPreviewTransform.SNAP_TO_FIT_EPSILON
-    val transformed = zoomed || offset.getDistance() > 0.5f
 
     Box(
         modifier
@@ -408,12 +447,12 @@ fun DetailCoverPreview(
                     }
                     Key.Equals, Key.Plus, Key.NumPadAdd -> {
                         syncFromVisualState()
-                        zoomAt(center, scale * CoverPreviewTransform.KEY_STEP, animate = true)
+                        zoomAt(center, liveScale.floatValue * CoverPreviewTransform.KEY_STEP, animate = true)
                         true
                     }
                     Key.Minus, Key.NumPadSubtract -> {
                         syncFromVisualState()
-                        zoomAt(center, scale / CoverPreviewTransform.KEY_STEP, animate = true)
+                        zoomAt(center, liveScale.floatValue / CoverPreviewTransform.KEY_STEP, animate = true)
                         true
                     }
                     Key.Zero, Key.NumPad0 -> {
@@ -446,10 +485,11 @@ fun DetailCoverPreview(
                                 val deltaY = change.scrollDelta.y
                                 if (deltaY != 0f) {
                                     syncFromVisualState()
-                                    val atMinScale = scale <= CoverPreviewTransform.MIN_SCALE + CoverPreviewTransform.SNAP_TO_FIT_EPSILON
+                                    val curScale = liveScale.floatValue
+                                    val atMinScale = curScale <= CoverPreviewTransform.MIN_SCALE + CoverPreviewTransform.SNAP_TO_FIT_EPSILON
                                     if (!(atMinScale && deltaY > 0f)) {
                                         val factor = CoverPreviewTransform.WHEEL_STEP.pow(-deltaY)
-                                        zoomAt(pos, scale * factor, animate = false)
+                                        zoomAt(pos, curScale * factor, animate = false)
                                     }
                                     e.changes.forEach { it.consume() }
                                 }
@@ -488,15 +528,16 @@ fun DetailCoverPreview(
                                         val vw = viewportSize.width.toFloat()
                                         val vh = viewportSize.height.toFloat()
                                         val (fitW, fitH) = currentRenderedDimensions()
+                                        val curScale = liveScale.floatValue
                                         val clamped = CoverPreviewTransform.clampOffset(
-                                            offset = Offset(offset.x + dx, offset.y + dy),
-                                            scale = scale,
+                                            offset = Offset(liveOffsetX.floatValue + dx, liveOffsetY.floatValue + dy),
+                                            scale = curScale,
                                             fitWidth = fitW,
                                             fitHeight = fitH,
                                             viewportWidth = vw,
                                             viewportHeight = vh,
                                         )
-                                        applyTransformImmediate(scale, clamped)
+                                        applyTransformImmediate(curScale, clamped)
                                     }
                                     e.changes.forEach { it.consume() }
                                 }
@@ -512,8 +553,8 @@ fun DetailCoverPreview(
                                         val insideImage = CoverPreviewTransform.isPointInsideImage(
                                             pointInViewport = pos,
                                             viewportCenter = center,
-                                            offset = offset,
-                                            scale = scale,
+                                            offset = Offset(liveOffsetX.floatValue, liveOffsetY.floatValue),
+                                            scale = liveScale.floatValue,
                                             fitWidth = fitW,
                                             fitHeight = fitH,
                                         )
@@ -527,7 +568,7 @@ fun DetailCoverPreview(
                                             if (dt in 1..320 && distSq <= 24f * 24f) {
                                                 lastTapTimeMs = 0L
                                                 syncFromVisualState()
-                                                if (scale > CoverPreviewTransform.MIN_SCALE + CoverPreviewTransform.SNAP_TO_FIT_EPSILON) {
+                                                if (liveScale.floatValue > CoverPreviewTransform.MIN_SCALE + CoverPreviewTransform.SNAP_TO_FIT_EPSILON) {
                                                     resetTransform()
                                                 } else {
                                                     zoomAt(pos, CoverPreviewTransform.DOUBLE_TAP_SCALE, animate = true)
@@ -558,17 +599,17 @@ fun DetailCoverPreview(
                 Image(
                     bitmap = bmp,
                     contentDescription = request.title,
-                    filterQuality = FilterQuality.High,
+                    filterQuality = if (interacting) FilterQuality.Medium else FilterQuality.High,
                     modifier = Modifier
                         .onSizeChanged { renderedImageSize = it }
                         .graphicsLayer {
                             val base = Tokens.Motion.PopoverInitialScale
                             val introScale = if (reduced) 1f else base + (1f - base) * enterProgress.value
-                            val s = animScale.value * introScale
+                            val s = liveScale.floatValue * introScale
                             scaleX = s
                             scaleY = s
-                            translationX = animOffsetX.value
-                            translationY = animOffsetY.value
+                            translationX = liveOffsetX.floatValue
+                            translationY = liveOffsetY.floatValue
                         }
                         .softDropShadow(elevation = 20.dp, cornerRadius = 12.dp)
                         .clip(RoundedCornerShape(12.dp)),
@@ -709,40 +750,13 @@ fun DetailCoverPreview(
                         modifier = Modifier.weight(1f, fill = false).widthIn(max = 260.dp),
                     )
                 }
-                Text(
-                    "${(scale * 100f).roundToInt()}%",
-                    color = Color.White,
-                    fontSize = 12.sp,
+                CoverPreviewZoomControls(
+                    liveScale = liveScale,
+                    liveOffsetX = liveOffsetX,
+                    liveOffsetY = liveOffsetY,
+                    reduced = reduced,
+                    onReset = ::resetTransform,
                 )
-                val resetInteraction = remember { MutableInteractionSource() }
-                val resetHovered by resetInteraction.collectIsHoveredAsState()
-                Box(
-                    Modifier
-                        .height(22.dp)
-                        .then(if (transformed) Modifier.pressScale(resetInteraction, reduced) else Modifier)
-                        .clip(RoundedCornerShape(Tokens.Radius.Capsule))
-                        .background(
-                            when {
-                                !transformed -> Color(0x14FFFFFF)
-                                resetHovered -> Color(0x4DFFFFFF)
-                                else -> Color(0x2BFFFFFF)
-                            }
-                        )
-                        .hoverable(resetInteraction, enabled = transformed)
-                        .clickable(
-                            enabled = transformed,
-                            interactionSource = resetInteraction,
-                            indication = null,
-                        ) { resetTransform() }
-                        .padding(horizontal = 8.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        "重置",
-                        color = if (transformed) Color.White else Color(0x66FFFFFF),
-                        fontSize = 11.5.sp,
-                    )
-                }
                 Text("滚轮缩放 · 拖动查看 · Esc 关闭", color = Color(0xCCFFFFFF), fontSize = 12.sp)
             }
         }
@@ -767,5 +781,59 @@ fun DetailCoverPreview(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun CoverPreviewZoomControls(
+    liveScale: MutableFloatState,
+    liveOffsetX: MutableFloatState,
+    liveOffsetY: MutableFloatState,
+    reduced: Boolean,
+    onReset: () -> Unit,
+) {
+    val zoomPercent by remember(liveScale) {
+        derivedStateOf { (liveScale.floatValue * 100f).roundToInt() }
+    }
+    val transformed by remember(liveScale, liveOffsetX, liveOffsetY) {
+        derivedStateOf {
+            liveScale.floatValue > CoverPreviewTransform.MIN_SCALE + CoverPreviewTransform.SNAP_TO_FIT_EPSILON ||
+                abs(liveOffsetX.floatValue) > 0.5f ||
+                abs(liveOffsetY.floatValue) > 0.5f
+        }
+    }
+    Text(
+        "$zoomPercent%",
+        color = Color.White,
+        fontSize = 12.sp,
+    )
+    val resetInteraction = remember { MutableInteractionSource() }
+    val resetHovered by resetInteraction.collectIsHoveredAsState()
+    Box(
+        Modifier
+            .height(22.dp)
+            .then(if (transformed) Modifier.pressScale(resetInteraction, reduced) else Modifier)
+            .clip(RoundedCornerShape(Tokens.Radius.Capsule))
+            .background(
+                when {
+                    !transformed -> Color(0x14FFFFFF)
+                    resetHovered -> Color(0x4DFFFFFF)
+                    else -> Color(0x2BFFFFFF)
+                },
+            )
+            .hoverable(resetInteraction, enabled = transformed)
+            .clickable(
+                enabled = transformed,
+                interactionSource = resetInteraction,
+                indication = null,
+            ) { onReset() }
+            .padding(horizontal = 8.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            "重置",
+            color = if (transformed) Color.White else Color(0x66FFFFFF),
+            fontSize = 11.5.sp,
+        )
     }
 }

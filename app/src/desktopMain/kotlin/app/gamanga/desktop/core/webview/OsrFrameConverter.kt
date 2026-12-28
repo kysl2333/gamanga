@@ -8,6 +8,8 @@ import org.jetbrains.skia.ColorType
 import org.jetbrains.skia.Image
 import org.jetbrains.skia.ImageInfo
 import java.nio.ByteBuffer
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /**
  * OSR 帧消费模式：可见浏览器需要光栅化为 Compose [ImageBitmap]，
@@ -89,8 +91,11 @@ internal class OsrPaintDispatcher(
     private val onFramePublished: (ImageBitmap) -> Unit = {},
     private val onMetricsUpdated: (OsrFrameMetrics) -> Unit = {},
     private val scheduleConvert: (() -> Unit) -> Unit = { task -> task() },
+    minFrameIntervalMs: Long = 0L,
+    private val nowNanos: () -> Long = System::nanoTime,
 ) {
-    private val stageLock = Any()
+    private val stageLock = ReentrantLock()
+    private val stageCondition = stageLock.newCondition()
     private var writeBuf = ByteArray(0)
     private var readBuf = ByteArray(0)
     private var stagedWidth = 0
@@ -99,10 +104,25 @@ internal class OsrPaintDispatcher(
     private var convertScheduled = false
     private var closed = false
     private var frameCount = 0L
+    private var minIntervalNanos: Long = minFrameIntervalMs.coerceIn(0L, Long.MAX_VALUE / 1_000_000L) * 1_000_000L
+    private var lastPublishNanos: Long = 0L
+    private var hasPublished: Boolean = false
+
+    /** 动态调整 OSR 帧发布最小间隔（毫秒），用于窗口失焦降频或恢复前景帧率。 */
+    fun setMinFrameIntervalMs(intervalMs: Long) {
+        val next = intervalMs.coerceIn(0L, Long.MAX_VALUE / 1_000_000L) * 1_000_000L
+        stageLock.withLock {
+            val shortened = next < minIntervalNanos
+            minIntervalNanos = next
+            if (shortened) {
+                stageCondition.signalAll()
+            }
+        }
+    }
 
     fun onPaint(popup: Boolean, buffer: ByteBuffer?, width: Int, height: Int) {
         if (popup || width !in 1..16384 || height !in 1..16384) return
-        val metrics = synchronized(stageLock) {
+        val metrics = stageLock.withLock {
             if (closed) return
             frameCount += 1L
             OsrFrameMetrics(width = width, height = height, frameCount = frameCount)
@@ -120,7 +140,7 @@ internal class OsrPaintDispatcher(
         if (view.remaining() < needed) return
 
         var shouldSchedule = false
-        synchronized(stageLock) {
+        stageLock.withLock {
             if (closed) return
             if (writeBuf.size != needed) {
                 writeBuf = ByteArray(needed)
@@ -144,10 +164,27 @@ internal class OsrPaintDispatcher(
             var localBuf: ByteArray
             var w: Int
             var h: Int
-            synchronized(stageLock) {
-                if (closed || !hasPending) {
-                    convertScheduled = false
-                    return
+            stageLock.withLock {
+                while (true) {
+                    if (closed || !hasPending) {
+                        convertScheduled = false
+                        return
+                    }
+                    val interval = minIntervalNanos
+                    if (interval > 0L && hasPublished) {
+                        val remainingNanos = interval - (nowNanos() - lastPublishNanos)
+                        if (remainingNanos > 0L) {
+                            try {
+                                stageCondition.awaitNanos(remainingNanos.coerceAtMost(100_000_000L))
+                                continue
+                            } catch (_: InterruptedException) {
+                                Thread.currentThread().interrupt()
+                                convertScheduled = false
+                                return
+                            }
+                        }
+                    }
+                    break
                 }
                 val tmp = readBuf
                 readBuf = writeBuf
@@ -159,19 +196,24 @@ internal class OsrPaintDispatcher(
             }
             val bitmap = runCatching { converter(localBuf, w, h) }.getOrNull()
             if (bitmap != null && !isClosed()) {
+                stageLock.withLock {
+                    lastPublishNanos = nowNanos()
+                    hasPublished = true
+                }
                 onFramePublished(bitmap)
             }
         }
     }
 
-    private fun isClosed(): Boolean = synchronized(stageLock) { closed }
+    private fun isClosed(): Boolean = stageLock.withLock { closed }
 
     fun close() {
-        synchronized(stageLock) {
+        stageLock.withLock {
             closed = true
             hasPending = false
             writeBuf = ByteArray(0)
             readBuf = ByteArray(0)
+            stageCondition.signalAll()
         }
     }
 }

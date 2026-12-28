@@ -291,7 +291,7 @@ fun BrowseScreen(
                         type !in BrowseSearchSession.sourceOverriddenInEpoch
                     ) {
                         pendingBatch[type] = state
-                        flushPending(force = state !is SourceSearchState.Loading && pendingBatch.size >= 3)
+                        flushPending(force = state !is SourceSearchState.Loading)
                     }
                 }
                 flushPending(force = true)

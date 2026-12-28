@@ -561,7 +561,8 @@ fun ReaderScreen(
     }
     var translateOpen by remember { mutableStateOf(false) }
     var translateMinimized by remember { mutableStateOf(false) }
-    var translateDragOffset by remember { mutableStateOf(Offset.Zero) }
+    var translateExpandedOffset by remember { mutableStateOf(Offset.Zero) }
+    var translateCollapsedOffset by remember { mutableStateOf<Offset?>(null) }
     var translateActivePopover by remember { mutableStateOf<AiIslandPopover?>(null) }
     var translateRegionSelecting by remember { mutableStateOf(false) }
     var translateOverlayOnPage by remember { mutableStateOf(true) }
@@ -1676,6 +1677,9 @@ fun ReaderScreen(
         if (!chromeVisible) {
             settingsOpen = false
             chaptersOpen = false
+            if (!translateMinimized) {
+                translateActivePopover = null
+            }
         }
     }
     fun toggleFullscreen() {
@@ -1874,10 +1878,18 @@ fun ReaderScreen(
             settings = settings.copy(mode = ReaderMode.VERTICAL)
         }
     }
-    LaunchedEffect(scrollController.edgeAccum) {
-        if (scrollController.edgeAccum != 0f) {
-            delay(EDGE_HINT_MS)
-            if (scrollController.edgeAccum != 0f) scrollController.edgeAccum = 0f
+    val edgeAccumActive = scrollController.edgeAccum != 0f
+    LaunchedEffect(edgeAccumActive) {
+        if (!edgeAccumActive) return@LaunchedEffect
+        val expireNanos = EDGE_HINT_MS * 1_000_000L
+        while (scrollController.edgeAccum != 0f) {
+            val elapsed = System.nanoTime() - scrollController.lastEdgeUpdateNanos
+            if (elapsed >= expireNanos) {
+                scrollController.edgeAccum = 0f
+                break
+            }
+            val remainMs = ((expireNanos - elapsed) / 1_000_000L).coerceIn(50L, 250L)
+            delay(remainMs)
         }
     }
 
@@ -3974,114 +3986,145 @@ fun ReaderScreen(
                         Modifier.padding(bottom = ReaderBottomInset),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
-                        ReaderPanelMotion(
-                            settingsOpen = settingsOpen,
-                            chaptersOpen = chaptersOpen,
-                            reducedMotion = LocalReduceMotion.current,
-                            chapters = {
-                                ReaderChapterPanel(
-                                    chapters = resolvedChapters,
-                                    currentIndex = index,
-                                    initialDescending = target.chapterDescending,
-                                    formatName = { ch ->
-                                        if (target.type.isLocal) formatLocalChapterDisplayName(ch.name) else ch.name
-                                    },
-                                    onSelect = { selected ->
-                                        scrollController.stopAll(clearEdge = true)
-                                        index = selected
-                                        pageIndex = 0
-                                        currentPage = 0
-                                        streamSessionKey++
-                                        if (settings.mode == ReaderMode.VERTICAL) listState.requestScrollToItem(0)
-                                        chaptersOpen = false
-                                        focus.requestFocus()
-                                    },
-                                    bookmarks = bookmarks,
-                                    onSelectBookmark = { bm ->
-                                        val normalizedBmChId = LibraryRepository.normalizeBookmarkChapterId(mangaPrefKey, bm.chapterId)
-                                        val bmIdx = resolvedChapters.indexOfFirst { it.id == normalizedBmChId }
-                                        if (bmIdx >= 0) {
-                                            if (bmIdx == index) {
-                                                jumpToPage(bm.page)
-                                            } else {
-                                                scrollController.stopAll(clearEdge = true)
-                                                pendingJumpPage = bm.page
-                                                index = bmIdx
-                                                pageIndex = bm.page
-                                                currentPage = bm.page
-                                                streamSessionKey++
+                        val reduceMotion = LocalReduceMotion.current
+                        val showSeekBarNow = hudSettings.showSeekBar &&
+                            !settingsOpen &&
+                            !chaptersOpen &&
+                            !scrollController.autoScrollEnabled &&
+                            pages.size > 1
+                        Box(contentAlignment = Alignment.BottomCenter) {
+                            ReaderPanelMotion(
+                                settingsOpen = settingsOpen,
+                                chaptersOpen = chaptersOpen,
+                                reducedMotion = reduceMotion,
+                                chapters = {
+                                    ReaderChapterPanel(
+                                        chapters = resolvedChapters,
+                                        currentIndex = index,
+                                        initialDescending = target.chapterDescending,
+                                        formatName = { ch ->
+                                            if (target.type.isLocal) formatLocalChapterDisplayName(ch.name) else ch.name
+                                        },
+                                        onSelect = { selected ->
+                                            scrollController.stopAll(clearEdge = true)
+                                            index = selected
+                                            pageIndex = 0
+                                            currentPage = 0
+                                            streamSessionKey++
+                                            if (settings.mode == ReaderMode.VERTICAL) listState.requestScrollToItem(0)
+                                            chaptersOpen = false
+                                            focus.requestFocus()
+                                        },
+                                        bookmarks = bookmarks,
+                                        onSelectBookmark = { bm ->
+                                            val normalizedBmChId = LibraryRepository.normalizeBookmarkChapterId(mangaPrefKey, bm.chapterId)
+                                            val bmIdx = resolvedChapters.indexOfFirst { it.id == normalizedBmChId }
+                                            if (bmIdx >= 0) {
+                                                if (bmIdx == index) {
+                                                    jumpToPage(bm.page)
+                                                } else {
+                                                    scrollController.stopAll(clearEdge = true)
+                                                    pendingJumpPage = bm.page
+                                                    index = bmIdx
+                                                    pageIndex = bm.page
+                                                    currentPage = bm.page
+                                                    streamSessionKey++
+                                                }
                                             }
-                                        }
-                                        chaptersOpen = false
-                                        focus.requestFocus()
-                                    },
-                                    onDeleteBookmark = { bmId ->
-                                        repository.deleteBookmark(bmId)
-                                        bookmarks = repository.bookmarksOf(mangaPrefKey)
-                                    },
-                                    onRestoreBookmark = { bm ->
-                                        repository.restoreBookmark(bm)
-                                        bookmarks = repository.bookmarksOf(mangaPrefKey)
-                                    },
-                                )
-                            },
-                            settings = {
-                                ReaderSettingsPanel(
-                                    settings = settings,
-                                    onSettings = ::updateSettings,
-                                    perMangaEnabled = perManga,
-                                    onTogglePerManga = ::togglePerManga,
-                                    spreadShiftOdd = spreadShiftOdd,
-                                    onShiftSpread = ::shiftDoublePageSpread,
-                                    onResetSpreadShift = ::resetDoublePageSpread,
-                                    visual = visual,
-                                    onVisual = ::updateVisual,
-                                    autoNextChapter = autoNextChapter,
-                                    onAutoNextChapter = { enabled ->
-                                        autoNextChapter = enabled
-                                        repository.setPrefAsync(ReaderVisualSettings.KEY_AUTO_NEXT, if (enabled) "1" else "0")
-                                    },
-                                    autoScrollEnabled = scrollController.autoScrollEnabled,
-                                    onToggleAutoScroll = { enable ->
-                                        if (enable) {
-                                            scrollController.startAutoScroll()
-                                            settingsOpen = false
-                                        } else {
-                                            scrollController.stopAutoScroll()
-                                        }
-                                    },
-                                    crop = crop,
-                                    onCrop = ::updateCrop,
-                                    autoWebtoonEnabled = autoWebtoonEnabled,
-                                    onToggleAutoWebtoon = { enabled ->
-                                        autoWebtoonEnabled = enabled
-                                        repository.setPrefAsync(
-                                            ReaderCropSettings.KEY_AUTO_WEBTOON,
-                                            if (enabled) "1" else "0",
-                                        )
-                                    },
-                                    rotation = rotation,
-                                    onRotation = { next -> updateRotation(next, showToast = false) },
-                                    hudSettings = hudSettings,
-                                    onHudSettings = { next -> ReaderHudStore.update(repository) { next } },
-                                    onResetHudToolbar = { ReaderHudStore.resetToolbar(repository) },
-                                    rightClickAction = rightClickAction,
-                                    onRightClickAction = { next ->
-                                        rightClickAction = next
-                                        repository.setPrefAsync(ReaderSettings.KEY_RIGHT_CLICK_ACTION, next.name)
-                                    },
-                                )
-                            },
-                        )
-                        if (hudSettings.showSeekBar && !settingsOpen && !chaptersOpen && !scrollController.autoScrollEnabled && pages.size > 1) {
-                            ReaderSeekBar(
-                                currentPage = currentPage,
-                                pages = pages,
-                                mode = settings.mode,
-                                onSeekPage = ::jumpToPage,
-                                showThumbnail = hudSettings.showSeekThumbnail,
-                                modifier = Modifier.padding(bottom = 8.dp),
+                                            chaptersOpen = false
+                                            focus.requestFocus()
+                                        },
+                                        onDeleteBookmark = { bmId ->
+                                            repository.deleteBookmark(bmId)
+                                            bookmarks = repository.bookmarksOf(mangaPrefKey)
+                                        },
+                                        onRestoreBookmark = { bm ->
+                                            repository.restoreBookmark(bm)
+                                            bookmarks = repository.bookmarksOf(mangaPrefKey)
+                                        },
+                                    )
+                                },
+                                settings = {
+                                    ReaderSettingsPanel(
+                                        settings = settings,
+                                        onSettings = ::updateSettings,
+                                        perMangaEnabled = perManga,
+                                        onTogglePerManga = ::togglePerManga,
+                                        spreadShiftOdd = spreadShiftOdd,
+                                        onShiftSpread = ::shiftDoublePageSpread,
+                                        onResetSpreadShift = ::resetDoublePageSpread,
+                                        visual = visual,
+                                        onVisual = ::updateVisual,
+                                        autoNextChapter = autoNextChapter,
+                                        onAutoNextChapter = { enabled ->
+                                            autoNextChapter = enabled
+                                            repository.setPrefAsync(ReaderVisualSettings.KEY_AUTO_NEXT, if (enabled) "1" else "0")
+                                        },
+                                        autoScrollEnabled = scrollController.autoScrollEnabled,
+                                        onToggleAutoScroll = { enable ->
+                                            if (enable) {
+                                                scrollController.startAutoScroll()
+                                                settingsOpen = false
+                                            } else {
+                                                scrollController.stopAutoScroll()
+                                            }
+                                        },
+                                        crop = crop,
+                                        onCrop = ::updateCrop,
+                                        autoWebtoonEnabled = autoWebtoonEnabled,
+                                        onToggleAutoWebtoon = { enabled ->
+                                            autoWebtoonEnabled = enabled
+                                            repository.setPrefAsync(
+                                                ReaderCropSettings.KEY_AUTO_WEBTOON,
+                                                if (enabled) "1" else "0",
+                                            )
+                                        },
+                                        rotation = rotation,
+                                        onRotation = { next -> updateRotation(next, showToast = false) },
+                                        hudSettings = hudSettings,
+                                        onHudSettings = { next -> ReaderHudStore.update(repository) { next } },
+                                        onResetHudToolbar = { ReaderHudStore.resetToolbar(repository) },
+                                        rightClickAction = rightClickAction,
+                                        onRightClickAction = { next ->
+                                            rightClickAction = next
+                                            repository.setPrefAsync(ReaderSettings.KEY_RIGHT_CLICK_ACTION, next.name)
+                                        },
+                                    )
+                                },
                             )
+                            val seekOrigin = androidx.compose.ui.graphics.TransformOrigin(0.5f, 1f)
+                            androidx.compose.animation.AnimatedVisibility(
+                                visible = showSeekBarNow,
+                                enter = if (reduceMotion) {
+                                    fadeIn(tween(Tokens.Motion.PopoverEnterReducedMs))
+                                } else {
+                                    fadeIn(tween(180, delayMillis = 55, easing = Tokens.Motion.EmphasizedDecelerate)) +
+                                        androidx.compose.animation.scaleIn(
+                                            initialScale = 0.96f,
+                                            transformOrigin = seekOrigin,
+                                            animationSpec = tween(200, delayMillis = 55, easing = Tokens.Motion.EmphasizedDecelerate),
+                                        )
+                                },
+                                exit = if (reduceMotion) {
+                                    fadeOut(tween(50))
+                                } else {
+                                    fadeOut(tween(120, easing = Tokens.Motion.EmphasizedAccelerate)) +
+                                        androidx.compose.animation.scaleOut(
+                                            targetScale = 0.96f,
+                                            transformOrigin = seekOrigin,
+                                            animationSpec = tween(130, easing = Tokens.Motion.EmphasizedAccelerate),
+                                        )
+                                },
+                            ) {
+                                ReaderSeekBar(
+                                    currentPage = currentPage,
+                                    pages = pages,
+                                    mode = settings.mode,
+                                    onSeekPage = ::jumpToPage,
+                                    showThumbnail = hudSettings.showSeekThumbnail,
+                                    modifier = Modifier.padding(bottom = 8.dp),
+                                )
+                            }
                         }
                         ReaderBottomGroup(
                             canPrev = prevChapterIdx >= 0,
@@ -4252,7 +4295,24 @@ fun ReaderScreen(
             )
         }
 
-        if (translateOpen && !translateRegionSelecting) {
+        val aiOverlayVisible = translateOpen && !translateRegionSelecting && (chromeVisible || translateMinimized)
+        val aiReduceMotion = LocalReduceMotion.current
+        AnimatedVisibility(
+            visible = aiOverlayVisible,
+            enter = fadeIn(
+                tween(
+                    durationMillis = if (aiReduceMotion) Tokens.Motion.PopoverEnterReducedMs else Tokens.Motion.PopoverEnterMs,
+                    easing = Tokens.Motion.EmphasizedDecelerate,
+                ),
+            ),
+            exit = fadeOut(
+                tween(
+                    durationMillis = if (aiReduceMotion) 50 else Tokens.Motion.PopoverExitMs,
+                    easing = Tokens.Motion.EmphasizedAccelerate,
+                ),
+            ),
+            modifier = Modifier.fillMaxSize(),
+        ) {
             ReaderTranslateOverlayHost(
                 visibleTranslatePages = visibleTranslatePages,
                 translatingPages = translatingPages,
@@ -4427,8 +4487,10 @@ fun ReaderScreen(
                     focus.requestFocus()
                 },
                 initialTopPadding = 58.dp,
-                dragOffset = translateDragOffset,
-                onDragOffsetChange = { translateDragOffset = it },
+                expandedDragOffset = translateExpandedOffset,
+                onExpandedDragOffsetChange = { translateExpandedOffset = it },
+                collapsedDragOffset = translateCollapsedOffset,
+                onCollapsedDragOffsetChange = { translateCollapsedOffset = it },
                 activePopover = translateActivePopover,
                 onActivePopoverChange = { translateActivePopover = it },
                 modifier = Modifier.fillMaxSize(),
@@ -4766,8 +4828,10 @@ private fun ReaderTranslateOverlayHost(
     onCancel: () -> Unit,
     onClose: () -> Unit,
     initialTopPadding: Dp,
-    dragOffset: Offset,
-    onDragOffsetChange: (Offset) -> Unit,
+    expandedDragOffset: Offset,
+    onExpandedDragOffsetChange: (Offset) -> Unit,
+    collapsedDragOffset: Offset?,
+    onCollapsedDragOffsetChange: (Offset) -> Unit,
     activePopover: AiIslandPopover?,
     onActivePopoverChange: (AiIslandPopover?) -> Unit,
     modifier: Modifier = Modifier,
@@ -4843,8 +4907,10 @@ private fun ReaderTranslateOverlayHost(
         onCancel = onCancel,
         onClose = onClose,
         initialTopPadding = initialTopPadding,
-        dragOffset = dragOffset,
-        onDragOffsetChange = onDragOffsetChange,
+        expandedDragOffset = expandedDragOffset,
+        onExpandedDragOffsetChange = onExpandedDragOffsetChange,
+        collapsedDragOffset = collapsedDragOffset,
+        onCollapsedDragOffsetChange = onCollapsedDragOffsetChange,
         activePopover = activePopover,
         onActivePopoverChange = onActivePopoverChange,
         modifier = modifier,

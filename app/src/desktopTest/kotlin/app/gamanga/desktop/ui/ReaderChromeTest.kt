@@ -71,7 +71,7 @@ class ReaderChromeTest {
         val line = rule.onNodeWithTag("loading-line").fetchSemanticsNode().boundsInRoot
         val body = rule.onNodeWithTag("reading-body").fetchSemanticsNode().boundsInRoot
         assertTrue(line.top > 0f && line.top < before, "加载条应处于中间位置：$line")
-        assertTrue(kotlin.math.abs(line.bottom - body.top) < 2f, "加载条与漫画顶部应同步：$line / $body")
+        assertTrue(kotlin.math.abs(body.top) < 1f, "悬浮顶栏切换期间阅读画布顶部应保持固定不位移：$body")
     }
 
     @Test fun `close control is rightmost and directory selects current chapter`() {

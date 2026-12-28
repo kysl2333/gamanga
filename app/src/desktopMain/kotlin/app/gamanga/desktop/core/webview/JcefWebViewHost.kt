@@ -272,6 +272,7 @@ class JcefWebViewHost(
                 runCatching { exec.execute(task) }
             }
         },
+        minFrameIntervalMs = if (renderMode == OsrRenderMode.VISIBLE) VISIBLE_MIN_FRAME_INTERVAL_MS else 0L,
     )
 
     private val _uiState = kotlinx.coroutines.flow.MutableStateFlow(BrowserUiState())
@@ -290,6 +291,10 @@ class JcefWebViewHost(
 
     /** CEF 侧焦点状态（onGotFocus/onTakeFocus 与 [setFocus] 共用的重入保护标志）。 */
     private val cefFocus = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /** 宿主窗口焦点状态（初始化前设默认 true，供 onAfterCreated 与 [setWindowFocused] 共用）。 */
+    @Volatile
+    private var windowFocused: Boolean = true
 
     /** 目标视口尺寸。创建完成前调用 resize 时先存着，onAfterCreated 后补应用。 */
     @Volatile
@@ -594,10 +599,14 @@ class JcefWebViewHost(
         browser.renderHandler.setOnPaintListener { event ->
             paintDispatcher.onPaint(event.popup, event.renderedFrame, event.width, event.height)
         }
-        // 帧率必须显式给：CEF 的 windowless 帧定时器是 rAF 的唯一驱动，
-        // 帧率为 0（或从不产帧）时 **requestAnimationFrame 永远不触发**，
-        // 依赖客户端渲染的站点章节页就会永远停在转圈占位。
-        runCatching { browser.setWindowlessFrameRate(if (renderMode == OsrRenderMode.VISIBLE) 60 else 30) }
+        // 帧率必须显式给：CEF 的 windowless 帧定时器是 rAF 的唯一驱动；
+        // 可见模式默认 40fps 并随窗口失焦动态降至 15fps，在保证滚动顺滑的同时大幅降低 OSR 全帧纹理上传与核显占用。
+        val initialFps = when {
+            renderMode != OsrRenderMode.VISIBLE -> HIDDEN_PROBE_FPS
+            windowFocused -> VISIBLE_FOCUSED_FPS
+            else -> VISIBLE_UNFOCUSED_FPS
+        }
+        runCatching { browser.setWindowlessFrameRate(initialFps) }
         if (forceFrames) startFramePump()
         // CONSTRAINT: 仅将必须触碰 Swing JFrame 的 GlCanvasHost 挂载投递到 EDT，
         // 避免隐藏探针或可见层在同步 JNI 构造期阻塞桌面 EDT；并检查 closed 防止取消后泄漏离屏窗口。
@@ -757,6 +766,20 @@ class JcefWebViewHost(
         if (lifecycle.isClosed || !lifecycle.isCreated) return
         cefFocus.set(focused)
         browser.setFocus(focused)
+    }
+
+    /** 随宿主窗口焦点状态动态调节 OSR 帧率与纹理上传节拍（前台 40fps / 失焦 15fps）。 */
+    fun setWindowFocused(focused: Boolean) {
+        if (lifecycle.isClosed || renderMode != OsrRenderMode.VISIBLE) return
+        windowFocused = focused
+        paintDispatcher.setMinFrameIntervalMs(
+            if (focused) VISIBLE_MIN_FRAME_INTERVAL_MS else VISIBLE_UNFOCUSED_MIN_FRAME_INTERVAL_MS,
+        )
+        if (lifecycle.isCreated) {
+            runCatching {
+                browser.setWindowlessFrameRate(if (focused) VISIBLE_FOCUSED_FPS else VISIBLE_UNFOCUSED_FPS)
+            }
+        }
     }
 
     /**
@@ -927,6 +950,11 @@ class JcefWebViewHost(
     }
 
     internal companion object {
+        private const val VISIBLE_FOCUSED_FPS = 40
+        private const val VISIBLE_UNFOCUSED_FPS = 15
+        private const val HIDDEN_PROBE_FPS = 20
+        private const val VISIBLE_MIN_FRAME_INTERVAL_MS = 24L
+        private const val VISIBLE_UNFOCUSED_MIN_FRAME_INTERVAL_MS = 67L
         /** 视口下发后等新帧的最长重试次数（10 × 100ms = 1s 内收敛）。 */
         const val RETRY_TIMES = 10
         const val RETRY_DELAY_MS = 100L

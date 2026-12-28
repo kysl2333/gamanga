@@ -50,9 +50,11 @@ import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.model.HistoryEntry
 import app.gamanga.desktop.model.SourceId
 import app.gamanga.desktop.source.sourceNameOf
+import androidx.compose.ui.graphics.TransformOrigin
 import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
+import app.gamanga.desktop.ui.theme.popoverEnterMotion
 import app.gamanga.desktop.ui.theme.rememberPacedColorState
 import app.gamanga.desktop.ui.theme.softDropShadow
 import kotlinx.coroutines.delay
@@ -232,6 +234,11 @@ internal fun TopHistoryDropdown(
             ) {
                 Column(
                     Modifier
+                        .popoverEnterMotion(
+                            reduced = reduced,
+                            transformOrigin = TransformOrigin(1f, 0f),
+                            offsetYDp = -4f,
+                        )
                         .width(348.dp)
                         .heightIn(max = 420.dp)
                         .softDropShadow(

@@ -1,10 +1,8 @@
 package app.gamanga.desktop.ui.settings
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.ScrollState
@@ -349,7 +347,8 @@ internal fun SettingsCollapsibleCard(
     )
     val chevronRotationState = rememberPacedFloatState(
         targetValue = if (expanded) 180f else 0f,
-        durationMs = 180,
+        durationMs = Tokens.Motion.ChevronMs,
+        easing = Tokens.Motion.FluidEasing,
         reduced = reduced,
     )
     val headerInteraction = remember { MutableInteractionSource() }
@@ -462,8 +461,8 @@ internal fun SettingsCollapsibleCard(
         }
         AnimatedVisibility(
             visible = expanded,
-            enter = Tokens.Motion.fadeOrExpandEnter(reduced, 180),
-            exit = Tokens.Motion.fadeOrShrinkExit(reduced, 160),
+            enter = Tokens.Motion.fadeOrExpandEnter(reduced),
+            exit = Tokens.Motion.fadeOrShrinkExit(reduced),
         ) {
             Column(Modifier.fillMaxWidth()) {
                 SettingsDivider()

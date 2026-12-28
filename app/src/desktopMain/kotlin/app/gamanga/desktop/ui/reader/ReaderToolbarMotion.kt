@@ -26,7 +26,10 @@ internal fun ReaderViewportMotion(
     // 保留 Compose MonotonicFrameClock 驱动以保证与加载条/工具栏动画帧同步且可确定性测试。
     val fraction = animateFloatAsState(
         targetValue = if (visible) 1f else 0f,
-        animationSpec = tween(if (reducedMotion) 0 else Tokens.Motion.PageSwitchMs),
+        animationSpec = tween(
+            durationMillis = if (reducedMotion) 0 else if (visible) ReaderChromeAnimMs else ReaderChromeExitMs,
+            easing = Tokens.Motion.FluidEasing,
+        ),
     )
     val showHeader by remember { derivedStateOf { fraction.value > 0f } }
     Layout(content = {
@@ -67,14 +70,43 @@ internal fun ReaderPanelMotion(
     settings: @Composable () -> Unit,
     chapters: @Composable () -> Unit,
 ) {
-    var retainedChapters by remember { mutableStateOf(chaptersOpen) }
-    if (settingsOpen || chaptersOpen) retainedChapters = chaptersOpen
-    val duration = if (reducedMotion) 0 else Tokens.ReaderChrome.PanelMs
-    AnimatedVisibility(settingsOpen || chaptersOpen,
-        enter = slideInVertically(tween(duration)) { it / 5 } + fadeIn(tween(duration)),
-        exit = slideOutVertically(tween(duration)) { it / 5 } + fadeOut(tween(duration))) {
+    var lastChapters by remember { mutableStateOf(chaptersOpen) }
+    val displayChapters = if (settingsOpen || chaptersOpen) chaptersOpen else lastChapters
+    SideEffect { if (settingsOpen || chaptersOpen) lastChapters = chaptersOpen }
+    val anchor = TransformOrigin(0.5f, 1f)
+    AnimatedVisibility(
+        visible = settingsOpen || chaptersOpen,
+        enter = if (reducedMotion) {
+            EnterTransition.None
+        } else {
+            slideInVertically(
+                animationSpec = tween(Tokens.Motion.PanelEnterMs, easing = Tokens.Motion.EmphasizedDecelerate),
+                initialOffsetY = { it / 8 },
+            ) + fadeIn(
+                animationSpec = tween(220, easing = Tokens.Motion.EmphasizedDecelerate),
+            ) + scaleIn(
+                initialScale = 0.96f,
+                transformOrigin = anchor,
+                animationSpec = tween(Tokens.Motion.PanelEnterMs, easing = Tokens.Motion.EmphasizedDecelerate),
+            )
+        },
+        exit = if (reducedMotion) {
+            ExitTransition.None
+        } else {
+            slideOutVertically(
+                animationSpec = tween(Tokens.Motion.PanelExitMs, easing = Tokens.Motion.EmphasizedAccelerate),
+                targetOffsetY = { it / 10 },
+            ) + fadeOut(
+                animationSpec = tween(150, easing = Tokens.Motion.EmphasizedAccelerate),
+            ) + scaleOut(
+                targetScale = 0.97f,
+                transformOrigin = anchor,
+                animationSpec = tween(Tokens.Motion.PanelExitMs, easing = Tokens.Motion.EmphasizedAccelerate),
+            )
+        },
+    ) {
         Box(Modifier.padding(bottom = ReaderSettingsGap)) {
-            if (retainedChapters) chapters() else settings()
+            if (displayChapters) chapters() else settings()
         }
     }
 }

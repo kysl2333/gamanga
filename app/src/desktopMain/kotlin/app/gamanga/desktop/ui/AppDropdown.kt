@@ -31,7 +31,9 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import app.gamanga.desktop.ui.theme.popoverEnterMotion
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -149,6 +151,7 @@ internal fun AppCompactDropdown(
         }
 
         if (expanded) {
+            val menuReduced = LocalReduceMotion.current
             val yOffsetPx = with(density) { 34.dp.roundToPx() }
             Popup(
                 alignment = Alignment.TopStart,
@@ -158,6 +161,11 @@ internal fun AppCompactDropdown(
             ) {
                 Column(
                     Modifier
+                        .popoverEnterMotion(
+                            reduced = menuReduced,
+                            transformOrigin = TransformOrigin(0.5f, 0f),
+                            offsetYDp = -4f,
+                        )
                         .width(IntrinsicSize.Max)
                         .widthIn(min = 128.dp, max = 320.dp)
                         .softDropShadow(

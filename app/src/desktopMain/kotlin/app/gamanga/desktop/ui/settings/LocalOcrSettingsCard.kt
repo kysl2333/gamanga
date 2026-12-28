@@ -42,6 +42,7 @@ import app.gamanga.desktop.data.DownloadManager
 import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.ui.AppCompactDropdown
 import app.gamanga.desktop.ui.AppDropdownOption
+import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.MixText
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -162,7 +163,12 @@ internal fun LocalOcrSettingsCard(
             }
         }
 
-        AnimatedVisibility(visible = modelsExpanded) {
+        val reducedMotion = LocalReduceMotion.current
+        AnimatedVisibility(
+            visible = modelsExpanded,
+            enter = Tokens.Motion.fadeOrExpandEnter(reducedMotion),
+            exit = Tokens.Motion.fadeOrShrinkExit(reducedMotion),
+        ) {
             Column(Modifier.fillMaxWidth()) {
                 val grouped = remember {
                     LocalOcrPackCategory.entries.mapNotNull { cat ->

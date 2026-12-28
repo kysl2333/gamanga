@@ -84,6 +84,7 @@ import app.gamanga.desktop.ui.shell.DockReservedHeight
 import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
+import app.gamanga.desktop.ui.theme.popoverEnterMotion
 import app.gamanga.desktop.ui.theme.rememberPacedColorState
 import app.gamanga.desktop.ui.theme.rememberPacedFloatState
 import app.gamanga.desktop.ui.theme.softDropShadow
@@ -623,6 +624,8 @@ private fun StatsPickerPopoverShell(
     val popupOffsetY = with(LocalDensity.current) { 42.dp.roundToPx() }
     val popoverBaseBg = Tokens.Color.BgElevatedSolid
 
+    val reduced = LocalReduceMotion.current
+
     Popup(
         alignment = Alignment.TopEnd,
         offset = IntOffset(0, popupOffsetY),
@@ -631,6 +634,11 @@ private fun StatsPickerPopoverShell(
     ) {
         Column(
             modifier = Modifier
+                .popoverEnterMotion(
+                    reduced = reduced,
+                    transformOrigin = androidx.compose.ui.graphics.TransformOrigin(1f, 0f),
+                    offsetYDp = -4f,
+                )
                 .width(268.dp)
                 .testTag(testTag)
                 .softDropShadow(

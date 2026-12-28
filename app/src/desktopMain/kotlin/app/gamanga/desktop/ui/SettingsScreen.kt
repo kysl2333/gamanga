@@ -256,9 +256,11 @@ fun SettingsScreen(
             AnimatedVisibility(
                 visible = notice.isNotEmpty(),
                 enter = if (reduced) fadeIn(tween(80))
-                else fadeIn(tween(180)) + slideInVertically(tween(220)) { it / 2 },
+                else fadeIn(tween(180, easing = Tokens.Motion.EmphasizedDecelerate)) +
+                    slideInVertically(tween(240, easing = Tokens.Motion.EmphasizedDecelerate)) { it / 2 },
                 exit = if (reduced) fadeOut(tween(80))
-                else fadeOut(tween(160)) + slideOutVertically(tween(180)) { it / 3 },
+                else fadeOut(tween(150, easing = Tokens.Motion.EmphasizedAccelerate)) +
+                    slideOutVertically(tween(180, easing = Tokens.Motion.EmphasizedAccelerate)) { it / 3 },
             ) {
                 SettingsToast(text = notice, error = noticeError)
             }

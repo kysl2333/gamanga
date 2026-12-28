@@ -56,6 +56,7 @@ import app.gamanga.desktop.data.ReadingStats
 import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
+import app.gamanga.desktop.ui.theme.popoverEnterMotion
 import app.gamanga.desktop.ui.theme.rememberPacedColorState
 import app.gamanga.desktop.ui.theme.rememberPacedFloatState
 import app.gamanga.desktop.ui.theme.softDropShadow
@@ -244,15 +245,7 @@ private fun StatsPopover(
         }
     }
 
-    // 淡入 + 轻微上浮/放大：以顶边中点为原点，视觉上是「从按钮下面长出来」
-    var entered by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) { entered = true }
-    val appear = rememberPacedFloatState(
-        targetValue = if (entered) 1f else 0f,
-        durationMs = 180,
-        easing = Tokens.Motion.DrawerEasing,
-        reduced = LocalReduceMotion.current,
-    )
+    val reduced = LocalReduceMotion.current
 
     Popup(
         onDismissRequest = onDismiss,
@@ -261,14 +254,11 @@ private fun StatsPopover(
     ) {
         Column(
             Modifier
-                .graphicsLayer {
-                    val v = appear.value
-                    alpha = v
-                    translationY = (1f - v) * -6.dp.toPx()
-                    scaleX = 0.97f + 0.03f * v
-                    scaleY = 0.97f + 0.03f * v
-                    transformOrigin = TransformOrigin(0.5f, 0f)
-                }
+                .popoverEnterMotion(
+                    reduced = reduced,
+                    transformOrigin = TransformOrigin(0.5f, 0f),
+                    offsetYDp = -5f,
+                )
                 .softDropShadow(
                     elevation = Tokens.Elevation.Overlay,
                     cornerRadius = Tokens.Radius.Drawer,

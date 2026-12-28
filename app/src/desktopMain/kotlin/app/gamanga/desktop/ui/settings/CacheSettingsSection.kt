@@ -40,6 +40,7 @@ import app.gamanga.desktop.ui.common.AppFileDialogRequest
 import app.gamanga.desktop.ui.common.LocalFileDialogState
 import app.gamanga.desktop.ui.reader.ReaderWindows
 import app.gamanga.desktop.ui.reader.resolveScreenshotDir
+import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
 import kotlinx.coroutines.Dispatchers
@@ -583,7 +584,12 @@ internal fun CacheSettingsSection(
                 }
             }
         }
-        AnimatedVisibility(visible = downloadsExpanded && downloadLoaded && cacheUsage.isNotEmpty()) {
+        val reducedMotion = LocalReduceMotion.current
+        AnimatedVisibility(
+            visible = downloadsExpanded && downloadLoaded && cacheUsage.isNotEmpty(),
+            enter = Tokens.Motion.fadeOrExpandEnter(reducedMotion),
+            exit = Tokens.Motion.fadeOrShrinkExit(reducedMotion),
+        ) {
             Column(Modifier.fillMaxWidth()) {
                 cacheUsage.forEach { entry ->
                     SettingsDivider()
@@ -633,7 +639,11 @@ internal fun CacheSettingsSection(
                 },
             )
         }
-        AnimatedVisibility(visible = autoCleanEnabled) {
+        AnimatedVisibility(
+            visible = autoCleanEnabled,
+            enter = Tokens.Motion.fadeOrExpandEnter(reducedMotion),
+            exit = Tokens.Motion.fadeOrShrinkExit(reducedMotion),
+        ) {
             Column(Modifier.fillMaxWidth()) {
                 SettingsDivider()
                 SettingsRow(

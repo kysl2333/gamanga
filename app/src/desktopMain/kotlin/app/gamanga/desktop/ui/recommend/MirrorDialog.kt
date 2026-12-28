@@ -1,11 +1,6 @@
 package app.gamanga.desktop.ui.recommend
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -178,8 +173,8 @@ internal fun MirrorDialog(state: RecommendState, onDismiss: () -> Unit) {
             val showRisk = showWarning || risky
             AnimatedVisibility(
                 visible = showRisk,
-                enter = fadeIn(tween(if (reduce) 0 else 220)) + expandVertically(tween(if (reduce) 0 else 260)),
-                exit = fadeOut(tween(if (reduce) 0 else 140)) + shrinkVertically(tween(if (reduce) 0 else 200)),
+                enter = Tokens.Motion.fadeOrExpandEnter(reduce),
+                exit = Tokens.Motion.fadeOrShrinkExit(reduce),
             ) {
                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(Tokens.Space.Xs)) {
                     Copy(
@@ -236,8 +231,8 @@ internal fun MirrorDialog(state: RecommendState, onDismiss: () -> Unit) {
                 CustomRow(customOpen, pending) { customOpen = !customOpen; error = null }
                 AnimatedVisibility(
                     visible = customOpen,
-                    enter = fadeIn(tween(if (reduce) 0 else 180)) + expandVertically(tween(if (reduce) 0 else 220)),
-                    exit = fadeOut(tween(if (reduce) 0 else 120)) + shrinkVertically(tween(if (reduce) 0 else 180)),
+                    enter = Tokens.Motion.fadeOrExpandEnter(reduce),
+                    exit = Tokens.Motion.fadeOrShrinkExit(reduce),
                 ) {
                     Column(Modifier.padding(start = Tokens.Space.Xxl, top = Tokens.Space.Sm), verticalArrangement = Arrangement.spacedBy(Tokens.Space.Sm)) {
                         OutlinedTextField(

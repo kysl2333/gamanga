@@ -265,7 +265,7 @@ fun DetailCoverPreview(
             targetValue = 1f,
             animationSpec = tween(
                 durationMillis = if (reduced) Tokens.Motion.PopoverEnterReducedMs else Tokens.Motion.PopoverEnterMs,
-                easing = FastOutSlowInEasing,
+                easing = Tokens.Motion.EmphasizedDecelerate,
             ),
         )
     }

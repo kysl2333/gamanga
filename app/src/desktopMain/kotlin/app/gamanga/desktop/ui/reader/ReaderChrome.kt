@@ -9,10 +9,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.TooltipArea
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.core.tween
@@ -804,10 +802,15 @@ internal fun ReaderChapterPanel(
                     }
                     VerticalScrollbar(rememberScrollbarAdapter(bmList), Modifier.align(Alignment.CenterEnd).fillMaxHeight())
                 }
+                val reducedBookmark = LocalReduceMotion.current
                 androidx.compose.animation.AnimatedVisibility(
                     visible = removedBookmark != null,
-                    enter = fadeIn(tween(150)) + slideInVertically(tween(150)) { it / 2 },
-                    exit = fadeOut(tween(140)) + slideOutVertically(tween(140)) { it / 2 },
+                    enter = if (reducedBookmark) fadeIn(tween(80))
+                    else fadeIn(tween(180, easing = Tokens.Motion.EmphasizedDecelerate)) +
+                        slideInVertically(tween(220, easing = Tokens.Motion.EmphasizedDecelerate)) { it / 2 },
+                    exit = if (reducedBookmark) fadeOut(tween(60))
+                    else fadeOut(tween(140, easing = Tokens.Motion.EmphasizedAccelerate)) +
+                        slideOutVertically(tween(160, easing = Tokens.Motion.EmphasizedAccelerate)) { it / 2 },
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .padding(bottom = 8.dp),
@@ -2022,7 +2025,7 @@ private fun ReaderCollapsibleSectionCard(
             delay(if (reduced) 16L else 90L)
             bringIntoViewRequester.bringIntoView()
             if (!reduced) {
-                delay(140L)
+                delay(200L)
                 bringIntoViewRequester.bringIntoView()
             }
         }
@@ -2034,7 +2037,8 @@ private fun ReaderCollapsibleSectionCard(
     )
     val chevronRotationState = rememberPacedFloatState(
         targetValue = if (expanded) 180f else 0f,
-        durationMs = 180,
+        durationMs = Tokens.Motion.ChevronMs,
+        easing = Tokens.Motion.FluidEasing,
         reduced = reduced,
     )
     Column(
@@ -2092,8 +2096,8 @@ private fun ReaderCollapsibleSectionCard(
         }
         AnimatedVisibility(
             visible = expanded,
-            enter = Tokens.Motion.fadeOrExpandEnter(reduced, 180),
-            exit = Tokens.Motion.fadeOrShrinkExit(reduced, 160),
+            enter = Tokens.Motion.fadeOrExpandEnter(reduced),
+            exit = Tokens.Motion.fadeOrShrinkExit(reduced),
         ) {
             Column(
                 Modifier
@@ -2725,21 +2729,11 @@ internal val ReaderBottomInset = 18.dp
 /** 右下角全屏键的边距：比按钮组略靠外一点，视觉上才算「角落」。 */
 internal val ReaderCornerInset = 14.dp
 
-/** 面板/按钮组的动画时长（与 dock 的 200~220ms 同一档，不抢阅读）。 */
-internal const val ReaderChromeAnimMs = 200
+/** 顶/底工具栏进场时长（与流体缓动配合，舒展且不抢阅读）。 */
+internal const val ReaderChromeAnimMs = 240
 
-/**
- * chrome 收起的时长：比进场**短**（170 vs 200）。
- *
- * 交互惯例——出现要看得见过程，消失要快，否则用户会觉得"点了一下没反应"。
- */
-internal const val ReaderChromeExitMs = 170
+/** 顶/底工具栏收起时长（非对称快收，响应干脆）。 */
+internal const val ReaderChromeExitMs = 190
 
-/**
- * chrome 进出的缓动曲线（ease-out-quint）：起手快、落点慢。
- *
- * 和主界面揭幕用的是同一颗曲线（`Main.kt` 的 `SplashEasing`），
- * 阅读器与壳子的手感因此是同一套；不用 `FastOutSlowIn`——那颗在 200ms 里前段太肉。
- */
-internal val ReaderChromeEasing: androidx.compose.animation.core.Easing =
-    androidx.compose.animation.core.CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
+/** 顶/底工具栏缓动曲线，复用全局标准流体缓动保持全站一致手感。 */
+internal val ReaderChromeEasing: androidx.compose.animation.core.Easing = Tokens.Motion.FluidEasing

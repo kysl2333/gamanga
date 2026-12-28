@@ -34,9 +34,9 @@ import kotlin.coroutines.ContinuationInterceptor
 import kotlin.math.abs
 
 // CONSTRAINT: 桌面端 Compose 无脏区局部重绘，所有并发微动效必须对齐到单一按需帧时钟并原子提交快照；
-// 前台聚焦 20ms (~50 FPS) 保证 140~280ms 短交互流畅，后台失焦自动降频至 67ms (~15 FPS)，
+// 前台可见活跃 16ms (~60 FPS) 对齐 60Hz / Win10 15.6ms 时钟避免跳拍掉帧，后台失焦自动降频至 67ms (~15 FPS)，
 // 全部窗口最小化或托盘隐藏时彻底挂起协程（0% CPU / 0% GPU），切回前台即时唤醒。
-internal const val PACED_ANIMATION_FRAME_MS = 20L
+internal const val PACED_ANIMATION_FRAME_MS = 16L
 internal const val PACED_BACKGROUND_FRAME_MS = 67L
 
 private enum class WindowPacingMode {
@@ -96,6 +96,16 @@ internal object MotionPacingClock {
         }
     }
 
+    private fun isWindowOrOwnedFocused(w: Window, depth: Int = 0): Boolean {
+        if (runCatching { w.isFocused || w.isActive }.getOrDefault(false)) return true
+        if (depth >= 4) return false
+        return runCatching {
+            w.ownedWindows.any { owned ->
+                owned.isShowing && isWindowOrOwnedFocused(owned, depth + 1)
+            }
+        }.getOrDefault(false)
+    }
+
     private fun computeWindowPacingMode(): WindowPacingMode {
         if (trackedWindows.isEmpty()) return WindowPacingMode.FOCUSED
         var anyVisible = false
@@ -105,14 +115,15 @@ internal object MotionPacingClock {
             }.getOrDefault(false)
             if (!showing) continue
             anyVisible = true
-            val focused = runCatching { w.isFocused }.getOrDefault(false)
-            if (focused) return WindowPacingMode.FOCUSED
+            if (isWindowOrOwnedFocused(w)) return WindowPacingMode.FOCUSED
         }
         return if (anyVisible) WindowPacingMode.UNFOCUSED else WindowPacingMode.PAUSED
     }
 
     fun register(key: Any, uiScope: CoroutineScope, onTick: (nowNanos: Long) -> Boolean) {
         if (!uiScope.isActive) return
+        // 非聚焦态下触发新动效时即时复核焦点态，避免无边框透明窗漏发事件后卡在 67ms 后台降频，同时避免前台热路径重复查询 AWT。
+        if (pacingMode != WindowPacingMode.FOCUSED) recomputeWindowPacing()
         val dispatcherKey: Any = uiScope.coroutineContext[ContinuationInterceptor] ?: uiScope
         activeDrivers[key] = DriverEntry(uiScope, dispatcherKey, onTick)
         ensureRunning(dispatcherKey, uiScope)
@@ -270,6 +281,8 @@ fun BindMotionPacingWindow(window: Window) {
         val windowListener = object : WindowAdapter() {
             override fun windowActivated(e: WindowEvent?) = MotionPacingClock.recomputeWindowPacing()
             override fun windowDeactivated(e: WindowEvent?) = MotionPacingClock.recomputeWindowPacing()
+            override fun windowGainedFocus(e: WindowEvent?) = MotionPacingClock.recomputeWindowPacing()
+            override fun windowLostFocus(e: WindowEvent?) = MotionPacingClock.recomputeWindowPacing()
             override fun windowIconified(e: WindowEvent?) = MotionPacingClock.recomputeWindowPacing()
             override fun windowDeiconified(e: WindowEvent?) = MotionPacingClock.recomputeWindowPacing()
             override fun windowOpened(e: WindowEvent?) = MotionPacingClock.recomputeWindowPacing()
@@ -281,11 +294,13 @@ fun BindMotionPacingWindow(window: Window) {
             override fun componentHidden(e: ComponentEvent?) = MotionPacingClock.recomputeWindowPacing()
         }
         window.addWindowListener(windowListener)
+        window.addWindowFocusListener(windowListener)
         window.addWindowStateListener(windowListener)
         window.addComponentListener(componentListener)
         MotionPacingClock.registerWindow(window)
         onDispose {
             window.removeWindowListener(windowListener)
+            window.removeWindowFocusListener(windowListener)
             window.removeWindowStateListener(windowListener)
             window.removeComponentListener(componentListener)
             MotionPacingClock.unregisterWindow(window)
@@ -355,7 +370,11 @@ private class PacedFloatDriver(
             startNanos = now,
             durationF = durationMs.toFloat(),
             easing = easing,
-            minStepNanos = (frameIntervalMs - 2L).coerceAtLeast(0L) * 1_000_000L,
+            minStepNanos = if (frameIntervalMs <= PACED_ANIMATION_FRAME_MS) {
+                0L
+            } else {
+                (frameIntervalMs - 2L).coerceAtLeast(0L) * 1_000_000L
+            },
         )
         segment = seg
         MotionPacingClock.register(this, uiScope) { tickNow -> step(tickNow) }
@@ -446,7 +465,11 @@ private class PacedColorDriver(
             startNanos = now,
             durationF = durationMs.toFloat(),
             easing = easing,
-            minStepNanos = (frameIntervalMs - 2L).coerceAtLeast(0L) * 1_000_000L,
+            minStepNanos = if (frameIntervalMs <= PACED_ANIMATION_FRAME_MS) {
+                0L
+            } else {
+                (frameIntervalMs - 2L).coerceAtLeast(0L) * 1_000_000L
+            },
         )
         segment = seg
         MotionPacingClock.register(this, uiScope) { tickNow -> step(tickNow) }

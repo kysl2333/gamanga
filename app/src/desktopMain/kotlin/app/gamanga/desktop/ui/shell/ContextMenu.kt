@@ -1,6 +1,5 @@
 package app.gamanga.desktop.ui.shell
 
-import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -20,17 +19,13 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.Dp
@@ -43,10 +38,10 @@ import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
 import app.gamanga.desktop.ui.theme.LocalReduceMotion
+import app.gamanga.desktop.ui.theme.popoverEnterMotion
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
 import app.gamanga.desktop.ui.theme.rememberPacedColorState
-import app.gamanga.desktop.ui.theme.rememberPacedFloatState
 import app.gamanga.desktop.ui.theme.softDropShadow
 
 /**
@@ -86,14 +81,6 @@ internal fun WindowMenu(
         }
     }
     val reduced = LocalReduceMotion.current
-    var entered by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) { entered = true }
-    val enterProgress = rememberPacedFloatState(
-        targetValue = if (entered) 1f else 0f,
-        durationMs = if (reduced) Tokens.Motion.PopoverEnterReducedMs else Tokens.Motion.PopoverEnterMs,
-        easing = FastOutSlowInEasing,
-        reduced = false,
-    )
     Popup(
         onDismissRequest = onDismiss,
         properties = PopupProperties(focusable = true),
@@ -101,14 +88,7 @@ internal fun WindowMenu(
     ) {
         Column(
             Modifier
-                .graphicsLayer {
-                    val p = enterProgress.value
-                    alpha = p
-                    val base = Tokens.Motion.PopoverInitialScale
-                    val s = if (reduced) 1f else base + (1f - base) * p
-                    scaleX = s
-                    scaleY = s
-                }
+                .popoverEnterMotion(reduced = reduced)
                 .softDropShadow(elevation = 24.dp, cornerRadius = 12.dp)
                 .clip(RoundedCornerShape(12.dp))
                 .background(Tokens.Color.BgElevatedSolid)

@@ -1107,17 +1107,18 @@ internal fun ReaderTranslatePanel(
     }
 
     val renderPopover: @Composable () -> Unit = {
+        val aboveAnchor = androidx.compose.ui.graphics.TransformOrigin(0.5f, 1f)
         AnimatedVisibility(
             visible = currentPopover != null,
             enter = if (openPopoverAbove) {
-                fadeIn(Tokens.Motion.tweenOrSnap(150, reduceMotion))
+                Tokens.Motion.popoverEnter(reduceMotion, transformOrigin = aboveAnchor)
             } else {
-                Tokens.Motion.fadeOrExpandEnter(reduceMotion, durationMs = 170)
+                Tokens.Motion.fadeOrExpandEnter(reduceMotion)
             },
             exit = if (openPopoverAbove) {
-                fadeOut(Tokens.Motion.tweenOrSnap(120, reduceMotion))
+                Tokens.Motion.popoverExit(reduceMotion, transformOrigin = aboveAnchor)
             } else {
-                Tokens.Motion.fadeOrShrinkExit(reduceMotion, durationMs = 140)
+                Tokens.Motion.fadeOrShrinkExit(reduceMotion)
             },
         ) {
             val currentPop = currentPopover ?: renderedPopover ?: return@AnimatedVisibility

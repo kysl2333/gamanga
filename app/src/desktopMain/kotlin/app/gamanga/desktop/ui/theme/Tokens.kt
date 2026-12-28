@@ -19,11 +19,16 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.interaction.InteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -399,7 +404,7 @@ object Tokens {
         val ChapterWidth = 340.dp
         val ChapterHeight = 280.dp
         val ChapterRowHeight = 40.dp
-        const val PanelMs = 180
+        const val PanelMs = Motion.PanelEnterMs
     }
 
     object Motion {
@@ -418,13 +423,22 @@ object Tokens {
         /** 加载骨架呼吸周期。 */
         const val SkeletonMs = 1200
 
-        /** 浮层/右键菜单入场时长与减弱动效回退时长。 */
-        const val PopoverEnterMs = 150
-        const val PopoverEnterReducedMs = 70
-        const val PopoverInitialScale = 0.96f
+        /** 折叠区块展开/收起与箭头旋转时长（非对称：展开舒展、收起利落）。 */
+        const val ExpandEnterMs = 280
+        const val ExpandExitMs = 210
+        const val ChevronMs = 260
 
-        /** 浮层/右键菜单退场时长。 */
-        const val PopoverExitMs = 100
+        /** 悬浮面板（阅读器设置/目录等）弹出与退场时长。 */
+        const val PanelEnterMs = 300
+        const val PanelExitMs = 200
+
+        /** 浮层/下拉/右键菜单入场时长与减弱动效回退时长。 */
+        const val PopoverEnterMs = 200
+        const val PopoverEnterReducedMs = 70
+        const val PopoverInitialScale = 0.95f
+
+        /** 浮层/下拉/右键菜单退场时长。 */
+        const val PopoverExitMs = 140
 
         /** 按压轻缩微反馈时长与比例。 */
         const val PressMs = 100
@@ -433,10 +447,19 @@ object Tokens {
         /** 抽屉曲线 `cubic-bezier(.32,.72,0,1)`。 */
         val DrawerEasing: Easing = CubicBezierEasing(0.32f, 0.72f, 0f, 1f)
 
+        /** 标准流体缓动 `cubic-bezier(.2,0,0,1)`：起手干脆、落点柔顺无回弹（折叠伸缩、箭头与顶底栏）。 */
+        val FluidEasing: Easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)
+
+        /** 强调减速曲线 `cubic-bezier(.05,.7,.1,1)`：初速利落、尾段舒缓落位（面板弹出、下拉菜单与浮层入场）。 */
+        val EmphasizedDecelerate: Easing = CubicBezierEasing(0.05f, 0.7f, 0.1f, 1f)
+
+        /** 强调加速曲线 `cubic-bezier(.3,0,.8,.15)`：收起干净果断、不拖泥带水（面板与浮层退场）。 */
+        val EmphasizedAccelerate: Easing = CubicBezierEasing(0.3f, 0f, 0.8f, 0.15f)
+
         fun <T> tweenOrSnap(
             durationMs: Int,
             reduced: Boolean,
-            easing: Easing = FastOutSlowInEasing,
+            easing: Easing = FluidEasing,
         ): FiniteAnimationSpec<T> = if (reduced) snap() else tween(durationMs, easing = easing)
 
         fun <T> springOrSnap(
@@ -445,26 +468,36 @@ object Tokens {
             stiffness: Float = Spring.StiffnessMedium,
         ): FiniteAnimationSpec<T> = if (reduced) snap() else spring(dampingRatio = dampingRatio, stiffness = stiffness)
 
-        fun fadeOrExpandEnter(reduced: Boolean, durationMs: Int = 180): EnterTransition =
+        fun fadeOrExpandEnter(reduced: Boolean, durationMs: Int = ExpandEnterMs): EnterTransition =
             if (reduced) fadeIn(tween(80))
-            else expandVertically(tween(durationMs)) + fadeIn(tween((durationMs - 20).coerceAtLeast(60)))
+            else expandVertically(tween(durationMs, easing = FluidEasing)) +
+                fadeIn(tween((durationMs * 0.75f).toInt().coerceAtLeast(120), easing = EmphasizedDecelerate))
 
-        fun fadeOrShrinkExit(reduced: Boolean, durationMs: Int = 160): ExitTransition =
+        fun fadeOrShrinkExit(reduced: Boolean, durationMs: Int = ExpandExitMs): ExitTransition =
             if (reduced) fadeOut(tween(60))
-            else shrinkVertically(tween(durationMs)) + fadeOut(tween((durationMs - 20).coerceAtLeast(60)))
+            else shrinkVertically(tween(durationMs, easing = FluidEasing)) +
+                fadeOut(tween((durationMs * 0.70f).toInt().coerceAtLeast(100), easing = EmphasizedAccelerate))
 
-        fun popoverEnter(reduced: Boolean): EnterTransition =
+        fun popoverEnter(
+            reduced: Boolean,
+            transformOrigin: TransformOrigin = TransformOrigin.Center,
+        ): EnterTransition =
             if (reduced) fadeIn(tween(PopoverEnterReducedMs))
-            else fadeIn(tween(PopoverEnterMs)) + scaleIn(
+            else fadeIn(tween((PopoverEnterMs * 0.85f).toInt(), easing = EmphasizedDecelerate)) + scaleIn(
                 initialScale = PopoverInitialScale,
-                animationSpec = tween(PopoverEnterMs, easing = FastOutSlowInEasing),
+                transformOrigin = transformOrigin,
+                animationSpec = tween(PopoverEnterMs, easing = EmphasizedDecelerate),
             )
 
-        fun popoverExit(reduced: Boolean): ExitTransition =
+        fun popoverExit(
+            reduced: Boolean,
+            transformOrigin: TransformOrigin = TransformOrigin.Center,
+        ): ExitTransition =
             if (reduced) fadeOut(tween(50))
-            else fadeOut(tween(PopoverExitMs)) + scaleOut(
+            else fadeOut(tween((PopoverExitMs * 0.85f).toInt(), easing = EmphasizedAccelerate)) + scaleOut(
                 targetScale = 0.97f,
-                animationSpec = tween(PopoverExitMs, easing = FastOutSlowInEasing),
+                transformOrigin = transformOrigin,
+                animationSpec = tween(PopoverExitMs, easing = EmphasizedAccelerate),
             )
     }
 
@@ -530,6 +563,38 @@ fun Modifier.pressScale(
             val s = scaleState.value
             scaleX = s
             scaleY = s
+        }
+    }
+}
+
+/**
+ * 浮层/下拉菜单通用 GPU 层入场动效：零重组、零布局重测，遵循减弱动效。
+ */
+fun Modifier.popoverEnterMotion(
+    reduced: Boolean,
+    transformOrigin: TransformOrigin = TransformOrigin.Center,
+    offsetYDp: Float = 0f,
+): Modifier = composed {
+    var entered by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { entered = true }
+    val progress = rememberPacedFloatState(
+        targetValue = if (entered) 1f else 0f,
+        durationMs = if (reduced) Tokens.Motion.PopoverEnterReducedMs else Tokens.Motion.PopoverEnterMs,
+        easing = Tokens.Motion.EmphasizedDecelerate,
+        reduced = false,
+    )
+    graphicsLayer {
+        val p = progress.value
+        alpha = p
+        if (!reduced) {
+            this.transformOrigin = transformOrigin
+            val base = Tokens.Motion.PopoverInitialScale
+            val s = base + (1f - base) * p
+            scaleX = s
+            scaleY = s
+            if (offsetYDp != 0f) {
+                translationY = offsetYDp.dp.toPx() * (1f - p)
+            }
         }
     }
 }

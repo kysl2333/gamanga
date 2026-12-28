@@ -455,8 +455,8 @@ internal fun ShelfCategoryBar(
             }
             AnimatedVisibility(
                 visible = expanded || !hasStack,
-                enter = fadeIn(tween(150)) + scaleIn(initialScale = 0.86f, animationSpec = tween(150)),
-                exit = fadeOut(tween(110)) + scaleOut(targetScale = 0.86f, animationSpec = tween(110)),
+                enter = Tokens.Motion.popoverEnter(reduced),
+                exit = Tokens.Motion.popoverExit(reduced),
             ) {
                 CategoryManageIconChip(
                     icon = DockIcons.Sliders,
@@ -502,8 +502,12 @@ internal fun FloatingCategoryDropBar(
     AnimatedVisibility(
         visible = visible,
         modifier = modifier,
-        enter = if (reduced) fadeIn(tween(0)) else fadeIn(tween(150)) + slideInVertically(tween(170)) { -it / 2 },
-        exit = if (reduced) fadeOut(tween(0)) else fadeOut(tween(110)) + slideOutVertically(tween(120)) { -it / 2 },
+        enter = if (reduced) fadeIn(tween(0))
+        else fadeIn(tween(180, easing = Tokens.Motion.EmphasizedDecelerate)) +
+            slideInVertically(tween(220, easing = Tokens.Motion.EmphasizedDecelerate)) { -it / 2 },
+        exit = if (reduced) fadeOut(tween(0))
+        else fadeOut(tween(130, easing = Tokens.Motion.EmphasizedAccelerate)) +
+            slideOutVertically(tween(150, easing = Tokens.Motion.EmphasizedAccelerate)) { -it / 2 },
     ) {
         Row(
             Modifier

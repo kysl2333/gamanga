@@ -242,7 +242,7 @@ private fun DownloadsContent(
     val collapseSnapshot = collapsed.toMap()
     LaunchedEffect(collapseSnapshot, reduced) {
         groups.forEach { (id, _) -> if (collapsed[id] != true) retainedGroups[id] = true }
-        if (!reduced) delay(180)
+        if (!reduced) delay(Tokens.Motion.ExpandExitMs.toLong() + 20L)
         groups.forEach { (id, _) -> if (collapsed[id] == true) retainedGroups[id] = false }
     }
     val scope = rememberCoroutineScope()
@@ -547,7 +547,13 @@ private fun DownloadsContent(
                         LaunchedEffect(expanded, reduced) {
                             val target = if (expanded) 1f else 0f
                             if (reduced) visibility.snapTo(target)
-                            else visibility.animateTo(target, tween(if (expanded) 240 else 160))
+                            else visibility.animateTo(
+                                target,
+                                tween(
+                                    durationMillis = if (expanded) Tokens.Motion.ExpandEnterMs else Tokens.Motion.ExpandExitMs,
+                                    easing = Tokens.Motion.FluidEasing,
+                                ),
+                            )
                         }
                         Box(Modifier.fillMaxWidth().clipToBounds().layout { measurable, constraints ->
                             val placeable = measurable.measure(constraints)
@@ -1021,7 +1027,8 @@ internal fun DownloadGroupHeader(
     val reduced = LocalReduceMotion.current
     val chevronRotation by rememberPacedFloatState(
         targetValue = if (expanded) 180f else 0f,
-        durationMs = 180,
+        durationMs = Tokens.Motion.ChevronMs,
+        easing = Tokens.Motion.FluidEasing,
         reduced = reduced,
     )
     Row(

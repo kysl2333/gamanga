@@ -29,7 +29,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -44,6 +43,7 @@ import app.gamanga.desktop.ui.shell.DockIcons
 import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
+import app.gamanga.desktop.ui.theme.softDropShadow
 
 /** 新建/保存智能合集弹窗：支持直接配置阅读状态、收藏状态、分类与标签规则。 */
 @OptIn(ExperimentalLayoutApi::class)
@@ -72,7 +72,7 @@ internal fun SaveSmartCollectionDialog(
             Modifier
                 .width(420.dp)
                 .heightIn(max = 580.dp)
-                .shadow(Tokens.Elevation.Overlay, shape)
+                .softDropShadow(elevation = Tokens.Elevation.Overlay, cornerRadius = Tokens.Radius.Card)
                 .clip(shape)
                 .background(Tokens.Color.BgElevatedSolid)
                 .border(1.dp, Tokens.Color.BorderHairline, shape)

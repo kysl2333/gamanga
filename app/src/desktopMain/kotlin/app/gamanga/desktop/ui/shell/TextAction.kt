@@ -1,8 +1,5 @@
 package app.gamanga.desktop.ui.shell
 
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -16,13 +13,15 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.dp
 import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
+import app.gamanga.desktop.ui.theme.rememberPacedColorState
+import app.gamanga.desktop.ui.theme.rememberPacedFloatState
 
 /**
  * 文字动作按钮（「查看全部」/「清除全部」/「删除」/「取消」共用）。
@@ -48,19 +47,19 @@ internal fun PageFilter(text: String, selected: Boolean, onClick: () -> Unit) {
     val reduced = LocalReduceMotion.current
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    val bg by animateColorAsState(
+    val bgState = rememberPacedColorState(
         targetValue = when {
             selected -> Tokens.Color.Accent
             hovered -> Tokens.Color.HoverNeutral
             else -> Tokens.Color.HoverNeutral.copy(alpha = 0f)
         },
-        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
-        label = "pageFilterBg",
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
     )
     Box(
         Modifier
             .clip(RoundedCornerShape(Tokens.Radius.Control))
-            .background(bg)
+            .drawBehind { drawRect(bgState.value) }
             .hoverable(interaction)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
             .padding(horizontal = Tokens.Space.Md, vertical = Tokens.Space.Sm),
@@ -99,44 +98,42 @@ internal fun TextAction(
         else -> Tokens.Color.TextPrimary
     }
     val soft = if (danger) Tokens.Color.DangerSoft else Tokens.Color.HoverNeutral
-    val color by animateColorAsState(
+    val colorState = rememberPacedColorState(
         targetValue = when {
             !enabled -> Tokens.Color.TextTertiary
             hovered || pressed -> hoverInk
             else -> idleColor
         },
-        animationSpec = Tokens.Motion.tweenOrSnap(160, reduced),
-        label = "textActionColor",
+        durationMs = 160,
+        reduced = reduced,
     )
-    val bg by animateColorAsState(
+    val bgState = rememberPacedColorState(
         targetValue = if (enabled && (hovered || pressed)) soft else soft.copy(alpha = 0f),
-        animationSpec = Tokens.Motion.tweenOrSnap(160, reduced),
-        label = "textActionBg",
+        durationMs = 160,
+        reduced = reduced,
     )
-    val scale by animateFloatAsState(
+    val scaleState = rememberPacedFloatState(
         targetValue = if (enabled && pressed && !reduced) 0.94f else 1f,
-        animationSpec = Tokens.Motion.tweenOrSnap(if (enabled && pressed) 90 else 220, reduced),
-        label = "textActionScale",
+        durationMs = if (enabled && pressed) 90 else 220,
+        reduced = reduced,
     )
     Box(
         modifier
             .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
+                val s = scaleState.value
+                scaleX = s
+                scaleY = s
                 alpha = if (enabled) 1f else 0.5f
             }
-            // 用户：「这种触碰出现蓝色范围的都做大，要大气点要符合规范的」。
-            // 原来 10×5 的内边距 + 8dp 圆角 + Caption 字号，hover 出来的蓝底只有一小块，
-            // 像给一个词加了底色；现在是 14×8 + 10dp 圆角 + Body 字号，蓝底是一颗**按钮**。
             .clip(RoundedCornerShape(Tokens.Radius.Control))
-            .background(bg)
+            .drawBehind { drawRect(bgState.value) }
             .hoverable(interaction, enabled = enabled)
             .clickable(interactionSource = interaction, indication = null, enabled = enabled, onClick = onClick)
             .padding(horizontal = Tokens.Space.Lg - Tokens.Space.Xs, vertical = Tokens.Space.Sm),
     ) {
         MixText(
             text = text,
-            color = color,
+            color = colorState.value,
             fontSize = Tokens.Type.Body.size,
             style = Tokens.Type.Body.copy(weight = FontWeight.Medium).toTextStyle(),
         )

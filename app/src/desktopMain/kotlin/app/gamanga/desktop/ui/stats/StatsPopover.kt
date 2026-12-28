@@ -1,10 +1,6 @@
 package app.gamanga.desktop.ui.stats
 
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -35,7 +31,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -57,8 +53,12 @@ import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
 import app.gamanga.desktop.data.ReadingStats
+import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
+import app.gamanga.desktop.ui.theme.rememberPacedColorState
+import app.gamanga.desktop.ui.theme.rememberPacedFloatState
+import app.gamanga.desktop.ui.theme.softDropShadow
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
@@ -99,29 +99,30 @@ fun StatsButton(
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val pressed by interaction.collectIsPressedAsState()
-    val tint by animateColorAsState(
+    val reduceMotion = LocalReduceMotion.current
+    val tintState = rememberPacedColorState(
         targetValue = when {
             expanded -> Tokens.Color.OnAccent
             hovered -> Tokens.Color.TextPrimary
             else -> Tokens.Color.TextTertiary
         },
-        animationSpec = tween(Tokens.Motion.HoverMs),
-        label = "statsTint",
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduceMotion,
     )
-    val bg by animateColorAsState(
+    val bgState = rememberPacedColorState(
         targetValue = when {
             expanded -> Tokens.Color.Accent
             hovered -> Tokens.Color.HoverNeutral
             else -> Tokens.Color.HoverNeutral.copy(alpha = 0f)
         },
-        animationSpec = tween(Tokens.Motion.HoverMs),
-        label = "statsBg",
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduceMotion,
     )
     // 按下 90ms 下压、松手 220ms 回位——与 TextAction / 详情返回钮同一套手感
-    val scale by animateFloatAsState(
+    val scaleState = rememberPacedFloatState(
         targetValue = if (pressed) 0.92f else 1f,
-        animationSpec = tween(if (pressed) 90 else 220),
-        label = "statsScale",
+        durationMs = if (pressed) 90 else 220,
+        reduced = reduceMotion,
     )
 
     Box(modifier) {
@@ -132,11 +133,12 @@ fun StatsButton(
                 // 圆形在搜索栏左边像一个「头像」，长方形才读得出「一个按钮」。
                 .size(width = StatsButtonWidth, height = StatsButtonHeight)
                 .graphicsLayer {
+                    val scale = scaleState.value
                     scaleX = scale
                     scaleY = scale
                 }
                 .clip(RoundedCornerShape(Tokens.Radius.Control))
-                .background(bg)
+                .drawBehind { drawRect(bgState.value) }
                 .hoverable(interaction)
                 .clickable(
                     interactionSource = interaction,
@@ -147,7 +149,7 @@ fun StatsButton(
             contentAlignment = Alignment.Center,
         ) {
             StatsGlyph(
-                tint = tint,
+                tintState = tintState,
                 modifier = Modifier.size(16.dp),
             )
         }
@@ -181,19 +183,16 @@ private val StatsButtonHeight = 30.dp
 private val PopoverWidth = 320.dp
 
 /**
- * 弹层阴影的两个颜色。
- *
- * 不用 `shadow()` 的默认单层黑影：那一档在大面积浅色底上会显出硬边，像贴了张纸。
- * 这里走「环境光极淡 + 直射光稍重」的双层，`clip = false` 让阴影完整落在卡片外。
+ * 弹层软阴影颜色（配合 softDropShadow 离线 9-patch 贴图绘制，避免默认 shadow() 硬边与实时高斯模糊开销）。
  * 阴影不是语义色（不属于 `Tokens.Color` 的色板），所以就近定义，避免把一次性的值塞进令牌。
  */
-private val PopoverShadowAmbient = Color(0x0A000000)
 private val PopoverShadowSpot = Color(0x14000000)
 
 /** 统计图标：三根高度递增的圆角竖条（0.44 / 0.7 / 1.0）。 */
 @Composable
-private fun StatsGlyph(tint: Color, modifier: Modifier = Modifier) {
+private fun StatsGlyph(tintState: androidx.compose.runtime.State<Color>, modifier: Modifier = Modifier) {
     Canvas(modifier) {
+        val tint = tintState.value
         val gap = size.width * 0.16f
         val barWidth = (size.width - gap * 2f) / 3f
         // 从左到右递增：读起来是「趋势」，三根等高的柱子只会像菜单图标
@@ -246,13 +245,14 @@ private fun StatsPopover(
     }
 
     // 淡入 + 轻微上浮/放大：以顶边中点为原点，视觉上是「从按钮下面长出来」
-    val appear = remember { Animatable(0f) }
-    LaunchedEffect(Unit) {
-        appear.animateTo(
-            targetValue = 1f,
-            animationSpec = tween(durationMillis = 180, easing = Tokens.Motion.DrawerEasing),
-        )
-    }
+    var entered by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { entered = true }
+    val appear = rememberPacedFloatState(
+        targetValue = if (entered) 1f else 0f,
+        durationMs = 180,
+        easing = Tokens.Motion.DrawerEasing,
+        reduced = LocalReduceMotion.current,
+    )
 
     Popup(
         onDismissRequest = onDismiss,
@@ -262,18 +262,17 @@ private fun StatsPopover(
         Column(
             Modifier
                 .graphicsLayer {
-                    alpha = appear.value
-                    translationY = (1f - appear.value) * -6.dp.toPx()
-                    scaleX = 0.97f + 0.03f * appear.value
-                    scaleY = 0.97f + 0.03f * appear.value
+                    val v = appear.value
+                    alpha = v
+                    translationY = (1f - v) * -6.dp.toPx()
+                    scaleX = 0.97f + 0.03f * v
+                    scaleY = 0.97f + 0.03f * v
                     transformOrigin = TransformOrigin(0.5f, 0f)
                 }
-                .shadow(
+                .softDropShadow(
                     elevation = Tokens.Elevation.Overlay,
-                    shape = RoundedCornerShape(Tokens.Radius.Drawer),
-                    clip = false,
-                    ambientColor = PopoverShadowAmbient,
-                    spotColor = PopoverShadowSpot,
+                    cornerRadius = Tokens.Radius.Drawer,
+                    color = PopoverShadowSpot,
                 )
                 .clip(RoundedCornerShape(Tokens.Radius.Drawer))
                 .background(Tokens.Color.BgElevatedSolid)
@@ -461,25 +460,27 @@ private fun StatCell(
  */
 @Composable
 private fun ReadingShareBar(todaySeconds: Long, totalSeconds: Long) {
-    val ratio by animateFloatAsState(
+    val ratioState = rememberPacedFloatState(
         targetValue = shareRatio(todaySeconds, totalSeconds),
-        animationSpec = tween(durationMillis = Tokens.Motion.ProgressMs, easing = LinearEasing),
-        label = "statsShare",
+        durationMs = Tokens.Motion.ProgressMs,
+        easing = LinearEasing,
+        reduced = LocalReduceMotion.current,
     )
-    Box(
+    val trackColor = Tokens.Color.BgSunken
+    val fillColor = Tokens.Color.Indicator
+    Canvas(
         Modifier
             .fillMaxWidth()
-            .height(3.dp)
-            .clip(RoundedCornerShape(Tokens.Radius.Capsule))
-            .background(Tokens.Color.BgSunken),
+            .height(3.dp),
     ) {
-        if (ratio > 0f) {
-            Box(
-                Modifier
-                    .fillMaxWidth(ratio)
-                    .fillMaxHeight()
-                    .clip(RoundedCornerShape(Tokens.Radius.Capsule))
-                    .background(Tokens.Color.Indicator),
+        val radius = CornerRadius(size.height / 2f, size.height / 2f)
+        drawRoundRect(color = trackColor, cornerRadius = radius)
+        val r = ratioState.value
+        if (r > 0f) {
+            drawRoundRect(
+                color = fillColor,
+                size = Size(size.width * r, size.height),
+                cornerRadius = radius,
             )
         }
     }

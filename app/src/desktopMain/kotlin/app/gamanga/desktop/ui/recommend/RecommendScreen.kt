@@ -31,6 +31,7 @@ import androidx.compose.ui.input.pointer.*
 import androidx.compose.ui.input.key.*
 import app.gamanga.desktop.source.BangumiClient
 import app.gamanga.desktop.source.BangumiMirrors
+import app.gamanga.desktop.ui.SmoothLoadingArc
 import app.gamanga.desktop.ui.detail.DetailEasing
 import app.gamanga.desktop.ui.detail.DetailEnterMs
 import app.gamanga.desktop.ui.detail.DetailExitMs
@@ -42,6 +43,9 @@ import app.gamanga.desktop.ui.theme.LocalGamangaColors
 import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
+import app.gamanga.desktop.ui.theme.rememberPacedColorState
+import app.gamanga.desktop.ui.theme.rememberPacedFloatState
+import app.gamanga.desktop.ui.theme.softDropShadow
 import app.gamanga.desktop.ui.common.CopyTitleIconButton
 import app.gamanga.desktop.ui.search.SearchBarTopInset
 import app.gamanga.desktop.ui.search.SearchTopBar
@@ -112,24 +116,30 @@ internal fun Chip(
 ) {
     val interaction = remember { MutableInteractionSource() }; val hover by interaction.collectIsHoveredAsState()
     val reduced = LocalReduceMotion.current
-    val bg by animateColorAsState(
-        when {
+    val bgState = rememberPacedColorState(
+        targetValue = when {
             selected -> RecommendTokens.Pink
             neutral -> if (hover && enabled) Tokens.Color.HoverNeutral.compositeOver(Color.White) else Color.White
             else -> if (hover && enabled) RecommendTokens.Soft else RecommendTokens.Pale
         },
-        Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
     )
-    val borderColor by animateColorAsState(
-        when {
+    val borderColorState = rememberPacedColorState(
+        targetValue = when {
             !neutral -> Tokens.Color.BorderHairline.copy(alpha = 0f)
             selected -> RecommendTokens.Pink
             hover && enabled -> Color(0xFFD1D1D6)
             else -> Tokens.Color.BorderHairline
         },
-        Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
     )
-    val lift by animateFloatAsState(if (hover && enabled && !reduced) -1f else 0f, Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced))
+    val liftState = rememberPacedFloatState(
+        targetValue = if (hover && enabled && !reduced) -1f else 0f,
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
+    )
     val textColor = when {
         !enabled -> RecommendTokens.Muted
         selected -> Color.White
@@ -138,10 +148,32 @@ internal fun Chip(
     }
     Box(
         Modifier
-            .graphicsLayer { translationY = lift }
+            .graphicsLayer { translationY = liftState.value }
             .clip(RecommendTokens.Button)
-            .background(bg)
-            .then(if (neutral) Modifier.border(1.dp, borderColor, RecommendTokens.Button) else Modifier)
+            .drawWithCache {
+                val strokeW = 1.dp.toPx()
+                val halfStroke = strokeW * 0.5f
+                val stroke = androidx.compose.ui.graphics.drawscope.Stroke(width = strokeW)
+                onDrawBehind {
+                    drawRect(bgState.value)
+                    if (neutral) {
+                        val bc = borderColorState.value
+                        if (bc.alpha > 0.004f) {
+                            val r = size.height * 0.5f
+                            drawRoundRect(
+                                color = bc,
+                                topLeft = androidx.compose.ui.geometry.Offset(halfStroke, halfStroke),
+                                size = androidx.compose.ui.geometry.Size(
+                                    (size.width - strokeW).coerceAtLeast(0f),
+                                    (size.height - strokeW).coerceAtLeast(0f),
+                                ),
+                                cornerRadius = androidx.compose.ui.geometry.CornerRadius(r, r),
+                                style = stroke,
+                            )
+                        }
+                    }
+                }
+            }
             .hoverable(interaction)
             .then(if (enabled) Modifier.primaryPress(onClick) else Modifier)
             .semantics(mergeDescendants = true) { this.selected = selected; if (!enabled) disabled() }
@@ -156,13 +188,13 @@ internal fun RoundAction(icon: ImageVector, label: String, selected: Boolean = f
     val interaction = remember { MutableInteractionSource() }; val hover by interaction.collectIsHoveredAsState()
     var clicked by remember { mutableStateOf(false) }
     LaunchedEffect(clicked) { if (clicked) { delay(1400); clicked = false } }
-    TooltipArea(tooltip = { Surface(shadowElevation = 4.dp, shape = RecommendTokens.Button, color = Color.White) { Copy(label, Modifier.padding(horizontal = 12.dp, vertical = 7.dp), small = true) } }, delayMillis = 350) {
+    TooltipArea(tooltip = { Box(Modifier.softDropShadow(4.dp, 16.dp).clip(RecommendTokens.Button).background(Color.White)) { Copy(label, Modifier.padding(horizontal = 12.dp, vertical = 7.dp), small = true) } }, delayMillis = 350) {
         Box(Modifier.size(RecommendTokens.IconSize).clip(CircleShape).background(if (selected || hover) RecommendTokens.Soft else Color.White)
             .border(1.dp, Tokens.Color.BorderHairline, CircleShape).hoverable(interaction)
             .semantics { contentDescription = label }.then(if (enabled) Modifier.primaryPress { clicked = true; onClick() } else Modifier), contentAlignment = Alignment.Center) {
             Icon(icon, null, Modifier.size(18.dp), tint = if (enabled) RecommendTokens.Pink else Tokens.Color.TextTertiary)
         }
-        if (clicked) Popup(alignment = Alignment.BottomCenter) { Surface(shape = RecommendTokens.Button, color = Color.White, shadowElevation = 3.dp) { Copy(label, Modifier.padding(8.dp), small = true) } }
+        if (clicked) Popup(alignment = Alignment.BottomCenter) { Box(Modifier.softDropShadow(3.dp, 16.dp).clip(RecommendTokens.Button).background(Color.White)) { Copy(label, Modifier.padding(8.dp), small = true) } }
     }
 }
 private fun external(url: String, state: RecommendState) { try { Desktop.getDesktop().browse(URI.create(url)) } catch (_: Exception) { state.message = "无法打开系统浏览器" } }
@@ -274,7 +306,7 @@ fun RecommendScreen(state: RecommendState, onPick: (String) -> Unit, onPreviewIm
                          if (state.tab == "发现" && state.randomBrowse) item(key = "random-next", span = { GridItemSpan(maxLineSpan) }) {
                              RandomBatchAction(state.loading, state::nextRandomBatch)
                          }
-                        if (state.loading) item(key = "loading-more", span = { GridItemSpan(maxLineSpan) }) { Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator(Modifier.size(20.dp), color = RecommendTokens.Pink, strokeWidth = 2.dp) } }
+                        if (state.loading) item(key = "loading-more", span = { GridItemSpan(maxLineSpan) }) { Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) { SmoothLoadingArc(Modifier.size(20.dp), color = RecommendTokens.Pink, strokeWidth = 2.dp) } }
                     }
                 }
                 val detail = state.stack.lastOrNull()
@@ -341,8 +373,8 @@ internal fun RandomBatchAction(loading: Boolean, onClick: () -> Unit) {
 @Composable
 internal fun NavigationLabel(text: String, selected: Boolean, onClick: () -> Unit) {
     val reduced = LocalReduceMotion.current
-    val scale by animateFloatAsState(if (selected) 1.15f else 1f, Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced))
-    val ink by animateColorAsState(if (selected) RecommendTokens.Ink else RecommendTokens.Muted, Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced))
+    val scaleState = rememberPacedFloatState(if (selected) 1.15f else 1f, Tokens.Motion.HoverMs, reduced = reduced)
+    val inkState = rememberPacedColorState(if (selected) RecommendTokens.Ink else RecommendTokens.Muted, Tokens.Motion.HoverMs, reduced = reduced)
     // 固定占位并禁止折行，选择动画只改绘制尺寸，不挤动相邻标签与内容。
     Box(Modifier.width(RecommendTokens.NavWidth).height(RecommendTokens.NavHeight)
         .clip(RecommendTokens.NavShape).primaryPress(onClick)
@@ -351,10 +383,11 @@ internal fun NavigationLabel(text: String, selected: Boolean, onClick: () -> Uni
             text,
             modifier = Modifier.graphicsLayer {
                 transformOrigin = androidx.compose.ui.graphics.TransformOrigin(.5f, .5f)
-                scaleX = scale
-                scaleY = scale
+                val s = scaleState.value
+                scaleX = s
+                scaleY = s
             },
-            color = ink,
+            color = inkState.value,
             fontSize = Tokens.Type.Subtitle.size,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
             maxLines = 1,
@@ -387,9 +420,10 @@ internal fun SyncBubble(state: RecommendState) {
     }
     if (visible) Popup(alignment = Alignment.BottomCenter, offset = androidx.compose.ui.unit.IntOffset(0, -110)) {
         CompositionLocalProvider(LocalGamangaColors provides GamangaPalettes.SkyBlueLight) {
-            Surface(shape = RoundedCornerShape(22.dp), color = Color.White, shadowElevation = 9.dp, border = BorderStroke(1.dp, Tokens.Color.BorderHairline)) {
+            val bubbleShape = RoundedCornerShape(22.dp)
+            Box(Modifier.softDropShadow(9.dp, 22.dp).clip(bubbleShape).background(Color.White).border(1.dp, Tokens.Color.BorderHairline, bubbleShape)) {
                 Row(Modifier.padding(horizontal = 20.dp, vertical = 13.dp).testTag("recommend-sync-bubble"), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    if (busy || confirming) CircularProgressIndicator(Modifier.size(19.dp), color = RecommendTokens.Pink, strokeWidth = 2.dp)
+                    if (busy || confirming) SmoothLoadingArc(Modifier.size(19.dp), color = RecommendTokens.Pink, strokeWidth = 2.dp)
                     else SuccessCheckBadge(size = 20.dp, iconSize = 12.dp, animationKey = state.syncNoticeVersion)
                     Copy(if (busy) "正在同步 Bangumi…" else state.syncNotice.orEmpty(), strong = true)
                 }
@@ -403,8 +437,12 @@ internal fun CoverCard(item: BangumiClient.Item, compact: Boolean = false, onDel
     val interaction = remember { MutableInteractionSource() }; val hovered by interaction.collectIsHoveredAsState()
     val focused by interaction.collectIsFocusedAsState()
     val reduced = LocalReduceMotion.current
-    val lift by animateFloatAsState(if (hovered && !reduced) -3f else 0f, Tokens.Motion.springOrSnap(reduced, dampingRatio = .85f, stiffness = 350f))
-    Column(Modifier.fillMaxWidth().hoverable(interaction).primaryPress(onClick).graphicsLayer { translationY = lift }) {
+    val liftState = rememberPacedFloatState(
+        targetValue = if (hovered && !reduced) -3f else 0f,
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
+    )
+    Column(Modifier.fillMaxWidth().hoverable(interaction).primaryPress(onClick).graphicsLayer { translationY = liftState.value }) {
         Box(Modifier.fillMaxWidth().aspectRatio(.75f).clip(RecommendTokens.Shape).background(Tokens.Color.BgSunken)) {
             item.coverUrl?.let { RecommendImage(it, item.title, Modifier.fillMaxSize()) }
             if (onDelete != null && (hovered || focused)) Box(Modifier.align(Alignment.TopEnd).padding(5.dp)) { RoundAction(TrashIcon, "删除最近浏览：${item.title}") { onDelete() } }
@@ -450,14 +488,15 @@ internal fun AccountEntryPill(
     val hover by interaction.collectIsHoveredAsState()
     val reduced = LocalReduceMotion.current
     if (connected) {
-        val bg by animateColorAsState(
-            if (hover) RecommendTokens.Soft else Color.White,
-            Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
+        val bgState = rememberPacedColorState(
+            targetValue = if (hover) RecommendTokens.Soft else Color.White,
+            durationMs = Tokens.Motion.HoverMs,
+            reduced = reduced,
         )
         Row(
             Modifier
                 .clip(RecommendTokens.Button)
-                .background(bg)
+                .drawBehind { drawRect(bgState.value) }
                 .border(1.dp, Tokens.Color.BorderHairline, RecommendTokens.Button)
                 .hoverable(interaction)
                 .primaryPress(onClick)
@@ -482,14 +521,15 @@ internal fun AccountEntryPill(
             )
         }
     } else {
-        val bg by animateColorAsState(
-            if (hover) Color(0xFFFFDCE8) else RecommendTokens.Soft,
-            Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
+        val bgState = rememberPacedColorState(
+            targetValue = if (hover) Color(0xFFFFDCE8) else RecommendTokens.Soft,
+            durationMs = Tokens.Motion.HoverMs,
+            reduced = reduced,
         )
         Row(
             Modifier
                 .clip(RecommendTokens.Button)
-                .background(bg)
+                .drawBehind { drawRect(bgState.value) }
                 .hoverable(interaction)
                 .primaryPress(onClick)
                 .semantics(mergeDescendants = true) { contentDescription = "连接 Bangumi 账号" }
@@ -521,7 +561,7 @@ internal fun DetailPanel(
 ) {
     val item = entry.content; val scope = rememberCoroutineScope(); val record = state.records[item.id] ?: RecommendState.Record()
     CompositionLocalProvider(LocalRecommendImageMenu provides true) {
-    Box(Modifier.fillMaxWidth(RecommendTokens.DetailWidth).fillMaxHeight(.96f).shadow(18.dp, RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)).clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)).background(Color.White)) {
+    Box(Modifier.fillMaxWidth(RecommendTokens.DetailWidth).fillMaxHeight(.96f).softDropShadow(18.dp, 24.dp).clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)).background(Color.White)) {
         Column(Modifier.fillMaxSize()) {
             Row(Modifier.fillMaxWidth().padding(horizontal = RecommendTokens.Pad, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                 RoundAction(CloseIcon, if (state.stack.size > 1) "返回上一本" else "收起详情") { state.closeDetail() }
@@ -564,7 +604,7 @@ internal fun DetailPanel(
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     labels.forEachIndexed { i, label -> Chip(label, record.type == i + 1, enabled = state.token.isNotBlank() && !state.saving && !state.syncing, neutral = true) { state.record(item, record.copy(type = i + 1)) } }
                 }
-                if (state.savingId == item.id) Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) { CircularProgressIndicator(Modifier.size(16.dp), color = RecommendTokens.Pink, strokeWidth = 2.dp); Copy("正在同步收藏与评分…", small = true) }
+                if (state.savingId == item.id) Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) { SmoothLoadingArc(Modifier.size(16.dp), color = RecommendTokens.Pink, strokeWidth = 2.dp); Copy("正在同步收藏与评分…", small = true) }
                 if (state.token.isNotBlank()) Copy("我的评分 · ${if (record.rate > 0) "${record.rate} 分" else "尚未评分"}（1 分最低，10 分最高；再点已选分数可清除）", small = true, color = RecommendTokens.Muted)
                 if (state.token.isNotBlank()) FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     (1..10).forEach { n -> Chip("$n 分", record.rate == n, enabled = !state.saving && !state.syncing, neutral = true) { state.record(item, record.copy(type = record.type.takeIf { it > 0 } ?: 3, rate = if (record.rate == n) 0 else n)) } }
@@ -878,13 +918,15 @@ private fun DetailStackedExpandCard(
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val reduced = LocalReduceMotion.current
-    val bg by animateColorAsState(
-        if (hovered) Tokens.Color.HoverNeutral.compositeOver(Color.White) else Color.White,
-        Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
+    val bgState = rememberPacedColorState(
+        targetValue = if (hovered) Tokens.Color.HoverNeutral.compositeOver(Color.White) else Color.White,
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
     )
-    val lift by animateFloatAsState(
-        if (hovered && !reduced) -2f else 0f,
-        Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
+    val liftState = rememberPacedFloatState(
+        targetValue = if (hovered && !reduced) -2f else 0f,
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
     )
     Box(
         Modifier
@@ -916,9 +958,9 @@ private fun DetailStackedExpandCard(
             Modifier
                 .fillMaxSize()
                 .padding(end = 6.dp, top = 6.dp)
-                .graphicsLayer { translationY = lift }
+                .graphicsLayer { translationY = liftState.value }
                 .clip(RecommendTokens.Shape)
-                .background(bg)
+                .drawBehind { drawRect(bgState.value) }
                 .border(1.dp, Tokens.Color.BorderHairline, RecommendTokens.Shape),
             contentAlignment = Alignment.Center,
         ) {

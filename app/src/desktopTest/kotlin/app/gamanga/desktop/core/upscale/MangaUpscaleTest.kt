@@ -78,6 +78,48 @@ class MangaUpscaleTest {
     }
 
     @Test
+    fun shouldPreferIsolatedWorkerProcessOnWindowsWhenWorkerAndOrtExist() {
+        val dir = Files.createTempDirectory("gamanga-isolated-worker-test-").toFile()
+        try {
+            val workerExe = File(dir, "gamanga-ocr-worker.exe").apply { writeBytes(byteArrayOf(1)) }
+            val ortDll = File(dir, "onnxruntime.dll").apply { writeBytes(byteArrayOf(2)) }
+
+            assertTrue(
+                app.gamanga.desktop.core.translate.LocalOcrNativeBridge.shouldPreferIsolatedWorkerProcess(
+                    binDir = dir,
+                    isWindowsHost = true,
+                    inProcessOverride = null,
+                ),
+            )
+            assertFalse(
+                app.gamanga.desktop.core.translate.LocalOcrNativeBridge.shouldPreferIsolatedWorkerProcess(
+                    binDir = dir,
+                    isWindowsHost = true,
+                    inProcessOverride = "true",
+                ),
+            )
+            assertFalse(
+                app.gamanga.desktop.core.translate.LocalOcrNativeBridge.shouldPreferIsolatedWorkerProcess(
+                    binDir = dir,
+                    isWindowsHost = false,
+                    inProcessOverride = null,
+                ),
+            )
+            assertTrue(workerExe.delete())
+            assertFalse(
+                app.gamanga.desktop.core.translate.LocalOcrNativeBridge.shouldPreferIsolatedWorkerProcess(
+                    binDir = dir,
+                    isWindowsHost = true,
+                    inProcessOverride = null,
+                ),
+            )
+            assertTrue(ortDll.isFile)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun resolveCoreLibraryFilePrefersAiCoreDirPropertyAndRejectsUnc() {
         val dir = Files.createTempDirectory("gamanga-ai-dir-test-").toFile()
         val prevProp = System.getProperty("gamanga.aiCoreDir")
@@ -335,12 +377,16 @@ class MangaUpscaleTest {
             assertFalse(s3.isCpuSafeMode())
             assertTrue(s3.effectiveGpu(true))
 
-            // 4. Verified DirectML call clears inflight flag and skips disk I/O on subsequent calls
+            // 4. Subsequent GPU calls continue arming inflight flag so mid-session TDR crashes still trip safe mode
             val armed2 = s3.beginGpuCall(true)
             assertTrue(armed2)
             s3.endGpuCall(armed = armed2, usedGpu = true)
             assertFalse(File(dir, "gpu_inflight.flag").isFile)
-            assertFalse(s3.beginGpuCall(true))
+            val armed3 = s3.beginGpuCall(true)
+            assertTrue(armed3)
+            assertTrue(File(dir, "gpu_inflight.flag").isFile)
+            s3.endGpuCall(armed = armed3, usedGpu = true)
+            assertFalse(File(dir, "gpu_inflight.flag").isFile)
         } finally {
             dir.deleteRecursively()
         }
@@ -820,11 +866,24 @@ class MangaUpscaleTest {
             assertTrue(sentinel.isScopeVerified("ocr"))
             assertFalse(sentinel.isScopeVerified("upscale"))
 
-            // Upscale scope remains independent and must still arm sentinel until verified.
+            // Even after a scope has been verified, subsequent GPU calls must remain armed so
+            // mid-session WDDM TDR / mixed-workload driver resets still trip CPU safe mode.
+            val secondOcrArmed = sentinel.beginGpuCall(useGpu = true, scope = "ocr")
+            assertTrue(secondOcrArmed)
+            sentinel.endGpuCall(armed = secondOcrArmed, usedGpu = true, scope = "ocr", verifyOnSuccess = true)
+
+            // Upscale scope remains independent and continues arming sentinel on every GPU call.
             val upArmed = sentinel.beginGpuCall(useGpu = true, scope = "upscale")
             assertTrue(upArmed)
             sentinel.endGpuCall(armed = upArmed, usedGpu = true, scope = "upscale", verifyOnSuccess = true)
             assertTrue(sentinel.isScopeVerified("upscale"))
+
+            // Interrupting a verified scope without endGpuCall must trip CPU safe mode on next startup.
+            val crashArmed = sentinel.beginGpuCall(useGpu = true, scope = "upscale")
+            assertTrue(crashArmed)
+            val nextStartup = GpuCrashSentinel(dir)
+            assertTrue(nextStartup.isCpuSafeMode())
+            assertTrue(nextStartup.wasTrippedOnThisStartup())
         } finally {
             dir.deleteRecursively()
         }
@@ -864,7 +923,7 @@ class MangaUpscaleTest {
         assertEquals(192, d2g.tileSize)
         assertTrue(d2g.lowVramPacing)
 
-        // 512 MB UMA：共享内存充裕时保留 GPU 推理并收敛 tile=192、严格串行且开放安全 1 页预取；极低共享预算时安全熔断并禁预取
+        // 512 MB UMA：共享内存充裕时保留 GPU 推理并收敛 tile=192、严格串行且禁用后台预取（单页按需）；极低共享预算时安全熔断
         val dUma = LocalOcrClient.decideUpscaleExecution(
             requestedGpu = true,
             requestedTileSize = 0,
@@ -876,7 +935,7 @@ class MangaUpscaleTest {
         assertEquals(192, dUma.tileSize)
         assertTrue(dUma.lowVramPacing)
         assertTrue(dUma.serialOnly)
-        assertFalse(dUma.disablePrefetch)
+        assertTrue(dUma.disablePrefetch)
         assertFalse(dUma.allowCpuFallback)
 
         val dUmaLow = LocalOcrClient.decideUpscaleExecution(
@@ -1066,7 +1125,7 @@ class MangaUpscaleTest {
         assertEquals(192, amdHeavy.tileSize)
         assertTrue(amdHeavy.lowVramPacing)
         assertTrue(amdHeavy.serialOnly)
-        assertFalse(amdHeavy.disablePrefetch)
+        assertTrue(amdHeavy.disablePrefetch)
         assertFalse(amdHeavy.allowCpuFallback)
         assertNull(amdHeavy.availableVramMb)
 
@@ -1085,21 +1144,29 @@ class MangaUpscaleTest {
         assertTrue(amdHeavyLow.disablePrefetch)
         assertFalse(amdHeavyLow.allowCpuFallback)
 
-        // 3b. 核显高精度预取：健康时放行（由 ReaderScreen 限 1 页 + 串行锁保护），进入显存/驱动节流冷却后立即禁用
+        // 3b. 核显高精度预取：非翻译态允许温和 1 页预读，开启本地翻译时立即停用预读防 WDDM 2s TDR；ArtCNN 与独显继续放行
         LocalOcrClient.resetUpscaleVramCooldownForTest()
         try {
             LocalOcrClient.setIntegratedGpuDetectedForTest(true)
-            assertFalse(MangaUpscaleService.isPrefetchBlocked(UpscaleModelId.REAL_CUGAN_2X))
-            assertFalse(MangaUpscaleService.isPrefetchBlocked(UpscaleModelId.ARTCNN_C4F32_2X))
-            LocalOcrClient.recordUpscaleVramFallbackForTest(
-                cooldownMs = 60_000L,
-                requiredMinMb = LocalOcrClient.requiredMinVramMb(range255 = true, isUltraLight = false),
-            )
-            assertTrue(MangaUpscaleService.isPrefetchBlocked(UpscaleModelId.REAL_CUGAN_2X))
-            assertFalse(MangaUpscaleService.isPrefetchBlocked(UpscaleModelId.ARTCNN_C4F32_2X))
+            assertFalse(MangaUpscaleService.isPrefetchBlocked(UpscaleModelId.REAL_CUGAN_2X, translateActive = false))
+            assertTrue(MangaUpscaleService.isPrefetchBlocked(UpscaleModelId.REAL_CUGAN_2X, translateActive = true))
+            assertFalse(MangaUpscaleService.isPrefetchBlocked(UpscaleModelId.ARTCNN_C4F32_2X, translateActive = true))
+            LocalOcrClient.setIntegratedGpuDetectedForTest(false)
+            assertFalse(MangaUpscaleService.isPrefetchBlocked(UpscaleModelId.REAL_CUGAN_2X, translateActive = true))
         } finally {
             LocalOcrClient.resetUpscaleVramCooldownForTest()
         }
+
+        // 3c. 核显保护提示气泡通知路由验证
+        MangaUpscaleService.reportProtectionNotice(
+            UpscaleModelId.REAL_CUGAN_2X,
+            UpscaleNoticeKind.IGPU_TRANSLATE_MUTEX,
+        )
+        val mutexNotice = MangaUpscaleService.vramFallbackNotice.value
+        assertNotNull(mutexNotice)
+        assertEquals(UpscaleModelId.REAL_CUGAN_2X, mutexNotice.model)
+        assertEquals(UpscaleNoticeKind.IGPU_TRANSLATE_MUTEX, mutexNotice.kind)
+        assertFalse(mutexNotice.isGpuThrottled)
 
         // 4. 全性能设备自适应内存池与渲染后端三态及软渲染旁路抗摩尔纹
         assertEquals(112L * mib, MangaUpscaleService.computeAdaptiveUpscaleCacheBytes(8L * gib))

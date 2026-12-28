@@ -33,7 +33,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import app.gamanga.desktop.core.AppLog
@@ -60,6 +59,7 @@ import app.gamanga.desktop.ui.ReaderTarget
 import app.gamanga.desktop.ui.migrate.SourceMigrateDialog
 import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.Tokens
+import app.gamanga.desktop.ui.theme.softDropShadow
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -1117,13 +1117,12 @@ private fun DetailPanelSlide(
         Box(
             Modifier
                 .fillMaxSize()
-                .shadow(
-                    elevation = 28.dp,
-                    shape = DetailPanelShape,
-                    clip = false,
-                    // 中性黑：彩色阴影会让白面板发脏（同 ShelfCard 的口径）
-                    ambientColor = Color(0x14000000),
-                    spotColor = Color(0x26000000),
+                .softDropShadow(
+                    elevation = 24.dp,
+                    cornerRadius = Tokens.Radius.Drawer,
+                    color = Color(0x28000000),
+                    offsetY = 6.dp,
+                    clipInterior = true,
                 )
                 .clip(DetailPanelShape)
                 .background(Tokens.Color.BgElevatedSolid),

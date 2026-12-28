@@ -1,6 +1,5 @@
 package app.gamanga.desktop.ui.recommend
 
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -25,6 +24,7 @@ import app.gamanga.desktop.ui.theme.GamangaPalettes
 import app.gamanga.desktop.ui.theme.LocalGamangaColors
 import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.Tokens
+import app.gamanga.desktop.ui.theme.rememberPacedFloatState
 
 @Composable
 internal fun BangumiAccountDialog(state: RecommendState, access: String, onAccess: (String) -> Unit,
@@ -42,10 +42,15 @@ internal fun BangumiAccountDialog(state: RecommendState, access: String, onAcces
         }
     }
     val dismiss = { closing = true }
-    val entrance by animateFloatAsState(if (appeared && !closing) 1f else 0f, Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced))
+    val entranceState = rememberPacedFloatState(
+        targetValue = if (appeared && !closing) 1f else 0f,
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
+    )
     CompositionLocalProvider(LocalGamangaColors provides GamangaPalettes.SkyBlueLight) {
     Dialog(onDismissRequest = dismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Column(Modifier.width(RecommendTokens.AccountWidth).graphicsLayer {
+            val entrance = entranceState.value
             alpha = entrance; translationY = (1f - entrance) * Tokens.Space.Md.toPx()
         }.background(Color.White, RoundedCornerShape(Tokens.Radius.Drawer)).padding(Tokens.Space.Xxl)
             .testTag("bangumi-account-panel"), verticalArrangement = Arrangement.spacedBy(Tokens.Space.Lg)) {

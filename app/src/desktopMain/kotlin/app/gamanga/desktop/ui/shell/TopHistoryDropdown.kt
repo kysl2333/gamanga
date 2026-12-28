@@ -1,7 +1,5 @@
 package app.gamanga.desktop.ui.shell
 
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.TooltipArea
 import androidx.compose.foundation.background
@@ -27,7 +25,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -39,7 +36,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -56,6 +53,8 @@ import app.gamanga.desktop.source.sourceNameOf
 import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
+import app.gamanga.desktop.ui.theme.rememberPacedColorState
+import app.gamanga.desktop.ui.theme.softDropShadow
 import kotlinx.coroutines.delay
 
 /**
@@ -72,36 +71,34 @@ internal fun TopUpdateFeedButton(
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val reduced = LocalReduceMotion.current
-    val btnBg by animateColorAsState(
+    val btnBgState = rememberPacedColorState(
         targetValue = when {
             active -> Tokens.Color.HoverNeutral
             hovered -> Tokens.Color.HoverNeutral
             else -> Tokens.Color.HoverNeutral.copy(alpha = 0f)
         },
-        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
-        label = "topUpdateFeedBg",
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
     )
-    val iconTint by animateColorAsState(
+    val iconTint by rememberPacedColorState(
         targetValue = when {
             active -> Tokens.Color.AccentText
             hovered -> Tokens.Color.TextPrimary
             else -> Tokens.Color.TextTertiary
         },
-        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
-        label = "topUpdateFeedTint",
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
     )
 
     TooltipArea(
         tooltip = {
-            Surface(
-                shadowElevation = 4.dp,
-                shape = RoundedCornerShape(Tokens.Radius.Control),
-                color = Tokens.Color.BgElevatedSolid,
-                modifier = Modifier.border(
-                    1.dp,
-                    Tokens.Color.BorderHairline,
-                    RoundedCornerShape(Tokens.Radius.Control),
-                ),
+            val tipShape = RoundedCornerShape(Tokens.Radius.Control)
+            Box(
+                modifier = Modifier
+                    .softDropShadow(elevation = 4.dp, cornerRadius = Tokens.Radius.Control)
+                    .clip(tipShape)
+                    .background(Tokens.Color.BgElevatedSolid)
+                    .border(1.dp, Tokens.Color.BorderHairline, tipShape),
             ) {
                 Text(
                     text = "更新流",
@@ -118,7 +115,7 @@ internal fun TopUpdateFeedButton(
             Modifier
                 .size(32.dp)
                 .clip(CircleShape)
-                .background(btnBg)
+                .drawBehind { drawRect(btnBgState.value) }
                 .hoverable(interaction)
                 .clickable(interactionSource = interaction, indication = null, onClick = onClick),
             contentAlignment = Alignment.Center,
@@ -186,23 +183,23 @@ internal fun TopHistoryDropdown(
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val reduced = LocalReduceMotion.current
-    val btnBg by animateColorAsState(
+    val btnBgState = rememberPacedColorState(
         targetValue = when {
             expanded -> Tokens.Color.HoverNeutral
             hovered -> Tokens.Color.HoverNeutral
             else -> Tokens.Color.HoverNeutral.copy(alpha = 0f)
         },
-        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
-        label = "topHistoryBg",
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
     )
-    val iconTint by animateColorAsState(
+    val iconTint by rememberPacedColorState(
         targetValue = when {
             expanded -> Tokens.Color.AccentText
             hovered -> Tokens.Color.TextPrimary
             else -> Tokens.Color.TextTertiary
         },
-        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
-        label = "topHistoryTint",
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
     )
 
     Box(modifier = modifier) {
@@ -210,7 +207,7 @@ internal fun TopHistoryDropdown(
             Modifier
                 .size(32.dp)
                 .clip(CircleShape)
-                .background(btnBg)
+                .drawBehind { drawRect(btnBgState.value) }
                 .hoverable(interaction)
                 .clickable(interactionSource = interaction, indication = null) {
                     expanded = !expanded
@@ -237,7 +234,12 @@ internal fun TopHistoryDropdown(
                     Modifier
                         .width(348.dp)
                         .heightIn(max = 420.dp)
-                        .shadow(14.dp, menuShape, clip = false)
+                        .softDropShadow(
+                            elevation = 16.dp,
+                            cornerRadius = 12.dp,
+                            offsetY = 4.dp,
+                            color = androidx.compose.ui.graphics.Color(0x20000000),
+                        )
                         .clip(menuShape)
                         .background(Tokens.Color.BgElevatedSolid)
                         .border(1.dp, Tokens.Color.BorderHairline, menuShape),
@@ -411,10 +413,11 @@ private fun TopHistoryRow(
 ) {
     val rowInteraction = remember { MutableInteractionSource() }
     val hovered by rowInteraction.collectIsHoveredAsState()
-    val bg by animateColorAsState(
+    val reduced = LocalReduceMotion.current
+    val bgState = rememberPacedColorState(
         targetValue = if (hovered) Tokens.Color.HoverNeutral else Tokens.Color.HoverNeutral.copy(alpha = 0f),
-        animationSpec = tween(Tokens.Motion.HoverMs),
-        label = "topHistoryRowBg",
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
     )
     val delInteraction = remember { MutableInteractionSource() }
     val delHovered by delInteraction.collectIsHoveredAsState()
@@ -429,7 +432,7 @@ private fun TopHistoryRow(
     Row(
         Modifier
             .fillMaxWidth()
-            .background(bg)
+            .drawBehind { drawRect(bgState.value) }
             .hoverable(rowInteraction)
             .clickable(interactionSource = rowInteraction, indication = null, onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 10.dp),

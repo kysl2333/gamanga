@@ -42,11 +42,20 @@ sealed interface UpscalePageStatus {
     data object Failed : UpscalePageStatus
 }
 
+enum class UpscaleNoticeKind {
+    VRAM_FALLBACK,
+    GPU_THROTTLED,
+    IGPU_ON_DEMAND,
+    IGPU_TRANSLATE_MUTEX,
+    GPU_SAFE_MODE,
+}
+
 data class UpscaleVramNotice(
     val model: UpscaleModelId,
     val availableVramMb: Long?,
     val seq: Long,
     val isGpuThrottled: Boolean = false,
+    val kind: UpscaleNoticeKind = if (isGpuThrottled) UpscaleNoticeKind.GPU_THROTTLED else UpscaleNoticeKind.VRAM_FALLBACK,
 )
 
 /**
@@ -128,13 +137,34 @@ object MangaUpscaleService {
         }
     }
 
-    internal fun isPrefetchBlocked(model: UpscaleModelId): Boolean =
-        LocalOcrClient.isUpscalePrefetchDisabledFor(model.range255, model.isUltraLight)
+    fun reportProtectionNotice(model: UpscaleModelId, kind: UpscaleNoticeKind) {
+        synchronized(cacheLock) {
+            _vramFallbackNotice.value = UpscaleVramNotice(
+                model = model,
+                availableVramMb = null,
+                seq = vramNoticeSeq.incrementAndGet(),
+                isGpuThrottled = kind == UpscaleNoticeKind.GPU_THROTTLED,
+                kind = kind,
+            )
+        }
+    }
+
+    internal fun isPrefetchBlocked(model: UpscaleModelId, translateActive: Boolean = false): Boolean =
+        LocalOcrClient.isUpscalePrefetchDisabledFor(model.range255, model.isUltraLight, translateActive)
 
     private fun clearVramFallback(model: UpscaleModelId, expectedCacheGen: Long? = null) {
         synchronized(cacheLock) {
             if (expectedCacheGen != null && cacheGeneration.get() != expectedCacheGen) return
-            _vramFallbackNotice.update { if (it?.model == model) null else it }
+            _vramFallbackNotice.update { current ->
+                if (current != null &&
+                    current.model == model &&
+                    (current.kind == UpscaleNoticeKind.VRAM_FALLBACK || current.kind == UpscaleNoticeKind.GPU_THROTTLED)
+                ) {
+                    null
+                } else {
+                    current
+                }
+            }
         }
     }
 

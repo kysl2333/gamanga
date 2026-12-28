@@ -1,10 +1,5 @@
 package app.gamanga.desktop.ui.settings
 
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ScrollbarStyle
 import androidx.compose.foundation.VerticalScrollbar
@@ -47,7 +42,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
@@ -75,9 +69,11 @@ import app.gamanga.desktop.data.backup.MihonRowStatus
 import app.gamanga.desktop.data.backup.includes
 import app.gamanga.desktop.data.backup.titleMatchRank
 import app.gamanga.desktop.source.sourceNameOf
+import app.gamanga.desktop.ui.SmoothLoadingArc
 import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
+import app.gamanga.desktop.ui.theme.softDropShadow
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
@@ -167,12 +163,10 @@ fun MihonImportDialog(
                 )
                 .width(dialogWidth)
                 .height(dialogHeight)
-                .shadow(
+                .softDropShadow(
                     elevation = 26.dp,
-                    shape = RoundedCornerShape(Tokens.Radius.Drawer),
-                    clip = false,
-                    ambientColor = Color(0x0A000000),
-                    spotColor = Color(0x14000000),
+                    cornerRadius = Tokens.Radius.Drawer,
+                    color = Color(0x14000000),
                 )
                 .clip(RoundedCornerShape(Tokens.Radius.Drawer))
                 .background(Tokens.Color.BgElevatedSolid)
@@ -737,29 +731,11 @@ private fun ImportProgressRow(p: MihonImportProgress) {
 
 @Composable
 private fun InlineSpinner(size: Dp = 12.dp) {
-    val reduced = LocalReduceMotion.current
-    val angle = if (reduced) {
-        0f
-    } else {
-        val transition = rememberInfiniteTransition(label = "searchSpin")
-        val animated by transition.animateFloat(
-            initialValue = 0f,
-            targetValue = 360f,
-            animationSpec = infiniteRepeatable(tween(800, easing = LinearEasing)),
-            label = "searchAngle",
-        )
-        animated
-    }
-    val spinnerColor = Tokens.Color.Indicator
-    Canvas(Modifier.size(size).graphicsLayer { rotationZ = angle }) {
-        drawArc(
-            color = spinnerColor,
-            startAngle = -90f,
-            sweepAngle = 270f,
-            useCenter = false,
-            style = Stroke(width = this.size.minDimension * 0.16f, cap = StrokeCap.Round),
-        )
-    }
+    SmoothLoadingArc(
+        size = size,
+        strokeWidth = (size * 0.16f).coerceAtLeast(1.5.dp),
+        color = Tokens.Color.Indicator,
+    )
 }
 
 @Composable

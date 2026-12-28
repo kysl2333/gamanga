@@ -1,8 +1,6 @@
 package app.gamanga.desktop.ui.recommend
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -19,17 +17,23 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.OutlinedTextField
+import app.gamanga.desktop.ui.SmoothLoadingArc
+import app.gamanga.desktop.ui.theme.softDropShadow
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
@@ -45,6 +49,8 @@ import app.gamanga.desktop.ui.theme.GamangaPalettes
 import app.gamanga.desktop.ui.theme.LocalGamangaColors
 import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.Tokens
+import app.gamanga.desktop.ui.theme.rememberPacedColorState
+import app.gamanga.desktop.ui.theme.rememberPacedFloatState
 import kotlinx.coroutines.delay
 
 /**
@@ -128,8 +134,8 @@ internal fun MirrorDialog(state: RecommendState, onDismiss: () -> Unit) {
         state.mirrors.firstOrNull { it.id == best.key }?.let { pending = it; customOpen = false; error = null }
     }
 
-    val scale by animateFloatAsState(if (entered || reduce) 1f else .97f, Tokens.Motion.springOrSnap(reduce, dampingRatio = .82f, stiffness = 420f))
-    val alpha by animateFloatAsState(if (entered) 1f else 0f, tween(if (reduce) 0 else 160))
+    val scaleState = rememberPacedFloatState(if (entered || reduce) 1f else .97f, durationMs = 200, easing = Tokens.Motion.DrawerEasing, reduced = reduce)
+    val alphaState = rememberPacedFloatState(if (entered) 1f else 0f, durationMs = 160, reduced = reduce)
 
     CompositionLocalProvider(LocalGamangaColors provides GamangaPalettes.SkyBlueLight) {
     BoxWithConstraints(
@@ -140,10 +146,10 @@ internal fun MirrorDialog(state: RecommendState, onDismiss: () -> Unit) {
         val width = minOf(620.dp, maxWidth - Tokens.Space.Xxl * 2)
         val height = minOf(660.dp, maxHeight - Tokens.Space.Xxl * 2)
         Column(
-            Modifier.graphicsLayer { scaleX = scale; scaleY = scale; this.alpha = alpha }
+            Modifier.graphicsLayer { val s = scaleState.value; scaleX = s; scaleY = s; this.alpha = alphaState.value }
                 .clickable(remember { MutableInteractionSource() }, null, onClick = {})
                 .width(width).heightIn(max = height)
-                .shadow(28.dp, RoundedCornerShape(Tokens.Radius.Drawer), clip = false, ambientColor = Color(0x0A000000), spotColor = Color(0x1A000000))
+                .softDropShadow(elevation = 24.dp, cornerRadius = Tokens.Radius.Drawer, offsetY = 8.dp, color = Color(0x1C000000))
                 .clip(RoundedCornerShape(Tokens.Radius.Drawer))
                 .background(Tokens.Color.BgElevatedSolid)
                 .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(Tokens.Radius.Drawer))
@@ -276,7 +282,7 @@ internal fun MirrorDialog(state: RecommendState, onDismiss: () -> Unit) {
                         val picked = if (customOpen) BangumiMirrors.custom(apiText, imageText) else pending
                         when {
                             picked == null -> error = "请填写两个有效的 HTTPS 地址"
-                            picked.id == state.mirror.id -> onDismiss()
+                            picked.id == state.mirror.id && picked.api == state.mirror.api && picked.image == state.mirror.image -> onDismiss()
                             else -> { error = null; confirmTarget = picked }
                         }
                     }
@@ -292,16 +298,16 @@ private fun ProbeButton(state: RecommendState) {
     val reduce = LocalReduceMotion.current
     val interaction = remember { MutableInteractionSource() }
     val hover by interaction.collectIsHoveredAsState()
-    val bg by animateColorAsState(if (hover && !state.probing) RecommendTokens.Soft else Color(0xFFFFF7FA), Tokens.Motion.tweenOrSnap(160, reduce))
+    val bgState = rememberPacedColorState(if (hover && !state.probing) RecommendTokens.Soft else Color(0xFFFFF7FA), durationMs = 160, reduced = reduce)
     Row(
-        Modifier.clip(RecommendTokens.Button).background(bg).hoverable(interaction)
+        Modifier.clip(RecommendTokens.Button).drawBehind { drawRect(bgState.value) }.hoverable(interaction)
             .then(if (state.probing) Modifier else Modifier.primaryPress { state.probeMirrors() })
             .padding(horizontal = 14.dp, vertical = 8.dp)
             .testTag("mirror-probe"),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        if (state.probing) CircularProgressIndicator(Modifier.size(14.dp), color = RecommendTokens.Pink, strokeWidth = 1.8.dp)
+        if (state.probing) SmoothLoadingArc(Modifier.size(14.dp), color = RecommendTokens.Pink, strokeWidth = 1.8.dp)
         else androidx.compose.material3.Icon(BoltIcon, null, Modifier.size(14.dp), tint = RecommendTokens.Pink)
         Copy(if (state.probing) "检测中" else "获取最新镜像源", small = true, color = RecommendTokens.Pink, strong = true)
     }
@@ -322,15 +328,14 @@ private fun MirrorRow(
     // 列表错峰入场：一眼看出「这几条是一起探测出来的」。
     var shown by remember(reduce) { mutableStateOf(reduce) }
     LaunchedEffect(Unit) { delay(if (reduce) 0 else index * 55L); shown = true }
-    val slide by animateFloatAsState(if (shown) 0f else 8f, tween(if (reduce) 0 else 260))
-    val fade by animateFloatAsState(if (shown) 1f else 0f, tween(if (reduce) 0 else 260))
+    val slideState = rememberPacedFloatState(if (shown) 0f else 8f, durationMs = 260, reduced = reduce)
+    val fadeState = rememberPacedFloatState(if (shown) 1f else 0f, durationMs = 260, reduced = reduce)
     // 选中态只用浅灰底 + 一个勾，不再上粉色描边。
-    val bg by animateColorAsState(if (selected) Tokens.Color.BgSunken else if (hover) Color(0xFFFAFAFC) else Color.White, tween(if (reduce) 0 else 160))
-    val border by animateColorAsState(Tokens.Color.BorderHairline, tween(if (reduce) 0 else 160))
+    val bgState = rememberPacedColorState(if (selected) Tokens.Color.BgSunken else if (hover) Color(0xFFFAFAFC) else Color.White, durationMs = 160, reduced = reduce)
     Row(
-        Modifier.fillMaxWidth().graphicsLayer { translationY = slide; alpha = fade }
-            .clip(RoundedCornerShape(Tokens.Radius.Card)).background(bg)
-            .border(1.dp, border, RoundedCornerShape(Tokens.Radius.Card))
+        Modifier.fillMaxWidth().graphicsLayer { translationY = slideState.value; alpha = fadeState.value }
+            .clip(RoundedCornerShape(Tokens.Radius.Card)).drawBehind { drawRect(bgState.value) }
+            .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(Tokens.Radius.Card))
             .hoverable(interaction).primaryPress(onClick)
             .padding(horizontal = Tokens.Space.Lg, vertical = Tokens.Space.Md)
             .testTag("mirror-row-${mirror.id}"),
@@ -368,11 +373,24 @@ private fun CustomRow(open: Boolean, pending: BangumiMirror, onToggle: () -> Uni
     val reduce = LocalReduceMotion.current
     val interaction = remember { MutableInteractionSource() }
     val hover by interaction.collectIsHoveredAsState()
-    val bg by animateColorAsState(if (open) RecommendTokens.Soft else if (hover) Color(0xFFFAFAFC) else Color.White, Tokens.Motion.tweenOrSnap(160, reduce))
-    val border by animateColorAsState(if (open) RecommendTokens.Pink.copy(alpha = .45f) else Tokens.Color.BorderHairline, Tokens.Motion.tweenOrSnap(160, reduce))
+    val bgState = rememberPacedColorState(if (open) RecommendTokens.Soft else if (hover) Color(0xFFFAFAFC) else Color.White, durationMs = 160, reduced = reduce)
+    val borderState = rememberPacedColorState(if (open) RecommendTokens.Pink.copy(alpha = .45f) else Tokens.Color.BorderHairline, durationMs = 160, reduced = reduce)
     Row(
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(Tokens.Radius.Card)).background(bg)
-            .border(1.dp, border, RoundedCornerShape(Tokens.Radius.Card))
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(Tokens.Radius.Card))
+            .drawBehind { drawRect(bgState.value) }
+            .drawWithContent {
+                drawContent()
+                val strokePx = 1.dp.toPx()
+                val half = strokePx / 2f
+                val r = (Tokens.Radius.Card.toPx() - half).coerceAtLeast(0f)
+                drawRoundRect(
+                    color = borderState.value,
+                    topLeft = Offset(half, half),
+                    size = Size(size.width - strokePx, size.height - strokePx),
+                    cornerRadius = CornerRadius(r, r),
+                    style = Stroke(width = strokePx),
+                )
+            }
             .hoverable(interaction).primaryPress(onToggle)
             .padding(horizontal = Tokens.Space.Lg, vertical = Tokens.Space.Md),
         verticalAlignment = Alignment.CenterVertically,

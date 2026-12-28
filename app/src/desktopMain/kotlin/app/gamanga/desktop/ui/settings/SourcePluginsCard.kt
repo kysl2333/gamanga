@@ -20,8 +20,9 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import app.gamanga.desktop.ui.SmoothLoadingArc
+import app.gamanga.desktop.ui.theme.softDropShadow
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -34,7 +35,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.graphicsLayer
@@ -369,7 +369,7 @@ internal fun SourcePluginsCardContent(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 if (importing || checkingUpdates) {
-                    CircularProgressIndicator(
+                    SmoothLoadingArc(
                         Modifier.size(15.dp),
                         strokeWidth = 1.8.dp,
                         color = Tokens.Color.Indicator,
@@ -688,7 +688,7 @@ private fun PluginItemRow(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (rowBusy) {
-                CircularProgressIndicator(
+                SmoothLoadingArc(
                     Modifier.size(15.dp),
                     strokeWidth = 1.8.dp,
                     color = Tokens.Color.Indicator,
@@ -761,7 +761,7 @@ private fun PluginActionIconButton(
             ) {
                 Box(
                     Modifier
-                        .shadow(6.dp, bubbleShape, clip = false)
+                        .softDropShadow(elevation = 8.dp, cornerRadius = 6.dp, offsetY = 2.dp, color = Color(0x20000000))
                         .clip(bubbleShape)
                         .background(bubbleBg)
                         .border(1.dp, Tokens.Color.BorderHairline, bubbleShape)

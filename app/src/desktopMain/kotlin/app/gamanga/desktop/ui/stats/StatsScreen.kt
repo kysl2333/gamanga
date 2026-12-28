@@ -1,7 +1,6 @@
 package app.gamanga.desktop.ui.stats
 
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.hoverable
@@ -40,7 +39,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.compositeOver
@@ -82,6 +84,9 @@ import app.gamanga.desktop.ui.shell.DockReservedHeight
 import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
+import app.gamanga.desktop.ui.theme.rememberPacedColorState
+import app.gamanga.desktop.ui.theme.rememberPacedFloatState
+import app.gamanga.desktop.ui.theme.softDropShadow
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -556,14 +561,14 @@ private fun StatsCalendarTrigger(
     val reduced = LocalReduceMotion.current
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    val bg by animateColorAsState(
+    val bgState = rememberPacedColorState(
         targetValue = when {
             active -> Tokens.Color.AccentSoft.compositeOver(Tokens.Color.BgElevatedSolid)
             hovered -> Tokens.Color.BgSunken
             else -> Tokens.Color.BgElevatedSolid
         },
-        animationSpec = Tokens.Motion.tweenOrSnap(150, reduced),
-        label = "statsDateTriggerBg",
+        durationMs = 150,
+        reduced = reduced,
     )
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -576,7 +581,7 @@ private fun StatsCalendarTrigger(
             modifier = Modifier
                 .testTag(triggerTestTag)
                 .clip(RoundedCornerShape(Tokens.Radius.Capsule))
-                .background(bg)
+                .drawBehind { drawRect(bgState.value) }
                 .pointerHoverIcon(PointerIcon.Hand)
                 .hoverable(interaction)
                 .clickable(interactionSource = interaction, indication = null, onClick = onToggle)
@@ -628,12 +633,10 @@ private fun StatsPickerPopoverShell(
             modifier = Modifier
                 .width(268.dp)
                 .testTag(testTag)
-                .shadow(
+                .softDropShadow(
                     elevation = 16.dp,
-                    shape = shape,
-                    clip = false,
-                    ambientColor = Color(0x18000000),
-                    spotColor = Color(0x24000000),
+                    cornerRadius = Tokens.Radius.Card,
+                    color = Color(0x24000000),
                 )
                 .clip(shape)
                 .background(popoverBaseBg)
@@ -717,15 +720,15 @@ private fun StatsPickerCell(
     val baseBg = Tokens.Color.BgElevatedSolid
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    val cellBg by animateColorAsState(
+    val cellBgState = rememberPacedColorState(
         targetValue = when {
             isSelected -> Tokens.Color.Accent
             !isFuture && hovered -> Tokens.Color.BgSunken.compositeOver(baseBg)
             isCurrent -> Tokens.Color.AccentSoft.compositeOver(baseBg)
             else -> baseBg.copy(alpha = 0f)
         },
-        animationSpec = Tokens.Motion.tweenOrSnap(120, reduced),
-        label = "statsPickerCellBg",
+        durationMs = 120,
+        reduced = reduced,
     )
     val cellFg = when {
         isSelected -> Tokens.Color.OnAccent
@@ -737,7 +740,7 @@ private fun StatsPickerCell(
         modifier = modifier
             .height(height)
             .clip(shape)
-            .background(cellBg)
+            .drawBehind { drawRect(cellBgState.value) }
             .then(if (!isFuture) Modifier.pointerHoverIcon(PointerIcon.Hand) else Modifier)
             .hoverable(interaction, enabled = !isFuture)
             .clickable(
@@ -925,24 +928,24 @@ private fun RangeSegmentPill(
     val reduced = LocalReduceMotion.current
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    val bg by animateColorAsState(
+    val bgState = rememberPacedColorState(
         targetValue = when {
             selected -> Tokens.Color.Accent
             hovered -> Tokens.Color.BgSunken
             else -> Tokens.Color.BgElevatedSolid
         },
-        animationSpec = Tokens.Motion.tweenOrSnap(150, reduced),
-        label = "statsRangeBg",
+        durationMs = 150,
+        reduced = reduced,
     )
-    val fg by animateColorAsState(
+    val fg by rememberPacedColorState(
         targetValue = if (selected) Tokens.Color.OnAccent else Tokens.Color.TextSecondary,
-        animationSpec = Tokens.Motion.tweenOrSnap(150, reduced),
-        label = "statsRangeFg",
+        durationMs = 150,
+        reduced = reduced,
     )
     Box(
         modifier = Modifier
             .clip(RoundedCornerShape(Tokens.Radius.Capsule))
-            .background(bg)
+            .drawBehind { drawRect(bgState.value) }
             .pointerHoverIcon(PointerIcon.Hand)
             .hoverable(interaction)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
@@ -1203,13 +1206,14 @@ private fun InteractiveBarChart(
             val interaction = remember { MutableInteractionSource() }
             val hovered by interaction.collectIsHoveredAsState()
             val ratio = if (bucket.seconds <= 0L) 0.04f else (bucket.seconds.toFloat() / maxSeconds.toFloat()).coerceIn(0.08f, 1f)
-            val animatedRatio by animateFloatAsState(
+            val animatedRatioState = rememberPacedFloatState(
                 targetValue = ratio,
-                animationSpec = Tokens.Motion.tweenOrSnap(280, reduced, Tokens.Motion.DrawerEasing),
-                label = "barRatio_${bucket.key}",
+                durationMs = 280,
+                easing = Tokens.Motion.DrawerEasing,
+                reduced = reduced,
             )
             val cardBg = Tokens.Color.PanelCard
-            val barColor by animateColorAsState(
+            val barColorState = rememberPacedColorState(
                 targetValue = when {
                     selected -> Tokens.Color.Accent.compositeOver(cardBg)
                     hovered && bucket.seconds > 0L -> Tokens.Color.Accent.copy(alpha = 0.72f).compositeOver(cardBg)
@@ -1217,8 +1221,8 @@ private fun InteractiveBarChart(
                     hovered -> Tokens.Color.TextTertiary.copy(alpha = 0.28f).compositeOver(cardBg)
                     else -> Tokens.Color.BorderHairline.compositeOver(cardBg)
                 },
-                animationSpec = Tokens.Motion.tweenOrSnap(150, reduced),
-                label = "barColor_${bucket.key}",
+                durationMs = 150,
+                reduced = reduced,
             )
 
             Column(
@@ -1242,19 +1246,24 @@ private fun InteractiveBarChart(
                     maxLines = 1,
                 )
                 Spacer(Modifier.height(6.dp))
-                Box(
+                val widthFraction = if (buckets.size > 8) 0.72f else 0.54f
+                Canvas(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth(),
-                    contentAlignment = Alignment.BottomCenter,
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth(if (buckets.size > 8) 0.72f else 0.54f)
-                            .fillMaxHeight(animatedRatio)
-                            .clip(RoundedCornerShape(topStart = 8.dp, topEnd = 8.dp, bottomStart = 4.dp, bottomEnd = 4.dp))
-                            .background(barColor),
-                    )
+                    val barW = size.width * widthFraction
+                    val barH = (size.height * animatedRatioState.value).coerceAtLeast(0f)
+                    if (barH > 0f) {
+                        val left = (size.width - barW) / 2f
+                        val r = minOf(8.dp.toPx(), barW / 2f, barH / 2f)
+                        drawRoundRect(
+                            color = barColorState.value,
+                            topLeft = Offset(left, size.height - barH),
+                            size = Size(barW, barH),
+                            cornerRadius = CornerRadius(r, r),
+                        )
+                    }
                 }
                 Spacer(Modifier.height(8.dp))
                 MixText(
@@ -1336,10 +1345,10 @@ private fun MonthHeatmapGrid(
                                 intensity < 0.70f -> Tokens.Color.Accent.copy(alpha = if (hovered) 0.56f else 0.44f).compositeOver(cardBg)
                                 else -> Tokens.Color.Accent.copy(alpha = if (hovered) 0.88f else 0.78f).compositeOver(cardBg)
                             }
-                            val cellBg by animateColorAsState(
+                            val cellBgState = rememberPacedColorState(
                                 targetValue = targetBg,
-                                animationSpec = Tokens.Motion.tweenOrSnap(150, reduced),
-                                label = "calendarCellBg_${bucket.key}",
+                                durationMs = 150,
+                                reduced = reduced,
                             )
                             val textColor = when {
                                 selected || intensity >= 0.70f -> Tokens.Color.OnAccent
@@ -1352,7 +1361,7 @@ private fun MonthHeatmapGrid(
                                     .weight(1f)
                                     .height(44.dp)
                                     .clip(RoundedCornerShape(10.dp))
-                                    .background(cellBg)
+                                    .drawBehind { drawRect(cellBgState.value) }
                                     .pointerHoverIcon(PointerIcon.Hand)
                                     .hoverable(interaction)
                                     .clickable(interactionSource = interaction, indication = null) { onSelectBucket(bucket.key) },

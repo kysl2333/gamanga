@@ -3,6 +3,7 @@ package app.gamanga.desktop.ui.recommend
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.runtime.*
+import app.gamanga.desktop.core.AppLog
 import app.gamanga.desktop.core.MotionPrefs
 import app.gamanga.desktop.source.BangumiClient
 import app.gamanga.desktop.source.BangumiMirror
@@ -156,6 +157,7 @@ class RecommendState(
         private set
     /** 切换线路：写偏好、作废旧线路的图与响应缓存，然后重拉一页确认真的通了。 */
     fun selectMirror(value: BangumiMirror) {
+        autoFallbackJob?.cancel()
         BangumiMirrors.applyAndSave(value, prefs)
         mirror = value
         suggestedMirror = null
@@ -170,6 +172,7 @@ class RecommendState(
     }
     /** 用户否掉推荐镜像：不再自动重试，把换源入口留给用户自己点。 */
     fun dismissSuggestedMirror() {
+        autoFallbackJob?.cancel()
         suggestedMirror = null
         message = null
         error = "官方线路不可达，可用右上角换源选择镜像线路"
@@ -197,6 +200,7 @@ class RecommendState(
     val known = mutableStateMapOf<Int, BangumiClient.Item>() // At most 50 history entries.
     val history = mutableStateListOf<Int>()
     private var searchJob: Job? = null
+    private var autoFallbackJob: Job? = null
     private var accountJob: Job? = null
     private val persistGate = Mutex()
     private val snapshotGeneration = java.util.concurrent.atomic.AtomicInteger()
@@ -399,6 +403,7 @@ class RecommendState(
                 // 官方线路在部分网络下整条不可达（本机实测全部超时）。首次失败时自动探一遍候选，
                 // 但**不直接切过去**：换线路会让账号令牌经过第三方服务器，必须用户二次确认。
                 if (generation != searchGeneration) return@launch
+                AppLog.w("Recommend", "search failed (mirror=${mirror.id}): ${e.message ?: e::class.simpleName}")
                 if (randomBatch && items.isNotEmpty()) error = "加载失败，当前随机漫画已保留，请重试"
                 else if (!more && mirror.id == BangumiMirrors.OFFICIAL_ID && !autoFallbackTried) {
                     autoFallbackTried = true
@@ -535,7 +540,8 @@ class RecommendState(
     private fun autoFallback() {
         officialUnreachable = true
         message = "官方线路不可达，正在寻找可用镜像…"
-        scope.launch {
+        autoFallbackJob?.cancel()
+        autoFallbackJob = scope.launch {
             try {
                 mirrors = BangumiMirrors.discover(prefs, mirrors)
                 val results = BangumiMirrors.probeAll(mirrors)

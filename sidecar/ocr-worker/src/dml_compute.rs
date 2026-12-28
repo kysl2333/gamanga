@@ -55,6 +55,13 @@ pub(crate) fn try_append_compute_queue_dml(
     }
 }
 
+/// Release the process-wide shared D3D12/DirectML context when all sessions are unloaded so
+/// DirectML's internal allocator pools return VRAM to WDDM immediately.
+pub(crate) fn reset_shared_dml_context() {
+    #[cfg(all(target_os = "windows", target_pointer_width = "64"))]
+    win64::reset_shared_dml_context();
+}
+
 #[cfg(all(target_os = "windows", target_pointer_width = "64"))]
 mod win64 {
     use ort::session::builder::SessionBuilder;
@@ -62,7 +69,7 @@ mod win64 {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
-    use std::sync::OnceLock;
+    use std::sync::{Mutex, OnceLock};
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -157,6 +164,7 @@ mod win64 {
     pub(super) const D3D12_COMMAND_QUEUE_PRIORITY_NORMAL: i32 = 0;
     pub(super) const D3D12_COMMAND_QUEUE_FLAG_NONE: u32 = 0;
     pub(super) const D3D_FEATURE_LEVEL_11_0: u32 = 0xb000;
+    pub(super) const ID3D12DEVICE_GET_DEVICE_REMOVED_REASON_SLOT: usize = 37;
     const DML_CREATE_DEVICE_FLAG_NONE: u32 = 0;
     const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
     const DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE: u32 = 2;
@@ -192,12 +200,46 @@ mod win64 {
         *const Guid,
         *mut *mut c_void,
     ) -> i32;
+    type GetDeviceRemovedReasonFn = unsafe extern "system" fn(*mut c_void) -> i32;
 
     static CREATE_DXGI_FACTORY1: OnceLock<Option<CreateDxgiFactory1Fn>> = OnceLock::new();
     static D3D12_CREATE_DEVICE: OnceLock<Option<D3D12CreateDeviceFn>> = OnceLock::new();
     static DML_CREATE_DEVICE: OnceLock<DmlCreateDeviceFn> = OnceLock::new();
+    static SHARED_DML_CTX: OnceLock<Mutex<Option<SharedDmlContext>>> = OnceLock::new();
 
     struct ComPtr(*mut c_void);
+
+    // CONSTRAINT: Declare child COM objects before d3d12_device so Rust drops them in
+    // reverse dependency order (IDMLDevice -> ID3D12CommandQueue -> ID3D12Device).
+    struct SharedDmlContext {
+        dml_device: ComPtr,
+        queue: ComPtr,
+        d3d12_device: ComPtr,
+    }
+
+    // CONSTRAINT: ID3D12Device, ID3D12CommandQueue, and IDMLDevice are free-threaded COM objects;
+    // all access to the singleton slot is serialized via SHARED_DML_CTX Mutex.
+    unsafe impl Send for SharedDmlContext {}
+
+    fn shared_dml_ctx() -> &'static Mutex<Option<SharedDmlContext>> {
+        SHARED_DML_CTX.get_or_init(|| Mutex::new(None))
+    }
+
+    unsafe fn is_d3d12_device_healthy(d3d12_device: *mut c_void) -> bool {
+        if d3d12_device.is_null() {
+            return false;
+        }
+        unsafe {
+            let get_removed: GetDeviceRemovedReasonFn =
+                std::mem::transmute(vtable_slot(d3d12_device, ID3D12DEVICE_GET_DEVICE_REMOVED_REASON_SLOT));
+            get_removed(d3d12_device) == 0
+        }
+    }
+
+    pub(super) fn reset_shared_dml_context() {
+        let mut slot = shared_dml_ctx().lock().unwrap_or_else(|e| e.into_inner());
+        *slot = None;
+    }
 
     impl ComPtr {
         fn as_ptr(&self) -> *mut c_void {
@@ -381,19 +423,10 @@ mod win64 {
         }
     }
 
-    pub(super) fn try_append_compute_queue_dml(
-        builder: &mut SessionBuilder,
-        ort_dll_dir: Option<&Path>,
-    ) -> bool {
-        let Some(d3d12_create_device) = get_d3d12_create_device() else {
-            return false;
-        };
-        let Some(dml_create_device) = get_dml_create_device(ort_dll_dir) else {
-            return false;
-        };
-        let Some(adapter) = select_high_performance_adapter() else {
-            return false;
-        };
+    fn create_shared_dml_context(ort_dll_dir: Option<&Path>) -> Option<SharedDmlContext> {
+        let d3d12_create_device = get_d3d12_create_device()?;
+        let dml_create_device = get_dml_create_device(ort_dll_dir)?;
+        let adapter = select_high_performance_adapter()?;
 
         unsafe {
             let mut d3d12_device_raw: *mut c_void = std::ptr::null_mut();
@@ -405,7 +438,7 @@ mod win64 {
             ) < 0
                 || d3d12_device_raw.is_null()
             {
-                return false;
+                return None;
             }
             let d3d12_device = ComPtr(d3d12_device_raw);
 
@@ -427,7 +460,7 @@ mod win64 {
             ) < 0
                 || queue_raw.is_null()
             {
-                return false;
+                return None;
             }
             let queue = ComPtr(queue_raw);
 
@@ -440,10 +473,39 @@ mod win64 {
             ) < 0
                 || dml_device_raw.is_null()
             {
-                return false;
+                return None;
             }
             let dml_device = ComPtr(dml_device_raw);
 
+            Some(SharedDmlContext {
+                d3d12_device,
+                queue,
+                dml_device,
+            })
+        }
+    }
+
+    pub(super) fn try_append_compute_queue_dml(
+        builder: &mut SessionBuilder,
+        ort_dll_dir: Option<&Path>,
+    ) -> bool {
+        // CONSTRAINT: Share a single ID3D12Device + COMPUTE ID3D12CommandQueue + IDMLDevice
+        // across all ORT DirectML sessions (OCR det/rec/inpaint, panel, upscale) to prevent
+        // duplicate DirectML allocator pools and WDDM queue contention on UMA iGPUs.
+        let mut slot = shared_dml_ctx().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ctx) = slot.as_ref() {
+            if !unsafe { is_d3d12_device_healthy(ctx.d3d12_device.as_ptr()) } {
+                *slot = None;
+            }
+        }
+        if slot.is_none() {
+            *slot = create_shared_dml_context(ort_dll_dir);
+        }
+        let Some(ctx) = slot.as_ref() else {
+            return false;
+        };
+
+        unsafe {
             let ort_api = ort::api();
             let mut dml_api_raw: *const c_void = std::ptr::null();
             let get_ep_status = (ort_api.GetExecutionProviderApi)(
@@ -465,16 +527,19 @@ mod win64 {
 
             let append_status = append_dml1(
                 builder.ptr_mut().cast::<ort::sys::OrtSessionOptions>(),
-                dml_device.as_ptr(),
-                queue.as_ptr(),
+                ctx.dml_device.as_ptr(),
+                ctx.queue.as_ptr(),
             );
             if !append_status.0.is_null() {
                 (ort_api.ReleaseStatus)(append_status.0);
+                if !is_d3d12_device_healthy(ctx.d3d12_device.as_ptr()) {
+                    *slot = None;
+                }
                 return false;
             }
 
             // CONSTRAINT: ORT retains its own strong COM references to dml_device and queue
-            // for the session lifetime, so releasing our local ComPtrs here prevents handle leaks.
+            // for each session's lifetime while the singleton slot keeps one shared owner until unload_all.
             true
         }
     }
@@ -508,6 +573,7 @@ mod tests {
         assert_eq!(D3D12_COMMAND_QUEUE_PRIORITY_NORMAL, 0);
         assert_eq!(D3D12_COMMAND_QUEUE_FLAG_NONE, 0);
         assert_eq!(D3D_FEATURE_LEVEL_11_0, 0xb000);
+        assert_eq!(ID3D12DEVICE_GET_DEVICE_REMOVED_REASON_SLOT, 37);
         assert_eq!(IID_ID3D12DEVICE.data1, 0x1898_19f1);
         assert_eq!(IID_ID3D12COMMANDQUEUE.data1, 0x0ec8_70a6);
         assert_eq!(IID_IDMLDEVICE.data1, 0x6dbd_6437);

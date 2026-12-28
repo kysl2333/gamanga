@@ -7,8 +7,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import app.gamanga.desktop.ui.SmoothLoadingArc
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -153,7 +153,7 @@ private fun ChapterRefreshCard(
                         }
                     },
                 ) { MixText("立即刷新", fontSize = 12.5.sp) }
-                if (refreshing) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Indicator)
+                if (refreshing) SmoothLoadingArc(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Indicator)
             }
         }
         if (pending.isNotEmpty()) {

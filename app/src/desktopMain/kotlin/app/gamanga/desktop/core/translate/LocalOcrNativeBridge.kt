@@ -187,6 +187,7 @@ class GpuCrashSentinel(private val baseDir: File) {
 
     @Volatile private var initialized = false
     @Volatile private var safeModeCpuOnly = false
+    @Volatile private var trippedOnThisStartup = false
     private val verifiedScopes = HashSet<String>()
     private var activeArmedCalls = 0
 
@@ -204,6 +205,7 @@ class GpuCrashSentinel(private val baseDir: File) {
                     )
                 }
                 safeModeCpuOnly = true
+                trippedOnThisStartup = true
                 AppLog.w("LocalOcr", "检测到上次 GPU 推理期间发生异常中断，已自动切换至 CPU 兼容模式以防闪退")
             } else if (safeModeFile.isFile) {
                 safeModeCpuOnly = true
@@ -217,16 +219,23 @@ class GpuCrashSentinel(private val baseDir: File) {
 
     fun isCpuSafeMode(): Boolean = checkOnStartup()
 
+    fun wasTrippedOnThisStartup(): Boolean {
+        checkOnStartup()
+        return trippedOnThisStartup
+    }
+
     fun effectiveGpu(requestedGpu: Boolean): Boolean = requestedGpu && !isCpuSafeMode()
 
     /**
-     * 仅在本会话首次执行指定工作负载的真实 GPU 推理时布防哨兵文件，
-     * 直到对应工作负载完成真实推理验证后才免除该工作负载后续磁盘 I/O。
+     * 每次执行 GPU 推理前均布防轻量哨兵文件并在安全退出后清除。
+     *
+     * CONSTRAINT: 不可在首帧成功后永久撤防，否则中途翻页或混用翻译触发 WDDM TDR 驱动重置时
+     * 下次启动无法自动进入 CPU 安全模式。
      */
     fun beginGpuCall(useGpu: Boolean, scope: String = "default"): Boolean {
         if (!useGpu || isCpuSafeMode()) return false
         return synchronized(lock) {
-            if (safeModeCpuOnly || scope in verifiedScopes) {
+            if (safeModeCpuOnly) {
                 false
             } else {
                 val written = if (activeArmedCalls > 0) {
@@ -272,6 +281,7 @@ class GpuCrashSentinel(private val baseDir: File) {
             runCatching { inflightFile.delete() }
             runCatching { safeModeFile.delete() }
             safeModeCpuOnly = false
+            trippedOnThisStartup = false
             verifiedScopes.clear()
             activeArmedCalls = 0
             initialized = true
@@ -393,6 +403,27 @@ object LocalOcrNativeBridge {
     }
 
     @Volatile private var loadedDllPath: String? = null
+    @Volatile private var isolatedModeLogged: Boolean = false
+
+    internal const val PROP_IN_PROCESS_AI = "gamanga.ai.inProcess"
+
+    /**
+     * CONSTRAINT: On Windows, `D3D12CreateDevice` returns a process-wide singleton `ID3D12Device`
+     * per adapter. Running DirectML in-process via `gamanga_ai_core.dll` shares that exact
+     * `ID3D12Device` with Skiko's `Direct3DRedrawer`; any DirectML OOM/hang/device-removal on
+     * iGPUs immediately kills Skiko's device and crashes the JVM (`0xc0000005` in
+     * `skiko-windows-x64.dll`). Preferring the isolated `gamanga-ocr-worker.exe` child process
+     * gives DirectML its own OS process and `ID3D12Device` so UI rendering never crashes.
+     */
+    internal fun shouldPreferIsolatedWorkerProcess(
+        binDir: File = File(LocalOcrPluginManager.translateDir(), "bin"),
+        isWindowsHost: Boolean = Win32FfmInterop.isWindows(),
+        inProcessOverride: String? = System.getProperty(PROP_IN_PROCESS_AI),
+    ): Boolean {
+        if (!isWindowsHost) return false
+        if (inProcessOverride?.trim()?.equals("true", ignoreCase = true) == true) return false
+        return File(binDir, "gamanga-ocr-worker.exe").isFile && File(binDir, "onnxruntime.dll").isFile
+    }
 
     data class DiagnosticSnapshot(
         val loaded: Boolean,
@@ -425,6 +456,21 @@ object LocalOcrNativeBridge {
         synchronized(loadLock) {
             loadedState?.let { return it.lib }
             if (loadAttempted) return null
+
+            if (shouldPreferIsolatedWorkerProcess(binDir)) {
+                gpuSentinel.checkOnStartup()
+                if (!isolatedModeLogged) {
+                    isolatedModeLogged = true
+                    AppLog.i(
+                        "LocalOcr",
+                        "已启用独立子进程 AI 引擎隔离模式（${File(binDir, "gamanga-ocr-worker.exe").absolutePath}，与 Skiko D3D12 设备隔离）",
+                    )
+                }
+                if (PluginPaths.isBundledSeedComplete()) {
+                    loadAttempted = true
+                }
+                return null
+            }
 
             val coreDll = resolveCoreLibraryFile(binDir)
             val ortDll = File(binDir, "onnxruntime.dll")

@@ -23,8 +23,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import app.gamanga.desktop.ui.SmoothLoadingArc
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -38,7 +38,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.semantics.Role
@@ -60,6 +59,7 @@ import app.gamanga.desktop.source.WebDavMount
 import app.gamanga.desktop.source.nextWebDavLibraryMode
 import app.gamanga.desktop.ui.shell.DockIcons
 import app.gamanga.desktop.ui.theme.Tokens
+import app.gamanga.desktop.ui.theme.softDropShadow
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -217,7 +217,7 @@ internal fun WebDavMountDialog(
             Modifier
                 .widthIn(min = 580.dp, max = 700.dp)
                 .heightIn(max = 660.dp)
-                .shadow(24.dp, shape, clip = false)
+                .softDropShadow(elevation = 24.dp, cornerRadius = Tokens.Radius.Dialog)
                 .clip(shape)
                 .background(Tokens.Color.PanelCanvas)
                 .border(1.dp, Tokens.Color.BorderHairline, shape)
@@ -342,7 +342,7 @@ internal fun WebDavMountDialog(
                 ) {
                     when {
                         browseLoading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp, color = Tokens.Color.TextSecondary)
+                            SmoothLoadingArc(Modifier.size(24.dp), strokeWidth = 2.dp, color = Tokens.Color.TextSecondary)
                         }
                         entries.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                             Text("此目录下暂无漫画文件夹或归档", color = Tokens.Color.TextSecondary, fontSize = 13.sp)
@@ -816,7 +816,7 @@ internal fun WebDavMountDialog(
             Column(
                 Modifier
                     .widthIn(min = 380.dp, max = 440.dp)
-                    .shadow(24.dp, confirmShape, clip = false)
+                    .softDropShadow(elevation = 24.dp, cornerRadius = Tokens.Radius.Dialog)
                     .clip(confirmShape)
                     .background(Tokens.Color.PanelCanvas)
                     .padding(20.dp),

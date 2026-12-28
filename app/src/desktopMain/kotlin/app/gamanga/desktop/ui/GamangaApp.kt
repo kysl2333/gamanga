@@ -31,7 +31,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
+import app.gamanga.desktop.ui.theme.softDropShadow
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.isPrimaryPressed
 import androidx.compose.ui.input.pointer.onPointerEvent
@@ -879,12 +879,11 @@ private fun FloatingUpdateBanner(
     val shape = RoundedCornerShape(Tokens.Radius.Capsule)
     Row(
         Modifier
-            .shadow(
-                Tokens.Elevation.Overlay,
-                shape,
-                clip = false,
-                ambientColor = androidx.compose.ui.graphics.Color(0x18000000),
-                spotColor = androidx.compose.ui.graphics.Color(0x28000000),
+            .softDropShadow(
+                elevation = 16.dp,
+                cornerRadius = Tokens.Radius.Capsule,
+                offsetY = 4.dp,
+                color = androidx.compose.ui.graphics.Color(0x22000000),
             )
             .clip(shape)
             .background(Tokens.Color.BgElevatedSolid)

@@ -1,9 +1,5 @@
 package app.gamanga.desktop.ui.local
 
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.VerticalScrollbar
 import androidx.compose.foundation.background
@@ -47,7 +43,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
@@ -67,7 +62,7 @@ import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -87,6 +82,12 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
+import app.gamanga.desktop.ui.SmoothLoadingArc
+import app.gamanga.desktop.ui.theme.badgeCircleShadow
+import app.gamanga.desktop.ui.theme.rememberPacedFloatState
+import app.gamanga.desktop.ui.theme.softAnimatedDropShadow
+import app.gamanga.desktop.ui.theme.softDropShadow
+import app.gamanga.desktop.ui.theme.windowBorderShadow
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -159,7 +160,9 @@ import app.gamanga.desktop.ui.shell.WindowDragHandle
 import app.gamanga.desktop.ui.shell.WindowMenu
 import app.gamanga.desktop.ui.theme.AppFont
 import app.gamanga.desktop.ui.theme.AppTheme
+import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.MixText
+import app.gamanga.desktop.ui.theme.rememberPacedColorState
 import app.gamanga.desktop.ui.theme.Tokens
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -286,13 +289,7 @@ fun LocalLibraryWindowLayer(repository: LibraryRepository) {
                     Modifier
                         .fillMaxSize()
                         .padding(4.dp)
-                        .shadow(
-                            elevation = 3.dp,
-                            shape = shape,
-                            clip = false,
-                            ambientColor = Color(0x4D000000),
-                            spotColor = Color(0x8A000000),
-                        )
+                        .windowBorderShadow(12.dp)
                         .clip(shape)
                         .background(Tokens.Color.BgBase)
                         .border(1.dp, Tokens.Color.BorderHairline, shape),
@@ -1219,19 +1216,19 @@ internal fun LocalLibraryScreen(
                             }
                             val srcInteraction = remember(tab) { MutableInteractionSource() }
                             val srcHovered by srcInteraction.collectIsHoveredAsState()
-                            val bg by animateColorAsState(
-                                when {
+                            val bgState = rememberPacedColorState(
+                                targetValue = when {
                                     active -> Tokens.Color.Accent
                                     srcHovered -> Tokens.Color.HoverNeutral
                                     else -> Tokens.Color.HoverNeutral.copy(alpha = 0f)
                                 },
-                                tween(Tokens.Motion.HoverMs),
-                                label = "sourceSwitchBg",
+                                durationMs = Tokens.Motion.HoverMs,
+                                reduced = LocalReduceMotion.current,
                             )
                             Box(
                                 Modifier
                                     .clip(RoundedCornerShape(7.dp))
-                                    .background(bg)
+                                    .drawBehind { drawRect(bgState.value) }
                                     .hoverable(srcInteraction)
                                     .clickable(interactionSource = srcInteraction, indication = null) {
                                         switchTab(tab)
@@ -1611,8 +1608,8 @@ internal fun LocalLibraryScreen(
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                                         ) {
-                                            CircularProgressIndicator(
-                                                modifier = Modifier.size(16.dp),
+                                            SmoothLoadingArc(
+                                                size = 16.dp,
                                                 strokeWidth = 2.dp,
                                                 color = Tokens.Color.Indicator,
                                             )
@@ -1687,19 +1684,19 @@ internal fun LocalLibraryScreen(
                         val active = tab == filterTab
                         val tabInteraction = remember { MutableInteractionSource() }
                         val tabHovered by tabInteraction.collectIsHoveredAsState()
-                        val bg by animateColorAsState(
-                            when {
+                        val bgState = rememberPacedColorState(
+                            targetValue = when {
                                 active -> Tokens.Color.Accent
                                 tabHovered -> Tokens.Color.HoverNeutral
                                 else -> Tokens.Color.HoverNeutral.copy(alpha = 0f)
                             },
-                            tween(Tokens.Motion.HoverMs),
-                            label = "localTabBg",
+                            durationMs = Tokens.Motion.HoverMs,
+                            reduced = LocalReduceMotion.current,
                         )
                         Box(
                             Modifier
                                 .clip(RoundedCornerShape(7.dp))
-                                .background(bg)
+                                .drawBehind { drawRect(bgState.value) }
                                 .hoverable(tabInteraction)
                                 .clickable(interactionSource = tabInteraction, indication = null) { filterTab = tab }
                                 .padding(horizontal = 12.dp, vertical = 5.dp),
@@ -2073,19 +2070,19 @@ internal fun LocalLibraryScreen(
                                 val active = selectedRemoteLibId == libId
                                 val libInteraction = remember(libId) { MutableInteractionSource() }
                                 val libHovered by libInteraction.collectIsHoveredAsState()
-                                val bg by animateColorAsState(
-                                    when {
+                                val bgState = rememberPacedColorState(
+                                    targetValue = when {
                                         active -> Tokens.Color.Accent
                                         libHovered -> Tokens.Color.HoverNeutral.compositeOver(Tokens.Color.BgElevatedSolid)
                                         else -> Tokens.Color.BgElevatedSolid
                                     },
-                                    tween(Tokens.Motion.HoverMs),
-                                    label = "remoteLibBg",
+                                    durationMs = Tokens.Motion.HoverMs,
+                                    reduced = LocalReduceMotion.current,
                                 )
                                 Box(
                                     Modifier
                                         .clip(RoundedCornerShape(Tokens.Radius.Capsule))
-                                        .background(bg)
+                                        .drawBehind { drawRect(bgState.value) }
                                         .border(
                                             1.dp,
                                             if (active) Tokens.Color.Indicator else Tokens.Color.BorderHairline,
@@ -2139,8 +2136,8 @@ internal fun LocalLibraryScreen(
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 verticalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(24.dp),
+                                SmoothLoadingArc(
+                                    size = 24.dp,
                                     strokeWidth = 2.2.dp,
                                     color = Tokens.Color.Indicator,
                                 )
@@ -2249,12 +2246,10 @@ internal fun LocalLibraryScreen(
                     .align(Alignment.BottomCenter)
                     .padding(bottom = 26.dp)
                     .height(48.dp)
-                    .shadow(
+                    .softDropShadow(
                         elevation = 18.dp,
-                        shape = RoundedCornerShape(Tokens.Radius.Capsule),
-                        clip = false,
-                        ambientColor = Color(0x1F000000),
-                        spotColor = Color(0x2E000000),
+                        cornerRadius = Tokens.Radius.Capsule,
+                        color = Color(0x2E000000),
                     )
                     .clip(RoundedCornerShape(Tokens.Radius.Capsule))
                     .background(Tokens.Color.BgElevatedSolid)
@@ -2364,7 +2359,7 @@ internal fun LocalLibraryScreen(
                 Modifier
                     .align(Alignment.BottomCenter)
                     .padding(bottom = if (multi) 88.dp else 24.dp)
-                    .shadow(10.dp, RoundedCornerShape(Tokens.Radius.Card))
+                    .softDropShadow(elevation = 10.dp, cornerRadius = Tokens.Radius.Card)
                     .clip(RoundedCornerShape(Tokens.Radius.Card))
                     .background(Tokens.Color.BgElevatedSolid)
                     .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(Tokens.Radius.Card))
@@ -3097,8 +3092,10 @@ private fun LocalLibraryCard(
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val lifted = hovered && (!multi || picked)
-    val lift by animateDpAsState(if (lifted) 3.dp else 0.dp, tween(170), label = "localLift")
-    val elevation by animateDpAsState(if (lifted) 18.dp else 5.dp, tween(170), label = "localElev")
+    val hoverProgressState = rememberPacedFloatState(
+        targetValue = if (lifted) 1f else 0f,
+        durationMs = 170,
+    )
     val originInWindow = remember { IntArray(2) }
 
     Column(
@@ -3126,14 +3123,18 @@ private fun LocalLibraryCard(
         Box(
             Modifier
                 .fillMaxWidth()
-                .graphicsLayer { translationY = -lift.toPx() }
-                .shadow(
-                    elevation = elevation,
-                    shape = RoundedCornerShape(Tokens.Radius.Card),
-                    clip = false,
-                    ambientColor = Color(0x14000000),
-                    spotColor = Color(0x1F000000),
-                )
+                .graphicsLayer { translationY = -hoverProgressState.value * 3.dp.toPx() }
+                .softAnimatedDropShadow(
+                    cornerRadius = Tokens.Radius.Card,
+                    blurRadius = 11.dp,
+                    restAlpha = 0.14f,
+                    hoverAlpha = 0.28f,
+                    restOffsetY = 3.dp,
+                    hoverOffsetY = 9.dp,
+                    restSpread = 0.dp,
+                    hoverSpread = 1.dp,
+                    clipInterior = true,
+                ) { hoverProgressState.value }
                 .clip(RoundedCornerShape(Tokens.Radius.Card))
                 .aspectRatio(3f / 4f)
                 .then(
@@ -3208,7 +3209,7 @@ private fun LocalLibraryCard(
                         .align(Alignment.TopEnd)
                         .padding(8.dp)
                         .size(24.dp)
-                        .shadow(2.dp, CircleShape)
+                        .badgeCircleShadow()
                         .clip(CircleShape)
                         .background(if (picked) Tokens.Color.Indicator else Tokens.Color.BgElevatedSolid.copy(alpha = 0.92f))
                         .border(
@@ -3277,24 +3278,29 @@ private fun ToolbarPillButton(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    val scale by animateFloatAsState(if (hovered && enabled) 1.02f else 1f, tween(120), label = "pillScale")
-    val bg by animateColorAsState(
-        when {
+    val reduceMotion = LocalReduceMotion.current
+    val scaleState = rememberPacedFloatState(
+        targetValue = if (hovered && enabled) 1.02f else 1f,
+        durationMs = 120,
+        reduced = reduceMotion,
+    )
+    val bgState = rememberPacedColorState(
+        targetValue = when {
             !enabled -> Tokens.Color.BgSunken
             primary && hovered -> Tokens.Color.AccentHover
             primary -> Tokens.Color.Accent
             hovered -> Tokens.Color.HoverNeutral.compositeOver(Tokens.Color.BgElevatedSolid)
             else -> Tokens.Color.BgElevatedSolid
         },
-        tween(Tokens.Motion.HoverMs),
-        label = "pillBg",
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduceMotion,
     )
     Row(
         modifier
-            .graphicsLayer { scaleX = scale; scaleY = scale }
+            .graphicsLayer { val s = scaleState.value; scaleX = s; scaleY = s }
             .height(34.dp)
             .clip(RoundedCornerShape(10.dp))
-            .background(bg)
+            .drawBehind { drawRect(bgState.value) }
             .border(
                 1.dp,
                 if (primary && enabled) Color.Transparent else Tokens.Color.BorderHairline,
@@ -3649,10 +3655,13 @@ private fun IgnoredLocalPathsDialog(
 
     Dialog(onDismissRequest = { if (!busy) onDismiss() }) {
         Surface(
-            modifier = Modifier.width(500.dp).heightIn(max = 580.dp),
+            modifier = Modifier
+                .width(500.dp)
+                .heightIn(max = 580.dp)
+                .softDropShadow(elevation = 24.dp, cornerRadius = Tokens.Radius.Dialog),
             shape = RoundedCornerShape(Tokens.Radius.Dialog),
             color = Tokens.Color.PanelCanvas,
-            shadowElevation = 24.dp,
+            shadowElevation = 0.dp,
         ) {
             Column(
                 Modifier
@@ -4247,8 +4256,10 @@ private fun RemoteLibraryCard(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    val lift by animateDpAsState(if (hovered) 3.dp else 0.dp, tween(170), label = "remoteLift")
-    val elevation by animateDpAsState(if (hovered) 18.dp else 5.dp, tween(170), label = "remoteElev")
+    val hoverProgressState = rememberPacedFloatState(
+        targetValue = if (hovered) 1f else 0f,
+        durationMs = 170,
+    )
     val originInWindow = remember { IntArray(2) }
 
     Column(
@@ -4276,14 +4287,18 @@ private fun RemoteLibraryCard(
         Box(
             Modifier
                 .fillMaxWidth()
-                .graphicsLayer { translationY = -lift.toPx() }
-                .shadow(
-                    elevation = elevation,
-                    shape = RoundedCornerShape(Tokens.Radius.Card),
-                    clip = false,
-                    ambientColor = Color(0x14000000),
-                    spotColor = Color(0x1F000000),
-                )
+                .graphicsLayer { translationY = -hoverProgressState.value * 3.dp.toPx() }
+                .softAnimatedDropShadow(
+                    cornerRadius = Tokens.Radius.Card,
+                    blurRadius = 11.dp,
+                    restAlpha = 0.14f,
+                    hoverAlpha = 0.28f,
+                    restOffsetY = 3.dp,
+                    hoverOffsetY = 9.dp,
+                    restSpread = 0.dp,
+                    hoverSpread = 1.dp,
+                    clipInterior = true,
+                ) { hoverProgressState.value }
                 .clip(RoundedCornerShape(Tokens.Radius.Card))
                 .aspectRatio(3f / 4f)
                 .background(Tokens.Color.BgSunken),

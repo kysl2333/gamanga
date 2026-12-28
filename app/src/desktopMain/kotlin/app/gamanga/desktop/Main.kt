@@ -38,7 +38,6 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
@@ -62,6 +61,9 @@ import app.gamanga.desktop.core.db.DatabaseRecoveryRequiredException
 import app.gamanga.desktop.core.webview.CefRuntime
 import app.gamanga.desktop.data.AppGraph
 import app.gamanga.desktop.data.LibraryRepository
+import app.gamanga.desktop.ui.SmoothLoadingArc
+import app.gamanga.desktop.ui.theme.softDropShadow
+import app.gamanga.desktop.ui.theme.windowBorderShadow
 import app.gamanga.desktop.data.SourceConfig
 import app.gamanga.desktop.model.ShortcutAction
 import app.gamanga.desktop.model.ShortcutStore
@@ -454,6 +456,8 @@ fun main(args: Array<String>) {
         onDispose { AppKeyDispatcher.uninstall() }
     }
 
+    // CONSTRAINT: 必须保持 transparent = true（走 DirectComposition 合成，避免不透明无边框 Direct3D Flip SwapChain
+    // 在 Windows 11 + AMD 核显下触发硬件 MPO / 独立翻转导致点击与动效期横向白条撕裂闪烁）。
     Window(
         onCloseRequest = ::onWindowCloseRequest,
         state = windowState,
@@ -461,7 +465,6 @@ fun main(args: Array<String>) {
         title = AppVersion.NAME_ZH,
         // 无系统边框：标题栏、边框、系统按钮全部自绘
         undecorated = true,
-        // 必须透明，否则四角会露出窗口底色，圆角等于白做
         transparent = true,
         // 程序图标（logo-C，已去底裁成 512 方图）
         icon = brandPainter("brand/logo-mark-512.png"),
@@ -516,27 +519,14 @@ fun main(args: Array<String>) {
             app.gamanga.desktop.ui.shell.LocalComposeWindow provides window
         ) {
         AppTheme {
-            // 窗口边界：「界面的边界跟电脑画面不够清晰，给边界加个小阴影
-            // 不要太死，尽量集中，不要吃太多性能做静态」。
-            //
-            // 做法：四周留 **4dp 透明边距**给阴影落脚，内容是**静态** shadow(4dp) + 1dp 描边。
-            // - 不能用动画/模糊：静态阴影由 Skia 一次性光栅化，零每帧成本；
-            // 4dp 外边距用于承载贴边圆角阴影，避免过宽阴影影响视觉边界。
             Box(
                 Modifier
                     .fillMaxSize()
                     .padding(4.dp)
-                    .shadow(
-                        // CONSTRAINT: Skia 大 blur 半径会摊平 12dp 圆角导致四角偏方，因此保持 3dp 贴边阴影并靠双层透明度控制深浅。
-                        elevation = 3.dp,
-                        shape = RoundedCornerShape(Chrome.CornerRadius),
-                        clip = false,
-                        ambientColor = Color(0x4D000000),
-                        spotColor = Color(0x8A000000),
-                    )
+                    .windowBorderShadow(Chrome.CornerRadius)
                     .clip(RoundedCornerShape(Chrome.CornerRadius))
                     .background(Tokens.Color.BgBase)
-                    .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(Chrome.CornerRadius))
+                    .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(Chrome.CornerRadius)),
             ) {
                 // CONSTRAINT: 拖拽把手归属各壳层（NormalShell 与阅读器顶栏），不可放窗口根层以免遮挡顶栏按钮或抢占滚动手势。
                 LaunchGate { GamangaApp(repository, onClose = ::onWindowCloseRequest) }
@@ -555,7 +545,7 @@ fun main(args: Array<String>) {
                         val cardShape = RoundedCornerShape(14.dp)
                         Row(
                             Modifier
-                                .shadow(Tokens.Elevation.Overlay, cardShape, clip = false)
+                                .softDropShadow(Tokens.Elevation.Overlay, 14.dp)
                                 .clip(cardShape)
                                 .background(Tokens.Color.BgElevatedSolid)
                                 .border(1.dp, Tokens.Color.BorderHairline, cardShape)
@@ -563,8 +553,8 @@ fun main(args: Array<String>) {
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
-                            androidx.compose.material3.CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
+                            SmoothLoadingArc(
+                                size = 16.dp,
                                 strokeWidth = 2.dp,
                                 color = Tokens.Color.Indicator,
                             )

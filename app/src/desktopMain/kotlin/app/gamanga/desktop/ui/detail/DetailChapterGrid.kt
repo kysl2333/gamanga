@@ -1,13 +1,5 @@
 package app.gamanga.desktop.ui.detail
 
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.snap
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -36,16 +28,29 @@ import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.drawscope.Stroke
+import app.gamanga.desktop.ui.theme.rememberPacedColorState
+import app.gamanga.desktop.ui.theme.rememberPacedFloatState
+import app.gamanga.desktop.ui.theme.softAnimatedDropShadow
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlinx.coroutines.delay
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.isSecondaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
@@ -72,22 +77,32 @@ private val ChapterCellHeight = 58.dp
 @Composable
 internal fun ChapterSkeleton() {
     val reduced = LocalReduceMotion.current
-    val alpha = if (reduced) {
-        0.72f
-    } else {
-        val transition = rememberInfiniteTransition(label = "chapterSkeleton")
-        val animated by transition.animateFloat(
-            initialValue = 0.45f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(Tokens.Motion.SkeletonMs),
-                repeatMode = RepeatMode.Reverse,
-            ),
-            label = "chapterSkeletonAlpha",
-        )
-        animated
+    // CONSTRAINT: 骨架屏呼吸透明度在父节点 graphicsLayer 中读取并节流到 ~24 FPS，
+    // 避免 144–240Hz 显示器上每帧全窗重绘及 15 个骨架格重组。
+    val alphaState = remember { mutableFloatStateOf(0.72f) }
+    LaunchedEffect(reduced) {
+        if (reduced) {
+            alphaState.floatValue = 0.72f
+            return@LaunchedEffect
+        }
+        val periodMs = (Tokens.Motion.SkeletonMs * 2).coerceAtLeast(400).toFloat()
+        val startNs = System.nanoTime()
+        while (true) {
+            val elapsedMs = (System.nanoTime() - startNs) / 1_000_000f
+            val phase = ((elapsedMs % periodMs) / periodMs) * (2.0 * PI)
+            val t = (0.5 - 0.5 * cos(phase)).toFloat()
+            alphaState.floatValue = 0.45f + 0.55f * t
+            delay(42L)
+        }
     }
-    Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.Sm)) {
+    Column(
+        modifier = Modifier.graphicsLayer {
+            alpha = alphaState.floatValue
+            // CONSTRAINT: 骨架块彼此不重叠，使用 ModulateAlpha 避免 alpha < 1 触发离屏 saveLayer 分配。
+            compositingStrategy = CompositingStrategy.ModulateAlpha
+        },
+        verticalArrangement = Arrangement.spacedBy(Tokens.Space.Sm),
+    ) {
         repeat(3) {
             Row(
                 Modifier.fillMaxWidth(),
@@ -99,7 +114,7 @@ internal fun ChapterSkeleton() {
                             .weight(1f)
                             .height(ChapterCellHeight)
                             .clip(RoundedCornerShape(Tokens.Radius.Card))
-                            .background(Tokens.Color.BgSunken.copy(alpha = alpha)),
+                            .background(Tokens.Color.BgSunken),
                     )
                 }
             }
@@ -154,10 +169,9 @@ internal fun ChapterKindSwitch(
     val trackHeight = 26.dp
     val inset = 2.dp
     val thumbWidth = (trackWidth - inset * 2) / 2
-    val thumbOffset by animateDpAsState(
-        targetValue = if (showVolumes) thumbWidth else 0.dp,
-        animationSpec = tween(Tokens.Motion.HoverMs),
-        label = "chapterKindThumb",
+    val thumbProgressState = rememberPacedFloatState(
+        targetValue = if (showVolumes) 1f else 0f,
+        durationMs = Tokens.Motion.HoverMs,
     )
     val pill = RoundedCornerShape(percent = 50)
     Box(
@@ -171,7 +185,7 @@ internal fun ChapterKindSwitch(
         Box(
             Modifier
                 .align(Alignment.CenterStart)
-                .offset(x = inset + thumbOffset)
+                .offset { IntOffset((inset.toPx() + thumbWidth.toPx() * thumbProgressState.value).roundToInt(), 0) }
                 .width(thumbWidth)
                 .height(trackHeight - inset * 2)
                 .background(Tokens.Color.BgElevatedSolid, pill)
@@ -200,17 +214,16 @@ internal fun ChapterKindSwitch(
 
 @Composable
 private fun ChapterKindText(text: String, selected: Boolean) {
-    val color by animateColorAsState(
+    val colorState = rememberPacedColorState(
         targetValue = if (selected) Tokens.Color.AccentText else Tokens.Color.TextTertiary,
-        animationSpec = tween(Tokens.Motion.HoverMs),
-        label = "chapterKindText",
+        durationMs = Tokens.Motion.HoverMs,
     )
     MixText(
         text = text,
         style = Tokens.Type.Caption.toTextStyle().copy(
             fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal
         ),
-        color = color,
+        color = colorState.value,
         maxLines = 1,
     )
 }
@@ -236,24 +249,17 @@ internal fun ChapterCell(
     val hovered by interaction.collectIsHoveredAsState()
     val shape = RoundedCornerShape(Tokens.Radius.Control)
     val originInWindow = remember { object { var value: IntOffset = IntOffset.Zero } }
-    val lift by animateDpAsState(
-        targetValue = if (hovered && !downloadMode) (-1).dp else 0.dp,
-        animationSpec = tween(Tokens.Motion.HoverMs),
-        label = "chapterLift",
+    val hoverProgressState = rememberPacedFloatState(
+        targetValue = if (hovered && !downloadMode) 1f else 0f,
+        durationMs = Tokens.Motion.HoverMs,
     )
-    val elevation by animateDpAsState(
-        targetValue = if (hovered && !downloadMode) 10.dp else 4.dp,
-        animationSpec = tween(Tokens.Motion.HoverMs),
-        label = "chapterElevation",
-    )
-    val outline by animateColorAsState(
+    val outlineState = rememberPacedColorState(
         targetValue = when {
             current -> Tokens.Color.Indicator.copy(alpha = 0.50f)
             hovered && !downloadMode -> Tokens.Color.TextTertiary.copy(alpha = 0.45f)
             else -> Tokens.Color.BorderHairline
         },
-        animationSpec = tween(Tokens.Motion.HoverMs),
-        label = "chapterOutline",
+        durationMs = Tokens.Motion.HoverMs,
     )
     // 外层容器固定不动以承接 hover/点击命中区，内层承载上浮位移与阴影，
     // 防止鼠标停在底边 1px 临界点时因卡片上移导致命中丢失→回落→再次命中的循环闪动。
@@ -286,17 +292,47 @@ internal fun ChapterCell(
         Box(
             Modifier
                 .fillMaxSize()
-                .offset(y = lift)
-                .shadow(
-                    elevation = elevation,
-                    shape = shape,
-                    clip = false,
-                    ambientColor = Color(0x1F000000),
-                    spotColor = Color(0x42000000),
+                .graphicsLayer {
+                    translationY = -1.dp.toPx() * hoverProgressState.value
+                }
+                .softAnimatedDropShadow(
+                    progressProvider = { hoverProgressState.value },
+                    blurRadius = 8.dp,
+                    cornerRadius = Tokens.Radius.Control,
+                    restOffsetY = 1.5.dp,
+                    hoverOffsetY = 4.dp,
+                    restSpread = 0.dp,
+                    hoverSpread = 0.5.dp,
+                    restAlpha = 0.08f,
+                    hoverAlpha = 0.22f,
                 )
                 .clip(shape)
                 .background(Tokens.Color.BgElevatedSolid)
-                .border(1.dp, outline, shape)
+                .drawWithCache {
+                    val strokePx = 1.dp.toPx()
+                    val halfStroke = strokePx * 0.5f
+                    val cornerPx = (Tokens.Radius.Control.toPx() - halfStroke).coerceAtLeast(0f)
+                    val strokeStyle = Stroke(width = strokePx)
+                    val borderTopLeft = Offset(halfStroke, halfStroke)
+                    val borderSize = Size(
+                        (size.width - strokePx).coerceAtLeast(0f),
+                        (size.height - strokePx).coerceAtLeast(0f),
+                    )
+                    val borderCorner = CornerRadius(cornerPx, cornerPx)
+                    onDrawWithContent {
+                        drawContent()
+                        val outline = outlineState.value
+                        if (outline.alpha > 0.002f) {
+                            drawRoundRect(
+                                color = outline,
+                                topLeft = borderTopLeft,
+                                size = borderSize,
+                                cornerRadius = borderCorner,
+                                style = strokeStyle,
+                            )
+                        }
+                    }
+                }
                 .padding(horizontal = 10.dp, vertical = 7.dp),
         ) {
             Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.SpaceBetween) {
@@ -378,22 +414,31 @@ internal fun ChapterCell(
 
 @Composable
 private fun SelectRing(checked: Boolean) {
-    val fill by animateColorAsState(
+    val fillState = rememberPacedColorState(
         targetValue = if (checked) Tokens.Color.Indicator else Tokens.Color.Indicator.copy(alpha = 0f),
-        animationSpec = tween(Tokens.Motion.HoverMs),
-        label = "selectRingFill",
+        durationMs = Tokens.Motion.HoverMs,
     )
-    val stroke by animateColorAsState(
+    val strokeState = rememberPacedColorState(
         targetValue = if (checked) Tokens.Color.Indicator else Tokens.Color.TextTertiary,
-        animationSpec = tween(Tokens.Motion.HoverMs),
-        label = "selectRingStroke",
+        durationMs = Tokens.Motion.HoverMs,
     )
     Box(
         Modifier
             .size(16.dp)
             .clip(CircleShape)
-            .background(fill)
-            .border(1.5.dp, stroke, CircleShape),
+            .drawWithCache {
+                val sw = 1.5.dp.toPx()
+                val stroke = Stroke(width = sw)
+                onDrawBehind {
+                    val f = fillState.value
+                    if (f.alpha > 0.004f) drawCircle(f)
+                    drawCircle(
+                        color = strokeState.value,
+                        radius = (size.minDimension - sw) * 0.5f,
+                        style = stroke,
+                    )
+                }
+            },
         contentAlignment = Alignment.Center,
     ) {
         if (checked) {
@@ -572,31 +617,31 @@ private fun ChapterSegmentPill(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    val spec = if (reduced) snap<Color>() else tween(Tokens.Motion.HoverMs)
-    val bg by animateColorAsState(
+    val bgState = rememberPacedColorState(
         targetValue = when {
             selected -> Tokens.Color.Accent
             hovered -> Tokens.Color.HoverNeutral.compositeOver(Tokens.Color.BgSunken)
             else -> Tokens.Color.BgSunken
         },
-        animationSpec = spec,
-        label = "chapterSegmentBg",
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
     )
-    val fg by animateColorAsState(
+    val fgState = rememberPacedColorState(
         targetValue = when {
             selected -> Tokens.Color.OnAccent
             hovered -> Tokens.Color.TextPrimary
             else -> Tokens.Color.TextSecondary
         },
-        animationSpec = spec,
-        label = "chapterSegmentFg",
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
     )
+    val fg = fgState.value
     val shape = RoundedCornerShape(percent = 50)
     Row(
         modifier = Modifier
             .pressScale(interaction, reduced = reduced)
             .clip(shape)
-            .background(bg)
+            .drawBehind { drawRect(bgState.value) }
             .then(
                 if (selected) Modifier
                 else Modifier.border(1.dp, Tokens.Color.BorderHairline, shape),

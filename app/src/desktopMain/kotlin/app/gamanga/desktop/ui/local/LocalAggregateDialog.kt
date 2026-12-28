@@ -31,7 +31,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.semantics.Role
@@ -44,6 +43,7 @@ import app.gamanga.desktop.source.naturalCompare
 import app.gamanga.desktop.ui.shell.DockIcons
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
+import app.gamanga.desktop.ui.theme.softDropShadow
 
 @Composable
 internal fun LocalAggregateDialog(
@@ -76,12 +76,10 @@ internal fun LocalAggregateDialog(
         Box(
             modifier = Modifier
                 .width(540.dp)
-                .shadow(
+                .softDropShadow(
                     elevation = 24.dp,
-                    shape = RoundedCornerShape(Tokens.Radius.Dialog),
-                    clip = false,
-                    ambientColor = Color(0x26000000),
-                    spotColor = Color(0x38000000),
+                    cornerRadius = Tokens.Radius.Dialog,
+                    color = Color(0x38000000),
                 )
                 .clip(RoundedCornerShape(Tokens.Radius.Dialog))
                 .background(Tokens.Color.PanelCanvas)

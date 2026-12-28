@@ -3,10 +3,10 @@ package app.gamanga.desktop.ui.detail
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.hoverable
@@ -37,7 +37,6 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
@@ -68,6 +67,8 @@ import androidx.compose.ui.unit.sp
 import app.gamanga.desktop.data.CoverCache
 import app.gamanga.desktop.model.SourceId
 import app.gamanga.desktop.ui.ImageCache
+import app.gamanga.desktop.ui.theme.softCircleShadow
+import app.gamanga.desktop.ui.theme.softDropShadow
 import app.gamanga.desktop.ui.SmoothLoadingArc
 import app.gamanga.desktop.ui.common.AppFileDialogMode
 import app.gamanga.desktop.ui.common.AppFileDialogRequest
@@ -569,7 +570,7 @@ fun DetailCoverPreview(
                             translationX = animOffsetX.value
                             translationY = animOffsetY.value
                         }
-                        .shadow(20.dp, RoundedCornerShape(12.dp))
+                        .softDropShadow(elevation = 20.dp, cornerRadius = 12.dp)
                         .clip(RoundedCornerShape(12.dp)),
                     contentScale = ContentScale.Fit,
                 )
@@ -654,7 +655,7 @@ fun DetailCoverPreview(
                 .size(36.dp)
                 .semantics { contentDescription = "关闭图片预览" }
                 .pressScale(closeInteraction, reduced)
-                .shadow(4.dp, CircleShape)
+                .softCircleShadow(elevation = 4.dp)
                 .clip(CircleShape)
                 .background(if (closeHovered) Tokens.Color.HoverNeutral else Tokens.Color.BgElevatedSolid)
                 .hoverable(closeInteraction)
@@ -747,14 +748,15 @@ fun DetailCoverPreview(
         }
 
         message?.let { text ->
-            Surface(
-                shape = RoundedCornerShape(Tokens.Radius.Capsule),
-                color = Tokens.Color.BgElevatedSolid,
-                border = BorderStroke(1.dp, Tokens.Color.BorderHairline),
-                shadowElevation = 4.dp,
+            val msgShape = RoundedCornerShape(Tokens.Radius.Capsule)
+            Box(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .padding(top = 20.dp)
+                    .softDropShadow(elevation = 4.dp, cornerRadius = Tokens.Radius.Capsule)
+                    .clip(msgShape)
+                    .background(Tokens.Color.BgElevatedSolid)
+                    .border(1.dp, Tokens.Color.BorderHairline, msgShape)
                     .consumeSurfacePointer(),
             ) {
                 Text(

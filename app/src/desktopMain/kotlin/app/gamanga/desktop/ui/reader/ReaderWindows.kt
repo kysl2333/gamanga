@@ -16,7 +16,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Window
@@ -40,6 +39,7 @@ import app.gamanga.desktop.ui.detail.LocalCoverPreview
 import app.gamanga.desktop.ui.shell.LocalComposeWindow
 import app.gamanga.desktop.ui.theme.AppTheme
 import app.gamanga.desktop.ui.theme.Tokens
+import app.gamanga.desktop.ui.theme.windowBorderShadow
 import java.awt.Dimension
 import java.awt.Frame
 import javax.swing.SwingUtilities
@@ -327,13 +327,7 @@ private fun ReaderWindowSurface(
         Modifier
             .fillMaxSize()
             .padding(inset)
-            .shadow(
-                elevation = if (fullscreen) 0.dp else 3.dp,
-                shape = shape,
-                clip = false,
-                ambientColor = Color(0x4D000000),
-                spotColor = Color(0x8A000000),
-            )
+            .then(if (fullscreen) Modifier else Modifier.windowBorderShadow(radius))
             .clip(shape)
             .background(Tokens.Color.ReaderBg)
             .border(if (fullscreen) 0.dp else 1.dp, Color(0x14FFFFFF), shape)

@@ -1,13 +1,5 @@
 package app.gamanga.desktop.ui.migrate
 
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.hoverable
@@ -36,6 +28,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -44,9 +37,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.Key
@@ -79,6 +71,9 @@ import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
 import app.gamanga.desktop.ui.theme.pressScale
+import app.gamanga.desktop.ui.theme.rememberPacedColorState
+import app.gamanga.desktop.ui.theme.rememberPacedFloatState
+import app.gamanga.desktop.ui.theme.softDropShadow
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -105,36 +100,7 @@ private val DialogShape = RoundedCornerShape(Tokens.Radius.Dialog)
  * Tokens 里没有「阴影色」这一档（`Elevation.ShadowAlpha` 只是个数字，不是 Color），
  * 沿用本文件 [ScrimColor] 的既有做法：就地定义一次、全文件只有这一处。
  */
-private val ShadowAmbient = Color(0x0A000000)
 private val ShadowSpot = Color(0x14000000)
-
-/**
- * 柔和投影 = 两层 shadow（远景扩散 + 近景接触）。
- *
- * 为什么单层 `shadow(24.dp)` 一定会有硬边：Compose Desktop 的阴影是「按 shape 裁剪出的
- * 模糊矩形」，blur 半径再大，圆角外侧那圈 alpha 也是从 0 陡跳到目标值的——用户截图里
- * 四角的生硬暗边就是这条跳变线。拆成两层的作用：
- * - 远景层（24dp）：只负责「离地」，浓度压到 4%，扩散得开、边界看不出来；
- * - 近景层（6dp）：只负责「贴住」，在边缘 1~2px 内补一点深度，卡片才不像浮在空中。
- *
- * `clip = false` 必须显式给：默认 `clip = elevation > 0.dp` 会把阴影裁进 shape 内部，等于没画。
- * 搭配外层 `PanelCanvas` 实色底与内层无边框 `PanelCard` 层次收住轮廓，避免额外细边框割裂感。
- */
-private fun Modifier.softDialogShadow(shape: Shape): Modifier = this
-    .shadow(
-        elevation = Tokens.Space.Xxl,
-        shape = shape,
-        clip = false,
-        ambientColor = ShadowAmbient,
-        spotColor = ShadowSpot,
-    )
-    .shadow(
-        elevation = 6.dp,
-        shape = shape,
-        clip = false,
-        ambientColor = ShadowAmbient,
-        spotColor = ShadowSpot,
-    )
 
 /**
  * 手动换源弹窗。
@@ -176,10 +142,11 @@ fun SourceMigrateDialog(
     // ---- 入场动画：200ms 淡入 + 0.96→1（DrawerEasing） ----
     var shown by remember { mutableStateOf(reduced) }
     LaunchedEffect(Unit) { shown = true }
-    val appear by animateFloatAsState(
+    val appearState = rememberPacedFloatState(
         targetValue = if (shown) 1f else 0f,
-        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.PageSwitchMs, reduced, Tokens.Motion.DrawerEasing),
-        label = "migrateAppear",
+        durationMs = Tokens.Motion.PageSwitchMs,
+        easing = Tokens.Motion.DrawerEasing,
+        reduced = reduced,
     )
 
     // ---- 状态 ----
@@ -311,10 +278,11 @@ fun SourceMigrateDialog(
     // 注意这里**不**用 `by` 解构：只在 graphicsLayer 的 lambda 里读 `.value`，
     // 动画每帧只触发重绘，不触发重组——否则 160ms 内整个候选列表会跟着重组十来次，
     // 修完闪烁反而多出掉帧。
-    val previewAlpha = animateFloatAsState(
+    val previewAlpha = rememberPacedFloatState(
         targetValue = if (preview == null) 0.4f else 1f,
-        animationSpec = tween(Tokens.Motion.HoverMs, easing = Tokens.Motion.DrawerEasing),
-        label = "migratePreviewAlpha",
+        durationMs = Tokens.Motion.HoverMs,
+        easing = Tokens.Motion.DrawerEasing,
+        reduced = reduced,
     )
 
     val sourcesGeneration by Sources.generation.collectAsState()
@@ -338,6 +306,7 @@ fun SourceMigrateDialog(
         Column(
             Modifier
                 .graphicsLayer {
+                    val appear = appearState.value
                     alpha = appear
                     scaleX = 0.96f + 0.04f * appear
                     scaleY = 0.96f + 0.04f * appear
@@ -345,7 +314,7 @@ fun SourceMigrateDialog(
                 .width(560.dp)
                 .heightIn(max = CardMaxHeight)
                 .testTag("source-migrate-dialog")
-                .softDialogShadow(DialogShape)
+                .softDropShadow(elevation = Tokens.Space.Xxl, cornerRadius = Tokens.Radius.Dialog, color = ShadowSpot)
                 .clip(DialogShape)
                 .background(Tokens.Color.PanelCanvas)
                 .clickable(
@@ -620,14 +589,14 @@ private fun MigrateSearchBar(
     val btnInteraction = remember { MutableInteractionSource() }
     val btnHovered by btnInteraction.collectIsHoveredAsState()
     val canSearch = enabled && query.isNotBlank()
-    val btnBg by animateColorAsState(
+    val btnBgState = rememberPacedColorState(
         targetValue = when {
             !canSearch -> Tokens.Color.BgSunken
             btnHovered -> Tokens.Color.Accent.copy(alpha = 0.88f)
             else -> Tokens.Color.Accent
         },
-        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
-        label = "migrateSearchBtnBg",
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
     )
 
     Row(
@@ -707,7 +676,7 @@ private fun MigrateSearchBar(
                 .pressScale(btnInteraction, reduced)
                 .testTag("source-migrate-search-button")
                 .clip(RoundedCornerShape(Tokens.Radius.Control))
-                .background(btnBg)
+                .drawBehind { drawRect(btnBgState.value) }
                 .then(if (canSearch) Modifier.pointerHoverIcon(PointerIcon.Hand) else Modifier)
                 .hoverable(btnInteraction, enabled = canSearch)
                 .clickable(
@@ -741,32 +710,34 @@ private fun CandidateRow(
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
 
-    val spec = Tokens.Motion.tweenOrSnap<Color>(Tokens.Motion.HoverMs, reduced, Tokens.Motion.DrawerEasing)
-    val rowBg by animateColorAsState(
+    val rowBgState = rememberPacedColorState(
         targetValue = when {
             selected -> Tokens.Color.AccentSoft
             hovered -> Tokens.Color.BgSunken.copy(alpha = 0.72f)
             else -> Color.Transparent
         },
-        animationSpec = spec,
-        label = "migrateRowBg",
+        durationMs = Tokens.Motion.HoverMs,
+        easing = Tokens.Motion.DrawerEasing,
+        reduced = reduced,
     )
-    val titleColor by animateColorAsState(
+    val titleColor by rememberPacedColorState(
         targetValue = if (selected) Tokens.Color.AccentText else Tokens.Color.TextPrimary,
-        animationSpec = spec,
-        label = "migrateRowTitle",
+        durationMs = Tokens.Motion.HoverMs,
+        easing = Tokens.Motion.DrawerEasing,
+        reduced = reduced,
     )
-    val tagColor by animateColorAsState(
+    val tagColor by rememberPacedColorState(
         targetValue = if (selected) Tokens.Color.AccentText else Tokens.Color.TextTertiary,
-        animationSpec = spec,
-        label = "migrateRowTag",
+        durationMs = Tokens.Motion.HoverMs,
+        easing = Tokens.Motion.DrawerEasing,
+        reduced = reduced,
     )
 
     Row(
         Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(Tokens.Radius.Control))
-            .background(rowBg)
+            .drawBehind { drawRect(rowBgState.value) }
             .pointerHoverIcon(PointerIcon.Hand)
             .hoverable(interaction)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
@@ -834,25 +805,29 @@ private fun metaLine(candidate: MigrateCandidate): String {
 @Composable
 private fun SkeletonRow() {
     val reduced = app.gamanga.desktop.ui.theme.LocalReduceMotion.current
-    val breathe = if (reduced) {
-        0.72f
-    } else {
-        val transition = rememberInfiniteTransition(label = "migrateSkeleton")
-        val animated by transition.animateFloat(
-            initialValue = 0.45f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(Tokens.Motion.SkeletonMs / 2, easing = LinearEasing),
-                repeatMode = RepeatMode.Reverse,
-            ),
-            label = "migrateSkeletonAlpha",
-        )
-        animated
+    val breatheState = remember { mutableFloatStateOf(0.72f) }
+    LaunchedEffect(reduced) {
+        if (reduced) {
+            breatheState.floatValue = 0.72f
+            return@LaunchedEffect
+        }
+        val periodMs = Tokens.Motion.SkeletonMs.coerceAtLeast(400).toFloat()
+        val startNanos = System.nanoTime()
+        while (true) {
+            kotlinx.coroutines.delay(42L)
+            val elapsedMs = (System.nanoTime() - startNanos) / 1_000_000f
+            val phase = ((elapsedMs % periodMs) / periodMs) * (2.0 * kotlin.math.PI)
+            val t = (0.5 - 0.5 * kotlin.math.cos(phase)).toFloat()
+            breatheState.floatValue = 0.45f + 0.55f * t
+        }
     }
     Row(
         Modifier
             .fillMaxWidth()
-            .graphicsLayer { alpha = breathe }
+            .graphicsLayer {
+                alpha = breatheState.floatValue
+                compositingStrategy = androidx.compose.ui.graphics.CompositingStrategy.ModulateAlpha
+            }
             // 与 CandidateRow 的纵向内边距对齐：骨架行和真行切换时高度不跳
             .padding(vertical = Tokens.Space.Md),
         horizontalArrangement = Arrangement.spacedBy(Tokens.Space.Md),
@@ -1053,22 +1028,22 @@ private fun DialogButton(
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val shape = RoundedCornerShape(Tokens.Radius.Control)
-    val bg by animateColorAsState(
+    val bgState = rememberPacedColorState(
         targetValue = when {
             primary && hovered && enabled -> Tokens.Color.Accent.copy(alpha = 0.88f)
             primary -> Tokens.Color.Accent
             hovered && enabled -> Tokens.Color.BgSunken
             else -> Tokens.Color.PanelCard
         },
-        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
-        label = "migrateDialogBtnBg",
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
     )
     Box(
         Modifier
             .pressScale(interaction, reduced)
             .alpha(if (enabled) 1f else 0.42f)
             .clip(shape)
-            .background(bg)
+            .drawBehind { drawRect(bgState.value) }
             .then(if (enabled) Modifier.pointerHoverIcon(PointerIcon.Hand) else Modifier)
             .hoverable(interaction, enabled = enabled)
             .clickable(

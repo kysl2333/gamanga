@@ -79,7 +79,7 @@ object MangaUpscalePluginCatalog {
             id = UpscaleModelId.REAL_CUGAN_2X,
             title = "高精度（Real-CUGAN 2×）",
             badge = "GPU 加速",
-            description = "百万级动漫数据训练的经典 U-Net 超分（Real-CUGAN 2×），独显与兼容显卡优先走 NCNN + Vulkan，AMD 核显自动走 DirectML 独立异步计算队列防卡死（纯 CPU 模式禁用）。",
+            description = "百万级动漫数据训练的经典 U-Net 超分（Real-CUGAN 2×），独显与兼容显卡优先走 NCNN + Vulkan；核显自动走 FP16 共享 DirectML 异步计算队列、非翻译态温和预读 1 页并与本地 OCR 翻译显存互斥防驱动超时（纯 CPU 模式禁用）。",
             approxSizeLabel = "5.2–9.2 MB",
             artifact = PluginFileArtifact(
                 relativePath = "models/Real-CUGAN_v3_2x_fp32.onnx",

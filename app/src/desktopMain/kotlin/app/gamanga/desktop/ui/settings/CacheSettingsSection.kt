@@ -10,7 +10,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.material3.CircularProgressIndicator
+import app.gamanga.desktop.ui.SmoothLoadingArc
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -532,7 +532,7 @@ internal fun CacheSettingsSection(
             desc = if (!downloadLoaded) "统计中…" else "${DownloadManager.formatBytes(totalBytes)} · ${cacheUsage.size} 部漫画",
         ) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (cacheBusy) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Indicator)
+                if (cacheBusy) SmoothLoadingArc(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Indicator)
                 if (downloadLoaded && cacheUsage.isNotEmpty()) {
                     SettingsTextButton(
                         enabled = !cacheBusy,
@@ -840,7 +840,7 @@ internal fun CacheSettingsSection(
             help = "删除后，需要登录或执行脚本的漫画源将暂停使用，直到重新下载内核。",
         ) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (cefBusy) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Indicator)
+                if (cefBusy) SmoothLoadingArc(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Indicator)
                 SettingsTextButton(
                     enabled = !cefBusy,
                     onClick = {

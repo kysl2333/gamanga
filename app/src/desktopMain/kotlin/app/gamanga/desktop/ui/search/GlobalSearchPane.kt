@@ -1,16 +1,12 @@
 package app.gamanga.desktop.ui.search
 
 import androidx.compose.animation.Crossfade
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -49,8 +45,12 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.window.Dialog
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import app.gamanga.desktop.ui.SmoothLoadingArc
+import app.gamanga.desktop.ui.theme.badgeCircleShadow
+import app.gamanga.desktop.ui.theme.rememberPacedFloatState
+import app.gamanga.desktop.ui.theme.softAnimatedDropShadow
+import app.gamanga.desktop.ui.theme.softDropShadow
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -65,7 +65,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
@@ -999,7 +998,7 @@ private fun LoadMoreSearchButton(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             if (loading) {
-                CircularProgressIndicator(
+                SmoothLoadingArc(
                     Modifier.size(12.dp),
                     strokeWidth = 1.6.dp,
                     color = Tokens.Color.Indicator,
@@ -1213,9 +1212,9 @@ private fun SourceSearchFilterDialog(
  * 旧实现是 `.padding(top = if (hovered) 0.dp else 3.dp)` —— 一帧内**布局**跳 3dp，
  * 阴影也没有动画，所以鼠标移上去像被「啪」地弹了一下。
  *
- * 现在与 `ShelfCard` 完全同一套：`animateDpAsState(tween(170))` 驱动
+ * 现在与 `ShelfCard` 完全同一套：`rememberPacedFloatState` 驱动
  * **抬升 3dp**（`graphicsLayer.translationY`，只动封面不动文字、不触发布局）
- * + **阴影 5 → 18dp**，环境色/点色都取中性黑（彩色阴影会让整墙发脏）。
+ * + `softAnimatedDropShadow` 平滑高斯投影（无分层、零组合重组）。
  *
  * @param multi 多选态（浏览历史用）：此时不抬升，改在右上角画勾选圈
  * @param picked 已被勾选
@@ -1238,15 +1237,9 @@ internal fun SearchCard(
     val hovered by interaction.collectIsHoveredAsState()
     // 多选态下不做 hover 抬升：那时用户要的是「点选」，抬升会让人以为已经选中（同书架口径）
     val lifted = hovered && (!multi || picked)
-    val lift by animateDpAsState(
-        targetValue = if (lifted) 3.dp else 0.dp,
-        animationSpec = tween(170),
-        label = "searchCardLift",
-    )
-    val elevation by animateDpAsState(
-        targetValue = if (lifted) 18.dp else 5.dp,
-        animationSpec = tween(170),
-        label = "searchCardElevation",
+    val hoverProgressState = rememberPacedFloatState(
+        targetValue = if (lifted) 1f else 0f,
+        durationMs = 170,
     )
     var originInWindow by remember { mutableStateOf(IntOffset.Zero) }
 
@@ -1279,13 +1272,17 @@ internal fun SearchCard(
             Modifier
                 .fillMaxWidth()
                 // 抬升只作用在封面上（文字保持原位）——书架卡片就是这样，整块动会让人眼晕
-                .graphicsLayer { translationY = -lift.toPx() }
-                .shadow(
-                    elevation = elevation,
-                    shape = RoundedCornerShape(Tokens.Radius.Card),
-                    clip = false,
-                    ambientColor = Color(0x14000000),
-                    spotColor = Color(0x1F000000),
+                .graphicsLayer { translationY = -3.dp.toPx() * hoverProgressState.value }
+                .softAnimatedDropShadow(
+                    progressProvider = { hoverProgressState.value },
+                    blurRadius = 11.dp,
+                    cornerRadius = Tokens.Radius.Card,
+                    restOffsetY = 2.dp,
+                    hoverOffsetY = 6.dp,
+                    restSpread = 0.dp,
+                    hoverSpread = 1.dp,
+                    restAlpha = 0.11f,
+                    hoverAlpha = 0.24f,
                 )
                 .clip(RoundedCornerShape(Tokens.Radius.Card))
                 .then(
@@ -1335,7 +1332,7 @@ internal fun SearchCard(
                         .align(Alignment.TopEnd)
                         .padding(8.dp)
                         .size(24.dp)
-                        .shadow(2.dp, CircleShape)
+                        .badgeCircleShadow()
                         .clip(CircleShape)
                         .background(if (picked) Tokens.Color.Accent else Tokens.Color.BgElevatedSolid.copy(alpha = 0.92f))
                         .border(
@@ -1516,7 +1513,7 @@ fun SearchTopBar(
                 Modifier
                     .weight(1f)
                     .height(42.dp)
-                    .shadow(2.dp, RoundedCornerShape(Tokens.Radius.Capsule))
+                    .softDropShadow(elevation = 4.dp, cornerRadius = Tokens.Radius.Capsule, offsetY = 1.dp, color = Color(0x14000000))
                     .clip(RoundedCornerShape(Tokens.Radius.Capsule))
                     .background(Tokens.Color.BgElevatedSolid)
                     .border(
@@ -1641,13 +1638,14 @@ private fun TrailingSearchActionIcon(
     onClear: () -> Unit,
 ) {
     val visible = showEnter || showClear
-    val appear by animateFloatAsState(
+    val appearState = rememberPacedFloatState(
         targetValue = if (visible) 1f else 0f,
-        animationSpec = tween(160, easing = Tokens.Motion.DrawerEasing),
-        label = "searchTrailingActionAppear",
+        durationMs = 160,
+        easing = Tokens.Motion.DrawerEasing,
+        reduced = LocalReduceMotion.current,
     )
     Box(Modifier.size(26.dp), contentAlignment = Alignment.Center) {
-        if (appear <= 0.01f) return@Box
+        if (!visible && appearState.value <= 0.01f) return@Box
         val interaction = remember { MutableInteractionSource() }
         val hovered by interaction.collectIsHoveredAsState()
         val isClear = showClear && !showEnter
@@ -1655,6 +1653,7 @@ private fun TrailingSearchActionIcon(
             Modifier
                 .size(24.dp)
                 .graphicsLayer {
+                    val appear = appearState.value
                     alpha = appear
                     val s = 0.82f + 0.18f * appear
                     scaleX = s

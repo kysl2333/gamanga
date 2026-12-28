@@ -1,10 +1,6 @@
 package app.gamanga.desktop.ui.settings
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -58,8 +54,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.rotate
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -99,6 +97,11 @@ import app.gamanga.desktop.ui.theme.AppFont
 import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
+import app.gamanga.desktop.ui.theme.badgeCircleShadow
+import app.gamanga.desktop.ui.theme.rememberPacedColorState
+import app.gamanga.desktop.ui.theme.rememberPacedFloatState
+import app.gamanga.desktop.ui.theme.softAnimatedDropShadow
+import app.gamanga.desktop.ui.theme.softDropShadow
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -280,13 +283,7 @@ private fun SettingsHelpBubble(
     Box(
         Modifier
             .widthIn(min = 120.dp, max = 300.dp)
-            .shadow(
-                10.dp,
-                RoundedCornerShape(10.dp),
-                clip = false,
-                ambientColor = Color(0x14000000),
-                spotColor = Color(0x20000000),
-            )
+            .softDropShadow(elevation = 10.dp, cornerRadius = 10.dp, color = Color(0x20000000))
             .clip(RoundedCornerShape(10.dp))
             .background(Tokens.Color.BgElevatedSolid)
             .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(10.dp))
@@ -345,45 +342,56 @@ internal fun SettingsCollapsibleCard(
     }
 
     val reduced = LocalReduceMotion.current
-    val borderColor by animateColorAsState(
+    val borderColorState = rememberPacedColorState(
         targetValue = if (highlighted) Tokens.Color.Indicator else Tokens.Color.Indicator.copy(alpha = 0f),
-        animationSpec = Tokens.Motion.tweenOrSnap(220, reduced),
-        label = "collapsibleHighlightBorder",
+        durationMs = 220,
+        reduced = reduced,
     )
-    val chevronRotation by animateFloatAsState(
+    val chevronRotationState = rememberPacedFloatState(
         targetValue = if (expanded) 180f else 0f,
-        animationSpec = Tokens.Motion.tweenOrSnap(180, reduced),
-        label = "collapsibleChevron",
+        durationMs = 180,
+        reduced = reduced,
     )
     val headerInteraction = remember { MutableInteractionSource() }
     val headerHovered by headerInteraction.collectIsHoveredAsState()
-    val headerBg by animateColorAsState(
+    val headerBgState = rememberPacedColorState(
         targetValue = if (headerHovered) Tokens.Color.HoverCollapsible else Tokens.Color.HoverCollapsible.copy(alpha = 0f),
-        animationSpec = Tokens.Motion.tweenOrSnap(120, reduced),
-        label = "collapsibleHeaderHover",
+        durationMs = 120,
+        reduced = reduced,
     )
 
     Column(
         Modifier
             .fillMaxWidth()
             .bringIntoViewRequester(bringIntoView)
-            .shadow(
-                3.dp, SettingsCardShape, clip = false,
-                ambientColor = Color(0x08000000), spotColor = Color(0x0F000000),
-            )
+            .softDropShadow(elevation = 3.dp, cornerRadius = 16.dp, color = Color(0x12000000))
             .clip(SettingsCardShape)
             .background(Tokens.Color.BgElevatedSolid)
-            .border(
-                width = if (highlighted) 1.5.dp else 0.dp,
-                color = borderColor,
-                shape = SettingsCardShape,
-            ),
+            .drawWithCache {
+                val sw = 1.5.dp.toPx()
+                val half = sw * 0.5f
+                val r = 16.dp.toPx()
+                val stroke = Stroke(width = sw)
+                onDrawWithContent {
+                    drawContent()
+                    val bc = borderColorState.value
+                    if (bc.alpha > 0.004f) {
+                        drawRoundRect(
+                            color = bc,
+                            topLeft = Offset(half, half),
+                            size = Size((size.width - sw).coerceAtLeast(0f), (size.height - sw).coerceAtLeast(0f)),
+                            cornerRadius = CornerRadius(r, r),
+                            style = stroke,
+                        )
+                    }
+                }
+            },
     ) {
         Row(
             Modifier
                 .fillMaxWidth()
                 .heightIn(min = Tokens.Layout.SettingsRowMinHeight)
-                .background(headerBg)
+                .drawBehind { drawRect(headerBgState.value) }
                 .hoverable(headerInteraction)
                 .primaryPress { expanded = !expanded }
                 .padding(
@@ -431,18 +439,26 @@ internal fun SettingsCollapsibleCard(
             }
             Spacer(Modifier.width(10.dp))
             val chevronInk = Tokens.Color.TextTertiary
-            Canvas(Modifier.size(14.dp).rotate(chevronRotation)) {
-                val p = Path().apply {
-                    moveTo(size.width * 0.22f, size.height * 0.36f)
-                    lineTo(size.width * 0.50f, size.height * 0.66f)
-                    lineTo(size.width * 0.78f, size.height * 0.36f)
-                }
-                drawPath(
-                    p,
-                    color = chevronInk,
-                    style = Stroke(width = 1.6.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
-                )
-            }
+            Spacer(
+                Modifier
+                    .size(14.dp)
+                    .graphicsLayer { rotationZ = chevronRotationState.value }
+                    .drawWithCache {
+                        val p = Path().apply {
+                            moveTo(size.width * 0.22f, size.height * 0.36f)
+                            lineTo(size.width * 0.50f, size.height * 0.66f)
+                            lineTo(size.width * 0.78f, size.height * 0.36f)
+                        }
+                        val style = Stroke(
+                            width = 1.6.dp.toPx(),
+                            cap = StrokeCap.Round,
+                            join = StrokeJoin.Round,
+                        )
+                        onDrawBehind {
+                            drawPath(p, color = chevronInk, style = style)
+                        }
+                    },
+            )
         }
         AnimatedVisibility(
             visible = expanded,
@@ -483,26 +499,37 @@ internal fun SettingsCard(
     }
 
     val reduced = LocalReduceMotion.current
-    val borderColor by animateColorAsState(
+    val borderColorState = rememberPacedColorState(
         targetValue = if (highlighted) Tokens.Color.Indicator else Tokens.Color.Indicator.copy(alpha = 0f),
-        animationSpec = Tokens.Motion.tweenOrSnap(220, reduced),
-        label = "cardHighlightBorder",
+        durationMs = 220,
+        reduced = reduced,
     )
 
     Column(
         Modifier.fillMaxWidth()
             .bringIntoViewRequester(bringIntoView)
-            .shadow(
-                3.dp, SettingsCardShape, clip = false,
-                ambientColor = Color(0x08000000), spotColor = Color(0x0F000000),
-            )
+            .softDropShadow(elevation = 3.dp, cornerRadius = 16.dp, color = Color(0x12000000))
             .clip(SettingsCardShape)
             .background(Tokens.Color.BgElevatedSolid)
-            .border(
-                width = if (highlighted) 1.5.dp else 0.dp,
-                color = borderColor,
-                shape = SettingsCardShape,
-            ),
+            .drawWithCache {
+                val sw = 1.5.dp.toPx()
+                val half = sw * 0.5f
+                val r = 16.dp.toPx()
+                val stroke = Stroke(width = sw)
+                onDrawWithContent {
+                    drawContent()
+                    val bc = borderColorState.value
+                    if (bc.alpha > 0.004f) {
+                        drawRoundRect(
+                            color = bc,
+                            topLeft = Offset(half, half),
+                            size = Size((size.width - sw).coerceAtLeast(0f), (size.height - sw).coerceAtLeast(0f)),
+                            cornerRadius = CornerRadius(r, r),
+                            style = stroke,
+                        )
+                    }
+                }
+            },
         content = content,
     )
 }
@@ -693,7 +720,7 @@ internal fun SettingsButton(
     val pressed by interaction.collectIsPressedAsState()
     val shape = RoundedCornerShape(9.dp)
     val reduced = LocalReduceMotion.current
-    val background by animateColorAsState(
+    val bgState = rememberPacedColorState(
         targetValue = when {
             danger -> if (hovered && enabled) Tokens.Color.HoverNeutral else Tokens.Color.HoverNeutral.copy(alpha = 0f)
             !enabled -> Tokens.Color.BgSunken
@@ -702,13 +729,13 @@ internal fun SettingsButton(
             hovered -> Tokens.Color.HoverNeutral.compositeOver(Tokens.Color.BgElevatedSolid)
             else -> Tokens.Color.BgElevatedSolid
         },
-        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
-        label = "settingsButtonBg",
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
     )
-    val lift by animateDpAsState(
-        targetValue = if (!danger && hovered && enabled && !reduced) 5.dp else 0.dp,
-        animationSpec = Tokens.Motion.tweenOrSnap(140, reduced),
-        label = "settingsButtonLift",
+    val liftProgressState = rememberPacedFloatState(
+        targetValue = if (!danger && hovered && enabled && !reduced) 1f else 0f,
+        durationMs = 140,
+        reduced = reduced,
     )
     val contentColor = when {
         !enabled -> Tokens.Color.TextTertiary
@@ -723,12 +750,19 @@ internal fun SettingsButton(
                 scaleX = if (pressed && enabled) .97f else 1f
                 scaleY = if (pressed && enabled) .97f else 1f
             }
-            .shadow(
-                lift, shape, clip = false,
-                ambientColor = Color(0x0F000000), spotColor = Color(0x1A000000),
-            )
+            .softAnimatedDropShadow(
+                cornerRadius = 9.dp,
+                blurRadius = 6.dp,
+                restAlpha = 0f,
+                hoverAlpha = 0.18f,
+                restOffsetY = 0.dp,
+                hoverOffsetY = 2.dp,
+                restSpread = 0.dp,
+                hoverSpread = 0.dp,
+                clipInterior = true,
+            ) { liftProgressState.value }
             .clip(shape)
-            .background(background)
+            .drawBehind { drawRect(bgState.value) }
             .border(
                 1.dp,
                 when {
@@ -759,16 +793,16 @@ internal fun SettingsTextButton(
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val reduced = LocalReduceMotion.current
-    val bg by animateColorAsState(
+    val bgState = rememberPacedColorState(
         targetValue = if (hovered && enabled) Tokens.Color.HoverNeutral else Tokens.Color.HoverNeutral.copy(alpha = 0f),
-        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
-        label = "settingsTextBtnBg",
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
     )
     val contentColor = if (enabled) Tokens.Color.TextSecondary else Tokens.Color.TextTertiary
     Row(
         modifier.height(32.dp)
             .clip(RoundedCornerShape(9.dp))
-            .background(bg)
+            .drawBehind { drawRect(bgState.value) }
             .hoverable(interaction)
             .primaryPress(enabled = enabled, onClick = onClick)
             .padding(horizontal = 10.dp),
@@ -825,32 +859,33 @@ internal fun SettingsSwitch(checked: Boolean, onCheckedChange: (Boolean) -> Unit
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val focused by interaction.collectIsFocusedAsState()
-    val trackColor by animateColorAsState(
+    val trackColorState = rememberPacedColorState(
         targetValue = when {
             checked && hovered -> Tokens.Color.Indicator.copy(alpha = 0.88f)
             checked -> Tokens.Color.Indicator
             hovered -> Tokens.Color.SwitchTrackOff.copy(alpha = 0.82f)
             else -> Tokens.Color.SwitchTrackOff
         },
-        animationSpec = Tokens.Motion.tweenOrSnap(150, reduced),
-        label = "settingsSwitchTrack",
+        durationMs = 150,
+        reduced = reduced,
     )
-    val thumbColor by animateColorAsState(
+    val thumbColorState = rememberPacedColorState(
         targetValue = if (checked) Tokens.Color.SwitchThumbOn else Tokens.Color.SwitchThumbOff,
-        animationSpec = Tokens.Motion.tweenOrSnap(150, reduced),
-        label = "settingsSwitchThumb",
+        durationMs = 150,
+        reduced = reduced,
     )
-    val thumbOffset by animateDpAsState(
-        targetValue = if (checked) 18.dp else 0.dp,
-        animationSpec = Tokens.Motion.tweenOrSnap(160, reduced, Tokens.Motion.DrawerEasing),
-        label = "settingsSwitchThumbX",
+    val thumbProgressState = rememberPacedFloatState(
+        targetValue = if (checked) 1f else 0f,
+        durationMs = 160,
+        easing = Tokens.Motion.DrawerEasing,
+        reduced = reduced,
     )
     Box(
         Modifier
             .size(width = 40.dp, height = 22.dp)
             .graphicsLayer { alpha = if (enabled) 1f else 0.45f }
             .clip(CircleShape)
-            .background(trackColor)
+            .drawBehind { drawRect(trackColorState.value) }
             .then(
                 if (focused) Modifier.border(1.5.dp, Tokens.Color.Indicator.copy(alpha = 0.65f), CircleShape)
                 else Modifier
@@ -869,11 +904,11 @@ internal fun SettingsSwitch(checked: Boolean, onCheckedChange: (Boolean) -> Unit
     ) {
         Box(
             Modifier
-                .offset(x = thumbOffset)
+                .graphicsLayer { translationX = thumbProgressState.value * 18.dp.toPx() }
                 .size(18.dp)
-                .shadow(1.5.dp, CircleShape, clip = false, ambientColor = Color(0x18000000), spotColor = Color(0x28000000))
+                .badgeCircleShadow()
                 .clip(CircleShape)
-                .background(thumbColor),
+                .drawBehind { drawRect(thumbColorState.value) },
         )
     }
 }
@@ -882,7 +917,7 @@ internal fun SettingsSwitch(checked: Boolean, onCheckedChange: (Boolean) -> Unit
 internal fun SettingsToast(text: String, error: Boolean) {
     Row(
         Modifier
-            .shadow(12.dp, RoundedCornerShape(14.dp), clip = false, ambientColor = Color(0x14000000), spotColor = Color(0x1F000000))
+            .softDropShadow(elevation = 12.dp, cornerRadius = 14.dp, color = Color(0x1F000000))
             .clip(RoundedCornerShape(14.dp))
             .background(Tokens.Color.BgElevatedSolid)
             .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(14.dp))
@@ -922,13 +957,7 @@ internal fun SettingsConfirm(
         Column(
             Modifier
                 .widthIn(min = 340.dp, max = 440.dp)
-                .shadow(
-                    24.dp,
-                    dialogShape,
-                    clip = false,
-                    ambientColor = Color(0x18000000),
-                    spotColor = Color(0x28000000),
-                )
+                .softDropShadow(elevation = 24.dp, cornerRadius = Tokens.Radius.Dialog, color = Color(0x28000000))
                 .clip(dialogShape)
                 .background(Tokens.Color.PanelCanvas)
                 .padding(22.dp),

@@ -2,14 +2,6 @@ package app.gamanga.desktop.ui.library
 
 import app.gamanga.desktop.ui.theme.LocalReduceMotion
 
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -45,6 +37,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -54,7 +47,6 @@ import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
@@ -113,6 +105,8 @@ import app.gamanga.desktop.ui.shell.rememberUndoState
 import app.gamanga.desktop.ui.migrate.SourceMigrateDialog
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
+import app.gamanga.desktop.ui.theme.rememberPacedFloatState
+import app.gamanga.desktop.ui.theme.softAnimatedDropShadow
 import app.gamanga.desktop.core.suspendRunCatching
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -494,15 +488,15 @@ fun BookshelfScreen(
                 val drawerShadowBleed = 26.dp
                 val drawerWidthPx = with(density) { targetDrawerWidth.toPx() }
                 // 仅动画 GPU 层 progress，避免逐帧修改 Dp 宽度导致右侧 LazyVerticalGrid 重新计算列数与缩放图片
-                val drawerProgress by animateFloatAsState(
+                val drawerProgressState = rememberPacedFloatState(
                     targetValue = if (filterDrawerOpen) 1f else 0f,
-                    animationSpec = Tokens.Motion.springOrSnap(
-                        reduced = reduced,
-                        dampingRatio = 0.88f,
-                        stiffness = Spring.StiffnessMediumLow,
-                    ),
-                    label = "libraryFilterDrawerProgress",
+                    durationMs = Tokens.Motion.DrawerMs,
+                    easing = Tokens.Motion.DrawerEasing,
+                    reduced = reduced,
                 )
+                val showFilterDrawer by remember(filterDrawerOpen) {
+                    derivedStateOf { filterDrawerOpen || drawerProgressState.value > 0.001f }
+                }
                 val gridState = rememberLazyGridState()
                 val inlineCategoryBarVisible by remember(gridState) {
                     derivedStateOf {
@@ -546,10 +540,11 @@ fun BookshelfScreen(
                         .fillMaxSize()
                         .padding(start = if (filterDrawerOpen) targetDrawerWidth else 0.dp)
                         .graphicsLayer {
-                            if (filterDrawerOpen && drawerProgress < 0.999f) {
-                                translationX = (drawerProgress - 1f) * drawerWidthPx
-                            } else if (!filterDrawerOpen && drawerProgress > 0.001f) {
-                                translationX = drawerProgress * drawerWidthPx
+                            val p = drawerProgressState.value
+                            if (filterDrawerOpen && p < 0.999f) {
+                                translationX = (p - 1f) * drawerWidthPx
+                            } else if (!filterDrawerOpen && p > 0.001f) {
+                                translationX = p * drawerWidthPx
                             } else {
                                 translationX = 0f
                             }
@@ -711,7 +706,7 @@ fun BookshelfScreen(
                                 end = Tokens.Grid.ContentPaddingH,
                             ),
                     )
-                    if (filterDrawerOpen || drawerProgress > 0.001f) {
+                    if (showFilterDrawer) {
                         LibraryFilterDrawer(
                             smartCollections = smartCollections,
                             activeSmartCollectionId = activeSmartCollectionId,
@@ -748,7 +743,7 @@ fun BookshelfScreen(
                             modifier = Modifier
                                 .width(targetDrawerWidth + drawerShadowBleed)
                                 .graphicsLayer {
-                                    val p = drawerProgress.coerceIn(0f, 1f)
+                                    val p = drawerProgressState.value.coerceIn(0f, 1f)
                                     val totalSlidePx = drawerWidthPx + with(density) { drawerShadowBleed.toPx() }
                                     translationX = (p - 1f) * totalSlidePx
                                     alpha = ((p - 0.12f) / 0.88f).coerceIn(0f, 1f)
@@ -1180,20 +1175,23 @@ private fun EmptyShelfAction(text: String = "去推荐页看看", onClick: () ->
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val shape = RoundedCornerShape(999.dp)
-    val lift by animateDpAsState(
-        targetValue = if (hovered) 4.dp else 0.dp,
-        animationSpec = tween(Tokens.Motion.HoverMs),
-        label = "emptyShelfLift",
+    val hoverProgressState = rememberPacedFloatState(
+        targetValue = if (hovered) 1f else 0f,
+        durationMs = Tokens.Motion.HoverMs,
     )
     Row(
         Modifier
             .height(36.dp)
-            .shadow(
-                elevation = lift,
-                shape = shape,
-                clip = false,
-                ambientColor = Color(0x0F000000),
-                spotColor = Color(0x1A000000),
+            .softAnimatedDropShadow(
+                progressProvider = { hoverProgressState.value },
+                blurRadius = 6.dp,
+                cornerRadius = 999.dp,
+                restOffsetY = 0.dp,
+                hoverOffsetY = 2.dp,
+                restSpread = 0.dp,
+                hoverSpread = 0.dp,
+                restAlpha = 0f,
+                hoverAlpha = 0.16f,
             )
             .clip(shape)
             .background(Tokens.Color.BgElevatedSolid)
@@ -1401,16 +1399,18 @@ private fun ChapterRefreshButton(refreshing: Boolean, updates: Int, onClick: () 
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val reduced = LocalReduceMotion.current
-    val angle = if (refreshing && !reduced) {
-        val transition = rememberInfiniteTransition(label = "refreshSpin")
-        transition.animateFloat(
-            initialValue = 0f,
-            targetValue = 360f,
-            animationSpec = infiniteRepeatable(tween(900, easing = LinearEasing)),
-            label = "refreshAngle",
-        ).value
-    } else {
-        0f
+    val angleState = remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(refreshing, reduced) {
+        if (!refreshing || reduced) {
+            angleState.floatValue = 0f
+            return@LaunchedEffect
+        }
+        val startNs = System.nanoTime()
+        while (true) {
+            val elapsedMs = (System.nanoTime() - startNs) / 1_000_000f
+            angleState.floatValue = (elapsedMs / 900f * 360f) % 360f
+            delay(42L)
+        }
     }
     // （用户）：「刷新图标多了半点绿色的点」——绿点画在 24dp 方框的右上角，
     // 而那个方框自己 `clip(CircleShape)` → 角上的点被圆裁掉一半，看着像半个绿点。
@@ -1435,7 +1435,7 @@ private fun ChapterRefreshButton(refreshing: Boolean, updates: Int, onClick: () 
                 },
                 modifier = Modifier
                     .size(15.dp)
-                    .graphicsLayer { rotationZ = if (refreshing) angle else 0f },
+                    .graphicsLayer { rotationZ = angleState.floatValue },
             )
         }
         if (updates > 0 && !refreshing) {

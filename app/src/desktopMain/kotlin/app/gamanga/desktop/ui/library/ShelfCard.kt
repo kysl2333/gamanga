@@ -1,7 +1,5 @@
 package app.gamanga.desktop.ui.library
 
-import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -33,7 +31,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -60,6 +57,9 @@ import app.gamanga.desktop.ui.RemoteImage
 import app.gamanga.desktop.ui.shell.DockIcons
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
+import app.gamanga.desktop.ui.theme.badgeCircleShadow
+import app.gamanga.desktop.ui.theme.rememberPacedFloatState
+import app.gamanga.desktop.ui.theme.softAnimatedDropShadow
 import kotlin.math.roundToInt
 
 /**
@@ -100,17 +100,11 @@ internal fun ShelfCard(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    // 多选态与拖拽占位态下不做 hover 抬升
+    // 多选态与拖拽占位态下不做 hover 抬升；悬停进度延后至 graphicsLayer 与 drawWithCache 读取，零组合期重组
     val lifted = hovered && !isBeingDragged && (!multi || picked)
-    val lift by animateDpAsState(
-        targetValue = if (lifted) 3.dp else 0.dp,
-        animationSpec = tween(170),
-        label = "shelfLift",
-    )
-    val elevation by animateDpAsState(
-        targetValue = if (lifted) 18.dp else 5.dp,
-        animationSpec = tween(170),
-        label = "shelfElevation",
+    val hoverProgressState = rememberPacedFloatState(
+        targetValue = if (lifted) 1f else 0f,
+        durationMs = 170,
     )
 
     val cover = rememberMangaCoverUri(
@@ -230,15 +224,18 @@ internal fun ShelfCard(
         Box(
             Modifier
                 .fillMaxWidth()
-                .graphicsLayer { translationY = -lift.toPx() }
-                .shadow(
-                    elevation = elevation,
-                    shape = RoundedCornerShape(Tokens.Radius.Card),
-                    clip = false,
-                    // 阴影用中性黑：彩色阴影会让整墙发脏
-                    ambientColor = Color(0x14000000),
-                    spotColor = Color(0x1F000000),
-                )
+                .graphicsLayer { translationY = -hoverProgressState.value * 3.dp.toPx() }
+                .softAnimatedDropShadow(
+                    cornerRadius = Tokens.Radius.Card,
+                    blurRadius = 11.dp,
+                    restAlpha = 0.14f,
+                    hoverAlpha = 0.28f,
+                    restOffsetY = 3.dp,
+                    hoverOffsetY = 9.dp,
+                    restSpread = 0.dp,
+                    hoverSpread = 1.dp,
+                    clipInterior = true,
+                ) { hoverProgressState.value }
                 .clip(RoundedCornerShape(Tokens.Radius.Card))
                 .aspectRatio(3f / 4f)
                 // 选中态：3dp 强调色描边（原型 `.card.picked .cover{box-shadow:0 0 0 3px accent}`）
@@ -296,7 +293,7 @@ internal fun ShelfCard(
                         .align(Alignment.BottomEnd)
                         .padding(end = 7.dp, bottom = if (item.percent > 0) 10.dp else 7.dp)
                         .size(22.dp)
-                        .shadow(2.dp, CircleShape, clip = false, ambientColor = Color(0x18000000), spotColor = Color(0x28000000))
+                        .badgeCircleShadow()
                         .clip(CircleShape)
                         .background(Tokens.Color.BgElevatedSolid.copy(alpha = 0.90f)),
                     contentAlignment = Alignment.Center,
@@ -316,7 +313,7 @@ internal fun ShelfCard(
                         .align(Alignment.TopEnd)
                         .padding(8.dp)
                         .size(24.dp)
-                        .shadow(2.dp, CircleShape)
+                        .badgeCircleShadow()
                         .clip(CircleShape)
                         .background(if (picked) Tokens.Color.Accent else Tokens.Color.BgElevatedSolid.copy(alpha = 0.92f))
                         .border(
@@ -344,7 +341,7 @@ internal fun ShelfCard(
                         .align(Alignment.TopEnd)
                         .padding(9.dp)
                         .size(11.dp)
-                        .shadow(2.dp, CircleShape)
+                        .badgeCircleShadow()
                         .clip(CircleShape)
                         .background(Tokens.Color.Success)
                         .border(1.5.dp, Color.White, CircleShape),

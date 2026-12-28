@@ -1,8 +1,5 @@
 package app.gamanga.desktop.ui.search
 
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -41,7 +38,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
@@ -53,6 +50,7 @@ import androidx.compose.ui.unit.sp
 import app.gamanga.desktop.data.BrowseHistoryEntry
 import app.gamanga.desktop.ui.library.rememberMangaCoverUri
 import app.gamanga.desktop.source.sourceNameOf
+import app.gamanga.desktop.ui.theme.rememberPacedColorState
 import app.gamanga.desktop.ui.shell.DockIcons
 import app.gamanga.desktop.ui.shell.DockMetrics
 import app.gamanga.desktop.ui.shell.MenuItemRow
@@ -364,34 +362,35 @@ private fun SearchHistoryChip(
     onClick: () -> Unit,
     onDelete: () -> Unit,
 ) {
+    val reduced = app.gamanga.desktop.ui.theme.LocalReduceMotion.current
     val chipInteraction = remember { MutableInteractionSource() }
     val chipHovered by chipInteraction.collectIsHoveredAsState()
     val delInteraction = remember { MutableInteractionSource() }
     val delHovered by delInteraction.collectIsHoveredAsState()
-    val chipBg by animateColorAsState(
+    val chipBgState = rememberPacedColorState(
         targetValue = if (chipHovered && !delHovered) Tokens.Color.HoverNeutral.compositeOver(Tokens.Color.BgElevatedSolid) else Tokens.Color.BgElevatedSolid,
-        animationSpec = tween(140),
-        label = "searchChipBg",
+        durationMs = 140,
+        reduced = reduced,
     )
-    val delBg by animateColorAsState(
+    val delBgState = rememberPacedColorState(
         targetValue = if (delHovered) Tokens.Color.HoverNeutral else Tokens.Color.HoverNeutral.copy(alpha = 0f),
-        animationSpec = tween(140),
-        label = "searchChipDelBg",
+        durationMs = 140,
+        reduced = reduced,
     )
-    val delBorder by animateColorAsState(
+    val delBorder by rememberPacedColorState(
         targetValue = if (delHovered) Tokens.Color.TextTertiary.copy(alpha = 0.55f) else Tokens.Color.TextTertiary.copy(alpha = 0f),
-        animationSpec = tween(140),
-        label = "searchChipDelBorder",
+        durationMs = 140,
+        reduced = reduced,
     )
-    val delTint by animateColorAsState(
+    val delTint by rememberPacedColorState(
         targetValue = if (delHovered) Tokens.Color.TextPrimary else Tokens.Color.TextTertiary,
-        animationSpec = tween(140),
-        label = "searchChipDelTint",
+        durationMs = 140,
+        reduced = reduced,
     )
     Row(
         modifier = Modifier
             .clip(RoundedCornerShape(Tokens.Radius.Capsule))
-            .background(chipBg)
+            .drawBehind { drawRect(chipBgState.value) }
             .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(Tokens.Radius.Capsule))
             .hoverable(chipInteraction)
             .clickable(interactionSource = chipInteraction, indication = null, onClick = onClick)
@@ -410,7 +409,7 @@ private fun SearchHistoryChip(
             modifier = Modifier
                 .size(18.dp)
                 .clip(CircleShape)
-                .background(delBg)
+                .drawBehind { drawRect(delBgState.value) }
                 .border(1.dp, delBorder, CircleShape)
                 .hoverable(delInteraction)
                 .clickable(interactionSource = delInteraction, indication = null, onClick = onDelete),

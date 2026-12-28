@@ -1,6 +1,5 @@
 package app.gamanga.desktop.ui.library
 
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
@@ -10,13 +9,13 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -41,6 +40,8 @@ import app.gamanga.desktop.ui.shell.WindowMenu
 import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
+import app.gamanga.desktop.ui.theme.rememberPacedFloatState
+import app.gamanga.desktop.ui.theme.softDropShadow
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -345,22 +346,25 @@ internal fun LibraryTagEditorHost(
 @Composable
 internal fun FloatingHintBar(text: String?, modifier: Modifier = Modifier) {
     val reduced = LocalReduceMotion.current
-    val appear by animateFloatAsState(
+    val appearState = rememberPacedFloatState(
         targetValue = if (text != null) 1f else 0f,
-        animationSpec = Tokens.Motion.tweenOrSnap(180, reduced),
-        label = "floatingHintAppear",
+        durationMs = 180,
+        reduced = reduced,
     )
-    if (appear <= 0.01f) return
+    val showHint by remember { derivedStateOf { appearState.value > 0.01f } }
+    if (!showHint) return
     val shape = RoundedCornerShape(Tokens.Radius.Card)
     Box(
         modifier
-            .graphicsLayer { alpha = appear; translationY = (1f - appear) * 10.dp.toPx() }
-            .shadow(
+            .graphicsLayer {
+                val appear = appearState.value
+                alpha = appear
+                translationY = (1f - appear) * 10.dp.toPx()
+            }
+            .softDropShadow(
                 elevation = Tokens.Elevation.Overlay,
-                shape = shape,
-                clip = false,
-                ambientColor = Color(0x14000000),
-                spotColor = Color(0x26000000),
+                cornerRadius = Tokens.Radius.Card,
+                color = Color(0x26000000),
             )
             .clip(shape)
             .background(Tokens.Color.BgElevatedSolid)

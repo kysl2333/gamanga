@@ -5,7 +5,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
-import androidx.compose.material3.CircularProgressIndicator
+import app.gamanga.desktop.ui.SmoothLoadingArc
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -171,7 +171,7 @@ internal fun SelfHostedSourcesCard(onNotice: (String, Boolean) -> Unit) {
                             onClick = { expanded = if (more) expanded - type else expanded + type },
                         ) { MixText(if (more) "收起账号密码" else "账号密码", color = Tokens.Color.TextSecondary, fontSize = 12.5.sp) }
                     }
-                    if (type in testingSources) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Indicator)
+                    if (type in testingSources) SmoothLoadingArc(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Indicator)
                 }
                 if (more && type != SourceId.KAVITA) {
                     Spacer(Modifier.height(10.dp))
@@ -211,7 +211,7 @@ internal fun SelfHostedSourcesCard(onNotice: (String, Boolean) -> Unit) {
                     enabled = !saving && selfHostedDirty,
                     onClick = ::saveAllEndpoints,
                 ) { MixText("保存", fontSize = 12.5.sp) }
-                if (saving) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Indicator)
+                if (saving) SmoothLoadingArc(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Indicator)
             }
         }
     }

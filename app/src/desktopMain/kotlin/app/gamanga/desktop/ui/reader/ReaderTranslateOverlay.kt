@@ -1,11 +1,7 @@
 package app.gamanga.desktop.ui.reader
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -56,7 +52,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -68,7 +66,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.draw.drawBehind
+import app.gamanga.desktop.ui.theme.rememberPacedColorState
+import app.gamanga.desktop.ui.theme.rememberPacedFloatState
+import app.gamanga.desktop.ui.theme.softDropShadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
@@ -88,6 +89,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
@@ -438,10 +440,11 @@ internal fun ReaderTranslateHost(
             onToggleMinimized()
         }
         // CONSTRAINT: 单一容器连续形变（0=展开胶囊 → 1=右侧最小化键位置圆形球），避免 AnimatedContent 替换组件导致的跳变断层。
-        val morphProgress by animateFloatAsState(
+        val morphProgressState = rememberPacedFloatState(
             targetValue = if (minimized) 1f else 0f,
-            animationSpec = if (reduceMotion) snap() else tween(durationMillis = 280, easing = FastOutSlowInEasing),
-            label = "readerTranslateMorph",
+            durationMs = 280,
+            easing = FastOutSlowInEasing,
+            reduced = reduceMotion,
         )
         val expandedOffsetX = if (minimized) {
             val backShift = if (minimizeShiftXRef[0] > 0f) minimizeShiftXRef[0] else defaultShiftX
@@ -516,7 +519,7 @@ internal fun ReaderTranslateHost(
             anchoredCapsuleTopY = capsuleAnchorTopY,
             anchoredMarginPx = marginPx,
             minimized = minimized,
-            morphProgress = morphProgress.coerceIn(0f, 1f),
+            morphProgressState = morphProgressState,
             ballLoading = anyLoading,
             onBallDrag = { delta ->
                 minimizeShiftXRef[0] = 0f
@@ -589,7 +592,7 @@ internal fun ReaderTranslatePanel(
     anchoredCapsuleTopY: Float? = null,
     anchoredMarginPx: Float = 0f,
     minimized: Boolean = false,
-    morphProgress: Float = 0f,
+    morphProgressState: State<Float>? = null,
     ballLoading: Boolean = false,
     onBallDrag: (Offset) -> Unit = {},
     onBallExpand: () -> Unit = {},
@@ -726,40 +729,51 @@ internal fun ReaderTranslatePanel(
 
     val renderCapsule: @Composable () -> Unit = {
         var capsuleCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
-        val p = morphProgress.coerceIn(0f, 1f)
         val isBallInteractive = minimized
         val ballSizeDp = 48.dp
-        val capsuleHeightDp = lerp(44.dp, ballSizeDp, p)
         val fullWidthDp = if (measuredExpandedWidthPx > 0) {
             with(density) { measuredExpandedWidthPx.toDp() }
         } else {
             540.dp
         }
-        val morphedWidthModifier = if (p <= 0.001f) {
-            Modifier.onSizeChanged {
-                if (it.width > 0) {
-                    measuredExpandedWidthPx = it.width
-                    onCapsuleWidthChanged(it.width)
-                }
-            }
-        } else {
-            Modifier.width(lerp(fullWidthDp, ballSizeDp, p))
+        val isMorphing by remember(morphProgressState) {
+            derivedStateOf { (morphProgressState?.value ?: 0f).coerceIn(0f, 1f) > 0.001f }
         }
-        val contentAlpha = (1f - p * 2.15f).coerceIn(0f, 1f)
-        val ballAlpha = ((p - 0.34f) / 0.66f).coerceIn(0f, 1f)
-        val ballScale = 0.72f + 0.28f * ballAlpha
+        val showExpandedRow by remember(morphProgressState) {
+            derivedStateOf { (morphProgressState?.value ?: 0f).coerceIn(0f, 1f) < 0.99f }
+        }
+        val showBall by remember(morphProgressState) {
+            derivedStateOf { (morphProgressState?.value ?: 0f).coerceIn(0f, 1f) > 0.01f }
+        }
 
         Box(
             Modifier
-                .then(morphedWidthModifier)
-                .height(capsuleHeightDp)
+                .layout { measurable, constraints ->
+                    val p = (morphProgressState?.value ?: 0f).coerceIn(0f, 1f)
+                    val hPx = lerp(44.dp, ballSizeDp, p).roundToPx().coerceIn(constraints.minHeight, constraints.maxHeight)
+                    val childConstraints = if (p <= 0.001f) {
+                        constraints.copy(minHeight = hPx, maxHeight = hPx)
+                    } else {
+                        val wPx = lerp(fullWidthDp, ballSizeDp, p).roundToPx().coerceIn(constraints.minWidth, constraints.maxWidth)
+                        constraints.copy(minWidth = wPx, maxWidth = wPx, minHeight = hPx, maxHeight = hPx)
+                    }
+                    val placeable = measurable.measure(childConstraints)
+                    layout(placeable.width, placeable.height) {
+                        placeable.placeRelative(0, 0)
+                    }
+                }
+                .onSizeChanged {
+                    val p = (morphProgressState?.value ?: 0f).coerceIn(0f, 1f)
+                    if (p <= 0.001f && it.width > 0) {
+                        measuredExpandedWidthPx = it.width
+                        onCapsuleWidthChanged(it.width)
+                    }
+                }
                 .onGloballyPositioned { capsuleCoords = it }
-                .shadow(
-                    elevation = lerp(18.dp, 14.dp, p),
-                    shape = capsuleShape,
-                    clip = false,
-                    ambientColor = Color(0x24000000),
-                    spotColor = Color(0x38000000),
+                .softDropShadow(
+                    elevation = 16.dp,
+                    cornerRadius = 22.dp,
+                    color = Color(0x30000000),
                 )
                 .clip(capsuleShape)
                 .background(Tokens.Color.ReaderSurface)
@@ -807,12 +821,15 @@ internal fun ReaderTranslatePanel(
                 },
             contentAlignment = Alignment.CenterEnd,
         ) {
-            if (p < 0.99f) {
+            if (showExpandedRow) {
                 Row(
                     Modifier
-                        .wrapContentWidth(align = Alignment.End, unbounded = p > 0.001f)
+                        .wrapContentWidth(align = Alignment.End, unbounded = isMorphing)
                         .height(44.dp)
-                        .graphicsLayer { alpha = contentAlpha }
+                        .graphicsLayer {
+                            val p = (morphProgressState?.value ?: 0f).coerceIn(0f, 1f)
+                            alpha = (1f - p * 2.15f).coerceIn(0f, 1f)
+                        }
                         .padding(start = 10.dp, end = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -1036,12 +1053,15 @@ internal fun ReaderTranslatePanel(
             }
                 }
             }
-            if (p > 0.01f) {
+            if (showBall) {
                 Box(
                     Modifier
                         .size(ballSizeDp)
                         .align(Alignment.Center)
                         .graphicsLayer {
+                            val p = (morphProgressState?.value ?: 0f).coerceIn(0f, 1f)
+                            val ballAlpha = ((p - 0.34f) / 0.66f).coerceIn(0f, 1f)
+                            val ballScale = 0.72f + 0.28f * ballAlpha
                             alpha = ballAlpha
                             scaleX = ballScale
                             scaleY = ballScale
@@ -1101,26 +1121,30 @@ internal fun ReaderTranslatePanel(
             },
         ) {
             val currentPop = currentPopover ?: renderedPopover ?: return@AnimatedVisibility
-            val targetWidth by animateDpAsState(
+            val targetWidthDpState = rememberPacedFloatState(
                 targetValue = when (currentPop) {
-                    AiIslandPopover.UPSCALE -> 320.dp
-                    AiIslandPopover.GUIDED -> 348.dp
-                    AiIslandPopover.PARAMS -> 436.dp
-                    AiIslandPopover.ITEMS -> if (showMultiSlotTabs) 464.dp else 420.dp
+                    AiIslandPopover.UPSCALE -> 320f
+                    AiIslandPopover.GUIDED -> 348f
+                    AiIslandPopover.PARAMS -> 436f
+                    AiIslandPopover.ITEMS -> if (showMultiSlotTabs) 464f else 420f
                 },
-                animationSpec = Tokens.Motion.springOrSnap(reduceMotion, dampingRatio = 0.86f, stiffness = 440f),
-                label = "aiPopoverWidth",
+                durationMs = 180,
+                reduced = reduceMotion,
             )
             Column(
                 Modifier
-                    .width(targetWidth)
+                    .layout { measurable, constraints ->
+                        val w = targetWidthDpState.value.dp.roundToPx().coerceIn(constraints.minWidth, constraints.maxWidth)
+                        val placeable = measurable.measure(constraints.copy(minWidth = w, maxWidth = w))
+                        layout(placeable.width, placeable.height) {
+                            placeable.placeRelative(0, 0)
+                        }
+                    }
                     .heightIn(max = popoverMaxHeight)
-                    .shadow(
+                    .softDropShadow(
                         elevation = 18.dp,
-                        shape = popoverShape,
-                        clip = false,
-                        ambientColor = Color(0x1E000000),
-                        spotColor = Color(0x30000000),
+                        cornerRadius = 14.dp,
+                        color = Color(0x28000000),
                     )
                     .clip(popoverShape)
                     .background(popoverBg)
@@ -1192,11 +1216,15 @@ internal fun ReaderTranslatePanel(
                                 )
                             }
                         }
+                        val isIgpu = app.gamanga.desktop.core.translate.LocalOcrClient.cachedIntegratedGpuDetected()
                         Text(
-                            if (!highPrecisionGpuOk) {
-                                "当前为纯 CPU 模式：高精度超分已禁用，请使用「轻量（ArtCNN）」。"
-                            } else {
-                                "高精度自动按显卡路由（独显优先 Vulkan，AMD 核显走 DirectML 独立异步计算队列）；关闭翻译面板不会关闭超分。"
+                            when {
+                                !highPrecisionGpuOk ->
+                                    "当前为纯 CPU / 安全模式：高精度超分已禁用，请使用「轻量（ArtCNN）」。"
+                                isIgpu ->
+                                    "核显保护已启用：高精度已切换 FP16 并温和预读 1 页，开启本地翻译时自动暂停预读并错峰调度；混用推荐「轻量」。"
+                                else ->
+                                    "高精度按显卡自动路由（独显优先 Vulkan，核显走 FP16 共享队列并在翻译时自动暂停预读）；关闭翻译面板不会关闭超分。"
                             },
                             color = Tokens.Color.ReaderInkSecondary,
                             fontSize = 11.sp,
@@ -2008,7 +2036,7 @@ internal fun ReaderTranslatePanel(
             val width = constraints.maxWidth
             val height = constraints.maxHeight
             val margin = anchoredMarginPx.roundToInt().coerceAtLeast(0)
-            val p = morphProgress.coerceIn(0f, 1f)
+            val p = (morphProgressState?.value ?: 0f).coerceIn(0f, 1f)
             val expandedW = if (measuredExpandedWidthPx > 0) measuredExpandedWidthPx else capsulePlaceable.width
             val ballPx = 48.dp.roundToPx()
             val minExpX = margin.coerceAtMost((width - expandedW).coerceAtLeast(0))
@@ -2096,7 +2124,7 @@ private fun IslandCapsulePill(
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val shape = RoundedCornerShape(999.dp)
-    val bg by animateColorAsState(
+    val bgState = rememberPacedColorState(
         targetValue = when {
             !enabled && primary -> Tokens.Color.Accent.copy(alpha = 0.55f)
             !enabled -> Tokens.Color.ReaderSurfaceHover.copy(alpha = 0f)
@@ -2105,10 +2133,10 @@ private fun IslandCapsulePill(
             hovered -> Tokens.Color.ReaderSurfaceHover
             else -> Tokens.Color.ReaderSurfaceHover.copy(alpha = 0f)
         },
-        animationSpec = Tokens.Motion.tweenOrSnap(120, reduceMotion),
-        label = "islandPillBg",
+        durationMs = 120,
+        reduced = reduceMotion,
     )
-    val fg by animateColorAsState(
+    val fgState = rememberPacedColorState(
         targetValue = when {
             primary -> Tokens.Color.OnAccent
             !enabled -> Tokens.Color.ReaderInkTertiary
@@ -2116,14 +2144,14 @@ private fun IslandCapsulePill(
             active -> Tokens.Color.ReaderInk
             else -> Tokens.Color.ReaderInk
         },
-        animationSpec = Tokens.Motion.tweenOrSnap(120, reduceMotion),
-        label = "islandPillFg",
+        durationMs = 120,
+        reduced = reduceMotion,
     )
     Row(
         modifier
             .height(30.dp)
             .clip(shape)
-            .background(bg)
+            .drawBehind { drawRect(bgState.value) }
             .hoverable(interaction, enabled = enabled)
             .then(if (enabled) Modifier.primaryPress(onClick) else Modifier)
             .padding(horizontal = 10.dp),
@@ -2135,7 +2163,7 @@ private fun IslandCapsulePill(
                 modifier = Modifier.size(11.dp),
                 size = 11.dp,
                 strokeWidth = 1.8.dp,
-                color = fg,
+                color = fgState.value,
             )
         } else if (accentIndicator && !primary) {
             Box(
@@ -2147,7 +2175,7 @@ private fun IslandCapsulePill(
         }
         Text(
             text = label,
-            color = fg,
+            color = fgState.value,
             fontSize = 11.5.sp,
             fontWeight = if (primary) FontWeight.SemiBold else FontWeight.Medium,
             maxLines = 1,
@@ -2167,20 +2195,20 @@ private fun DualViewTab(
     val shape = RoundedCornerShape(8.dp)
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    val bg by animateColorAsState(
+    val bgState = rememberPacedColorState(
         targetValue = when {
             selected -> Tokens.Color.Accent
             hovered -> Tokens.Color.HoverNeutral
             else -> Tokens.Color.HoverNeutral.copy(alpha = 0f)
         },
-        animationSpec = Tokens.Motion.tweenOrSnap(120, reduceMotion),
-        label = "dualViewTabBg",
+        durationMs = 120,
+        reduced = reduceMotion,
     )
     Box(
         modifier
             .height(26.dp)
             .clip(shape)
-            .background(bg)
+            .drawBehind { drawRect(bgState.value) }
             .hoverable(interaction)
             .clickable(onClick = onClick)
             .padding(horizontal = 6.dp),
@@ -2536,7 +2564,7 @@ private fun CollapsiblePanelBar(
     val shape = RoundedCornerShape(8.dp)
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    val bg by animateColorAsState(
+    val bgState = rememberPacedColorState(
         targetValue = if (hovered) {
             Tokens.Color.HoverCollapsible
         } else if (embeddedInCard) {
@@ -2544,14 +2572,14 @@ private fun CollapsiblePanelBar(
         } else {
             aiOptionBoxColor()
         },
-        animationSpec = Tokens.Motion.tweenOrSnap(120, reduceMotion),
-        label = "collapsiblePanelBarBg",
+        durationMs = 120,
+        reduced = reduceMotion,
     )
     Row(
         Modifier
             .fillMaxWidth()
             .then(if (embeddedInCard) Modifier.clip(RoundedCornerShape(topStart = 10.dp, topEnd = 10.dp, bottomStart = if (expanded) 0.dp else 10.dp, bottomEnd = if (expanded) 0.dp else 10.dp)) else Modifier.clip(shape))
-            .background(bg)
+            .drawBehind { drawRect(bgState.value) }
             .hoverable(interaction)
             .clickable(onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 7.dp),
@@ -2606,20 +2634,20 @@ private fun MiniTogglePill(
     val isActive = active && enabled
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    val bg by animateColorAsState(
+    val bgState = rememberPacedColorState(
         targetValue = when {
             isActive -> Tokens.Color.Accent
             hovered && enabled -> Tokens.Color.HoverNeutral
             else -> inactiveBg
         },
-        animationSpec = Tokens.Motion.tweenOrSnap(120, reduceMotion),
-        label = "miniTogglePillBg",
+        durationMs = 120,
+        reduced = reduceMotion,
     )
     Box(
         Modifier
             .alpha(if (enabled) 1f else 0.48f)
             .clip(shape)
-            .background(bg)
+            .drawBehind { drawRect(bgState.value) }
             .hoverable(interaction, enabled = enabled)
             .then(if (enabled) Modifier.clickable(onClick = onClick) else Modifier)
             .padding(horizontal = 8.dp, vertical = 4.dp),
@@ -3305,29 +3333,29 @@ private fun AiSegmentOption(
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val shape = RoundedCornerShape(8.dp)
-    val bg by animateColorAsState(
+    val bgState = rememberPacedColorState(
         targetValue = when {
             selected -> Tokens.Color.Accent
             hovered -> Tokens.Color.HoverNeutral
             else -> Tokens.Color.HoverNeutral.copy(alpha = 0f)
         },
-        animationSpec = Tokens.Motion.tweenOrSnap(140, reduceMotion),
-        label = "aiSegBg",
+        durationMs = 140,
+        reduced = reduceMotion,
     )
-    val ink by animateColorAsState(
+    val inkState = rememberPacedColorState(
         targetValue = when {
             selected -> Tokens.Color.OnAccent
             hovered -> Tokens.Color.ReaderInk
             else -> Tokens.Color.ReaderInkSecondary
         },
-        animationSpec = Tokens.Motion.tweenOrSnap(140, reduceMotion),
-        label = "aiSegInk",
+        durationMs = 140,
+        reduced = reduceMotion,
     )
     Box(
         modifier
             .height(28.dp)
             .clip(shape)
-            .background(bg)
+            .drawBehind { drawRect(bgState.value) }
             .hoverable(interaction)
             .primaryPress(onClick)
             .padding(horizontal = 4.dp),
@@ -3335,7 +3363,7 @@ private fun AiSegmentOption(
     ) {
         Text(
             text = label,
-            color = ink,
+            color = inkState.value,
             fontSize = 11.5.sp,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
             maxLines = 1,

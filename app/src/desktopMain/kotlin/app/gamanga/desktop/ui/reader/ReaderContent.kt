@@ -1,9 +1,6 @@
 package app.gamanga.desktop.ui.reader
 
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.animateOffsetAsState
-import androidx.compose.animation.core.snap
-import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -43,6 +40,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.isSecondaryPressed
+import app.gamanga.desktop.ui.theme.rememberPacedFloatState
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -232,31 +230,35 @@ internal fun PageSpread(
         }
         val targetZoom = guidedTransform?.zoom ?: zoom
         // CONSTRAINT: 缩放与分镜平移 State 均不通过 `by` 委托在组合阶段解包，仅在 graphicsLayer 绘制阶段、
-        // pointerInput 手势闭包与 snapshotFlow 中读取 .value，实现单页/双页缩放与拖动全程零重组。
-        val zoomAnimState = animateFloatAsState(
+        // pointerInput 手势闭包与 snapshotFlow 中读取 .value，并挂入全局 MotionPacingClock 合拍提交，实现零重组低 GPU。
+        val isGuidedActive = guidedTransform != null && !manualPanOverride
+        val zoomAnimState = rememberPacedFloatState(
             targetValue = targetZoom,
-            animationSpec = when {
-                reduceMotion -> snap()
-                guidedTransform != null && !manualPanOverride -> spring(dampingRatio = 0.86f, stiffness = 380f)
-                zoomInputKind == ReaderZoomInputKind.DRAG -> snap()
-                zoomInputKind == ReaderZoomInputKind.WHEEL -> spring(dampingRatio = 1.0f, stiffness = 260f, visibilityThreshold = 0.0005f)
-                else -> spring(dampingRatio = 1.0f, stiffness = 420f, visibilityThreshold = 0.001f)
+            durationMs = when {
+                isGuidedActive -> 200
+                zoomInputKind == ReaderZoomInputKind.WHEEL -> 150
+                else -> 180
             },
-            label = "readerPageZoom",
+            easing = FastOutSlowInEasing,
+            reduced = reduceMotion || (!isGuidedActive && zoomInputKind == ReaderZoomInputKind.DRAG),
         )
         val targetPan = when {
             guidedTransform == null -> Offset.Zero
             !manualPanOverride -> Offset(guidedTransform.panX, guidedTransform.panY)
             else -> pan
         }
-        val guidedPanAnimState = animateOffsetAsState(
-            targetValue = targetPan,
-            animationSpec = if (reduceMotion || guidedTransform == null || manualPanOverride) {
-                snap()
-            } else {
-                spring(dampingRatio = 0.86f, stiffness = 360f)
-            },
-            label = "readerGuidedPan",
+        val guidedPanReduced = reduceMotion || guidedTransform == null || manualPanOverride
+        val guidedPanXState = rememberPacedFloatState(
+            targetValue = targetPan.x,
+            durationMs = 200,
+            easing = FastOutSlowInEasing,
+            reduced = guidedPanReduced,
+        )
+        val guidedPanYState = rememberPacedFloatState(
+            targetValue = targetPan.y,
+            durationMs = 200,
+            easing = FastOutSlowInEasing,
+            reduced = guidedPanReduced,
         )
         // CONSTRAINT: 仅在切换分镜格/翻页/视口尺寸变化时将分镜平移归位居中；
         // 避免同一分镜格内触发 Ctrl+滚轮或右键拖拽缩放时把 manualPanOverride 强行清零。
@@ -273,30 +275,35 @@ internal fun PageSpread(
 
         val maskTarget = displayGuidedPanel?.takeIf { guidedDimMask && !it.isFullPage() }
         // CONSTRAINT: 遮罩动画 State 仅在 Canvas 绘制阶段读取 .value，避免每帧触发 PageSpread 与 RemoteImage 重组。
-        val maskAlphaState = animateFloatAsState(
+        val maskAlphaState = rememberPacedFloatState(
             targetValue = if (maskTarget != null) 0.56f else 0f,
-            animationSpec = if (reduceMotion) snap() else spring(dampingRatio = 0.9f, stiffness = 420f),
-            label = "guidedMaskAlpha",
+            durationMs = 180,
+            easing = FastOutSlowInEasing,
+            reduced = reduceMotion,
         )
-        val maskLeftState = animateFloatAsState(
+        val maskLeftState = rememberPacedFloatState(
             targetValue = maskTarget?.x ?: 0f,
-            animationSpec = if (reduceMotion) snap() else spring(dampingRatio = 0.86f, stiffness = 380f),
-            label = "guidedMaskLeft",
+            durationMs = 200,
+            easing = FastOutSlowInEasing,
+            reduced = reduceMotion,
         )
-        val maskTopState = animateFloatAsState(
+        val maskTopState = rememberPacedFloatState(
             targetValue = maskTarget?.y ?: 0f,
-            animationSpec = if (reduceMotion) snap() else spring(dampingRatio = 0.86f, stiffness = 380f),
-            label = "guidedMaskTop",
+            durationMs = 200,
+            easing = FastOutSlowInEasing,
+            reduced = reduceMotion,
         )
-        val maskRightState = animateFloatAsState(
+        val maskRightState = rememberPacedFloatState(
             targetValue = maskTarget?.right ?: 1f,
-            animationSpec = if (reduceMotion) snap() else spring(dampingRatio = 0.86f, stiffness = 380f),
-            label = "guidedMaskRight",
+            durationMs = 200,
+            easing = FastOutSlowInEasing,
+            reduced = reduceMotion,
         )
-        val maskBottomState = animateFloatAsState(
+        val maskBottomState = rememberPacedFloatState(
             targetValue = maskTarget?.bottom ?: 1f,
-            animationSpec = if (reduceMotion) snap() else spring(dampingRatio = 0.86f, stiffness = 380f),
-            label = "guidedMaskBottom",
+            durationMs = 200,
+            easing = FastOutSlowInEasing,
+            reduced = reduceMotion,
         )
 
         // CONSTRAINT: 手动缩放使用高刚度临界阻尼平滑插值，并在组合期同步快照 (anchorStartZoom, anchorStartPan)
@@ -316,7 +323,7 @@ internal fun PageSpread(
             if (isGuidedNow && zoomChanged && zoomAnchor != null) {
                 // CONSTRAINT: 同分镜格内触发带锚点缩放时，从当前渲染位置切入手动锚定模式，
                 // 与普通单页/双页共享同一套零重组像素级光标锚定管线。
-                val currentPan = if (manualPanOverride) zoomPanSync.lastPan else guidedPanAnimState.value
+                val currentPan = if (manualPanOverride) zoomPanSync.lastPan else Offset(guidedPanXState.value, guidedPanYState.value)
                 manualPanOverride = true
                 pan = currentPan
                 zoomPanSync.beginZoomTarget(
@@ -406,7 +413,7 @@ internal fun PageSpread(
                             val ly = panLimit(1f, baseContentHpxState * liveZoom, viewportHpxState)
                             if (lx > 0f || ly > 0f) {
                                 if (guidedActiveState && !manualPanOverride) {
-                                    pan = guidedPanAnimState.value
+                                    pan = Offset(guidedPanXState.value, guidedPanYState.value)
                                 }
                                 manualPanOverride = true
                                 val basePan = if (guidedActiveState) pan else zoomPanSync.lastPan
@@ -475,7 +482,7 @@ internal fun PageSpread(
                                 }
                                 liveZoomState.liveZoom
                             }
-                            // CONSTRAINT: animateFloatAsState(snap()) 的 targetValue 变更在异步 LaunchedEffect 中才生效，
+                            // CONSTRAINT: rememberPacedFloatState 的 targetValue 变更在异步节拍器协程中才生效，
                             // 松手同帧若读 zoomAnimState.value 会闪回旧倍率并引发反向锚点跳动。
                             zoomInputKindState == ReaderZoomInputKind.DRAG && !(guidedActiveState && !manualPanOverride) ->
                                 targetZoomState
@@ -488,7 +495,7 @@ internal fun PageSpread(
                         val lx = panLimit(1f, baseContentWpxState * z, viewportWpxState)
                         val ly = panLimit(1f, baseContentHpxState * z, viewportHpxState)
                         val currentPan = when {
-                            guidedActiveState && !manualPanOverride -> guidedPanAnimState.value
+                            guidedActiveState && !manualPanOverride -> Offset(guidedPanXState.value, guidedPanYState.value)
                             else -> zoomPanSync.resolveManualPan(
                                 z = z,
                                 limitX = lx,
@@ -541,7 +548,7 @@ internal fun PageSpread(
                                 } else {
                                     zoomAnimState.value
                                 }
-                                listOf(effectiveZoom, pan, guidedPanAnimState.value, latestRatio, latestPageAlignment)
+                                listOf(effectiveZoom, pan, guidedPanXState.value, guidedPanYState.value, latestRatio, latestPageAlignment)
                             }
                         }.collect { snapshot ->
                             if (snapshot == null) return@collect

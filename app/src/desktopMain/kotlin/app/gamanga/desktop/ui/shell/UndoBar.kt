@@ -33,6 +33,7 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import app.gamanga.desktop.ui.theme.softDropShadow
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -42,7 +43,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
@@ -240,12 +240,11 @@ private fun UndoBarContent(
         Modifier
             // 固定宽度（不是 widthIn）：宽度只在这里定义，文案长短不再影响条子宽度
             .width(UndoBarWidth)
-            .shadow(
-                elevation = Tokens.Elevation.Overlay,
-                shape = shape,
-                clip = false,
-                ambientColor = Color(0x14000000),
-                spotColor = Color(0x26000000),
+            .softDropShadow(
+                elevation = 16.dp,
+                cornerRadius = Tokens.Radius.Card,
+                offsetY = 4.dp,
+                color = Color(0x22000000),
             )
             .clip(shape)
             .background(Tokens.Color.BgElevatedSolid)

@@ -20,8 +20,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.LocalTextStyle
+import app.gamanga.desktop.ui.SmoothLoadingArc
+import app.gamanga.desktop.ui.theme.softDropShadow
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -33,7 +34,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.toComposeImageBitmap
@@ -298,7 +298,7 @@ private fun AboutUpdateCard(
                     },
                 ) { MixText("发布页", color = Tokens.Color.TextSecondary, fontSize = 12.5.sp) }
                 if (checkingUpdate) {
-                    CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Indicator)
+                    SmoothLoadingArc(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Indicator)
                 }
             }
             val avail = updateOutcome as? UpdateCheckOutcome.UpdateAvailable
@@ -732,7 +732,7 @@ private fun AboutEnvironmentCard(
                     },
                 ) { MixText("导出诊断包", fontSize = 12.5.sp) }
                 if (exportingDiag) {
-                    CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Indicator)
+                    SmoothLoadingArc(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Indicator)
                 }
             }
         }
@@ -777,7 +777,7 @@ private fun AboutLicensesCard() {
             Column(
                 Modifier
                     .widthIn(min = 420.dp, max = 580.dp)
-                    .shadow(24.dp, shape, clip = false, ambientColor = Color(0x18000000), spotColor = Color(0x28000000))
+                    .softDropShadow(elevation = 22.dp, cornerRadius = Tokens.Radius.Dialog, offsetY = 8.dp, color = Color(0x28000000))
                     .clip(shape)
                     .background(Tokens.Color.PanelCanvas)
                     .padding(22.dp),

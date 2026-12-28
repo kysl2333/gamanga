@@ -1,6 +1,5 @@
 package app.gamanga.desktop.ui.reader
 
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.VerticalScrollbar
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -35,7 +34,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.draw.drawBehind
+import app.gamanga.desktop.ui.theme.rememberPacedColorState
+import app.gamanga.desktop.ui.theme.softDropShadow
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.input.key.Key
@@ -163,7 +164,7 @@ internal fun ReaderGlossaryDialog(
                 .widthIn(max = 480.dp)
                 .fillMaxWidth()
                 .heightIn(max = 560.dp)
-                .shadow(Tokens.Elevation.Overlay, dialogShape)
+                .softDropShadow(Tokens.Elevation.Overlay, Tokens.Radius.Dialog)
                 .clip(dialogShape)
                 .background(Tokens.Color.PanelCanvas)
                 .onPreviewKeyEvent { ev ->
@@ -200,20 +201,20 @@ internal fun ReaderGlossaryDialog(
                 }
                 val closeInteraction = remember { MutableInteractionSource() }
                 val closeHover by closeInteraction.collectIsHoveredAsState()
-                val closeBg by animateColorAsState(
+                val closeBgState = rememberPacedColorState(
                     targetValue = if (closeHover) {
                         Tokens.Color.HoverNeutral.compositeOver(Tokens.Color.PanelCard)
                     } else {
                         Tokens.Color.PanelCard
                     },
-                    animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
-                    label = "glossaryCloseBg",
+                    durationMs = Tokens.Motion.HoverMs,
+                    reduced = reduced,
                 )
                 Box(
                     Modifier
                         .size(28.dp)
                         .clip(CircleShape)
-                        .background(closeBg)
+                        .drawBehind { drawRect(closeBgState.value) }
                         .hoverable(closeInteraction)
                         .clickable(interactionSource = closeInteraction, indication = null, onClick = onDismiss),
                     contentAlignment = Alignment.Center,
@@ -529,20 +530,20 @@ private fun GlossaryEntryRow(
 ) {
     val rowInteraction = remember { MutableInteractionSource() }
     val rowHover by rowInteraction.collectIsHoveredAsState()
-    val rowBg by animateColorAsState(
+    val rowBgState = rememberPacedColorState(
         targetValue = when {
             editing -> Tokens.Color.AccentSoft.compositeOver(Tokens.Color.PanelCanvas)
             rowHover -> Tokens.Color.HoverNeutral.compositeOver(Tokens.Color.PanelCanvas)
             else -> Tokens.Color.PanelCanvas
         },
-        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
-        label = "glossaryRowBg",
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
     )
     Row(
         Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(10.dp))
-            .background(rowBg)
+            .drawBehind { drawRect(rowBgState.value) }
             .hoverable(rowInteraction)
             .clickable(interactionSource = rowInteraction, indication = null, onClick = onToggle)
             .padding(horizontal = 10.dp, vertical = 7.dp),

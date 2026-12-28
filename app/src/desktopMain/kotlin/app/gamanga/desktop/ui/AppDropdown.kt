@@ -1,6 +1,5 @@
 package app.gamanga.desktop.ui
 
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -26,8 +25,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -42,6 +46,8 @@ import androidx.compose.ui.window.PopupProperties
 import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
+import app.gamanga.desktop.ui.theme.rememberPacedColorState
+import app.gamanga.desktop.ui.theme.softDropShadow
 
 /** 标准下拉选项条目。 */
 internal data class AppDropdownOption(
@@ -78,32 +84,48 @@ internal fun AppCompactDropdown(
     val reduceMotion = LocalReduceMotion.current
     val baseTriggerBg = triggerBackgroundColor ?: Tokens.Color.BgElevatedSolid
 
-    val triggerBg by animateColorAsState(
+    val triggerBgState = rememberPacedColorState(
         targetValue = when {
             !enabled -> baseTriggerBg.copy(alpha = 0.7f)
             expanded -> baseTriggerBg
             triggerHovered -> Tokens.Color.HoverNeutral
             else -> baseTriggerBg
         },
-        animationSpec = Tokens.Motion.tweenOrSnap(120, reduceMotion),
-        label = "dropdownTriggerBg",
+        durationMs = 120,
+        reduced = reduceMotion,
     )
-    val triggerBorder by animateColorAsState(
+    val triggerBorderState = rememberPacedColorState(
         targetValue = when {
             expanded -> Tokens.Color.Indicator.copy(alpha = 0.55f)
             triggerHovered && enabled -> Tokens.Color.TextTertiary.copy(alpha = 0.5f)
             else -> Tokens.Color.BorderHairline
         },
-        animationSpec = Tokens.Motion.tweenOrSnap(120, reduceMotion),
-        label = "dropdownTriggerBorder",
+        durationMs = 120,
+        reduced = reduceMotion,
     )
 
     Box(modifier) {
         Row(
             Modifier
                 .clip(triggerShape)
-                .background(triggerBg)
-                .then(if (showBorder) Modifier.border(1.dp, triggerBorder, triggerShape) else Modifier)
+                .drawWithCache {
+                    val sw = 1.dp.toPx()
+                    val half = sw * 0.5f
+                    val r = 8.dp.toPx()
+                    val stroke = Stroke(width = sw)
+                    onDrawBehind {
+                        drawRect(triggerBgState.value)
+                        if (showBorder) {
+                            drawRoundRect(
+                                color = triggerBorderState.value,
+                                topLeft = Offset(half, half),
+                                size = Size((size.width - sw).coerceAtLeast(0f), (size.height - sw).coerceAtLeast(0f)),
+                                cornerRadius = CornerRadius(r, r),
+                                style = stroke,
+                            )
+                        }
+                    }
+                }
                 .hoverable(triggerInteraction, enabled = enabled)
                 .clickable(enabled = enabled) { expanded = !expanded }
                 .padding(horizontal = triggerHorizontalPadding, vertical = triggerVerticalPadding),
@@ -138,12 +160,10 @@ internal fun AppCompactDropdown(
                     Modifier
                         .width(IntrinsicSize.Max)
                         .widthIn(min = 128.dp, max = 320.dp)
-                        .shadow(
+                        .softDropShadow(
                             elevation = 12.dp,
-                            shape = menuShape,
-                            clip = false,
-                            ambientColor = Color(0x1A000000),
-                            spotColor = Color(0x28000000),
+                            cornerRadius = 10.dp,
+                            color = Color(0x28000000),
                         )
                         .clip(menuShape)
                         .background(Tokens.Color.BgElevatedSolid)
@@ -172,21 +192,21 @@ private fun AppDropdownOptionRow(
     val rowHovered by rowInteraction.collectIsHoveredAsState()
     val reduceMotion = LocalReduceMotion.current
     val itemShape = RoundedCornerShape(8.dp)
-    val rowBg by animateColorAsState(
+    val rowBgState = rememberPacedColorState(
         targetValue = when {
             option.selected -> Tokens.Color.AccentSoft
             rowHovered -> Tokens.Color.HoverNeutral
             else -> Tokens.Color.HoverNeutral.copy(alpha = 0f)
         },
-        animationSpec = Tokens.Motion.tweenOrSnap(100, reduceMotion),
-        label = "dropdownOptionBg",
+        durationMs = 100,
+        reduced = reduceMotion,
     )
 
     Row(
         Modifier
             .fillMaxWidth()
             .clip(itemShape)
-            .background(rowBg)
+            .drawBehind { drawRect(rowBgState.value) }
             .hoverable(rowInteraction)
             .clickable {
                 onDismiss()

@@ -1,8 +1,6 @@
 package app.gamanga.desktop.ui
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -38,6 +36,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
+import app.gamanga.desktop.ui.theme.softDropShadow
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
@@ -58,11 +57,12 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
+import app.gamanga.desktop.core.translate.LocalOcrNativeBridge
+import app.gamanga.desktop.core.upscale.UpscaleNoticeKind
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
@@ -228,7 +228,9 @@ import app.gamanga.desktop.ui.reader.saveReaderScreenshot
 import app.gamanga.desktop.ui.reader.zoomBy
 import app.gamanga.desktop.ui.shell.LocalComposeWindow
 import app.gamanga.desktop.ui.theme.LocalReduceMotion
+import app.gamanga.desktop.ui.theme.PACED_ANIMATION_FRAME_MS
 import app.gamanga.desktop.ui.theme.Tokens
+import app.gamanga.desktop.ui.theme.rememberPacedFloatState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -546,6 +548,8 @@ fun ReaderScreen(
     var upscaleVramNoticeBanner by remember { mutableStateOf<String?>(null) }
     var upscaleDownscaleNotifiedKey by remember(mangaPrefKey) { mutableStateOf<String?>(null) }
     var upscaleVramNotifiedKey by remember(mangaPrefKey) { mutableStateOf<String?>(null) }
+    var igpuProtectionNotifiedKey by remember(mangaPrefKey) { mutableStateOf<String?>(null) }
+    var gpuSafeModeNotified by remember { mutableStateOf(false) }
     val activeUpscaleModel = if (
         upscaleSettings.pluginEnabled &&
         upscaleSettings.enabled &&
@@ -1248,28 +1252,73 @@ fun ReaderScreen(
         }
     }
     LaunchedEffect(upscaleSwitchSeq, upscaleVramNotice, activeUpscaleModel) {
-        val model = activeUpscaleModel ?: run {
-            upscaleVramNoticeBanner = null
-            upscaleVramNotifiedKey = null
-            return@LaunchedEffect
-        }
         val notice = upscaleVramNotice ?: run {
             upscaleVramNoticeBanner = null
             return@LaunchedEffect
         }
-        if (notice.model != model) return@LaunchedEffect
-        val key = "${model.id}|${notice.seq}|$upscaleSwitchSeq"
+        val model = activeUpscaleModel
+        if (notice.kind != UpscaleNoticeKind.GPU_SAFE_MODE) {
+            if (model == null) {
+                upscaleVramNoticeBanner = null
+                upscaleVramNotifiedKey = null
+                return@LaunchedEffect
+            }
+            if (notice.model != model) return@LaunchedEffect
+        }
+        val key = "${notice.model.id}|${notice.kind.name}|${notice.seq}|$upscaleSwitchSeq"
         if (upscaleVramNotifiedKey == key) return@LaunchedEffect
         upscaleVramNotifiedKey = key
         val availMb = notice.availableVramMb
-        val minMb = LocalOcrClient.requiredMinVramMb(model.range255, model.isUltraLight)
-        upscaleVramNoticeBanner = when {
-            notice.isGpuThrottled ->
+        val minMb = LocalOcrClient.requiredMinVramMb(notice.model.range255, notice.model.isUltraLight)
+        upscaleVramNoticeBanner = when (notice.kind) {
+            UpscaleNoticeKind.GPU_THROTTLED ->
                 "当前显卡运行高精度超分负载过高，已暂停以防驱动超时；建议切换「轻量（ArtCNN）」"
-            availMb != null && availMb < minMb ->
-                "当前系统可用显存不足（约 ${availMb} MB），超分辨率已自动切换为 CPU 兼容模式以防卡顿"
-            else ->
-                "当前系统显存紧张，超分辨率已自动切换为 CPU 兼容模式以防卡顿"
+            UpscaleNoticeKind.IGPU_TRANSLATE_MUTEX ->
+                "核显同时开启高精度超分与翻译，已暂停超分预读并错峰调度防驱动重置；建议切「轻量」更流畅"
+            UpscaleNoticeKind.IGPU_ON_DEMAND ->
+                "核显模式：高精度已启用 FP16 与单页温和预读，降低显存与驱动超时风险"
+            UpscaleNoticeKind.GPU_SAFE_MODE ->
+                "检测到上次显卡推理异常，已自动启用 CPU 安全模式（高精度超分已停用，可在设置中恢复）"
+            UpscaleNoticeKind.VRAM_FALLBACK -> when {
+                availMb != null && availMb < minMb ->
+                    "当前系统可用显存不足（约 ${availMb} MB），超分辨率已自动切换为 CPU 兼容模式以防卡顿"
+                else ->
+                    "当前系统显存紧张，超分辨率已自动切换为 CPU 兼容模式以防卡顿"
+            }
+        }
+    }
+    LaunchedEffect(
+        activeUpscaleModel,
+        upscaleSwitchSeq,
+        translateOpen,
+        aiSettings.enabled,
+        localOcrSettings.enabled,
+    ) {
+        if (activeUpscaleModel != UpscaleModelId.REAL_CUGAN_2X) return@LaunchedEffect
+        val isIgpu = withContext(Dispatchers.IO) { LocalOcrClient.isIntegratedGpuDetected() }
+        if (!isIgpu) return@LaunchedEffect
+        val mixedTranslate = translateOpen && aiSettings.enabled && localOcrSettings.enabled
+        val targetKind = if (mixedTranslate) {
+            UpscaleNoticeKind.IGPU_TRANSLATE_MUTEX
+        } else {
+            UpscaleNoticeKind.IGPU_ON_DEMAND
+        }
+        val key = "${targetKind.name}|$upscaleSwitchSeq"
+        if (igpuProtectionNotifiedKey == key) return@LaunchedEffect
+        igpuProtectionNotifiedKey = key
+        MangaUpscaleService.reportProtectionNotice(UpscaleModelId.REAL_CUGAN_2X, targetKind)
+    }
+    LaunchedEffect(upscaleSettings.pluginEnabled, upscaleSettings.enabled, upscaleSettings.model) {
+        if (gpuSafeModeNotified) return@LaunchedEffect
+        if (!upscaleSettings.pluginEnabled || !upscaleSettings.enabled || !upscaleSettings.model.requiresGpu) {
+            return@LaunchedEffect
+        }
+        val safeMode = withContext(Dispatchers.IO) {
+            LocalOcrNativeBridge.gpuSentinel.isCpuSafeMode()
+        }
+        if (safeMode) {
+            gpuSafeModeNotified = true
+            MangaUpscaleService.reportProtectionNotice(upscaleSettings.model, UpscaleNoticeKind.GPU_SAFE_MODE)
         }
     }
     LaunchedEffect(upscaleDownscaleNotice) {
@@ -1280,7 +1329,7 @@ fun ReaderScreen(
     }
     LaunchedEffect(upscaleVramNoticeBanner) {
         if (upscaleVramNoticeBanner != null) {
-            delay(3_200L)
+            delay(3_800L)
             upscaleVramNoticeBanner = null
         }
     }
@@ -1341,17 +1390,23 @@ fun ReaderScreen(
         }
         scheduleTranslatePages(readyCurrent, needPrefetch, bypassCache = false, cfg = aiSettings)
     }
+    val translateActiveForUpscale = translateOpen && aiSettings.enabled && localOcrSettings.enabled
     LaunchedEffect(
         visibleTranslatePages,
         activeUpscaleModel,
         upscaleSettings.gpuAcceleration,
         upscaleRevision,
         upscaleVramNotice,
+        translateActiveForUpscale,
         settings.mode,
         chapter?.id,
         pages,
     ) {
         val model = activeUpscaleModel ?: run {
+            MangaUpscaleService.cancelPrefetchJobs()
+            return@LaunchedEffect
+        }
+        if (MangaUpscaleService.isPrefetchBlocked(model, translateActive = translateActiveForUpscale)) {
             MangaUpscaleService.cancelPrefetchJobs()
             return@LaunchedEffect
         }
@@ -1362,12 +1417,12 @@ fun ReaderScreen(
         withContext(Dispatchers.IO) { LocalOcrClient.isIntegratedGpuDetected() }
         delay(if (allowTiling) 120L else 60L)
         // CONSTRAINT: 监听 ImageCache.decodeVersion 与超分状态变化，原图就绪即补齐后续预超分；
-        // 核显高精度模式等当前可见页全部就绪后再串行温和预取 1 页（无熔断冷却时），避免争抢当前页并提前备好下一页。
+        // 核显高精度模式在非翻译态等当前可见页全部就绪后串行温和预取 1 页，开启翻译或触发熔断即暂停预读。
         kotlinx.coroutines.flow.combine(
             ImageCache.decodeVersion,
             MangaUpscaleService.pageStatus,
         ) { decodeVer, _ -> decodeVer }.conflate().collect {
-            if (MangaUpscaleService.isPrefetchBlocked(model)) {
+            if (MangaUpscaleService.isPrefetchBlocked(model, translateActive = translateActiveForUpscale)) {
                 MangaUpscaleService.cancelPrefetchJobs()
                 return@collect
             }
@@ -3264,12 +3319,12 @@ fun ReaderScreen(
                             ?.let { it.width.toFloat() / it.height }
                             ?: learnedRatio.takeIf { it > 0f }
                             ?: 0.7f
-                        // CONSTRAINT: 条漫缩放使用 Animatable 驱动平滑插值，在动画帧回调中补偿主/副轴滚动；
-                        // 严禁在 SideEffect 中调用 LazyListState.dispatchRawDelta，避免 applyChanges 期间触发
-                        // SubcomposeLayout 重入组合导致 ComposeRuntimeError (pending composition has not been applied)。
+                        // CONSTRAINT: 条漫缩放以 20ms (~50 FPS) 节流指数插值驱动，并在协程步进内补偿主/副轴滚动；
+                        // 避免高刷屏 144~240Hz Animatable 逐帧触发布局重排与 Mitchell 双三次大图重绘，同时严禁在 SideEffect 中调用
+                        // LazyListState.dispatchRawDelta，防止 applyChanges 期间 SubcomposeLayout 重入组合崩溃。
                         val reduceMotionVertical = LocalReduceMotion.current
-                        val verticalZoomAnim = remember { Animatable(settings.zoom) }
-                        val displayVerticalZoom = verticalZoomAnim.value
+                        val verticalZoomState = remember { mutableFloatStateOf(settings.zoom) }
+                        val displayVerticalZoom = verticalZoomState.floatValue
                         val fitWidth = fitHeightColumnWidth(maxWidth.value, maxHeight.value, ratio)
                         val targetWidth = (fitWidth * displayVerticalZoom).dp
                         val targetHeight = (maxHeight.value * displayVerticalZoom).dp
@@ -3355,28 +3410,35 @@ fun ReaderScreen(
                                 crossScroll.scrollTo(0)
                                 crossScrollCentered = false
                                 pendingCrossTarget = null
-                                verticalZoomAnim.snapTo(target)
+                                verticalZoomState.floatValue = target
                                 verticalZoomSync.reset(target, 0)
                                 lastQuarterTurn[0] = quarterTurn
                                 return@LaunchedEffect
                             }
-                            if (reduceMotionVertical) {
-                                verticalZoomAnim.snapTo(target)
-                                applyVerticalZoomScroll(verticalZoomAnim.value)
-                            } else if (abs(verticalZoomAnim.value - target) > 0.0005f) {
-                                val spec = when (latestZoomInputKind) {
-                                    app.gamanga.desktop.ui.reader.ReaderZoomInputKind.DRAG ->
-                                        spring(dampingRatio = 1.0f, stiffness = 2400f, visibilityThreshold = 0.001f)
-                                    app.gamanga.desktop.ui.reader.ReaderZoomInputKind.WHEEL ->
-                                        spring(dampingRatio = 1.0f, stiffness = 260f, visibilityThreshold = 0.0005f)
-                                    else ->
-                                        spring(dampingRatio = 1.0f, stiffness = 420f, visibilityThreshold = 0.001f)
+                            if (reduceMotionVertical || latestZoomInputKind == app.gamanga.desktop.ui.reader.ReaderZoomInputKind.DRAG) {
+                                verticalZoomState.floatValue = target
+                                applyVerticalZoomScroll(target)
+                            } else if (abs(verticalZoomState.floatValue - target) > 0.001f) {
+                                val tau = when (latestZoomInputKind) {
+                                    app.gamanga.desktop.ui.reader.ReaderZoomInputKind.WHEEL -> 0.048f
+                                    else -> 0.036f
                                 }
-                                verticalZoomAnim.animateTo(targetValue = target, animationSpec = spec) {
-                                    applyVerticalZoomScroll(value)
+                                var lastNanos = System.nanoTime()
+                                while (abs(verticalZoomState.floatValue - target) > 0.001f) {
+                                    delay(PACED_ANIMATION_FRAME_MS)
+                                    val now = System.nanoTime()
+                                    val dt = ((now - lastNanos) / 1_000_000_000f).coerceIn(0.004f, 0.064f)
+                                    lastNanos = now
+                                    val cur = verticalZoomState.floatValue
+                                    val alpha = 1f - kotlin.math.exp(-dt / tau)
+                                    val next = cur + (target - cur) * alpha
+                                    val snapped = if (abs(target - next) <= 0.001f) target else next
+                                    verticalZoomState.floatValue = snapped
+                                    applyVerticalZoomScroll(snapped)
+                                    if (snapped == target) break
                                 }
                             } else {
-                                verticalZoomSync.prevZoom = verticalZoomAnim.value
+                                verticalZoomSync.prevZoom = verticalZoomState.floatValue
                                 verticalZoomSync.recordCrossScrollObserved(crossScroll.value)
                             }
                         }
@@ -4084,16 +4146,15 @@ fun ReaderScreen(
         val bottomPanelOpen = chromeVisible && (settingsOpen || chaptersOpen)
 
         if (hasBottomBubble) {
-            val bubbleBottomPadding by androidx.compose.animation.core.animateDpAsState(
+            val bubbleBottomPaddingState = rememberPacedFloatState(
                 targetValue = when {
-                    chromeVisible && autoScrollBarVisible -> ReaderBottomInset + 104.dp
-                    chromeVisible && seekBarVisible -> ReaderBottomInset + 94.dp
-                    chromeVisible -> ReaderBottomInset + 52.dp
-                    autoScrollBarVisible -> ReaderBottomInset + 48.dp
-                    else -> ReaderBottomInset
+                    chromeVisible && autoScrollBarVisible -> ReaderBottomInset.value + 104f
+                    chromeVisible && seekBarVisible -> ReaderBottomInset.value + 94f
+                    chromeVisible -> ReaderBottomInset.value + 52f
+                    autoScrollBarVisible -> ReaderBottomInset.value + 48f
+                    else -> ReaderBottomInset.value
                 },
-                animationSpec = tween(chromeAnimMs),
-                label = "readerBubbleBottomPadding",
+                durationMs = chromeAnimMs,
             )
             ReaderBottomNoticeBubble(
                 screenshotToastPath = screenshotToastPath,
@@ -4127,7 +4188,7 @@ fun ReaderScreen(
                 } else {
                     Modifier
                         .align(Alignment.BottomCenter)
-                        .padding(bottom = bubbleBottomPadding)
+                        .graphicsLayer { translationY = -bubbleBottomPaddingState.value.dp.toPx() }
                 },
             )
         }
@@ -4411,7 +4472,12 @@ private fun ReaderBottomNoticeBubble(
 ) {
     val bubbleShape = RoundedCornerShape(Tokens.Radius.Capsule)
     val bubbleModifier = modifier
-        .shadow(Tokens.Elevation.Overlay, bubbleShape, clip = false)
+        .softDropShadow(
+            elevation = 14.dp,
+            cornerRadius = Tokens.Radius.Capsule,
+            offsetY = 4.dp,
+            color = androidx.compose.ui.graphics.Color(0x22000000),
+        )
         .clip(bubbleShape)
         .background(Tokens.Color.ReaderSurface)
         .border(1.dp, Tokens.Color.ReaderSurfaceBorder, bubbleShape)

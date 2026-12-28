@@ -7,7 +7,6 @@ import androidx.compose.animation.core.Easing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.FiniteAnimationSpec
 import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -521,14 +520,16 @@ fun Modifier.pressScale(
 } else {
     composed {
         val pressed by interactionSource.collectIsPressedAsState()
-        val scale by animateFloatAsState(
+        val scaleState = rememberPacedFloatState(
             targetValue = if (pressed) pressedScale else 1f,
-            animationSpec = tween(Tokens.Motion.PressMs, easing = FastOutSlowInEasing),
-            label = "pressScale",
+            durationMs = Tokens.Motion.PressMs,
+            easing = FastOutSlowInEasing,
+            reduced = false,
         )
         graphicsLayer {
-            scaleX = scale
-            scaleY = scale
+            val s = scaleState.value
+            scaleX = s
+            scaleY = s
         }
     }
 }

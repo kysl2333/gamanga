@@ -4,6 +4,9 @@ import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.Tokens
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.pressScale
+import app.gamanga.desktop.ui.theme.rememberPacedColorState
+import app.gamanga.desktop.ui.theme.rememberPacedFloatState
+import app.gamanga.desktop.ui.theme.softDropShadow
 import app.gamanga.desktop.ui.shell.DockIcons
 import app.gamanga.desktop.ui.shell.TextAction
 import app.gamanga.desktop.ui.shell.DockReservedHeight
@@ -18,8 +21,6 @@ import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.ui.composed
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.shape.CircleShape
@@ -30,9 +31,9 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Icon
-import androidx.compose.material3.Surface
 
 import androidx.compose.foundation.VerticalScrollbar
 import androidx.compose.foundation.layout.Arrangement
@@ -651,16 +652,16 @@ private fun ConcurrencyStepButton(symbol: String, enabled: Boolean, onClick: () 
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val reduced = LocalReduceMotion.current
-    val bg by animateColorAsState(
+    val bgState = rememberPacedColorState(
         targetValue = if (hovered && enabled) Tokens.Color.HoverNeutral else Tokens.Color.HoverNeutral.copy(alpha = 0f),
-        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
-        label = "concurrencyStepBg",
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
     )
     Box(
         Modifier
             .size(24.dp)
             .clip(CircleShape)
-            .background(bg)
+            .drawBehind { drawRect(bgState.value) }
             .hoverable(interaction, enabled = enabled)
             .clickable(interactionSource = interaction, indication = null, enabled = enabled, onClick = onClick),
         contentAlignment = Alignment.Center,
@@ -772,32 +773,30 @@ private fun DownloadIconAction(
     val effectiveIdle = if (danger) Tokens.Color.Danger.copy(alpha = 0.85f) else idleTint
     val effectiveHover = if (danger) Tokens.Color.Danger else hoverTint
     // CONSTRAINT: 零透明端必须使用同色系 alpha = 0f，禁止 Color.Transparent，避免悬停过渡闪灰。
-    val bg by animateColorAsState(
+    val bgState = rememberPacedColorState(
         targetValue = when {
             hovered && danger -> Tokens.Color.DangerSoft
             hovered -> Tokens.Color.HoverNeutral
             danger -> Tokens.Color.DangerSoft.copy(alpha = 0f)
             else -> Tokens.Color.HoverNeutral.copy(alpha = 0f)
         },
-        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
-        label = "downloadIconActionBg",
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
     )
-    val tint by animateColorAsState(
+    val tint by rememberPacedColorState(
         targetValue = if (hovered) effectiveHover else effectiveIdle,
-        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
-        label = "downloadIconActionTint",
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
     )
     TooltipArea(
         tooltip = {
-            Surface(
-                shadowElevation = 4.dp,
-                shape = RoundedCornerShape(Tokens.Radius.Control),
-                color = Tokens.Color.BgElevatedSolid,
-                modifier = Modifier.border(
-                    1.dp,
-                    Tokens.Color.BorderHairline,
-                    RoundedCornerShape(Tokens.Radius.Control),
-                ),
+            val tipShape = RoundedCornerShape(Tokens.Radius.Control)
+            Box(
+                modifier = Modifier
+                    .softDropShadow(elevation = 4.dp, cornerRadius = Tokens.Radius.Control)
+                    .clip(tipShape)
+                    .background(Tokens.Color.BgElevatedSolid)
+                    .border(1.dp, Tokens.Color.BorderHairline, tipShape),
             ) {
                 Text(
                     text = tooltip,
@@ -814,7 +813,7 @@ private fun DownloadIconAction(
                 .size(32.dp)
                 .pressScale(interaction, reduced)
                 .clip(RoundedCornerShape(Tokens.Radius.Control))
-                .background(bg)
+                .drawBehind { drawRect(bgState.value) }
                 .hoverable(interaction)
                 .semantics { contentDescription = semanticLabel; onClick { onClick(); true } }
                 .primaryClick(interactionSource = interaction, onClick = onClick),
@@ -842,7 +841,7 @@ private fun DownloadQueueControlButton(
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val reduced = LocalReduceMotion.current
-    val bg by animateColorAsState(
+    val bgState = rememberPacedColorState(
         targetValue = when {
             !enabled -> Tokens.Color.BgSunken.copy(alpha = 0.6f)
             accent && hovered -> Tokens.Color.AccentHover
@@ -850,8 +849,8 @@ private fun DownloadQueueControlButton(
             hovered -> Tokens.Color.HoverNeutral.compositeOver(Tokens.Color.BgElevatedSolid)
             else -> Tokens.Color.BgElevatedSolid
         },
-        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
-        label = "downloadQueueControlBg",
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
     )
     val fg = when {
         !enabled -> Tokens.Color.TextTertiary
@@ -862,15 +861,13 @@ private fun DownloadQueueControlButton(
     val borderColor = if (accent && enabled) Tokens.Color.Indicator else Tokens.Color.BorderHairline
     TooltipArea(
         tooltip = {
-            Surface(
-                shadowElevation = 4.dp,
-                shape = RoundedCornerShape(Tokens.Radius.Control),
-                color = Tokens.Color.BgElevatedSolid,
-                modifier = Modifier.border(
-                    1.dp,
-                    Tokens.Color.BorderHairline,
-                    RoundedCornerShape(Tokens.Radius.Control),
-                ),
+            val tipShape = RoundedCornerShape(Tokens.Radius.Control)
+            Box(
+                modifier = Modifier
+                    .softDropShadow(elevation = 4.dp, cornerRadius = Tokens.Radius.Control)
+                    .clip(tipShape)
+                    .background(Tokens.Color.BgElevatedSolid)
+                    .border(1.dp, Tokens.Color.BorderHairline, tipShape),
             ) {
                 Text(
                     text = label,
@@ -887,7 +884,7 @@ private fun DownloadQueueControlButton(
                 .height(30.dp)
                 .then(if (enabled) Modifier.pressScale(interaction, reduced) else Modifier)
                 .clip(RoundedCornerShape(Tokens.Radius.Control))
-                .background(bg)
+                .drawBehind { drawRect(bgState.value) }
                 .border(1.dp, borderColor, RoundedCornerShape(Tokens.Radius.Control))
                 .hoverable(interaction, enabled = enabled)
                 .then(if (enabled) Modifier.primaryClick(interactionSource = interaction, onClick = onClick) else Modifier)
@@ -1022,10 +1019,10 @@ internal fun DownloadGroupHeader(
         }
     }
     val reduced = LocalReduceMotion.current
-    val chevronRotation by animateFloatAsState(
+    val chevronRotation by rememberPacedFloatState(
         targetValue = if (expanded) 180f else 0f,
-        animationSpec = Tokens.Motion.tweenOrSnap(180, reduced),
-        label = "downloadGroupChevron",
+        durationMs = 180,
+        reduced = reduced,
     )
     Row(
         Modifier
@@ -1094,15 +1091,13 @@ internal fun DownloadGroupHeader(
                 if (hasDownloading) {
                     TooltipArea(
                         tooltip = {
-                            Surface(
-                                shadowElevation = 4.dp,
-                                shape = RoundedCornerShape(Tokens.Radius.Control),
-                                color = Tokens.Color.BgElevatedSolid,
-                                modifier = Modifier.border(
-                                    1.dp,
-                                    Tokens.Color.BorderHairline,
-                                    RoundedCornerShape(Tokens.Radius.Control),
-                                ),
+                            val tipShape = RoundedCornerShape(Tokens.Radius.Control)
+                            Box(
+                                modifier = Modifier
+                                    .softDropShadow(elevation = 4.dp, cornerRadius = Tokens.Radius.Control)
+                                    .clip(tipShape)
+                                    .background(Tokens.Color.BgElevatedSolid)
+                                    .border(1.dp, Tokens.Color.BorderHairline, tipShape),
                             ) {
                                 Text(
                                     text = "正在下载",
@@ -1134,15 +1129,13 @@ internal fun DownloadGroupHeader(
                 if (hasPaused) {
                     TooltipArea(
                         tooltip = {
-                            Surface(
-                                shadowElevation = 4.dp,
-                                shape = RoundedCornerShape(Tokens.Radius.Control),
-                                color = Tokens.Color.BgElevatedSolid,
-                                modifier = Modifier.border(
-                                    1.dp,
-                                    Tokens.Color.BorderHairline,
-                                    RoundedCornerShape(Tokens.Radius.Control),
-                                ),
+                            val tipShape = RoundedCornerShape(Tokens.Radius.Control)
+                            Box(
+                                modifier = Modifier
+                                    .softDropShadow(elevation = 4.dp, cornerRadius = Tokens.Radius.Control)
+                                    .clip(tipShape)
+                                    .background(Tokens.Color.BgElevatedSolid)
+                                    .border(1.dp, Tokens.Color.BorderHairline, tipShape),
                             ) {
                                 Text(
                                     text = "有已暂停的章节",
@@ -1231,9 +1224,10 @@ internal fun DownloadTaskCard(
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val reduced = LocalReduceMotion.current
-    val lift = animateFloatAsState(
+    val lift = rememberPacedFloatState(
         targetValue = if (hovered && !reduced) -2f else 0f,
-        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
     )
     val active = task.status == DownloadStatus.DOWNLOADING
     val failed = task.status == DownloadStatus.FAILED

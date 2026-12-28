@@ -1,6 +1,5 @@
 package app.gamanga.desktop.ui.library
 
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.TooltipArea
 import androidx.compose.foundation.TooltipPlacement
@@ -40,6 +39,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
@@ -65,6 +65,7 @@ import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
 import app.gamanga.desktop.ui.theme.pressScale
+import app.gamanga.desktop.ui.theme.rememberPacedColorState
 import kotlin.math.min
 
 /** 主页标签与智能合集筛选抽屉开关按钮（白底纯图标 + 激活态仅图标变色 + 水滴提示气泡）。 */
@@ -150,7 +151,7 @@ internal fun LibraryFilterDrawer(
     val isBrightDrawer = !Tokens.Color.IsDark && Tokens.Color.PanelCanvas == Tokens.Color.BgBase
     val drawerBg = if (isBrightDrawer) Tokens.Color.PanelCard else Tokens.Color.PanelCanvas
     val drawerCardBg = if (isBrightDrawer) Tokens.Color.BgBase else Tokens.Color.PanelCard
-    // CONSTRAINT: 悬停色参与 animateColorAsState 与实色底互插值，浅色下须预合成成实色（alpha = 1f），
+    // CONSTRAINT: 悬停色参与 rememberPacedColorState 与实色底互插值，浅色下须预合成成实色（alpha = 1f），
     // 避免半透明纯黑与亮色实底在 Oklab 过渡中段产生暗灰闪烁。
     val drawerHoverBg = if (Tokens.Color.IsDark) {
         Tokens.Color.HoverNeutral
@@ -238,10 +239,10 @@ internal fun LibraryFilterDrawer(
                 }
                 val closeInteraction = remember { MutableInteractionSource() }
                 val closeHovered by closeInteraction.collectIsHoveredAsState()
-                val closeBg by animateColorAsState(
+                val closeBgState = rememberPacedColorState(
                     targetValue = if (closeHovered) drawerHoverBg else drawerHoverBg.copy(alpha = 0f),
-                    animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
-                    label = "drawerCloseBg",
+                    durationMs = Tokens.Motion.HoverMs,
+                    reduced = reduced,
                 )
                 TooltipArea(
                     tooltip = { OrgTooltipBubble("收起筛选栏") },
@@ -253,7 +254,7 @@ internal fun LibraryFilterDrawer(
                             .size(28.dp)
                             .pressScale(closeInteraction, reduced)
                             .clip(CircleShape)
-                            .background(closeBg)
+                            .drawBehind { drawRect(closeBgState.value) }
                             .hoverable(closeInteraction)
                             .clickable(interactionSource = closeInteraction, indication = null, onClick = onClose),
                         contentAlignment = Alignment.Center,

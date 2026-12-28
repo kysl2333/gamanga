@@ -1,8 +1,5 @@
 package app.gamanga.desktop.ui.common
 
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.VerticalScrollbar
 import androidx.compose.foundation.background
@@ -40,8 +37,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
+import app.gamanga.desktop.ui.SmoothLoadingArc
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -60,7 +57,7 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.compositeOver
@@ -91,8 +88,12 @@ import app.gamanga.desktop.source.naturalCompare
 import app.gamanga.desktop.ui.ImageCache
 import app.gamanga.desktop.ui.shell.DockIcons
 import app.gamanga.desktop.ui.theme.AppFont
+import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
+import app.gamanga.desktop.ui.theme.rememberPacedColorState
+import app.gamanga.desktop.ui.theme.rememberPacedFloatState
+import app.gamanga.desktop.ui.theme.softDropShadow
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -238,12 +239,10 @@ fun AppFileDialog(
                     )
                     .width(width)
                     .height(height)
-                    .shadow(
+                    .softDropShadow(
                         elevation = 28.dp,
-                        shape = shape,
-                        clip = false,
-                        ambientColor = Color(0x0E000000),
-                        spotColor = Color(0x1C000000),
+                        cornerRadius = Tokens.Radius.Drawer,
+                        color = Color(0x1C000000),
                     )
                     .clip(shape)
                     .background(Tokens.Color.BgElevatedSolid)
@@ -883,7 +882,7 @@ private fun AppFileDialogBody(
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                CircularProgressIndicator(
+                                SmoothLoadingArc(
                                     modifier = Modifier.size(20.dp),
                                     strokeWidth = 2.dp,
                                     color = Tokens.Color.Indicator,
@@ -1225,20 +1224,20 @@ private fun EntryGridCard(
     }
     var lastClickAt by remember(entry.absolutePath) { mutableStateOf(0L) }
     val shape = RoundedCornerShape(10.dp)
-    val bg by animateColorAsState(
+    val bgState = rememberPacedColorState(
         targetValue = when {
             selected -> Tokens.Color.AccentSoft
             hovered -> Tokens.Color.BgElevatedSolid
             else -> Tokens.Color.BgElevatedSolid.copy(alpha = 0.72f)
         },
-        animationSpec = tween(140),
-        label = "gridCardBg",
+        durationMs = 140,
+        reduced = LocalReduceMotion.current,
     )
 
     Column(
         Modifier
             .clip(shape)
-            .background(bg)
+            .drawBehind { drawRect(bgState.value) }
             .border(
                 width = if (selected) 1.5.dp else 1.dp,
                 color = if (selected) Tokens.Color.Indicator else Tokens.Color.BorderHairline,
@@ -1303,14 +1302,14 @@ private fun EntryListRow(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    val bg by animateColorAsState(
+    val bgState = rememberPacedColorState(
         targetValue = when {
             selected -> Tokens.Color.AccentSoft
             hovered -> Tokens.Color.BgElevatedSolid
             else -> Tokens.Color.BgElevatedSolid.copy(alpha = 0f)
         },
-        animationSpec = tween(140),
-        label = "listRowBg",
+        durationMs = 140,
+        reduced = LocalReduceMotion.current,
     )
     var lastClickAt by remember(entry.absolutePath) { mutableStateOf(0L) }
     val dateFmt = remember { SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.ROOT) }
@@ -1321,7 +1320,7 @@ private fun EntryListRow(
             .height(36.dp)
             .padding(vertical = 1.dp)
             .clip(RoundedCornerShape(8.dp))
-            .background(bg)
+            .drawBehind { drawRect(bgState.value) }
             .hoverable(interaction)
             .clickable(
                 interactionSource = interaction,
@@ -1376,21 +1375,21 @@ private fun EntryListRow(
 private fun SidebarPlaceRow(place: QuickPlace, active: Boolean, onClick: () -> Unit) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    val bg by animateColorAsState(
+    val bgState = rememberPacedColorState(
         targetValue = when {
             active -> Tokens.Color.BgElevatedSolid
             hovered -> Tokens.Color.BgElevatedSolid.copy(alpha = 0.65f)
             else -> Tokens.Color.BgElevatedSolid.copy(alpha = 0f)
         },
-        animationSpec = tween(Tokens.Motion.HoverMs),
-        label = "placeBg",
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = LocalReduceMotion.current,
     )
     Row(
         Modifier
             .fillMaxWidth()
             .padding(horizontal = Tokens.Space.Sm, vertical = 1.5.dp)
             .clip(RoundedCornerShape(8.dp))
-            .background(bg)
+            .drawBehind { drawRect(bgState.value) }
             .hoverable(interaction)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 7.dp),
@@ -1498,19 +1497,19 @@ private fun SmallTextChip(text: String, onClick: () -> Unit) {
 private fun SegmentTab(label: String, selected: Boolean, enabled: Boolean, onClick: () -> Unit) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    val bg by animateColorAsState(
+    val bgState = rememberPacedColorState(
         targetValue = when {
             selected -> Tokens.Color.Accent
             hovered && enabled -> Tokens.Color.HoverNeutral
             else -> Tokens.Color.HoverNeutral.copy(alpha = 0f)
         },
-        animationSpec = tween(Tokens.Motion.HoverMs),
-        label = "segBg",
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = LocalReduceMotion.current,
     )
     Box(
         Modifier
             .clip(RoundedCornerShape(7.dp))
-            .background(bg)
+            .drawBehind { drawRect(bgState.value) }
             .hoverable(interaction, enabled = enabled)
             .clickable(interactionSource = interaction, indication = null, enabled = enabled, onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 5.dp),
@@ -1563,12 +1562,13 @@ private fun DialogButton(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    val scale by animateFloatAsState(
+    val reduceMotion = LocalReduceMotion.current
+    val scaleState = rememberPacedFloatState(
         targetValue = if (hovered && enabled) 1.02f else 1f,
-        animationSpec = tween(120),
-        label = "dlgBtnScale",
+        durationMs = 120,
+        reduced = reduceMotion,
     )
-    val bg by animateColorAsState(
+    val bgState = rememberPacedColorState(
         targetValue = when {
             !enabled -> Tokens.Color.BgSunken
             primary && hovered -> Tokens.Color.AccentHover
@@ -1576,15 +1576,15 @@ private fun DialogButton(
             hovered -> Tokens.Color.HoverNeutral.compositeOver(Tokens.Color.BgElevatedSolid)
             else -> Tokens.Color.BgElevatedSolid
         },
-        animationSpec = tween(Tokens.Motion.HoverMs),
-        label = "dlgBtnBg",
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduceMotion,
     )
     Box(
         Modifier
-            .graphicsLayer { scaleX = scale; scaleY = scale }
+            .graphicsLayer { val s = scaleState.value; scaleX = s; scaleY = s }
             .height(36.dp)
             .clip(RoundedCornerShape(Tokens.Radius.Control))
-            .background(bg)
+            .drawBehind { drawRect(bgState.value) }
             .border(
                 1.dp,
                 if (primary && enabled) Color.Transparent else Tokens.Color.BorderHairline,

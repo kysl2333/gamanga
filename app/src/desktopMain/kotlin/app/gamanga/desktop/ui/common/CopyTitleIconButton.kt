@@ -1,6 +1,5 @@
 package app.gamanga.desktop.ui.common
 
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
@@ -29,7 +28,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -55,6 +54,8 @@ import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
 import app.gamanga.desktop.ui.theme.pressScale
+import app.gamanga.desktop.ui.theme.rememberPacedColorState
+import app.gamanga.desktop.ui.theme.softDropShadow
 import kotlinx.coroutines.delay
 import java.awt.Toolkit
 import java.awt.datatransfer.StringSelection
@@ -97,27 +98,20 @@ fun CopyTitleIconButton(
         true
     }.getOrDefault(false)
 
-    val checkSwap by animateFloatAsState(
+    val checkSwapState = animateFloatAsState(
         targetValue = if (copied) 1f else 0f,
-        animationSpec = if (reduced) {
-            snap()
-        } else {
-            spring(
-                dampingRatio = 0.62f,
-                stiffness = Spring.StiffnessMediumLow,
-            )
-        },
+        animationSpec = if (reduced) snap() else spring(dampingRatio = 0.62f, stiffness = Spring.StiffnessMediumLow),
         label = "copyTitleCheckSwap",
     )
     // CONSTRAINT: 零透明端必须使用 HoverNeutral.copy(alpha = 0f)，禁止 Color.Transparent 防闪灰。
-    val bgColor by animateColorAsState(
+    val bgColorState = rememberPacedColorState(
         targetValue = when {
             copied -> Tokens.Color.Success
             active -> Tokens.Color.HoverNeutral
             else -> Tokens.Color.HoverNeutral.copy(alpha = 0f)
         },
-        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
-        label = "copyTitleBg",
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
     )
     LaunchedEffect(copied) {
         if (copied) {
@@ -137,7 +131,7 @@ fun CopyTitleIconButton(
             ) {
                 Box(
                     Modifier
-                        .shadow(6.dp, bubbleShape, clip = false)
+                        .softDropShadow(6.dp, 6.dp)
                         .clip(bubbleShape)
                         .background(bubbleBg)
                         .border(1.dp, Tokens.Color.BorderHairline, bubbleShape)
@@ -158,7 +152,7 @@ fun CopyTitleIconButton(
                 .size(buttonSize)
                 .pressScale(interaction, reduced)
                 .clip(buttonShape)
-                .background(bgColor)
+                .drawBehind { drawRect(bgColorState.value) }
                 .then(
                     if (focused && !copied) Modifier.border(1.dp, Tokens.Color.Indicator, buttonShape)
                     else Modifier
@@ -201,38 +195,36 @@ fun CopyTitleIconButton(
                 },
             contentAlignment = Alignment.Center,
         ) {
-            if (checkSwap < 0.99f) {
-                Icon(
-                    imageVector = DockIcons.Copy,
-                    contentDescription = null,
-                    tint = if (active) Tokens.Color.TextPrimary else Tokens.Color.TextTertiary,
-                    modifier = Modifier
-                        .size(iconSize)
-                        .graphicsLayer {
-                            alpha = (1f - checkSwap).coerceIn(0f, 1f)
-                            val s = 1f - 0.35f * checkSwap
-                            scaleX = s
-                            scaleY = s
-                            rotationZ = -70f * checkSwap
-                        },
-                )
-            }
-            if (checkSwap > 0.01f) {
-                Icon(
-                    imageVector = DockIcons.Check,
-                    contentDescription = null,
-                    tint = Color.White,
-                    modifier = Modifier
-                        .size(iconSize)
-                        .graphicsLayer {
-                            alpha = checkSwap.coerceIn(0f, 1f)
-                            val s = 0.55f + 0.45f * checkSwap
-                            scaleX = s
-                            scaleY = s
-                            rotationZ = 80f * (1f - checkSwap)
-                        },
-                )
-            }
+            Icon(
+                imageVector = DockIcons.Copy,
+                contentDescription = null,
+                tint = if (active) Tokens.Color.TextPrimary else Tokens.Color.TextTertiary,
+                modifier = Modifier
+                    .size(iconSize)
+                    .graphicsLayer {
+                        val swap = checkSwapState.value
+                        alpha = (1f - swap).coerceIn(0f, 1f)
+                        val s = 1f - 0.35f * swap
+                        scaleX = s
+                        scaleY = s
+                        rotationZ = -70f * swap
+                    },
+            )
+            Icon(
+                imageVector = DockIcons.Check,
+                contentDescription = null,
+                tint = Color.White,
+                modifier = Modifier
+                    .size(iconSize)
+                    .graphicsLayer {
+                        val swap = checkSwapState.value
+                        alpha = swap.coerceIn(0f, 1f)
+                        val s = 0.55f + 0.45f * swap
+                        scaleX = s
+                        scaleY = s
+                        rotationZ = 80f * (1f - swap)
+                    },
+            )
         }
     }
 }

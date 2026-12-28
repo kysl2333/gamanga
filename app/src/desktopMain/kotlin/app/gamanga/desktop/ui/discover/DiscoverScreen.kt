@@ -1,6 +1,5 @@
 package app.gamanga.desktop.ui.discover
 
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -36,8 +35,12 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import app.gamanga.desktop.ui.SmoothLoadingArc
+import app.gamanga.desktop.ui.theme.rememberPacedColorState
+import app.gamanga.desktop.ui.theme.rememberPacedFloatState
+import app.gamanga.desktop.ui.theme.softAnimatedDropShadow
+import app.gamanga.desktop.ui.theme.softDropShadow
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -55,7 +58,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -519,7 +522,7 @@ fun DiscoverScreen(
                                     horizontalArrangement = Arrangement.Center,
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    CircularProgressIndicator(
+                                    SmoothLoadingArc(
                                         modifier = Modifier.size(18.dp),
                                         strokeWidth = 2.dp,
                                         color = Tokens.Color.Indicator,
@@ -719,12 +722,11 @@ private fun DiscoverHeaderRow(
             val pillBarShape = RoundedCornerShape(Tokens.Radius.Capsule)
             Box(
                 modifier = barMod
-                    .shadow(
-                        elevation = 4.dp,
-                        shape = pillBarShape,
-                        clip = false,
-                        ambientColor = Color(0x0C000000),
-                        spotColor = Color(0x12000000),
+                    .softDropShadow(
+                        elevation = 6.dp,
+                        cornerRadius = Tokens.Radius.Capsule,
+                        offsetY = 2.dp,
+                        color = Color(0x14000000),
                     )
                     .clip(pillBarShape)
                     .background(Tokens.Color.BgElevatedSolid)
@@ -1232,12 +1234,11 @@ private fun HeroAccentBentoCard(
 
     Column(
         modifier = modifier
-            .shadow(
-                elevation = 8.dp,
-                shape = shape,
-                clip = false,
-                ambientColor = accentBg.copy(alpha = 0.22f),
-                spotColor = accentBg.copy(alpha = 0.28f),
+            .softDropShadow(
+                elevation = 10.dp,
+                cornerRadius = BentoCardRadius,
+                offsetY = 3.dp,
+                color = accentBg.copy(alpha = 0.24f),
             )
             .clip(shape)
             .background(accentBg)
@@ -1862,12 +1863,11 @@ private fun BentoSurfaceCard(
     val shape = RoundedCornerShape(BentoCardRadius)
     Column(
         modifier = modifier
-            .shadow(
-                elevation = 4.dp,
-                shape = shape,
-                clip = false,
-                ambientColor = Color(0x0B000000),
-                spotColor = Color(0x12000000),
+            .softDropShadow(
+                elevation = 6.dp,
+                cornerRadius = BentoCardRadius,
+                offsetY = 2.dp,
+                color = Color(0x12000000),
             )
             .clip(shape)
             .background(Tokens.Color.BgElevatedSolid)
@@ -1917,6 +1917,10 @@ private fun BentoMiniCoverCard(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
+    val hoverProgressState = rememberPacedFloatState(
+        targetValue = if (hovered) 1f else 0f,
+        durationMs = Tokens.Motion.HoverMs,
+    )
     Column(
         modifier = modifier
             .pointerHoverIcon(PointerIcon.Hand)
@@ -1929,12 +1933,16 @@ private fun BentoMiniCoverCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(3f / 4f)
-                .shadow(
-                    elevation = if (hovered) 10.dp else 3.dp,
-                    shape = coverShape,
-                    clip = false,
-                    ambientColor = Color(0x14000000),
-                    spotColor = Color(0x1E000000),
+                .softAnimatedDropShadow(
+                    progressProvider = { hoverProgressState.value },
+                    blurRadius = 10.dp,
+                    cornerRadius = 13.dp,
+                    restOffsetY = 2.dp,
+                    hoverOffsetY = 5.dp,
+                    restSpread = 0.dp,
+                    hoverSpread = 1.dp,
+                    restAlpha = 0.10f,
+                    hoverAlpha = 0.22f,
                 )
                 .clip(coverShape)
                 .background(placeholderColor),
@@ -2323,12 +2331,11 @@ private fun SingleSourceDiscoverContent(
                 modifier = Modifier
                     .widthIn(max = BentoMaxWidth)
                     .fillMaxWidth()
-                    .shadow(
-                        elevation = 4.dp,
-                        shape = barShape,
-                        clip = false,
-                        ambientColor = Color(0x0B000000),
-                        spotColor = Color(0x12000000),
+                    .softDropShadow(
+                        elevation = 6.dp,
+                        cornerRadius = 16.dp,
+                        offsetY = 2.dp,
+                        color = Color(0x12000000),
                     )
                     .clip(barShape)
                     .background(Tokens.Color.BgElevatedSolid)
@@ -2491,7 +2498,7 @@ private fun SingleSourceDiscoverContent(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            CircularProgressIndicator(
+                            SmoothLoadingArc(
                                 modifier = Modifier.size(18.dp),
                                 strokeWidth = 2.dp,
                                 color = Tokens.Color.Accent,
@@ -2870,6 +2877,10 @@ private fun DiscoverComicCard(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
+    val hoverProgressState = rememberPacedFloatState(
+        targetValue = if (hovered) 1f else 0f,
+        durationMs = Tokens.Motion.HoverMs,
+    )
     val coverShape = RoundedCornerShape(13.dp)
     Column(
         modifier = modifier
@@ -2882,12 +2893,16 @@ private fun DiscoverComicCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(3f / 4f)
-                .shadow(
-                    elevation = if (hovered) 12.dp else 4.dp,
-                    shape = coverShape,
-                    clip = false,
-                    ambientColor = Color(0x12000000),
-                    spotColor = Color(0x1D000000),
+                .softAnimatedDropShadow(
+                    progressProvider = { hoverProgressState.value },
+                    blurRadius = 11.dp,
+                    cornerRadius = 13.dp,
+                    restOffsetY = 2.dp,
+                    hoverOffsetY = 6.dp,
+                    restSpread = 0.dp,
+                    hoverSpread = 1.dp,
+                    restAlpha = 0.11f,
+                    hoverAlpha = 0.24f,
                 )
                 .clip(coverShape)
                 .background(Tokens.Color.BgSunken)
@@ -3039,33 +3054,33 @@ private fun ScopeCapsulePill(
     val reduced = LocalReduceMotion.current
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    // CONSTRAINT: 悬停背景参与 animateColorAsState 时必须基于父容器实底预合成为不透明色，
+    // CONSTRAINT: 悬停背景参与 rememberPacedColorState 时必须基于父容器实底预合成为不透明色，
     // 严禁在 Color.Transparent 与半透明 HoverNeutral 之间直接插值，否则 Oklab 中间帧会闪现暗黑。
     val idleBg = Tokens.Color.BgElevatedSolid
     val hoverBg = Tokens.Color.HoverNeutral.compositeOver(idleBg)
-    val bg by animateColorAsState(
+    val bgState = rememberPacedColorState(
         targetValue = when {
             selected -> Tokens.Color.Accent
             hovered -> hoverBg
             else -> idleBg
         },
-        animationSpec = Tokens.Motion.tweenOrSnap(150, reduced),
-        label = "scopePillBg",
+        durationMs = 150,
+        reduced = reduced,
     )
-    val fg by animateColorAsState(
+    val fg by rememberPacedColorState(
         targetValue = when {
             selected -> Tokens.Color.OnAccent
             hovered -> Tokens.Color.TextPrimary
             else -> Tokens.Color.TextSecondary
         },
-        animationSpec = Tokens.Motion.tweenOrSnap(150, reduced),
-        label = "scopePillFg",
+        durationMs = 150,
+        reduced = reduced,
     )
     Box(
         modifier = Modifier
             .then(if (testTag != null) Modifier.testTag(testTag) else Modifier)
             .clip(RoundedCornerShape(Tokens.Radius.Capsule))
-            .background(bg)
+            .drawBehind { drawRect(bgState.value) }
             .pointerHoverIcon(PointerIcon.Hand)
             .hoverable(interaction)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)

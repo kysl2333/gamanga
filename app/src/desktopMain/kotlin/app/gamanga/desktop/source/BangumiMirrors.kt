@@ -303,8 +303,7 @@ object BangumiMirrors {
         }
         val response = result ?: return@withContext MirrorProbe.Down
         if (response.status !in 200..299) {
-            // 401/403/429 说明线路本身通（接口要求鉴权或限流），仍算可达。
-            return@withContext if (response.status in setOf(401, 403, 429)) MirrorProbe.Ok(elapsed(started)) else MirrorProbe.Down
+            return@withContext classifyNonOkProbeStatus(response.status, elapsed(started))
         }
         val type = response.contentType
         if (!type.contains("json", true)) return@withContext MirrorProbe.Blocked
@@ -315,6 +314,16 @@ object BangumiMirrors {
                 .firstNotNullOfOrNull { key -> images[key]?.jsonPrimitive?.contentOrNull?.ifBlank { null } }
         }?.let { rewriteImageUrlForMirror(it, mirror) }
         MirrorProbe.Ok(elapsed(started), imageOk = imageUrl == null || imageReachable(imageUrl))
+    }
+
+    /**
+     * 非 2xx 探测状态码分类：`/v0/subjects/2` 为公开接口，401/403 表示被拦截或请求头被拒，
+     * 429 限流说明接口可达但未验证图床（`imageOk = false`，避免误当可用镜像自动推荐）。
+     */
+    internal fun classifyNonOkProbeStatus(status: Int, latencyMs: Long): MirrorProbe = when (status) {
+        429 -> MirrorProbe.Ok(latencyMs, imageOk = false)
+        401, 403 -> MirrorProbe.Blocked
+        else -> MirrorProbe.Down
     }
 
     /**

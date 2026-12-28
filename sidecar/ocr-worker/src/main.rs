@@ -1,7 +1,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-use gamanga_ai_core::worker::{handle_json_command, inspect_model, WorkerState};
+use gamanga_ai_core::worker::{handle_json_command_locked, inspect_model, WorkerState};
 use std::io::{self, BufRead, Write};
+use std::sync::Mutex;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -17,7 +18,7 @@ fn main() {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = stdout.lock();
-    let mut state = WorkerState::default();
+    let state = Mutex::new(WorkerState::default());
 
     for line in stdin.lock().lines() {
         let raw = match line {
@@ -28,7 +29,7 @@ fn main() {
         if trimmed.is_empty() {
             continue;
         }
-        let (resp_json, should_exit) = handle_json_command(&mut state, trimmed);
+        let (resp_json, should_exit) = handle_json_command_locked(&state, trimmed);
         let _ = writeln!(out, "{}", resp_json);
         let _ = out.flush();
         if should_exit {

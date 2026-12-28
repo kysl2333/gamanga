@@ -14,7 +14,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::dxgi;
-use crate::onnx_dml_fix::rewrite_negative_pads_to_slice;
+use crate::onnx_dml_fix::prepare_directml_model_bytes;
 use crate::pipeline::{
     init_ort_runtime, load_session_from_bytes_with_fallback, load_session_with_fallback,
     ActiveProvider,
@@ -26,6 +26,7 @@ pub struct UpscalePipeline {
     active_ep: ActiveProvider,
     model_path: Option<String>,
     gpu: bool,
+    loaded_heavy: bool,
     gpu_fallback_model: Option<String>,
     gpu_max_tile: Option<u32>,
     gpu_cooldowns: [Option<Instant>; 3],
@@ -249,6 +250,7 @@ impl UpscalePipeline {
             active_ep: ActiveProvider::Cpu,
             model_path: None,
             gpu: false,
+            loaded_heavy: false,
             gpu_fallback_model: None,
             gpu_max_tile: None,
             gpu_cooldowns: [None; 3],
@@ -256,7 +258,7 @@ impl UpscalePipeline {
         })
     }
 
-    fn ensure_model(&mut self, model_path: &str, gpu: bool) -> Result<()> {
+    fn ensure_model(&mut self, model_path: &str, gpu: bool, use_fp16: bool) -> Result<()> {
         if self.gpu_fallback_model.as_deref() != Some(model_path) {
             self.gpu_fallback_model = None;
         }
@@ -278,17 +280,31 @@ impl UpscalePipeline {
         // is freed immediately and a failed reload never leaves a stale GPU provider label.
         self.session = None;
         self.model_path = None;
+        self.loaded_heavy = false;
         self.active_ep = ActiveProvider::Cpu;
         self.provider_label = "cpu".to_string();
         let (sess, ep) = if effective_gpu && cfg!(target_os = "windows") {
-            match rewrite_negative_pads_to_slice(path) {
-                Ok(Some(patched)) => {
-                    match load_session_from_bytes_with_fallback(&self.env, &patched, true) {
-                        Ok(res) => res,
-                        Err(_) => load_session_with_fallback(&self.env, path, true)?,
-                    }
+            let raw = std::fs::read(path)?;
+            // CONSTRAINT: Accept FP16 rewrite only when a GPU EP actually bound;
+            // otherwise fall back to FP32 DirectML instead of running FP16 on x86 CPU.
+            let fp16_gpu = if use_fp16 {
+                prepare_directml_model_bytes(&raw, true)
+                    .and_then(|patched| {
+                        load_session_from_bytes_with_fallback(&self.env, &patched, true).ok()
+                    })
+                    .filter(|(_, ep)| ep.is_gpu())
+            } else {
+                None
+            };
+            if let Some(res) = fp16_gpu {
+                res
+            } else if let Some(patched) = prepare_directml_model_bytes(&raw, false) {
+                match load_session_from_bytes_with_fallback(&self.env, &patched, true) {
+                    Ok(res) => res,
+                    Err(_) => load_session_from_bytes_with_fallback(&self.env, &raw, true)?,
                 }
-                _ => load_session_with_fallback(&self.env, path, true)?,
+            } else {
+                load_session_from_bytes_with_fallback(&self.env, &raw, true)?
             }
         } else {
             load_session_with_fallback(&self.env, path, effective_gpu)?
@@ -362,6 +378,10 @@ impl UpscalePipeline {
             || !self.active_ep.is_gpu()
     }
 
+    pub(crate) fn is_heavy_gpu_loaded(&self) -> bool {
+        self.session.is_some() && self.loaded_heavy
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn fallback_to_cpu_or_throttle(
         &mut self,
@@ -379,6 +399,7 @@ impl UpscalePipeline {
         err: anyhow::Error,
     ) -> std::result::Result<RawUpscaledImage, UpscaleRunError> {
         self.session = None;
+        self.loaded_heavy = false;
         arm_cooldown(
             &mut self.gpu_cooldowns,
             GPU_THRASH_COOLDOWN_SECS,
@@ -393,7 +414,7 @@ impl UpscalePipeline {
         if mark_fallback_model {
             self.gpu_fallback_model = Some(model_path.to_string());
         }
-        self.ensure_model(model_path, false)
+        self.ensure_model(model_path, false, false)
             .map_err(UpscaleRunError::Other)?;
         self.run_tiled(
             img,
@@ -476,6 +497,7 @@ impl UpscalePipeline {
         }
         if !effective_gpu && gpu && !allow_cpu_fallback {
             self.session = None;
+            self.loaded_heavy = false;
             return Err(UpscaleRunError::GpuThrottled(
                 gpu_blocked_reason.unwrap_or_else(|| anyhow!("GPU upscale throttled")),
             ));
@@ -484,13 +506,16 @@ impl UpscalePipeline {
             self.gpu_fallback_model = None;
         }
 
-        self.ensure_model(model_path, effective_gpu)
+        let use_fp16 = range_255 && !ultra_light;
+        self.ensure_model(model_path, effective_gpu, use_fp16)
             .map_err(UpscaleRunError::Other)?;
+        self.loaded_heavy = self.loaded_heavy || (range_255 && !ultra_light && self.active_ep.is_gpu());
         if !effective_gpu && self.gpu {
             self.gpu = false;
         }
         if gpu && !self.active_ep.is_gpu() && !allow_cpu_fallback {
             self.session = None;
+            self.loaded_heavy = false;
             return Err(UpscaleRunError::GpuThrottled(anyhow!(
                 "GPU execution provider unavailable for heavy upscale"
             )));
@@ -558,7 +583,7 @@ impl UpscalePipeline {
                     }
                     if cand < tile {
                         self.session = None;
-                        if self.ensure_model(model_path, true).is_err() || !self.active_ep.is_gpu() {
+                        if self.ensure_model(model_path, true, use_fp16).is_err() || !self.active_ep.is_gpu() {
                             break;
                         }
                         match self.run_tiled(

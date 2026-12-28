@@ -9,8 +9,6 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.TooltipArea
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -73,10 +71,12 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.draw.rotate
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import app.gamanga.desktop.ui.theme.rememberPacedColorState
+import app.gamanga.desktop.ui.theme.rememberPacedFloatState
+import app.gamanga.desktop.ui.theme.softCircleShadow
+import app.gamanga.desktop.ui.theme.softDropShadow
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
@@ -323,15 +323,14 @@ internal fun ReaderBar(
                     } else {
                         val interaction = remember { MutableInteractionSource() }
                         val hovered by interaction.collectIsHoveredAsState()
-                        val ink by animateColorAsState(
+                        val inkState = rememberPacedColorState(
                             targetValue = if (hovered) Tokens.Color.ReaderInkAccent
                             else Tokens.Color.ReaderInkSecondary,
-                            animationSpec = tween(140),
-                            label = "pageInk",
+                            durationMs = 140,
                         )
                         Text(
                             pageRangeLabel ?: "${page + 1}/$pageCount",
-                            color = ink,
+                            color = inkState.value,
                             fontSize = 11.5.sp,
                             maxLines = 1,
                             softWrap = false,
@@ -368,15 +367,13 @@ internal fun ReaderBar(
         if (actionTooltip != null && actionHandler != null) {
             TooltipArea(
                 tooltip = {
-                    Surface(
-                        shadowElevation = 4.dp,
-                        shape = RoundedCornerShape(Tokens.Radius.Control),
-                        color = Tokens.Color.ReaderSurface,
-                        modifier = Modifier.border(
-                            1.dp,
-                            Tokens.Color.ReaderSurfaceBorder,
-                            RoundedCornerShape(Tokens.Radius.Control),
-                        ),
+                    val tipShape = RoundedCornerShape(Tokens.Radius.Control)
+                    Box(
+                        modifier = Modifier
+                            .softDropShadow(4.dp, Tokens.Radius.Control)
+                            .clip(tipShape)
+                            .background(Tokens.Color.ReaderSurface)
+                            .border(1.dp, Tokens.Color.ReaderSurfaceBorder, tipShape),
                     ) {
                         Text(
                             text = actionTooltip,
@@ -420,22 +417,20 @@ private fun ReaderIconButton(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    val bg by animateColorAsState(
+    val bgState = rememberPacedColorState(
         targetValue = if (hovered) Tokens.Color.HoverNeutral else Tokens.Color.HoverNeutral.copy(alpha = 0f),
-        animationSpec = tween(140),
-        label = "iconBtnBg",
+        durationMs = 140,
     )
-    val tint by animateColorAsState(
+    val tintState = rememberPacedColorState(
         targetValue = if (hovered) Tokens.Color.ReaderInk else Tokens.Color.ReaderInkSecondary,
-        animationSpec = tween(140),
-        label = "iconBtnTint",
+        durationMs = 140,
     )
     Box(
         Modifier
             .size(size)
             .semantics(mergeDescendants = true) {}
             .clip(RoundedCornerShape(10.dp))
-            .background(bg)
+            .drawBehind { drawRect(bgState.value) }
             .hoverable(interaction)
             .then(
                 if (fireOnRelease) {
@@ -446,7 +441,7 @@ private fun ReaderIconButton(
             ),
         contentAlignment = Alignment.Center,
     ) {
-        Icon(icon, contentDescription, tint = tint, modifier = Modifier.size(iconSize))
+        Icon(icon, contentDescription, tint = tintState.value, modifier = Modifier.size(iconSize))
     }
 }
 
@@ -481,12 +476,10 @@ internal fun ReaderBottomGroup(
     val elevation = Tokens.Elevation.Overlay
     Row(
         modifier
-            .shadow(
+            .softDropShadow(
                 elevation = elevation,
-                shape = shape,
-                clip = false,
-                ambientColor = Color(0x33000000),
-                spotColor = Color(0x55000000),
+                cornerRadius = Tokens.Radius.Capsule,
+                color = Color(0x44000000),
             )
             .clip(shape)
             .background(Tokens.Color.ReaderSurface)
@@ -658,7 +651,7 @@ internal fun ReaderChapterPanel(
         volumeEntries.isNotEmpty() && chapterEntries.isEmpty() -> "${kindChapters.size} 卷"
         else -> "${kindChapters.size} 话"
     }
-    Column(modifier.width(Tokens.ReaderChrome.ChapterWidth).shadow(Tokens.Elevation.Overlay, shape)
+    Column(modifier.width(Tokens.ReaderChrome.ChapterWidth).softDropShadow(Tokens.Elevation.Overlay, Tokens.Radius.Drawer)
         .clip(shape).background(Tokens.Color.ReaderSurface).border(Tokens.ReaderChrome.BorderWidth, Tokens.Color.ReaderSurfaceBorder, shape)
         .padding(Tokens.Space.Md).testTag("reader-chapter-panel")) {
         Row(
@@ -675,10 +668,11 @@ internal fun ReaderChapterPanel(
                 val sortTip = if (descending) "当前倒序，点击切换正序" else "当前正序，点击切换倒序"
                 TooltipArea(
                     tooltip = {
-                        Surface(
-                            color = Tokens.Color.BgElevated,
-                            shape = RoundedCornerShape(Tokens.Radius.Control),
-                            shadowElevation = Tokens.Elevation.Overlay,
+                        Box(
+                            Modifier
+                                .softDropShadow(Tokens.Elevation.Overlay, Tokens.Radius.Control)
+                                .clip(RoundedCornerShape(Tokens.Radius.Control))
+                                .background(Tokens.Color.BgElevated),
                         ) {
                             Text(
                                 text = sortTip,
@@ -822,7 +816,7 @@ internal fun ReaderChapterPanel(
                         val undoShape = RoundedCornerShape(999.dp)
                         Row(
                             Modifier
-                                .shadow(Tokens.Elevation.Overlay, undoShape, clip = false)
+                                .softDropShadow(Tokens.Elevation.Overlay, 999.dp)
                                 .clip(undoShape)
                                 .background(Tokens.Color.ReaderSurface)
                                 .border(1.dp, Tokens.Color.ReaderSurfaceBorder, undoShape)
@@ -871,19 +865,18 @@ private fun ReaderPanelTabChip(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    val bg by animateColorAsState(
+    val bgState = rememberPacedColorState(
         targetValue = when {
             selected -> Tokens.Color.Accent
             hovered -> Tokens.Color.HoverNeutral
             else -> Tokens.Color.HoverNeutral.copy(alpha = 0f)
         },
-        animationSpec = tween(140),
-        label = "readerTabBg",
+        durationMs = 140,
     )
     Box(
         modifier
             .clip(RoundedCornerShape(Tokens.Radius.Capsule))
-            .background(bg)
+            .drawBehind { drawRect(bgState.value) }
             .hoverable(interaction)
             .primaryPress(onClick)
             .padding(horizontal = 10.dp, vertical = 4.dp),
@@ -987,7 +980,7 @@ internal fun ReaderSeekBar(
                 Modifier
                     .offset { IntOffset(offsetX, with(density) { (-44).dp.roundToPx() }) }
                     .then(if (cachedBmp != null) Modifier.width(bubbleW) else Modifier.widthIn(min = 84.dp))
-                    .shadow(14.dp, thumbShape, clip = false)
+                    .softDropShadow(14.dp, if (cachedBmp != null) 12.dp else Tokens.Radius.Capsule)
                     .clip(thumbShape)
                     .background(Tokens.Color.ReaderSurface)
                     .border(1.dp, Tokens.Color.ReaderSurfaceBorder, thumbShape)
@@ -1026,7 +1019,7 @@ internal fun ReaderSeekBar(
             Modifier
                 .fillMaxWidth()
                 .height(34.dp)
-                .shadow(Tokens.Elevation.Overlay, barShape, clip = false)
+                .softDropShadow(Tokens.Elevation.Overlay, Tokens.Radius.Capsule)
                 .clip(barShape)
                 .background(Tokens.Color.ReaderSurface)
                 .border(1.dp, Tokens.Color.ReaderSurfaceBorder, barShape)
@@ -1122,32 +1115,30 @@ internal fun ReaderSeekBar(
 private fun ReaderPillText(text: String, enabled: Boolean, onClick: () -> Unit) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    val bg by animateColorAsState(
+    val bgState = rememberPacedColorState(
         targetValue = if (hovered && enabled) Tokens.Color.HoverNeutral else Tokens.Color.HoverNeutral.copy(alpha = 0f),
-        animationSpec = tween(140),
-        label = "pillTextBg",
+        durationMs = 140,
     )
-    val ink by animateColorAsState(
+    val inkState = rememberPacedColorState(
         targetValue = when {
             !enabled -> Tokens.Color.ReaderInkTertiary
             hovered -> Tokens.Color.ReaderInk
             else -> Tokens.Color.ReaderInkSecondary
         },
-        animationSpec = tween(140),
-        label = "pillTextInk",
+        durationMs = 140,
     )
     Box(
         Modifier
             .height(34.dp)
             .clip(RoundedCornerShape(Tokens.Radius.Capsule))
-            .background(bg)
+            .drawBehind { drawRect(bgState.value) }
             .hoverable(interaction)
             .then(if (enabled) Modifier.primaryPress(onClick) else Modifier)
             .semantics { if (!enabled) disabled() }
             .padding(horizontal = 14.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Text(text = text, color = ink, fontSize = 12.5.sp)
+        Text(text = text, color = inkState.value, fontSize = 12.5.sp)
     }
 }
 
@@ -1161,29 +1152,27 @@ private fun ReaderPillIcon(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    val bg by animateColorAsState(
+    val bgState = rememberPacedColorState(
         targetValue = when {
             active -> Tokens.Color.Accent
             hovered -> Tokens.Color.HoverNeutral
             else -> Tokens.Color.HoverNeutral.copy(alpha = 0f)
         },
-        animationSpec = tween(140),
-        label = "pillIconBg",
+        durationMs = 140,
     )
-    val tint by animateColorAsState(
+    val tintState = rememberPacedColorState(
         targetValue = when {
             active -> Tokens.Color.OnAccent
             hovered -> Tokens.Color.ReaderInk
             else -> Tokens.Color.ReaderInkSecondary
         },
-        animationSpec = tween(140),
-        label = "pillIconTint",
+        durationMs = 140,
     )
     Box(
         Modifier
             .size(34.dp)
             .clip(RoundedCornerShape(Tokens.Radius.Capsule))
-            .background(bg)
+            .drawBehind { drawRect(bgState.value) }
             .hoverable(interaction)
             .primaryPress(onClick),
         contentAlignment = Alignment.Center,
@@ -1191,7 +1180,7 @@ private fun ReaderPillIcon(
         Icon(
             imageVector = icon,
             contentDescription = contentDescription,
-            tint = tint,
+            tint = tintState.value,
             modifier = Modifier.size(17.dp),
         )
     }
@@ -1205,30 +1194,28 @@ private fun ReaderPillAiButton(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    val bg by animateColorAsState(
+    val bgState = rememberPacedColorState(
         targetValue = when {
             active -> Tokens.Color.Accent
             hovered -> Tokens.Color.HoverNeutral
             else -> Tokens.Color.HoverNeutral.copy(alpha = 0f)
         },
-        animationSpec = tween(140),
-        label = "pillAiBg",
+        durationMs = 140,
     )
-    val ink by animateColorAsState(
+    val inkState = rememberPacedColorState(
         targetValue = when {
             active -> Tokens.Color.OnAccent
             hovered -> Tokens.Color.ReaderInk
             else -> Tokens.Color.ReaderInkSecondary
         },
-        animationSpec = tween(140),
-        label = "pillAiInk",
+        durationMs = 140,
     )
     Box(
         Modifier
             .height(34.dp)
             .widthIn(min = 34.dp)
             .clip(RoundedCornerShape(Tokens.Radius.Capsule))
-            .background(bg)
+            .drawBehind { drawRect(bgState.value) }
             .hoverable(interaction)
             .primaryPress(onClick)
             .semantics { contentDescription = "AI 工具" }
@@ -1238,7 +1225,7 @@ private fun ReaderPillAiButton(
     ) {
         Text(
             text = "AI",
-            color = ink,
+            color = inkState.value,
             fontSize = 12.sp,
             fontWeight = FontWeight.Bold,
             letterSpacing = 0.4.sp,
@@ -1322,12 +1309,10 @@ internal fun ReaderSettingsPanel(
         modifier
             .width(ReaderPanelWidth)
             .heightIn(max = 740.dp)
-            .shadow(
+            .softDropShadow(
                 elevation = 24.dp,
-                shape = shape,
-                clip = false,
-                ambientColor = Color(0x1F000000),
-                spotColor = Color(0x33000000),
+                cornerRadius = Tokens.Radius.Drawer,
+                color = Color(0x33000000),
             )
             .clip(shape)
             .background(Tokens.Color.PanelCanvas)
@@ -1840,12 +1825,10 @@ private fun ReaderSettingsSectionCard(
                 if (Tokens.Color.IsDark) {
                     Modifier
                 } else {
-                    Modifier.shadow(
+                    Modifier.softDropShadow(
                         elevation = 2.dp,
-                        shape = cardShape,
-                        clip = false,
-                        ambientColor = Color(0x0A000000),
-                        spotColor = Color(0x0E000000),
+                        cornerRadius = Tokens.Radius.PanelCard,
+                        color = Color(0x10000000),
                     )
                 },
             )
@@ -1882,10 +1865,10 @@ private fun ReaderStyleDSlider(
     val reduced = LocalReduceMotion.current
     val valueInteraction = remember { MutableInteractionSource() }
     val valueHovered by valueInteraction.collectIsHoveredAsState()
-    val valueBg by animateColorAsState(
+    val valueBgState = rememberPacedColorState(
         targetValue = if (valueHovered) Tokens.Color.ReaderSurfaceHover else Tokens.Color.ReaderSurfaceHover.copy(alpha = 0f),
-        animationSpec = Tokens.Motion.tweenOrSnap(120, reduced),
-        label = "sliderValueBg",
+        durationMs = 120,
+        reduced = reduced,
     )
     val inactiveTrackColor = if (Tokens.Color.IsDark) Color(0x24FFFFFF) else Color(0x1A000000)
     val span = (valueRange.endInclusive - valueRange.start).coerceAtLeast(0.0001f)
@@ -1915,7 +1898,7 @@ private fun ReaderStyleDSlider(
                 fontWeight = FontWeight.SemiBold,
                 modifier = Modifier
                     .clip(RoundedCornerShape(6.dp))
-                    .background(valueBg)
+                    .drawBehind { drawRect(valueBgState.value) }
                     .hoverable(valueInteraction)
                     .clickable(
                         interactionSource = valueInteraction,
@@ -1988,12 +1971,9 @@ private fun ReaderStyleDSlider(
                     Modifier
                         .offset(x = thumbOffsetDp)
                         .size(thumbSize)
-                        .shadow(
+                        .softCircleShadow(
                             elevation = 3.dp,
-                            shape = CircleShape,
-                            clip = false,
-                            ambientColor = Color(0x28000000),
-                            spotColor = Color(0x38000000),
+                            color = Color(0x38000000),
                         )
                         .clip(CircleShape)
                         .background(Tokens.Color.Indicator),
@@ -2047,15 +2027,15 @@ private fun ReaderCollapsibleSectionCard(
             }
         }
     }
-    val headerBg by animateColorAsState(
+    val headerBgState = rememberPacedColorState(
         targetValue = if (headerHovered) Tokens.Color.HoverNeutral.compositeOver(Tokens.Color.PanelCard) else Tokens.Color.PanelCard,
-        animationSpec = Tokens.Motion.tweenOrSnap(140, reduced),
-        label = "readerSectionHeaderBg",
+        durationMs = 140,
+        reduced = reduced,
     )
-    val chevronRotation by animateFloatAsState(
+    val chevronRotationState = rememberPacedFloatState(
         targetValue = if (expanded) 180f else 0f,
-        animationSpec = Tokens.Motion.tweenOrSnap(180, reduced),
-        label = "readerSectionChevron",
+        durationMs = 180,
+        reduced = reduced,
     )
     Column(
         Modifier
@@ -2065,12 +2045,10 @@ private fun ReaderCollapsibleSectionCard(
                 if (Tokens.Color.IsDark) {
                     Modifier
                 } else {
-                    Modifier.shadow(
+                    Modifier.softDropShadow(
                         elevation = 2.dp,
-                        shape = cardShape,
-                        clip = false,
-                        ambientColor = Color(0x0A000000),
-                        spotColor = Color(0x0E000000),
+                        cornerRadius = Tokens.Radius.PanelCard,
+                        color = Color(0x10000000),
                     )
                 },
             )
@@ -2080,7 +2058,7 @@ private fun ReaderCollapsibleSectionCard(
         Row(
             Modifier
                 .fillMaxWidth()
-                .background(headerBg)
+                .drawBehind { drawRect(headerBgState.value) }
                 .hoverable(headerInteraction)
                 .primaryPress(onToggle)
                 .testTag(testTag)
@@ -2109,7 +2087,7 @@ private fun ReaderCollapsibleSectionCard(
                 imageVector = DockIcons.ChevronDown,
                 contentDescription = if (expanded) "收起$title" else "展开$title",
                 tint = Tokens.Color.ReaderInkTertiary,
-                modifier = Modifier.size(14.dp).rotate(chevronRotation),
+                modifier = Modifier.size(14.dp).graphicsLayer { rotationZ = chevronRotationState.value },
             )
         }
         AnimatedVisibility(
@@ -2190,12 +2168,10 @@ internal fun ReaderToolbarCustomizer(
         Box(
             Modifier
                 .fillMaxWidth()
-                .shadow(
+                .softDropShadow(
                     elevation = 4.dp,
-                    shape = trayShape,
-                    clip = false,
-                    ambientColor = Color(0x0D000000),
-                    spotColor = Color(0x16000000),
+                    cornerRadius = 12.dp,
+                    color = Color(0x16000000),
                 )
                 .clip(trayShape)
                 .background(Tokens.Color.PanelCanvas)
@@ -2329,20 +2305,20 @@ private fun ReaderToolbarPreviewTile(
     val hovered by interaction.collectIsHoveredAsState()
     val tileShape = RoundedCornerShape(Tokens.Radius.Control)
     val reduced = LocalReduceMotion.current
-    val scale by animateFloatAsState(
+    val scaleState = rememberPacedFloatState(
         targetValue = if (dragging) 1.06f else 1f,
-        animationSpec = Tokens.Motion.tweenOrSnap(120, reduced),
-        label = "toolbarTileScale",
+        durationMs = 120,
+        reduced = reduced,
     )
-    val bg by animateColorAsState(
+    val bgState = rememberPacedColorState(
         targetValue = when {
             dragging -> Tokens.Color.ReaderSurface
             enabled -> Tokens.Color.PanelCard
             hovered -> Tokens.Color.HoverNeutral.compositeOver(Tokens.Color.BgSunken)
             else -> Tokens.Color.BgSunken
         },
-        animationSpec = Tokens.Motion.tweenOrSnap(130, reduced),
-        label = "toolbarTileBg",
+        durationMs = 130,
+        reduced = reduced,
     )
     val borderColor = when {
         dragging -> Tokens.Color.Indicator
@@ -2358,20 +2334,21 @@ private fun ReaderToolbarPreviewTile(
         modifier
             .zIndex(if (dragging) 10f else 0f)
             .graphicsLayer {
+                val s = scaleState.value
                 translationX = dragOffsetX
-                scaleX = scale
-                scaleY = scale
+                scaleX = s
+                scaleY = s
             }
             .then(
                 if (dragging) {
-                    Modifier.shadow(8.dp, tileShape, clip = false)
+                    Modifier.softDropShadow(8.dp, 10.dp)
                 } else {
                     Modifier
                 }
             )
             .height(54.dp)
             .clip(tileShape)
-            .background(bg)
+            .drawBehind { drawRect(bgState.value) }
             .border(1.dp, borderColor, tileShape)
             .hoverable(interaction)
             .testTag("toolbar-tile-${button.id}"),
@@ -2440,12 +2417,10 @@ internal fun ReaderAutoScrollBar(
     val shape = RoundedCornerShape(Tokens.Radius.Capsule)
     Row(
         modifier
-            .shadow(
+            .softDropShadow(
                 elevation = Tokens.Elevation.Overlay,
-                shape = shape,
-                clip = false,
-                ambientColor = Color(0x33000000),
-                spotColor = Color(0x55000000),
+                cornerRadius = Tokens.Radius.Capsule,
+                color = Color(0x44000000),
             )
             .clip(shape)
             .background(Tokens.Color.ReaderSurface)
@@ -2551,17 +2526,14 @@ private fun ReaderSettingRow(
             if (helpTooltip != null) {
                 TooltipArea(
                     tooltip = {
-                        Surface(
-                            shadowElevation = 6.dp,
-                            shape = RoundedCornerShape(Tokens.Radius.Control),
-                            color = Tokens.Color.ReaderSurface,
+                        val tipShape = RoundedCornerShape(Tokens.Radius.Control)
+                        Box(
                             modifier = Modifier
                                 .widthIn(max = 280.dp)
-                                .border(
-                                    1.dp,
-                                    Tokens.Color.ReaderSurfaceBorder,
-                                    RoundedCornerShape(Tokens.Radius.Control),
-                                ),
+                                .softDropShadow(6.dp, Tokens.Radius.Control)
+                                .clip(tipShape)
+                                .background(Tokens.Color.ReaderSurface)
+                                .border(1.dp, Tokens.Color.ReaderSurfaceBorder, tipShape),
                         ) {
                             Text(
                                 text = helpTooltip,
@@ -2644,30 +2616,28 @@ private fun ReaderChoice(
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val shape = RoundedCornerShape(Tokens.Radius.Capsule)
-    val bg by animateColorAsState(
+    val bgState = rememberPacedColorState(
         targetValue = when {
             selected -> Tokens.Color.Accent
             hovered && enabled -> Tokens.Color.HoverNeutral
             else -> Tokens.Color.HoverNeutral.copy(alpha = 0f)
         },
-        animationSpec = tween(140),
-        label = "choiceBg",
+        durationMs = 140,
     )
-    val ink by animateColorAsState(
+    val inkState = rememberPacedColorState(
         targetValue = when {
             selected -> Tokens.Color.OnAccent
             !enabled -> Tokens.Color.ReaderInkTertiary
             hovered -> Tokens.Color.ReaderInk
             else -> Tokens.Color.ReaderInkSecondary
         },
-        animationSpec = tween(140),
-        label = "choiceInk",
+        durationMs = 140,
     )
     Box(
         modifier
             .height(32.dp)
             .clip(shape)
-            .background(bg)
+            .drawBehind { drawRect(bgState.value) }
             .hoverable(interaction)
             .then(if (enabled) Modifier.primaryPress(onClick) else Modifier)
             .semantics { if (!enabled) disabled() },
@@ -2675,7 +2645,7 @@ private fun ReaderChoice(
     ) {
         Text(
             text = text,
-            color = ink,
+            color = inkState.value,
             fontSize = 12.5.sp,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
             textAlign = TextAlign.Center,
@@ -2695,28 +2665,23 @@ internal fun ReaderFullscreenButton(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    val bg by animateColorAsState(
+    val bgState = rememberPacedColorState(
         targetValue = if (hovered) Tokens.Color.BgSunken else Tokens.Color.ReaderSurface,
-        animationSpec = tween(140),
-        label = "fsBg",
+        durationMs = 140,
     )
-    val tint by animateColorAsState(
+    val tintState = rememberPacedColorState(
         targetValue = if (hovered) Tokens.Color.ReaderInk else Tokens.Color.ReaderInkSecondary,
-        animationSpec = tween(140),
-        label = "fsTint",
+        durationMs = 140,
     )
     Box(
         modifier
             .size(38.dp)
-            .shadow(
+            .softCircleShadow(
                 elevation = 12.dp,
-                shape = CircleShape,
-                clip = false,
-                ambientColor = Color(0x26000000),
-                spotColor = Color(0x44000000),
+                color = Color(0x44000000),
             )
             .clip(CircleShape)
-            .background(bg)
+            .drawBehind { drawRect(bgState.value) }
             .border(1.dp, Tokens.Color.ReaderSurfaceBorder, CircleShape)
             .hoverable(interaction)
             .clickable(interactionSource = interaction, indication = null, onClick = onToggle),
@@ -2725,7 +2690,7 @@ internal fun ReaderFullscreenButton(
         Icon(
             imageVector = if (fullscreen) DockIcons.FullscreenExit else DockIcons.Fullscreen,
             contentDescription = if (fullscreen) "恢复窗口" else "全屏",
-            tint = tint,
+            tint = tintState.value,
             modifier = Modifier.size(18.dp),
         )
     }

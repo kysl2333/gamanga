@@ -1,6 +1,5 @@
 package app.gamanga.desktop.ui.library
 
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.TooltipArea
 import androidx.compose.foundation.TooltipPlacement
@@ -39,7 +38,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.input.key.Key
@@ -63,6 +62,8 @@ import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
 import app.gamanga.desktop.ui.theme.pressScale
+import app.gamanga.desktop.ui.theme.rememberPacedColorState
+import app.gamanga.desktop.ui.theme.softDropShadow
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -115,10 +116,10 @@ internal fun DetailTagBar(
         val interaction = remember { MutableInteractionSource() }
         val hovered by interaction.collectIsHoveredAsState()
         val reduced = LocalReduceMotion.current
-        val iconBg by animateColorAsState(
+        val iconBgState = rememberPacedColorState(
             targetValue = if (hovered) Tokens.Color.HoverNeutral.compositeOver(Tokens.Color.PanelCard) else Tokens.Color.PanelCard,
-            animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
-            label = "editTagIconBg",
+            durationMs = Tokens.Motion.HoverMs,
+            reduced = reduced,
         )
         TooltipArea(
             tooltip = { OrgTooltipBubble(editLabel) },
@@ -130,7 +131,7 @@ internal fun DetailTagBar(
                     .size(24.dp)
                     .pressScale(interaction, reduced)
                     .clip(CircleShape)
-                    .background(iconBg)
+                    .drawBehind { drawRect(iconBgState.value) }
                     .hoverable(interaction)
                     .clickable(interactionSource = interaction, indication = null, onClick = onEdit),
                 contentAlignment = Alignment.Center,
@@ -235,7 +236,7 @@ internal fun TagEditorDialog(
             Modifier
                 .width(560.dp)
                 .heightIn(max = 640.dp)
-                .shadow(Tokens.Elevation.Overlay, shape)
+                .softDropShadow(elevation = Tokens.Elevation.Overlay, cornerRadius = Tokens.Radius.Card)
                 .clip(shape)
                 .background(Tokens.Color.BgElevatedSolid)
                 .border(1.dp, Tokens.Color.BorderHairline, shape)

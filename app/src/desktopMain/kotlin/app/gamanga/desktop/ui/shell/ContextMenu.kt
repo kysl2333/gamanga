@@ -1,9 +1,6 @@
 package app.gamanga.desktop.ui.shell
 
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -25,11 +22,13 @@ import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -46,6 +45,9 @@ import androidx.compose.ui.window.PopupProperties
 import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
+import app.gamanga.desktop.ui.theme.rememberPacedColorState
+import app.gamanga.desktop.ui.theme.rememberPacedFloatState
+import app.gamanga.desktop.ui.theme.softDropShadow
 
 /**
  * 页面级右键菜单的共用件（抽取）。
@@ -84,16 +86,14 @@ internal fun WindowMenu(
         }
     }
     val reduced = LocalReduceMotion.current
-    val enterProgress = remember { Animatable(0f) }
-    LaunchedEffect(Unit) {
-        enterProgress.animateTo(
-            targetValue = 1f,
-            animationSpec = tween(
-                durationMillis = if (reduced) Tokens.Motion.PopoverEnterReducedMs else Tokens.Motion.PopoverEnterMs,
-                easing = FastOutSlowInEasing,
-            ),
-        )
-    }
+    var entered by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { entered = true }
+    val enterProgress = rememberPacedFloatState(
+        targetValue = if (entered) 1f else 0f,
+        durationMs = if (reduced) Tokens.Motion.PopoverEnterReducedMs else Tokens.Motion.PopoverEnterMs,
+        easing = FastOutSlowInEasing,
+        reduced = false,
+    )
     Popup(
         onDismissRequest = onDismiss,
         properties = PopupProperties(focusable = true),
@@ -109,7 +109,7 @@ internal fun WindowMenu(
                     scaleX = s
                     scaleY = s
                 }
-                .shadow(24.dp, RoundedCornerShape(12.dp))
+                .softDropShadow(elevation = 24.dp, cornerRadius = 12.dp)
                 .clip(RoundedCornerShape(12.dp))
                 .background(Tokens.Color.BgElevatedSolid)
                 .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(12.dp))
@@ -143,22 +143,22 @@ internal fun MenuItemRow(
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val reduced = LocalReduceMotion.current
-    val bg by animateColorAsState(
+    val bgState = rememberPacedColorState(
         targetValue = when {
             hovered && danger -> Tokens.Color.DangerSoft
             hovered -> Tokens.Color.BgSunken
             danger -> Tokens.Color.DangerSoft.copy(alpha = 0f)
             else -> Tokens.Color.BgSunken.copy(alpha = 0f)
         },
-        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
-        label = "menuItemRowBg",
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
     )
     Row(
         Modifier
             .fillMaxWidth()
             .height(34.dp)
             .clip(RoundedCornerShape(8.dp))
-            .background(bg)
+            .drawBehind { drawRect(bgState.value) }
             .hoverable(interaction)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
             .padding(horizontal = 10.dp),

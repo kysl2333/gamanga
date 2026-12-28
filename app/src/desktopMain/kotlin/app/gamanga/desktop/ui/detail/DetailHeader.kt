@@ -1,8 +1,5 @@
 package app.gamanga.desktop.ui.detail
 
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.TooltipArea
@@ -29,7 +26,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -39,10 +35,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -61,10 +58,12 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import app.gamanga.desktop.ui.theme.softDropShadow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.gamanga.desktop.data.CoverCache
+import java.util.concurrent.atomic.AtomicBoolean
 import app.gamanga.desktop.model.SourceId
 import app.gamanga.desktop.source.SourceManga
 import app.gamanga.desktop.source.isHttpOrHttpsUrl
@@ -77,14 +76,15 @@ import app.gamanga.desktop.ui.shell.DockIcons
 import app.gamanga.desktop.ui.shell.MenuItemRow
 import app.gamanga.desktop.ui.shell.TextAction
 import app.gamanga.desktop.ui.shell.WindowMenu
+import app.gamanga.desktop.ui.theme.MotionPacingClock
+import app.gamanga.desktop.ui.theme.rememberPacedColorState
+import app.gamanga.desktop.ui.theme.rememberPacedFloatState
 import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
 import app.gamanga.desktop.ui.theme.pressScale
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.isActive
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
@@ -99,14 +99,15 @@ private val CoverFloatDistance = 6.dp
 private const val CoverFloatTilt = 1.2f
 private val DetailButtonHeight = 38.dp
 private const val FLOAT_TAU_SECONDS = 0.09f
-private const val FLOAT_SNAP_EPSILON = 0.002f
+private const val FLOAT_SNAP_EPSILON = 0.004f
+private const val FLOAT_MOVE_DEADZONE = 0.012f
 
 /**
- * 封面漂浮的单协程平滑驱动。
+ * 封面漂浮的统一时钟平滑驱动。
  *
- * CONSTRAINT: 禁止在每次 PointerEventType.Move 时 launch 新协程驱动 Animatable，
- * 否则高回报率鼠标会每秒创建数百协程互相取消抢锁；由单一常驻循环追赶目标并在绘制阶段读取 x/y，
- * 实现零重组、零每帧协程分配、静止 0% CPU。
+ * CONSTRAINT: 禁止在每次 PointerEventType.Move 时 launch 新协程或独立 delay 循环，
+ * 否则高回报率鼠标会频繁抢占并与章节悬停错拍重绘；挂入全局 [MotionPacingClock] 并在绘制阶段读取 x/y，
+ * 实现零重组、与页面其余微动效合拍提交、静止 0% CPU/GPU。
  */
 internal class CoverFloatDriver {
     var x by mutableFloatStateOf(0f)
@@ -114,27 +115,50 @@ internal class CoverFloatDriver {
     var y by mutableFloatStateOf(0f)
         private set
 
+    @Volatile
     private var targetX = 0f
+    @Volatile
     private var targetY = 0f
-    private val wakeup = Channel<Unit>(Channel.CONFLATED)
+    @Volatile
+    private var attachedToClock = false
+    @Volatile
+    private var lastClockNanos = 0L
+    private val registered = AtomicBoolean(false)
+
+    private val tickCallback: (Long) -> Boolean = { now ->
+        val dt = (now - lastClockNanos) / 1_000_000_000f
+        lastClockNanos = now
+        if (step(dt)) {
+            true
+        } else {
+            registered.set(false)
+            if (attachedToClock && (abs(targetX - x) > FLOAT_SNAP_EPSILON || abs(targetY - y) > FLOAT_SNAP_EPSILON)) {
+                registered.compareAndSet(false, true)
+            } else {
+                false
+            }
+        }
+    }
 
     fun moveTo(nx: Float, ny: Float) {
         val cx = nx.coerceIn(-1f, 1f)
         val cy = ny.coerceIn(-1f, 1f)
-        if (abs(cx - targetX) <= 0.005f && abs(cy - targetY) <= 0.005f) return
+        if (abs(cx - targetX) <= FLOAT_MOVE_DEADZONE && abs(cy - targetY) <= FLOAT_MOVE_DEADZONE) return
         targetX = cx
         targetY = cy
-        wakeup.trySend(Unit)
+        if (attachedToClock) scheduleTick()
     }
 
     fun reset() {
         if (targetX == 0f && targetY == 0f && x == 0f && y == 0f) return
         targetX = 0f
         targetY = 0f
-        wakeup.trySend(Unit)
+        if (attachedToClock) scheduleTick()
     }
 
     fun snapReset() {
+        registered.set(false)
+        MotionPacingClock.unregister(this)
         targetX = 0f
         targetY = 0f
         x = 0f
@@ -156,19 +180,23 @@ internal class CoverFloatDriver {
         return true
     }
 
+    private fun scheduleTick() {
+        if (!registered.compareAndSet(false, true)) return
+        lastClockNanos = System.nanoTime()
+        MotionPacingClock.register(this, tickCallback)
+    }
+
     suspend fun runLoop() {
-        while (currentCoroutineContext().isActive) {
-            if (x == targetX && y == targetY) {
-                wakeup.receive()
-                continue
-            }
-            var lastNanos = 0L
-            while (currentCoroutineContext().isActive) {
-                val now = withFrameNanos { it }
-                val dt = if (lastNanos == 0L) 1f / 60f else (now - lastNanos) / 1_000_000_000f
-                lastNanos = now
-                if (!step(dt)) break
-            }
+        attachedToClock = true
+        if (x != targetX || y != targetY) {
+            scheduleTick()
+        }
+        try {
+            awaitCancellation()
+        } finally {
+            attachedToClock = false
+            registered.set(false)
+            MotionPacingClock.unregister(this)
         }
     }
 }
@@ -178,17 +206,17 @@ internal fun DetailBackButton(onClick: () -> Unit) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val reduced = LocalReduceMotion.current
-    val bg by animateColorAsState(
+    val bgState = rememberPacedColorState(
         targetValue = if (hovered) Tokens.Color.HoverNeutral else Tokens.Color.HoverNeutral.copy(alpha = 0f),
-        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
-        label = "detailBackBg",
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
     )
     Box(
         Modifier
             .size(36.dp)
             .pressScale(interaction, reduced)
             .clip(CircleShape)
-            .background(bg)
+            .drawBehind { drawRect(bgState.value) }
             .hoverable(interaction)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick),
         contentAlignment = Alignment.Center,
@@ -351,36 +379,45 @@ private fun CoverDropShadow(floatX: () -> Float, modifier: Modifier = Modifier) 
         }
     }
     val ink = Tokens.Color.TextPrimary
-    Canvas(
+    Spacer(
         modifier
             .fillMaxWidth(0.72f)
             .height(10.dp)
             .offset(y = (-3).dp)
             .graphicsLayer {
                 translationX = CoverFloatDistance.toPx() * floatX() * 0.4f
-            },
-    ) {
-        val center = Offset(size.width / 2f, size.height / 2f)
-        val radius = size.width / 2f
-        scale(scaleX = 1f, scaleY = size.height / size.width, pivot = center) {
-            drawCircle(
-                brush = Brush.radialGradient(
+            }
+            .drawWithCache {
+                if (size.width <= 0f || size.height <= 0f) {
+                    return@drawWithCache onDrawBehind {}
+                }
+                val center = Offset(size.width / 2f, size.height / 2f)
+                val radius = size.width / 2f
+                val radialBrush = Brush.radialGradient(
                     colors = listOf(ink.copy(alpha = 0.11f), Color.Transparent),
                     center = center,
                     radius = radius,
-                ),
-                radius = radius,
-                center = center,
-            )
-        }
-        dots.forEach { d ->
-            drawCircle(
-                color = ink.copy(alpha = 0.045f),
-                radius = 0.6f,
-                center = Offset(center.x + d.x * radius, center.y + d.y * size.height / 2f),
-            )
-        }
-    }
+                )
+                val dotColor = ink.copy(alpha = 0.045f)
+                val scaleY = if (size.width > 0f) size.height / size.width else 1f
+                onDrawBehind {
+                    scale(scaleX = 1f, scaleY = scaleY, pivot = center) {
+                        drawCircle(
+                            brush = radialBrush,
+                            radius = radius,
+                            center = center,
+                        )
+                    }
+                    dots.forEach { d ->
+                        drawCircle(
+                            color = dotColor,
+                            radius = 0.6f,
+                            center = Offset(center.x + d.x * radius, center.y + d.y * size.height / 2f),
+                        )
+                    }
+                }
+            },
+    )
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -419,31 +456,29 @@ internal fun DetailHeaderIconButton(
     }
     // CONSTRAINT: 零透明端必须使用 HoverNeutral.copy(alpha = 0f)，禁止 Color.Transparent，
     // 否则透明黑到浅灰的插值中途会闪现深灰。
-    val bg by animateColorAsState(
+    val bgState = rememberPacedColorState(
         targetValue = if (hovered) Tokens.Color.HoverNeutral else Tokens.Color.HoverNeutral.copy(alpha = 0f),
-        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
-        label = "detailHeaderIconBg",
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
     )
-    val tint by animateColorAsState(
+    val tintState = rememberPacedColorState(
         targetValue = when {
             active -> activeTint
             hovered -> hoverTint
             else -> Tokens.Color.TextSecondary
         },
-        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
-        label = "detailHeaderIconTint",
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
     )
     TooltipArea(
         tooltip = {
-            Surface(
-                shadowElevation = 4.dp,
-                shape = RoundedCornerShape(Tokens.Radius.Control),
-                color = Tokens.Color.BgElevatedSolid,
-                modifier = Modifier.border(
-                    1.dp,
-                    Tokens.Color.BorderHairline,
-                    RoundedCornerShape(Tokens.Radius.Control),
-                ),
+            val tipShape = RoundedCornerShape(Tokens.Radius.Control)
+            Box(
+                modifier = Modifier
+                    .softDropShadow(elevation = 4.dp, cornerRadius = Tokens.Radius.Control)
+                    .clip(tipShape)
+                    .background(Tokens.Color.BgElevatedSolid)
+                    .border(1.dp, Tokens.Color.BorderHairline, tipShape),
             ) {
                 Text(
                     text = tooltip,
@@ -460,7 +495,7 @@ internal fun DetailHeaderIconButton(
                 .size(32.dp)
                 .pressScale(interaction, reduced)
                 .clip(RoundedCornerShape(Tokens.Radius.Control))
-                .background(bg)
+                .drawBehind { drawRect(bgState.value) }
                 .hoverable(interaction)
                 .clickable(interactionSource = interaction, indication = null, onClick = onClick),
             contentAlignment = Alignment.Center,
@@ -468,7 +503,7 @@ internal fun DetailHeaderIconButton(
             Icon(
                 imageVector = icon,
                 contentDescription = tooltip,
-                tint = tint,
+                tint = tintState.value,
                 modifier = Modifier
                     .size(iconSize)
                     .graphicsLayer {
@@ -555,19 +590,19 @@ private fun DetailButton(
     val hovered by interaction.collectIsHoveredAsState()
     val reduced = LocalReduceMotion.current
     val shape = RoundedCornerShape(Tokens.Radius.Control)
-    val container by animateColorAsState(
+    val containerState = rememberPacedColorState(
         targetValue = when {
             primary -> if (hovered) Tokens.Color.AccentHover else Tokens.Color.Accent
             hovered -> Tokens.Color.HoverNeutral.compositeOver(Tokens.Color.BgElevatedSolid)
             else -> Tokens.Color.BgElevatedSolid
         },
-        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
-        label = "detailButtonBg",
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
     )
-    val outline by animateColorAsState(
+    val outlineState = rememberPacedColorState(
         targetValue = if (primary) Tokens.Color.BorderHairline.copy(alpha = 0f) else Tokens.Color.BorderHairline,
-        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
-        label = "detailButtonOutline",
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
     )
     val content = if (primary) Tokens.Color.OnAccent else Tokens.Color.TextPrimary
     Row(
@@ -575,8 +610,28 @@ private fun DetailButton(
             .height(DetailButtonHeight)
             .pressScale(interaction, reduced)
             .clip(shape)
-            .background(container)
-            .border(1.dp, outline, shape)
+            .drawWithCache {
+                val strokeW = 1.dp.toPx()
+                val half = strokeW * 0.5f
+                val r = Tokens.Radius.Control.toPx()
+                val stroke = androidx.compose.ui.graphics.drawscope.Stroke(width = strokeW)
+                onDrawBehind {
+                    drawRect(containerState.value)
+                    val bc = outlineState.value
+                    if (bc.alpha > 0.004f) {
+                        drawRoundRect(
+                            color = bc,
+                            topLeft = Offset(half, half),
+                            size = androidx.compose.ui.geometry.Size(
+                                (size.width - strokeW).coerceAtLeast(0f),
+                                (size.height - strokeW).coerceAtLeast(0f),
+                            ),
+                            cornerRadius = androidx.compose.ui.geometry.CornerRadius(r, r),
+                            style = stroke,
+                        )
+                    }
+                }
+            }
             .hoverable(interaction)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
             .padding(horizontal = Tokens.Space.Lg),
@@ -613,11 +668,11 @@ internal fun ProgressRail(
     isLocal: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
-    val fraction by animateFloatAsState(
+    val fractionState = rememberPacedFloatState(
         targetValue = (percent / 100f).coerceIn(0f, 1f),
-        animationSpec = tween(Tokens.Motion.ProgressMs),
-        label = "detailProgress",
+        durationMs = Tokens.Motion.ProgressMs,
     )
+    val indicatorColor = Tokens.Color.Indicator
     val tnum = Tokens.Type.Caption.toTextStyle().copy(fontFeatureSettings = "tnum")
 
     Column(modifier) {
@@ -642,15 +697,17 @@ internal fun ProgressRail(
                 .fillMaxWidth()
                 .height(6.dp)
                 .clip(RoundedCornerShape(Tokens.Radius.Capsule))
-                .background(Tokens.Color.BgSunken),
-        ) {
-            Box(
-                Modifier
-                    .fillMaxWidth(fraction)
-                    .fillMaxHeight()
-                    .background(Tokens.Color.Indicator),
-            )
-        }
+                .background(Tokens.Color.BgSunken)
+                .drawBehind {
+                    val f = fractionState.value.coerceIn(0f, 1f)
+                    if (f > 0f) {
+                        drawRect(
+                            color = indicatorColor,
+                            size = androidx.compose.ui.geometry.Size(size.width * f, size.height),
+                        )
+                    }
+                },
+        )
         Spacer(Modifier.height(10.dp))
         if (compact) {
             Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {

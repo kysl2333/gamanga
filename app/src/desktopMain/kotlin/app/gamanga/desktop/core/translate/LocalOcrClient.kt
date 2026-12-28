@@ -157,7 +157,10 @@ object LocalOcrClient {
     private const val VERY_LOW_DEDICATED_VRAM_MIB = 2304L
     private const val LOW_VRAM_REAL_CUGAN_TILE = 192
     private const val UMA_HEAVY_REAL_CUGAN_TILE = 192
-    private const val UMA_HEAVY_INTER_PAGE_COOLDOWN_MS = 60L
+    private const val UMA_HEAVY_INTER_PAGE_COOLDOWN_MS = 150L
+    private const val UMA_HEAVY_POST_OCR_BREATHER_MS = 220L
+    private const val UMA_HEAVY_OCR_WAIT_MAX_MS = 10_000L
+    private var lastUmaHeavyUpscaleDoneMs = 0L
     private const val MID_VRAM_REAL_CUGAN_TILE = 256
     private const val LOW_VRAM_STANDARD_TILE = 384
 
@@ -216,10 +219,17 @@ object LocalOcrClient {
         return false
     }
 
-    /** 核显跑高精度重模型（Real-CUGAN）仅在显存/驱动节流冷却期间禁预取；健康状态下放行严格串行 1 页预超分。 */
-    internal fun isUpscalePrefetchDisabledFor(range255: Boolean, isUltraLight: Boolean): Boolean =
+    /**
+     * 核显跑高精度重模型（Real-CUGAN FP16）在非翻译态允许严格串行 1 页温和预读（等当前页落稳），
+     * 一旦开启本地翻译或存在在途 OCR 则立即停用预读并错峰调度，防止 WDDM 2s TDR 重置驱动。
+     */
+    internal fun isUpscalePrefetchDisabledFor(
+        range255: Boolean,
+        isUltraLight: Boolean,
+        translateActive: Boolean = false,
+    ): Boolean =
         !isUltraLight && range255 && cachedIntegratedGpuDetected() &&
-            isUpscaleVramConstrained(requiredMinVramMb(range255, isUltraLight))
+            (translateActive || activeOcrWaiters.get() > 0)
 
     internal fun setIntegratedGpuDetectedForTest(value: Boolean?) {
         lastIntegratedGpuDetected = value
@@ -635,7 +645,7 @@ object LocalOcrClient {
                 isIntegratedUma = true,
                 allowCpuFallback = allowCpuFallback,
                 serialOnly = heavyModel,
-                disablePrefetch = false,
+                disablePrefetch = heavyModel,
             )
         }
         if (availMb == null) {
@@ -862,11 +872,28 @@ object LocalOcrClient {
             }
             if (!isUltraLight && range255 && isIntegratedGpuDetected()) {
                 heavyUpscaleSerialMutex.withLock {
+                    // CONSTRAINT: On UMA iGPUs, wait (bounded) for any active OCR/LaMa pass to
+                    // finish and drain WDDM queues before running heavy Real-CUGAN so both never
+                    // contend for the 2s WDDM TDR window.
+                    var waitedForOcr = false
+                    val ocrWaitDeadline = System.currentTimeMillis() + UMA_HEAVY_OCR_WAIT_MAX_MS
+                    while (activeOcrWaiters.get() > 0 && System.currentTimeMillis() < ocrWaitDeadline) {
+                        waitedForOcr = true
+                        kotlinx.coroutines.delay(50L)
+                    }
+                    if (waitedForOcr) {
+                        kotlinx.coroutines.delay(UMA_HEAVY_POST_OCR_BREATHER_MS)
+                    }
+                    // CONSTRAINT: Enforce inter-page breather on entry to the next page rather than
+                    // after runBody() so the finished page renders immediately without +150ms latency.
+                    val remainingCooldown =
+                        UMA_HEAVY_INTER_PAGE_COOLDOWN_MS - (System.currentTimeMillis() - lastUmaHeavyUpscaleDoneMs)
+                    if (remainingCooldown > 0L) {
+                        kotlinx.coroutines.delay(remainingCooldown)
+                    }
                     val res = runBody()
-                    // CONSTRAINT: Brief inter-page breather on UMA iGPUs lets WDDM drain the DirectML
-                    // command queue and Skiko D3D12 upload the upscaled page before the next page starts.
                     if (res.isSuccess) {
-                        kotlinx.coroutines.delay(UMA_HEAVY_INTER_PAGE_COOLDOWN_MS)
+                        lastUmaHeavyUpscaleDoneMs = System.currentTimeMillis()
                     }
                     res
                 }
@@ -1135,8 +1162,9 @@ object LocalOcrClient {
 
     private fun ensureWorkerReadyLocked() {
         lifecycleGeneration.incrementAndGet()
-        // CONSTRAINT: 优先使用进程内 gamanga_ai_core.dll，零子进程拉起以避免杀软行为拦截；
-        // 仅当 DLL 缺失或加载失败时平滑回退到传统 gamanga-ocr-worker.exe。
+        // CONSTRAINT: Windows 下默认走独立子进程 gamanga-ocr-worker.exe 隔离 DirectML 与 Skiko D3D12
+        // 的同进程 ID3D12Device 单例；仅在显式开启 -Dgamanga.ai.inProcess=true 或独立可执行文件缺失时
+        // 加载进程内 gamanga_ai_core.dll。
         if (LocalOcrNativeBridge.ensureLoaded() != null) {
             return
         }
@@ -1156,6 +1184,7 @@ object LocalOcrClient {
             process = p
             writer = BufferedWriter(OutputStreamWriter(p.outputStream, Charsets.UTF_8))
             reader = BufferedReader(InputStreamReader(p.inputStream, Charsets.UTF_8))
+            AppLog.i("LocalOcr", "已启动独立 AI 推理子进程（${exe.name}，PID=${p.pid()}）")
         }
     }
 
@@ -1226,7 +1255,8 @@ object LocalOcrClient {
     }
 
     /**
-     * 通过进程内 ABI v3 `gamanga_ai_detect_panels_mem` 检测漫画分格；若 DLL 未安装或低于 ABI v3 则返回 null 供调用方回退纯 Kotlin 检测。
+     * 检测漫画分格：进程内 ABI v3 可用时走零磁盘 `gamanga_ai_detect_panels_mem`，
+     * 独立子进程模式下走 `detect_panels` JSON-RPC，均不可用时返回 null 供调用方回退纯 Kotlin 检测。
      */
     suspend fun detectPanelsFromBytes(
         imageBytes: ByteArray,
@@ -1236,8 +1266,11 @@ object LocalOcrClient {
         maxSide: Int = 1024,
     ): LocalPanelDetectReport? = withContext(Dispatchers.IO) {
         if (imageBytes.isEmpty()) return@withContext null
-        val loaded = LocalOcrNativeBridge.ensureLoaded() ?: return@withContext null
-        if (!loaded.hasDetectPanelsMem || !LocalOcrNativeBridge.supportsDetectPanelsMemoryApi()) {
+        val loaded = LocalOcrNativeBridge.ensureLoaded()
+        val useNativeMem = loaded != null &&
+            loaded.hasDetectPanelsMem &&
+            LocalOcrNativeBridge.supportsDetectPanelsMemoryApi()
+        if (!useNativeMem && !LocalOcrPluginManager.workerExecutable().isFile) {
             return@withContext null
         }
         if (!tryEnterNativeCall()) return@withContext null
@@ -1246,33 +1279,61 @@ object LocalOcrClient {
             val panelModelFile = File(LocalOcrPluginManager.translateDir(), "models/panel/panel_detector.onnx")
             val modelPath = if (panelModelFile.isFile) panelModelFile.absolutePath else ""
             val effectiveGpu = modelPath.isNotEmpty() && LocalOcrNativeBridge.gpuSentinel.effectiveGpu(useGpu)
-            val reqJson = buildJsonObject {
+            fun buildPanelReqJson(imagePath: String? = null): String = buildJsonObject {
+                if (imagePath != null) {
+                    put("cmd", "detect_panels")
+                    put("image_path", imagePath)
+                }
                 put("model_path", modelPath)
                 put("gpu", effectiveGpu)
                 put("rtl", rtl)
                 put("confidence_threshold", confidenceThreshold)
                 put("max_side", maxSide)
             }.toString()
-            nativePipelinePermits.withPermit {
-                cancelIdleShutdownLocked()
-                lifecycleGeneration.incrementAndGet()
-                val armed = LocalOcrNativeBridge.gpuSentinel.beginGpuCall(effectiveGpu, scope = "panel")
-                var usedGpu = false
+
+            val report = if (useNativeMem) {
+                val reqJson = buildPanelReqJson()
+                nativePipelinePermits.withPermit {
+                    cancelIdleShutdownLocked()
+                    lifecycleGeneration.incrementAndGet()
+                    val armed = LocalOcrNativeBridge.gpuSentinel.beginGpuCall(effectiveGpu, scope = "panel")
+                    var usedGpu = false
+                    try {
+                        val rawLine = LocalOcrNativeBridge.detectPanelsMem(reqJson, imageBytes)
+                        val parsed = parseDetectPanelsResponse(rawLine)
+                        usedGpu = effectiveGpu && isGpuProviderLabel(parsed.providerUsed)
+                        parsed
+                    } finally {
+                        LocalOcrNativeBridge.gpuSentinel.endGpuCall(
+                            armed = armed,
+                            usedGpu = usedGpu,
+                            scope = "panel",
+                            verifyOnSuccess = usedGpu,
+                        )
+                    }
+                }
+            } else {
+                val tmpFile = File.createTempFile("gamanga-panel-", ".img")
                 try {
-                    val rawLine = LocalOcrNativeBridge.detectPanelsMem(reqJson, imageBytes)
-                    val report = parseDetectPanelsResponse(rawLine)
-                    usedGpu = effectiveGpu && isGpuProviderLabel(report.providerUsed)
-                    scheduleIdle = modelPath.isNotEmpty()
-                    report
+                    tmpFile.writeBytes(imageBytes)
+                    val reqJson = buildPanelReqJson(tmpFile.absolutePath)
+                    val rawLine = rpcMutex.withLock {
+                        ensureWorkerReadyLocked()
+                        cancelIdleShutdownLocked()
+                        try {
+                            sendCommandLocked(reqJson)
+                        } catch (t: Throwable) {
+                            if (!LocalOcrNativeBridge.isLoaded()) shutdownLocked()
+                            throw t
+                        }
+                    }
+                    parseDetectPanelsResponse(rawLine)
                 } finally {
-                    LocalOcrNativeBridge.gpuSentinel.endGpuCall(
-                        armed = armed,
-                        usedGpu = usedGpu,
-                        scope = "panel",
-                        verifyOnSuccess = usedGpu,
-                    )
+                    runCatching { tmpFile.delete() }
                 }
             }
+            scheduleIdle = modelPath.isNotEmpty()
+            report
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (t: Throwable) {

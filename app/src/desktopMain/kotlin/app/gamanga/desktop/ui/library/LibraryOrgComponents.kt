@@ -1,7 +1,5 @@
 package app.gamanga.desktop.ui.library
 
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.TooltipArea
 import androidx.compose.foundation.TooltipPlacement
@@ -24,14 +22,13 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
-import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.graphicsLayer
@@ -48,6 +45,9 @@ import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
 import app.gamanga.desktop.ui.theme.pressScale
+import app.gamanga.desktop.ui.theme.rememberPacedColorState
+import app.gamanga.desktop.ui.theme.rememberPacedFloatState
+import app.gamanga.desktop.ui.theme.softDropShadow
 
 @Composable
 internal fun DrawerInlineAction(
@@ -59,10 +59,10 @@ internal fun DrawerInlineAction(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    val bg by animateColorAsState(
+    val bgState = rememberPacedColorState(
         targetValue = if (hovered) hoverBg else hoverBg.copy(alpha = 0f),
-        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
-        label = "drawerInlineActionBg",
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
     )
     MixText(
         text = text,
@@ -70,7 +70,7 @@ internal fun DrawerInlineAction(
         color = if (hovered && color == Tokens.Color.TextSecondary) Tokens.Color.TextPrimary else color,
         modifier = Modifier
             .clip(RoundedCornerShape(Tokens.Radius.Control))
-            .background(bg)
+            .drawBehind { drawRect(bgState.value) }
             .hoverable(interaction)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
             .padding(horizontal = 7.dp, vertical = 3.dp),
@@ -91,19 +91,19 @@ internal fun SmartCollectionRow(
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val showDelete = selected || hovered
-    val bg by animateColorAsState(
+    val bgState = rememberPacedColorState(
         targetValue = when {
             selected -> selectedBg
             hovered -> hoverBg
             else -> hoverBg.copy(alpha = 0f)
         },
-        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
-        label = "scRowBg",
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
     )
-    val deleteAlpha by animateFloatAsState(
+    val deleteAlphaState = rememberPacedFloatState(
         targetValue = if (showDelete) 1f else 0f,
-        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
-        label = "scRowDelAlpha",
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
     )
     // CONSTRAINT: 固定 38.dp 高度与常驻 22.dp 删除槽位，避免悬停时整行撑高导致下方标签区抖动。
     Row(
@@ -111,7 +111,7 @@ internal fun SmartCollectionRow(
             .fillMaxWidth()
             .height(38.dp)
             .clip(RoundedCornerShape(Tokens.Radius.Control))
-            .background(bg)
+            .drawBehind { drawRect(bgState.value) }
             .hoverable(interaction)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
             .padding(horizontal = 10.dp),
@@ -151,7 +151,7 @@ internal fun SmartCollectionRow(
             Box(
                 Modifier
                     .size(22.dp)
-                    .graphicsLayer { alpha = deleteAlpha }
+                    .graphicsLayer { alpha = deleteAlphaState.value }
                     .clip(CircleShape)
                     .background(if (showDelete && delHovered) hoverBg else hoverBg.copy(alpha = 0f))
                     .hoverable(delInteraction, enabled = showDelete)
@@ -195,15 +195,15 @@ internal fun TagModeSegmented(
     ) {
         listOf(TagFilterMode.AND to "且", TagFilterMode.OR to "或").forEach { (m, text) ->
             val active = mode == m
-            val bg by animateColorAsState(
+            val bgState = rememberPacedColorState(
                 targetValue = if (active) Tokens.Color.Accent else Tokens.Color.Accent.copy(alpha = 0f),
-                animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
-                label = "tagModeSegBg",
+                durationMs = Tokens.Motion.HoverMs,
+                reduced = reduced,
             )
             Box(
                 Modifier
                     .clip(RoundedCornerShape(Tokens.Radius.Capsule))
-                    .background(bg)
+                    .drawBehind { drawRect(bgState.value) }
                     .padding(horizontal = 8.dp, vertical = 2.dp),
                 contentAlignment = Alignment.Center,
             ) {
@@ -234,14 +234,14 @@ internal fun DrawerTagChip(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    val bg by animateColorAsState(
+    val bgState = rememberPacedColorState(
         targetValue = when {
             !manageMode && selected -> Tokens.Color.Accent
             dragging || hovered -> hoverBg
             else -> unselectedBg
         },
-        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
-        label = "drawerTagBg",
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
     )
     val fg = when {
         !manageMode && selected -> Tokens.Color.OnAccent
@@ -254,19 +254,17 @@ internal fun DrawerTagChip(
             .then(if (!manageMode) Modifier.pressScale(interaction, reduced) else Modifier)
             .then(
                 if (dragging) {
-                    Modifier.shadow(
+                    Modifier.softDropShadow(
                         elevation = Tokens.Elevation.Overlay,
-                        shape = capsuleShape,
-                        clip = false,
-                        ambientColor = Color(0x18000000),
-                        spotColor = Color(0x28000000),
+                        cornerRadius = Tokens.Radius.Capsule,
+                        color = Color(0x28000000),
                     )
                 } else {
                     Modifier
                 }
             )
             .clip(capsuleShape)
-            .background(bg)
+            .drawBehind { drawRect(bgState.value) }
             .then(
                 if (dragging) {
                     Modifier.border(1.dp, Tokens.Color.Indicator.copy(alpha = 0.55f), capsuleShape)
@@ -353,7 +351,7 @@ internal fun DeleteTagConfirmDialog(
         Column(
             Modifier
                 .width(340.dp)
-                .shadow(Tokens.Elevation.Overlay, shape)
+                .softDropShadow(elevation = Tokens.Elevation.Overlay, cornerRadius = Tokens.Radius.Card)
                 .clip(shape)
                 .background(Tokens.Color.BgElevatedSolid)
                 .border(1.dp, Tokens.Color.BorderHairline, shape)
@@ -407,18 +405,19 @@ internal fun DeleteTagConfirmDialog(
 
 @Composable
 internal fun OrgTooltipBubble(text: String) {
-    Surface(
-        shape = RoundedCornerShape(Tokens.Radius.Control),
-        color = Tokens.Color.BgElevatedSolid,
-        shadowElevation = Tokens.Elevation.Card,
+    val tipShape = RoundedCornerShape(Tokens.Radius.Control)
+    Box(
+        Modifier
+            .softDropShadow(elevation = Tokens.Elevation.Card, cornerRadius = Tokens.Radius.Control)
+            .clip(tipShape)
+            .background(Tokens.Color.BgElevatedSolid)
+            .border(1.dp, Tokens.Color.BorderHairline, tipShape),
     ) {
         MixText(
             text = text,
             style = Tokens.Type.Micro.toTextStyle(),
             color = Tokens.Color.TextPrimary,
-            modifier = Modifier
-                .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(Tokens.Radius.Control))
-                .padding(horizontal = 8.dp, vertical = 4.dp),
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
         )
     }
 }
@@ -451,20 +450,20 @@ internal fun OrgPillChip(
         hovered -> Tokens.Color.TextPrimary
         else -> Tokens.Color.TextSecondary
     }
-    val bg by animateColorAsState(
+    val bgState = rememberPacedColorState(
         targetValue = bgTarget,
-        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
-        label = "orgPillBg",
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
     )
-    val fg by animateColorAsState(
+    val fg by rememberPacedColorState(
         targetValue = fgTarget,
-        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
-        label = "orgPillFg",
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
     )
     Row(
         Modifier
             .clip(RoundedCornerShape(Tokens.Radius.Capsule))
-            .background(bg)
+            .drawBehind { drawRect(bgState.value) }
             .hoverable(interaction)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 5.dp),

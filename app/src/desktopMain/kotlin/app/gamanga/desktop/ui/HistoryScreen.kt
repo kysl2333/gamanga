@@ -1,10 +1,8 @@
 package app.gamanga.desktop.ui
 
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.Easing
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -43,8 +41,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
+import app.gamanga.desktop.ui.theme.rememberPacedColorState
+import app.gamanga.desktop.ui.theme.rememberPacedFloatState
+import app.gamanga.desktop.ui.theme.softDropShadow
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
@@ -469,16 +470,16 @@ private fun ClearAllHistoryButton(
     val hovered by interaction.collectIsHoveredAsState()
     val reduced = LocalReduceMotion.current
     val shape = RoundedCornerShape(Tokens.Radius.Control)
-    val bg by animateColorAsState(
+    val bgState = rememberPacedColorState(
         targetValue = if (hovered && enabled) Tokens.Color.HoverNeutral.compositeOver(Tokens.Color.PanelCard) else Tokens.Color.PanelCard,
-        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
-        label = "clearAllHistoryBg",
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
     )
     Box(
         Modifier
             .pressScale(interaction, reduced)
             .clip(shape)
-            .background(bg)
+            .drawBehind { drawRect(bgState.value) }
             .border(1.dp, Tokens.Color.BorderHairline, shape)
             .hoverable(interaction, enabled = enabled)
             .primaryPress(enabled = enabled, onClick = onClick)
@@ -584,10 +585,10 @@ private fun HistoryCard(
     val hovered by interaction.collectIsHoveredAsState()
     val reduced = LocalReduceMotion.current
     // hover 只抬 3dp（与书架卡同一套）：整页几十张卡同时大动会晕；减弱动效时关闭上浮
-    val lift by animateDpAsState(
-        targetValue = if (hovered && !reduced) 3.dp else 0.dp,
-        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
-        label = "historyLift",
+    val liftState = rememberPacedFloatState(
+        targetValue = if (hovered && !reduced) 3f else 0f,
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
     )
     // Keep the shadow static; hover motion only changes the drawing layer.
     var originInWindow by remember { mutableStateOf(IntOffset.Zero) }
@@ -611,7 +612,7 @@ private fun HistoryCard(
             // 动画值只在 draw 阶段读：alpha/位移变化不重组整张卡
             .graphicsLayer {
                 alpha = appear.value
-                translationY = (1f - appear.value) * 18.dp.toPx() - lift.toPx()
+                translationY = (1f - appear.value) * 18.dp.toPx() - liftState.value.dp.toPx()
             }
             .onGloballyPositioned { coords ->
                 // 1.12 起没有 positionInWindow()，用 localToWindow(零点) 拿窗口坐标
@@ -637,13 +638,11 @@ private fun HistoryCard(
                 }
             }
             .hoverable(interaction)
-            .shadow(
-                elevation = 4.dp,
-                shape = shape,
-                clip = false,
-                // 阴影用中性黑：彩色阴影会让整页发脏（书架卡同款取值）
-                ambientColor = Color(0x14000000),
-                spotColor = Color(0x1F000000),
+            .softDropShadow(
+                elevation = 6.dp,
+                cornerRadius = Tokens.Radius.Card,
+                offsetY = 2.dp,
+                color = Color(0x14000000),
             )
             .clip(shape)
             .background(Tokens.Color.BgElevatedSolid)
@@ -799,21 +798,21 @@ private fun DeleteIconButton(enabled: Boolean, onClick: () -> Unit) {
     val hovered by interaction.collectIsHoveredAsState()
     val reduced = LocalReduceMotion.current
     val active = hovered && enabled
-    val bg by animateColorAsState(
+    val bgState = rememberPacedColorState(
         targetValue = if (active) Tokens.Color.DangerSoft else Tokens.Color.DangerSoft.copy(alpha = 0f),
-        animationSpec = Tokens.Motion.tweenOrSnap(140, reduced),
-        label = "historyDelBg",
+        durationMs = 140,
+        reduced = reduced,
     )
-    val tint by animateColorAsState(
+    val tint by rememberPacedColorState(
         targetValue = if (active) Tokens.Color.Danger else Tokens.Color.TextTertiary,
-        animationSpec = Tokens.Motion.tweenOrSnap(140, reduced),
-        label = "historyDelTint",
+        durationMs = 140,
+        reduced = reduced,
     )
     Box(
         Modifier
             .size(28.dp)
             .clip(CircleShape)
-            .background(bg)
+            .drawBehind { drawRect(bgState.value) }
             .hoverable(interaction)
             // 同样只认主键：右键点垃圾桶要弹菜单，不是直接删（没有二次确认的动作更不能误触）
             .primaryPress(enabled = enabled, onClick = onClick),

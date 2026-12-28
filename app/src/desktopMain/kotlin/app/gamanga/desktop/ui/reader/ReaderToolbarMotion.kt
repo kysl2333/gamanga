@@ -1,7 +1,6 @@
 package app.gamanga.desktop.ui.reader
 
 import androidx.compose.animation.*
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.padding
@@ -11,6 +10,7 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.unit.Constraints
 import app.gamanga.desktop.ui.theme.Tokens
+import app.gamanga.desktop.ui.theme.rememberPacedFloatState
 
 /** 目标尺寸只测一次，三个绘制层读取同一进度，避免逐帧Fit或退场结束才跳变。 */
 @Composable
@@ -22,8 +22,11 @@ internal fun ReaderViewportMotion(
     progress: @Composable () -> Unit,
     content: @Composable () -> Unit,
 ) {
-    val fraction = animateFloatAsState(if (visible) 1f else 0f,
-        tween(if (reducedMotion) 0 else Tokens.Motion.PageSwitchMs), label = "readerViewport")
+    val fraction = rememberPacedFloatState(
+        targetValue = if (visible) 1f else 0f,
+        durationMs = Tokens.Motion.PageSwitchMs,
+        reduced = reducedMotion,
+    )
     val showHeader by remember { derivedStateOf { fraction.value > 0f } }
     Layout(content = {
         Box { toolbar() }

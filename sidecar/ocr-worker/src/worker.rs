@@ -57,6 +57,19 @@ pub enum WorkerCommand {
         #[serde(default = "default_true")]
         allow_cpu_fallback: bool,
     },
+    DetectPanels {
+        image_path: String,
+        #[serde(default)]
+        model_path: String,
+        #[serde(default = "default_true")]
+        gpu: bool,
+        #[serde(default = "default_true")]
+        rtl: bool,
+        #[serde(default = "default_panel_confidence")]
+        confidence_threshold: f32,
+        #[serde(default = "default_panel_max_side")]
+        max_side: u32,
+    },
     Unload {
         #[serde(default)]
         target: String,
@@ -78,6 +91,14 @@ fn default_tile_size() -> u32 {
 
 fn default_tile_pad() -> u32 {
     16
+}
+
+fn default_panel_confidence() -> f32 {
+    0.40
+}
+
+fn default_panel_max_side() -> u32 {
+    1024
 }
 
 #[derive(Debug, Deserialize)]
@@ -200,6 +221,7 @@ impl WorkerState {
         self.upscale = None;
         self.panel = None;
         crate::upscale::reset_thread_resizer();
+        crate::dml_compute::reset_shared_dml_context();
     }
 
     fn current_provider(&self) -> Option<String> {
@@ -273,6 +295,11 @@ impl Drop for CancelTaskGuard {
     }
 }
 
+fn is_constrained_vram_adapter(adapter_info: Option<&crate::dxgi::GpuAdapterInfo>) -> bool {
+    adapter_info
+        .is_some_and(|info| info.is_integrated_uma || info.dedicated_bytes <= LOW_DEDICATED_VRAM_EVICT_BYTES)
+}
+
 fn should_evict_other_gpu_sessions(
     gpu: bool,
     range_255: bool,
@@ -282,9 +309,31 @@ fn should_evict_other_gpu_sessions(
     if !gpu || !range_255 || ultra_light {
         return false;
     }
-    match adapter_info {
-        Some(info) => info.is_integrated_uma || info.dedicated_bytes <= LOW_DEDICATED_VRAM_EVICT_BYTES,
-        None => false,
+    is_constrained_vram_adapter(adapter_info)
+}
+
+fn should_evict_heavy_upscale_for_gpu_workload(
+    gpu: bool,
+    adapter_info: Option<&crate::dxgi::GpuAdapterInfo>,
+) -> bool {
+    gpu && is_constrained_vram_adapter(adapter_info)
+}
+
+fn evict_heavy_upscale_if_needed(state: &mut WorkerState, gpu: bool) {
+    // CONSTRAINT: On UMA iGPUs and <=3 GiB VRAM GPUs, heavy upscale (Real-CUGAN) and
+    // OCR/LaMa/panel DirectML sessions must never coexist in VRAM or WDDM TDR will reset the driver.
+    // Short-circuit before DXGI enumeration whenever no heavy GPU upscale session is resident.
+    if !gpu
+        || !state
+            .upscale
+            .as_ref()
+            .is_some_and(|u| u.is_heavy_gpu_loaded())
+    {
+        return;
+    }
+    let adapter_info = crate::dxgi::query_primary_gpu_adapter();
+    if should_evict_heavy_upscale_for_gpu_workload(gpu, adapter_info.as_ref()) {
+        state.upscale = None;
     }
 }
 
@@ -314,9 +363,13 @@ fn run_upscale_infer_locked(
         return Err(UpscaleRunError::Cancelled);
     }
     let up = guard.ensure_upscale().map_err(UpscaleRunError::Other)?;
-    // CONSTRAINT: Only release idle OCR/panel sessions when loading or reloading a heavy GPU
-    // upscale session on iGPUs/low-VRAM cards, avoiding churn when the session is already resident.
-    if evict_siblings && up.needs_gpu_reload(model_path, gpu) {
+    // CONSTRAINT: Release OCR/panel sessions whenever heavy GPU upscale runs on iGPUs/low-VRAM
+    // cards so they never remain resident alongside Real-CUGAN.
+    if evict_siblings
+        && (up.needs_gpu_reload(model_path, gpu)
+            || guard.ocr.is_some()
+            || guard.panel.is_some())
+    {
         guard.ocr = None;
         guard.panel = None;
     }
@@ -521,6 +574,47 @@ pub fn handle_upscale_mem_locked(
     (serialize_response(&resp), Some(rgba))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_detect_panels_on_rgb(
+    state: &mut WorkerState,
+    rgb: &image::RgbImage,
+    model_path: &str,
+    gpu: bool,
+    rtl: bool,
+    confidence_threshold: f32,
+    max_side: u32,
+    started: Instant,
+) -> WorkerResponse {
+    let trimmed = model_path.trim();
+    if trimmed.is_empty() || !Path::new(trimmed).is_file() {
+        let mut panels = crate::panel::detect_panels_classic(rgb, max_side);
+        crate::panel::sort_panels_reading_order(&mut panels, rtl);
+        return WorkerResponse {
+            panels: Some(panels),
+            ..WorkerResponse::ok(
+                Some("classic".to_string()),
+                Some(started.elapsed().as_millis()),
+            )
+        };
+    }
+    evict_heavy_upscale_if_needed(state, gpu);
+    let p = match state.ensure_panel() {
+        Ok(p) => p,
+        Err(e) => return WorkerResponse::err(Some(started.elapsed().as_millis()), e.to_string()),
+    };
+    match p.detect_panels(rgb, model_path, gpu, rtl, confidence_threshold, max_side) {
+        Ok(out) => WorkerResponse {
+            panels: Some(out.panels),
+            suggested_rtl: out.suggested_rtl,
+            ..WorkerResponse::ok(
+                Some(p.provider_label.clone()),
+                Some(started.elapsed().as_millis()),
+            )
+        },
+        Err(e) => WorkerResponse::err(Some(started.elapsed().as_millis()), e.to_string()),
+    }
+}
+
 /// In-memory zero-disk manga panel detection for Guided View.
 pub fn handle_detect_panels_mem_locked(
     state_mutex: &Mutex<WorkerState>,
@@ -560,33 +654,16 @@ pub fn handle_detect_panels_mem_locked(
         return serialize_response(&resp);
     }
     let mut guard = lock_worker_state(state_mutex);
-    let p = match guard.ensure_panel() {
-        Ok(p) => p,
-        Err(e) => {
-            return serialize_response(&WorkerResponse::err(
-                Some(started.elapsed().as_millis()),
-                e.to_string(),
-            ));
-        }
-    };
-    let resp = match p.detect_panels(
+    let resp = run_detect_panels_on_rgb(
+        &mut guard,
         &rgb,
         &req.model_path,
         req.gpu,
         req.rtl,
         req.confidence_threshold,
         req.max_side,
-    ) {
-        Ok(out) => WorkerResponse {
-            panels: Some(out.panels),
-            suggested_rtl: out.suggested_rtl,
-            ..WorkerResponse::ok(
-                Some(p.provider_label.clone()),
-                Some(started.elapsed().as_millis()),
-            )
-        },
-        Err(e) => WorkerResponse::err(Some(started.elapsed().as_millis()), e.to_string()),
-    };
+        started,
+    );
     serialize_response(&resp)
 }
 
@@ -616,6 +693,7 @@ pub fn handle_analyze_mem_locked(
         }
     };
     let mut guard = lock_worker_state(state_mutex);
+    evict_heavy_upscale_if_needed(&mut guard, req.gpu);
     let p = match guard.ensure_ocr() {
         Ok(p) => p,
         Err(e) => {
@@ -784,6 +862,7 @@ pub fn handle_json_command_locked(state_mutex: &Mutex<WorkerState>, raw_json: &s
             }
         };
         let mut guard = lock_worker_state(state_mutex);
+        evict_heavy_upscale_if_needed(&mut guard, gpu);
         let p = match guard.ensure_ocr() {
             Ok(p) => p,
             Err(e) => {
@@ -815,6 +894,42 @@ pub fn handle_json_command_locked(state_mutex: &Mutex<WorkerState>, raw_json: &s
             },
             Err(e) => WorkerResponse::err(Some(started.elapsed().as_millis()), e.to_string()),
         };
+        return (serialize_response(&resp), false);
+    }
+
+    if let WorkerCommand::DetectPanels {
+        image_path,
+        model_path,
+        gpu,
+        rtl,
+        confidence_threshold,
+        max_side,
+    } = cmd
+    {
+        let started = Instant::now();
+        let rgb = match decode_input_image(&image_path) {
+            Ok(i) => i,
+            Err(e) => {
+                return (
+                    serialize_response(&WorkerResponse::err(
+                        Some(started.elapsed().as_millis()),
+                        e.to_string(),
+                    )),
+                    false,
+                );
+            }
+        };
+        let mut guard = lock_worker_state(state_mutex);
+        let resp = run_detect_panels_on_rgb(
+            &mut guard,
+            &rgb,
+            &model_path,
+            gpu,
+            rtl,
+            confidence_threshold,
+            max_side,
+            started,
+        );
         return (serialize_response(&resp), false);
     }
 
@@ -854,6 +969,7 @@ fn handle_parsed_command(state: &mut WorkerState, cmd: WorkerCommand) -> (String
             gpu,
             inpaint,
         } => {
+            evict_heavy_upscale_if_needed(state, gpu);
             let p = match state.ensure_ocr() {
                 Ok(p) => p,
                 Err(e) => {
@@ -885,6 +1001,7 @@ fn handle_parsed_command(state: &mut WorkerState, cmd: WorkerCommand) -> (String
             inpaint,
             exclude_external_sfx,
         } => {
+            evict_heavy_upscale_if_needed(state, gpu);
             let p = match state.ensure_ocr() {
                 Ok(p) => p,
                 Err(e) => {
@@ -959,6 +1076,29 @@ fn handle_parsed_command(state: &mut WorkerState, cmd: WorkerCommand) -> (String
                         Some(started.elapsed().as_millis()),
                     )
                 },
+                Err(e) => WorkerResponse::err(Some(started.elapsed().as_millis()), e.to_string()),
+            };
+            (r, false)
+        }
+        WorkerCommand::DetectPanels {
+            image_path,
+            model_path,
+            gpu,
+            rtl,
+            confidence_threshold,
+            max_side,
+        } => {
+            let r = match decode_input_image(&image_path) {
+                Ok(rgb) => run_detect_panels_on_rgb(
+                    state,
+                    &rgb,
+                    &model_path,
+                    gpu,
+                    rtl,
+                    confidence_threshold,
+                    max_side,
+                    started,
+                ),
                 Err(e) => WorkerResponse::err(Some(started.elapsed().as_millis()), e.to_string()),
             };
             (r, false)
@@ -1080,5 +1220,59 @@ mod tests {
             "slender webtoon strip must pass the input size gate: {}",
             slender_resp
         );
+    }
+
+    #[test]
+    fn constrained_vram_triggers_bidirectional_gpu_eviction() {
+        let igpu = crate::dxgi::GpuAdapterInfo {
+            description: "AMD Radeon(TM) Graphics".to_string(),
+            vendor_id: 0x1002,
+            dedicated_bytes: 2021 * 1024 * 1024,
+            shared_bytes: 15 * 1024 * 1024 * 1024,
+            available_local_bytes: Some(14 * 1024 * 1024 * 1024),
+            is_integrated_uma: true,
+        };
+        let high_dgpu = crate::dxgi::GpuAdapterInfo {
+            description: "NVIDIA GeForce RTX 4060".to_string(),
+            vendor_id: 0x10DE,
+            dedicated_bytes: 8 * 1024 * 1024 * 1024,
+            shared_bytes: 16 * 1024 * 1024 * 1024,
+            available_local_bytes: Some(7 * 1024 * 1024 * 1024),
+            is_integrated_uma: false,
+        };
+
+        assert!(should_evict_other_gpu_sessions(true, true, false, Some(&igpu)));
+        assert!(!should_evict_other_gpu_sessions(true, false, true, Some(&igpu)));
+        assert!(!should_evict_other_gpu_sessions(true, true, false, Some(&high_dgpu)));
+
+        assert!(should_evict_heavy_upscale_for_gpu_workload(true, Some(&igpu)));
+        assert!(!should_evict_heavy_upscale_for_gpu_workload(false, Some(&igpu)));
+        assert!(!should_evict_heavy_upscale_for_gpu_workload(true, Some(&high_dgpu)));
+    }
+
+    #[test]
+    fn detect_panels_json_command_runs_classic_fallback_when_model_absent() {
+        let state = Mutex::new(WorkerState::default());
+        let tmp = std::env::temp_dir().join(format!(
+            "gamanga-detect-panels-test-{}.png",
+            std::process::id()
+        ));
+        let img = RgbImage::from_pixel(256, 256, Rgb([240, 240, 240]));
+        img.save(&tmp).unwrap();
+        let req = serde_json::json!({
+            "cmd": "detect_panels",
+            "image_path": tmp.to_string_lossy(),
+            "model_path": "",
+            "gpu": false,
+            "rtl": true
+        })
+        .to_string();
+        let (resp, should_exit) = handle_json_command_locked(&state, &req);
+        let _ = std::fs::remove_file(&tmp);
+        assert!(!should_exit);
+        let parsed: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(parsed["ok"].as_bool(), Some(true));
+        assert_eq!(parsed["provider"].as_str(), Some("classic"));
+        assert!(parsed["panels"].is_array());
     }
 }

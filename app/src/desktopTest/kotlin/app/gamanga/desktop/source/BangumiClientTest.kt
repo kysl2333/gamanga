@@ -179,4 +179,21 @@ class BangumiClientTest {
         assertTrue(BangumiClient.isSequelOrSpinoff(item("Example 2nd Season")))
         assertFalse(BangumiClient.isSequelOrSpinoff(item("链锯人")))
     }
+
+    @Test fun uaProductSanitizesNonAsciiVersionToRfc9110Token() {
+        assertEquals("Gamanga/0.1.0-dev", app.gamanga.desktop.core.AppVersion.formatUaProduct("0.1.0-dev"))
+        assertEquals("Gamanga/0.1.0", app.gamanga.desktop.core.AppVersion.formatUaProduct("0.1.0-测试专用版"))
+        assertEquals("Gamanga/1.6.1-beta", app.gamanga.desktop.core.AppVersion.formatUaProduct("1.6.1-beta"))
+        assertEquals("Gamanga", app.gamanga.desktop.core.AppVersion.formatUaProduct("纯中文版本"))
+        assertTrue(app.gamanga.desktop.core.AppVersion.UA_PRODUCT.all { it.code in 0x21..0x7E })
+    }
+
+    @Test fun classifyNonOkProbeStatusTreats401And403AsBlockedAnd429WithoutImageOk() {
+        assertEquals(MirrorProbe.Blocked, BangumiMirrors.classifyNonOkProbeStatus(403, 50L))
+        assertEquals(MirrorProbe.Blocked, BangumiMirrors.classifyNonOkProbeStatus(401, 50L))
+        val rateLimited = BangumiMirrors.classifyNonOkProbeStatus(429, 80L)
+        assertEquals(MirrorProbe.Ok(80L, imageOk = false), rateLimited)
+        assertFalse(rateLimited.isUsable)
+        assertEquals(MirrorProbe.Down, BangumiMirrors.classifyNonOkProbeStatus(502, 50L))
+    }
 }

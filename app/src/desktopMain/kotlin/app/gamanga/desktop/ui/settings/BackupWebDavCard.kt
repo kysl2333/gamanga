@@ -4,7 +4,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.material3.CircularProgressIndicator
+import app.gamanga.desktop.ui.SmoothLoadingArc
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -88,7 +88,7 @@ internal fun BackupWebDavCard(
                     enabled = !webdavBusy && url.isNotBlank(),
                 ) { MixText("刷新", color = Tokens.Color.TextSecondary, fontSize = 12.5.sp) }
                 if (webdavBusy) {
-                    CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Indicator)
+                    SmoothLoadingArc(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Indicator)
                 }
             }
         }

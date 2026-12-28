@@ -6,7 +6,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.material3.CircularProgressIndicator
+import app.gamanga.desktop.ui.SmoothLoadingArc
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -248,7 +248,7 @@ internal fun ProxySettingsCard(
                         }
                     },
                 ) { MixText("测试", fontSize = 12.5.sp) }
-                if (proxyTesting) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Indicator)
+                if (proxyTesting) SmoothLoadingArc(Modifier.size(15.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Indicator)
             }
         }
 
@@ -333,7 +333,7 @@ internal fun ProxySettingsCard(
                             },
                         ) { MixText("测试", fontSize = 12.sp) }
                         if (customTestingSource == adapter.id) {
-                            CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Indicator)
+                            SmoothLoadingArc(Modifier.size(14.dp), strokeWidth = 1.8.dp, color = Tokens.Color.Indicator)
                         }
                     }
                 }

@@ -3,14 +3,9 @@ package app.gamanga.desktop.ui.library
 import androidx.compose.runtime.LaunchedEffect
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.Easing
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -43,6 +38,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyColumn
+import app.gamanga.desktop.ui.theme.softDropShadow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -61,15 +57,18 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.geometry.Rect
@@ -77,6 +76,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import app.gamanga.desktop.ui.theme.pressScale
+import app.gamanga.desktop.ui.theme.rememberPacedColorState
+import app.gamanga.desktop.ui.theme.rememberPacedFloatState
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -85,8 +86,10 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
+import kotlin.math.roundToInt
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -264,20 +267,21 @@ internal fun ShelfCategoryBar(
     val density = LocalDensity.current
     val pillGapPx = with(density) { 8.dp.toPx() }
     val measuredWidths = remember { mutableStateMapOf<String, Int>() }
-    val expandProgress by animateFloatAsState(
+    val expandProgressState = rememberPacedFloatState(
         targetValue = if (expanded && hasStack) 1f else 0f,
-        animationSpec = Tokens.Motion.springOrSnap(reduced, dampingRatio = 0.88f, stiffness = Spring.StiffnessMediumLow),
-        label = "shelfStackExpand",
+        durationMs = Tokens.Motion.DrawerMs,
+        easing = Tokens.Motion.DrawerEasing,
+        reduced = reduced,
     )
     val stackInteraction = remember { MutableInteractionSource() }
     val stackHovered by stackInteraction.collectIsHoveredAsState()
     val peekCount = (orderedPills.size - 1).coerceIn(0, 2)
-    val peekStepDp by animateDpAsState(
-        targetValue = if (!expanded && hasStack && stackHovered && !reduced) 9.dp else 6.dp,
-        animationSpec = Tokens.Motion.springOrSnap(reduced, dampingRatio = 0.82f, stiffness = Spring.StiffnessMedium),
-        label = "shelfStackHoverPeek",
+    val peekStepDpState = rememberPacedFloatState(
+        targetValue = if (!expanded && hasStack && stackHovered && !reduced) 9f else 6f,
+        durationMs = Tokens.Motion.HoverMs,
+        easing = Tokens.Motion.DrawerEasing,
+        reduced = reduced,
     )
-    val peekStepPx = with(density) { peekStepDp.toPx() }
     val primaryKey = orderedPills.first().key
     val primaryWidthPx = (measuredWidths[primaryKey] ?: 0).toFloat()
 
@@ -298,12 +302,6 @@ internal fun ShelfCategoryBar(
     val restPeekPx = with(density) { (peekCount * 6).dp.toPx() }
     val hoverBreathPx = with(density) { if (hasStack) 6.dp.toPx() else 0f }
     val collapsedWidthPx = primaryWidthPx + restPeekPx + hoverBreathPx
-    val animatedDeckWidthPx = if (primaryWidthPx <= 0f) {
-        0f
-    } else {
-        collapsedWidthPx + (totalExpandedWidthPx - collapsedWidthPx) * expandProgress
-    }
-    val deckWidthDp = with(density) { animatedDeckWidthPx.coerceAtLeast(0f).toDp() }
     val scrollState = rememberScrollState()
 
     Row(
@@ -320,27 +318,46 @@ internal fun ShelfCategoryBar(
         ) {
             Box(
                 Modifier
-                    .then(if (animatedDeckWidthPx > 0f) Modifier.width(deckWidthDp) else Modifier)
+                    .layout { measurable, constraints ->
+                        val wPx = if (primaryWidthPx <= 0f) {
+                            null
+                        } else {
+                            (collapsedWidthPx + (totalExpandedWidthPx - collapsedWidthPx) * expandProgressState.value)
+                                .coerceAtLeast(0f)
+                                .roundToInt()
+                                .coerceIn(constraints.minWidth, constraints.maxWidth)
+                        }
+                        val placeable = measurable.measure(
+                            if (wPx != null) constraints.copy(minWidth = wPx, maxWidth = wPx) else constraints,
+                        )
+                        layout(placeable.width, placeable.height) {
+                            placeable.placeRelative(0, 0)
+                        }
+                    }
                     .height(30.dp)
                     .hoverable(stackInteraction),
                 contentAlignment = Alignment.CenterStart,
             ) {
                 // 收起态叠层背板：始终与当前首位胶囊同宽并向右微偏移露边，确保无论哪个分类在首位都有清晰叠层感，
-                // 悬停时随 peekStepDp 微微向外探出，展开时平滑淡出由真实胶囊接管。
-                val stackBackAlpha = (1f - expandProgress * 1.9f).coerceIn(0f, 1f)
-                if (hasStack && stackBackAlpha > 0.01f && primaryWidthPx > 0f) {
+                // 悬停时随 peekStepDpState 微微向外探出，展开时平滑淡出由真实胶囊接管。
+                val showStackBack by remember(hasStack, primaryWidthPx) {
+                    derivedStateOf {
+                        hasStack && primaryWidthPx > 0f && (1f - expandProgressState.value * 1.9f) > 0.01f
+                    }
+                }
+                if (showStackBack) {
                     val primaryWidthDp = with(density) { primaryWidthPx.toDp() }
                     for (layer in peekCount downTo 1) {
-                        val layerAlpha = (if (layer == 1) 0.86f else 0.56f) * stackBackAlpha
-                        val layerShiftPx = layer * peekStepPx * (1f - expandProgress)
                         Box(
                             Modifier
                                 .width(primaryWidthDp)
                                 .height(30.dp)
                                 .zIndex((peekCount - layer).toFloat())
                                 .graphicsLayer {
-                                    translationX = layerShiftPx
-                                    alpha = layerAlpha
+                                    val p = expandProgressState.value
+                                    val stackBackAlpha = (1f - p * 1.9f).coerceIn(0f, 1f)
+                                    translationX = layer * peekStepDpState.value.dp.toPx() * (1f - p)
+                                    alpha = (if (layer == 1) 0.86f else 0.56f) * stackBackAlpha
                                 }
                                 .clip(RoundedCornerShape(Tokens.Radius.Capsule))
                                 .background(Tokens.Color.BgElevatedSolid)
@@ -358,22 +375,22 @@ internal fun ShelfCategoryBar(
                     key(pill.key) {
                         val rank = rankByKey[pill.key] ?: 0
                         val isPrimary = rank == 0
-                        val targetX = if (isPrimary) {
+                        val targetX = if (isPrimary || !expanded || !hasStack) {
                             0f
                         } else {
-                            (expandedXByKey[pill.key] ?: 0f) * expandProgress
+                            expandedXByKey[pill.key] ?: 0f
                         }
-                        val animX by animateFloatAsState(
+                        val animXState = rememberPacedFloatState(
                             targetValue = targetX,
-                            animationSpec = Tokens.Motion.springOrSnap(reduced, dampingRatio = 0.88f, stiffness = Spring.StiffnessMediumLow),
-                            label = "pillX-${pill.key}",
+                            durationMs = Tokens.Motion.DrawerMs,
+                            easing = Tokens.Motion.DrawerEasing,
+                            reduced = reduced,
                         )
-                        val pillAlpha = if (isPrimary) {
-                            1f
-                        } else {
-                            ((expandProgress - 0.08f) / 0.72f).coerceIn(0f, 1f)
+                        val clickable by remember(isPrimary, expanded) {
+                            derivedStateOf {
+                                isPrimary || (expanded && ((expandProgressState.value - 0.08f) / 0.72f) > 0.5f)
+                            }
                         }
-                        val clickable = isPrimary || (expanded && pillAlpha > 0.5f)
                         val categoryFilter = pill.filter as? ShelfCategoryFilter.Category
                         val dropTarget = categoryFilter?.let { ShelfDropTarget.Category(it.id, pill.label) }
                         val canAcceptDrop = registerDropTargets && dropTarget != null && (isPrimary || expanded)
@@ -390,11 +407,13 @@ internal fun ShelfCategoryBar(
                                 }
                             }
                         }
-                        LaunchedEffect(dragController, dropTarget, canAcceptDrop, baseBounds, animX) {
+                        LaunchedEffect(dragController, dropTarget, canAcceptDrop, baseBounds) {
                             val bounds = baseBounds
                             if (dragController != null && dropTarget != null && canAcceptDrop && bounds != null) {
-                                // CONSTRAINT: baseBounds 在 graphicsLayer 之前采集，叠加 animX 得到胶囊真实屏幕热区。
-                                dragController.registerTarget(dropTarget, bounds.translate(animX, 0f))
+                                snapshotFlow { animXState.value }.collect { x ->
+                                    // CONSTRAINT: baseBounds 在 graphicsLayer 之前采集，叠加 animX 得到胶囊真实屏幕热区。
+                                    dragController.registerTarget(dropTarget, bounds.translate(x, 0f))
+                                }
                             }
                         }
                         CategoryFilterChip(
@@ -423,8 +442,12 @@ internal fun ShelfCategoryBar(
                                     }
                                 )
                                 .graphicsLayer {
-                                    translationX = animX
-                                    alpha = pillAlpha
+                                    translationX = animXState.value
+                                    alpha = if (isPrimary) {
+                                        1f
+                                    } else {
+                                        ((expandProgressState.value - 0.08f) / 0.72f).coerceIn(0f, 1f)
+                                    }
                                 },
                         )
                     }
@@ -484,11 +507,11 @@ internal fun FloatingCategoryDropBar(
     ) {
         Row(
             Modifier
-                .shadow(
-                    elevation = 12.dp,
-                    shape = RoundedCornerShape(Tokens.Radius.Capsule),
-                    ambientColor = Color(0x1A000000),
-                    spotColor = Color(0x26000000),
+                .softDropShadow(
+                    elevation = 14.dp,
+                    cornerRadius = Tokens.Radius.Capsule,
+                    offsetY = 4.dp,
+                    color = Color(0x20000000),
                 )
                 .clip(RoundedCornerShape(Tokens.Radius.Capsule))
                 .background(Tokens.Color.BgElevatedSolid.copy(alpha = 0.96f))
@@ -561,29 +584,29 @@ private fun CategoryFilterChip(
     val capsuleShape = RoundedCornerShape(Tokens.Radius.Capsule)
     // CONSTRAINT: 胶囊位于固定 30.dp 高度与 horizontalScroll 裁剪容器内，拖拽悬停禁止放大 scale，
     // 避免左右圆弧被父裁剪裁成直线；同时对背景与边框颜色统一做平滑动画并禁用拖拽期间的 hoverable，消除左右晃动闪烁。
-    val bg by animateColorAsState(
-        when {
+    val bgState = rememberPacedColorState(
+        targetValue = when {
             accentFilled -> Tokens.Color.Accent
             !isDropAvailable && hovered && enabled -> Tokens.Color.HoverNeutral.compositeOver(Tokens.Color.BgElevatedSolid)
             else -> Tokens.Color.BgElevatedSolid
         },
-        Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
-        label = "catChipBg",
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
     )
-    val borderColor by animateColorAsState(
-        when {
+    val borderColor by rememberPacedColorState(
+        targetValue = when {
             accentFilled -> Tokens.Color.Accent
             isDropAvailable -> Tokens.Color.Indicator.copy(alpha = 0.55f)
             else -> Tokens.Color.BorderHairline
         },
-        Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
-        label = "catChipBorder",
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
     )
     Row(
         modifier
             .height(30.dp)
             .clip(capsuleShape)
-            .background(bg)
+            .drawBehind { drawRect(bgState.value) }
             .border(
                 1.dp,
                 borderColor,
@@ -623,18 +646,19 @@ private fun CategoryManageIconChip(
     contentDescription: String,
     onClick: () -> Unit,
 ) {
+    val reduced = LocalReduceMotion.current
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    val bg by animateColorAsState(
-        if (hovered) Tokens.Color.HoverNeutral.compositeOver(Tokens.Color.BgElevatedSolid) else Tokens.Color.BgElevatedSolid,
-        tween(Tokens.Motion.HoverMs),
-        label = "catManageBg",
+    val bgState = rememberPacedColorState(
+        targetValue = if (hovered) Tokens.Color.HoverNeutral.compositeOver(Tokens.Color.BgElevatedSolid) else Tokens.Color.BgElevatedSolid,
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
     )
     Box(
         Modifier
             .size(30.dp)
             .clip(CircleShape)
-            .background(bg)
+            .drawBehind { drawRect(bgState.value) }
             .border(1.dp, Tokens.Color.BorderHairline, CircleShape)
             .hoverable(interaction)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick),
@@ -651,18 +675,19 @@ private fun CategoryActionChip(
     showGreenDot: Boolean,
     onClick: () -> Unit,
 ) {
+    val reduced = LocalReduceMotion.current
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    val bg by animateColorAsState(
-        if (hovered) Tokens.Color.HoverNeutral.compositeOver(Tokens.Color.BgElevatedSolid) else Tokens.Color.BgElevatedSolid,
-        tween(Tokens.Motion.HoverMs),
-        label = "catActionBg",
+    val bgState = rememberPacedColorState(
+        targetValue = if (hovered) Tokens.Color.HoverNeutral.compositeOver(Tokens.Color.BgElevatedSolid) else Tokens.Color.BgElevatedSolid,
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
     )
     Row(
         Modifier
             .height(30.dp)
             .clip(RoundedCornerShape(Tokens.Radius.Capsule))
-            .background(bg)
+            .drawBehind { drawRect(bgState.value) }
             .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(Tokens.Radius.Capsule))
             .hoverable(interaction)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
@@ -715,11 +740,11 @@ internal fun CategoryManagerDialog(
         Surface(
             modifier = Modifier
                 .width(448.dp)
-                .shadow(
-                    elevation = 24.dp,
-                    shape = RoundedCornerShape(Tokens.Radius.Dialog),
-                    ambientColor = Color(0x1A000000),
-                    spotColor = Color(0x28000000),
+                .softDropShadow(
+                    elevation = 22.dp,
+                    cornerRadius = Tokens.Radius.Dialog,
+                    offsetY = 8.dp,
+                    color = Color(0x24000000),
                 ),
             shape = RoundedCornerShape(Tokens.Radius.Dialog),
             color = Tokens.Color.PanelCanvas,
@@ -815,19 +840,20 @@ internal fun CategoryManagerDialog(
                     ) {
                         items(categories, key = { it.id }) { cat ->
                             val isEditing = editingId == cat.id
+                            val reduced = LocalReduceMotion.current
                             val rowInteraction = remember { MutableInteractionSource() }
                             val rowHovered by rowInteraction.collectIsHoveredAsState()
-                            val rowBg by animateColorAsState(
+                            val rowBgState = rememberPacedColorState(
                                 targetValue = if (rowHovered && !isEditing) Tokens.Color.HoverNeutral.compositeOver(Tokens.Color.PanelCard) else Tokens.Color.PanelCard,
-                                animationSpec = tween(Tokens.Motion.HoverMs),
-                                label = "catRowBg",
+                                durationMs = Tokens.Motion.HoverMs,
+                                reduced = reduced,
                             )
                             val count = categoryCounts[cat.id] ?: 0
                             Row(
                                 Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(Tokens.Radius.PanelCard))
-                                    .background(rowBg)
+                                    .drawBehind { drawRect(rowBgState.value) }
                                     .hoverable(rowInteraction)
                                     .padding(horizontal = 14.dp, vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -965,20 +991,20 @@ private fun CategoryDeleteTextAction(
     val reduced = LocalReduceMotion.current
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    val color by animateColorAsState(
+    val color by rememberPacedColorState(
         targetValue = if (hovered) Tokens.Color.Danger else Tokens.Color.TextTertiary,
-        animationSpec = Tokens.Motion.tweenOrSnap(160, reduced),
-        label = "catDeleteInk",
+        durationMs = 160,
+        reduced = reduced,
     )
-    val bg by animateColorAsState(
+    val bgState = rememberPacedColorState(
         targetValue = if (hovered) Tokens.Color.HoverNeutral else Tokens.Color.HoverNeutral.copy(alpha = 0f),
-        animationSpec = Tokens.Motion.tweenOrSnap(160, reduced),
-        label = "catDeleteBg",
+        durationMs = 160,
+        reduced = reduced,
     )
     Box(
         Modifier
             .clip(RoundedCornerShape(Tokens.Radius.Control))
-            .background(bg)
+            .drawBehind { drawRect(bgState.value) }
             .hoverable(interaction)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
             .padding(horizontal = Tokens.Space.Lg - Tokens.Space.Xs, vertical = Tokens.Space.Sm),
@@ -994,18 +1020,19 @@ private fun CategoryDeleteTextAction(
 
 @Composable
 private fun DialogCloseIconButton(onClick: () -> Unit) {
+    val reduced = LocalReduceMotion.current
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    val bg by animateColorAsState(
+    val bgState = rememberPacedColorState(
         targetValue = if (hovered) Tokens.Color.HoverNeutral else Tokens.Color.HoverNeutral.copy(alpha = 0f),
-        animationSpec = tween(Tokens.Motion.HoverMs),
-        label = "catDialogCloseBg",
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
     )
     Box(
         Modifier
             .size(30.dp)
             .clip(CircleShape)
-            .background(bg)
+            .drawBehind { drawRect(bgState.value) }
             .hoverable(interaction)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick),
         contentAlignment = Alignment.Center,
@@ -1025,22 +1052,23 @@ private fun CategoryPrimaryPillButton(
     enabled: Boolean,
     onClick: () -> Unit,
 ) {
+    val reduced = LocalReduceMotion.current
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    val bg by animateColorAsState(
+    val bgState = rememberPacedColorState(
         targetValue = when {
             !enabled -> Tokens.Color.BgSunken
             hovered -> Tokens.Color.AccentHover
             else -> Tokens.Color.Accent
         },
-        animationSpec = tween(Tokens.Motion.HoverMs),
-        label = "catPrimaryBtnBg",
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
     )
     Box(
         Modifier
             .height(34.dp)
             .clip(RoundedCornerShape(Tokens.Radius.Control))
-            .background(bg)
+            .drawBehind { drawRect(bgState.value) }
             .then(
                 if (enabled) {
                     Modifier
@@ -1408,15 +1436,15 @@ private fun FeedHeaderActionButton(
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val shape = RoundedCornerShape(Tokens.Radius.Capsule)
-    val bg by animateColorAsState(
+    val bgState = rememberPacedColorState(
         targetValue = when {
             primary && hovered && enabled -> Tokens.Color.Accent.copy(alpha = 0.88f)
             primary -> Tokens.Color.Accent
             hovered && enabled -> Tokens.Color.BgSunken
             else -> Tokens.Color.BgElevatedSolid
         },
-        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
-        label = "feedHeaderBtnBg",
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
     )
     val fg = when {
         !enabled -> if (primary) Tokens.Color.OnAccent.copy(alpha = 0.65f) else Tokens.Color.TextTertiary
@@ -1428,7 +1456,7 @@ private fun FeedHeaderActionButton(
         modifier = Modifier
             .pressScale(interaction, reduced)
             .clip(shape)
-            .background(bg)
+            .drawBehind { drawRect(bgState.value) }
             .hoverable(interaction, enabled = enabled)
             .clickable(enabled = enabled, interactionSource = interaction, indication = null, onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 7.dp),
@@ -1455,10 +1483,10 @@ private fun UpdateFeedCard(
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val reduced = app.gamanga.desktop.ui.theme.LocalReduceMotion.current
-    val lift by animateDpAsState(
-        targetValue = if (hovered && !reduced) 3.dp else 0.dp,
-        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
-        label = "feedCardLift",
+    val liftState = rememberPacedFloatState(
+        targetValue = if (hovered && !reduced) 3f else 0f,
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
     )
     val appear = remember { Animatable(if (entranceDone || reduced) 1f else 0f) }
     LaunchedEffect(reduced) {
@@ -1483,14 +1511,13 @@ private fun UpdateFeedCard(
             .height(FeedCardHeight)
             .graphicsLayer {
                 alpha = appear.value
-                translationY = (1f - appear.value) * 18.dp.toPx() - lift.toPx()
+                translationY = (1f - appear.value) * 18.dp.toPx() - liftState.value.dp.toPx()
             }
-            .shadow(
-                elevation = 4.dp,
-                shape = shape,
-                clip = false,
-                ambientColor = Color(0x14000000),
-                spotColor = Color(0x1F000000),
+            .softDropShadow(
+                elevation = 6.dp,
+                cornerRadius = Tokens.Radius.Card,
+                offsetY = 2.dp,
+                color = Color(0x14000000),
             )
             .clip(shape)
             .background(Tokens.Color.BgElevatedSolid)

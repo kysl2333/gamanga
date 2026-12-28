@@ -1,15 +1,14 @@
 package app.gamanga.desktop.ui
 
 import androidx.compose.animation.core.CubicBezierEasing
-import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -40,37 +39,40 @@ fun LoadingArc(
     strokeWidth: Dp = 3.dp,
 ) {
     val reduceMotion = LocalReduceMotion.current
-    var angle by remember { mutableFloatStateOf(0f) }
+    val angle = remember { mutableFloatStateOf(0f) }
     // CONSTRAINT: 限帧至约 24fps 并响应减弱动效；无上限 infiniteTransition 会在高刷屏上逼迫透明窗口每帧全窗重绘并推高 GPU 占用。
     LaunchedEffect(reduceMotion) {
         if (reduceMotion) return@LaunchedEffect
         val stepDeg = 360f * (SPINNER_FRAME_MS / 900f)
         while (true) {
             delay(SPINNER_FRAME_MS)
-            angle = (angle + stepDeg) % 360f
+            angle.floatValue = (angle.floatValue + stepDeg) % 360f
         }
     }
-    Canvas(modifier.size(size)) {
-        val stroke = strokeWidth.toPx()
-        // **必须按短边画圆**（实测圆形」）：
-        // Canvas 的实际尺寸受父约束支配——调用方带 fillMaxWidth / 放在 Row 里被
-        // 拉伸时，width ≠ height，直接拿 this.size 画弧就成了椭圆。取短边 + 居中，
-        // 无论外面给什么约束都是正圆。
-        val diameter = minOf(this.size.width, this.size.height)
-        if (diameter <= stroke) return@Canvas
-        val inset = stroke / 2f
-        val left = (this.size.width - diameter) / 2f + inset
-        val top = (this.size.height - diameter) / 2f + inset
-        drawArc(
-            color = color,
-            startAngle = angle,
-            sweepAngle = 270f,
-            useCenter = false,
-            topLeft = Offset(left, top),
-            size = Size(diameter - stroke, diameter - stroke),
-            style = Stroke(width = stroke, cap = StrokeCap.Round)
-        )
-    }
+    Spacer(
+        modifier.size(size).drawWithCache {
+            val stroke = strokeWidth.toPx()
+            // CONSTRAINT: 按短边居中画圆，避免受非正方形约束拉伸为椭圆。
+            val diameter = minOf(this.size.width, this.size.height)
+            val valid = diameter > stroke
+            val inset = stroke / 2f
+            val topLeft = Offset((this.size.width - diameter) / 2f + inset, (this.size.height - diameter) / 2f + inset)
+            val arcSize = Size((diameter - stroke).coerceAtLeast(0f), (diameter - stroke).coerceAtLeast(0f))
+            val strokeStyle = Stroke(width = stroke, cap = StrokeCap.Round)
+            onDrawBehind {
+                if (!valid) return@onDrawBehind
+                drawArc(
+                    color = color,
+                    startAngle = angle.floatValue,
+                    sweepAngle = 270f,
+                    useCenter = false,
+                    topLeft = topLeft,
+                    size = arcSize,
+                    style = strokeStyle,
+                )
+            }
+        },
+    )
 }
 
 private val SmoothArcEasing = CubicBezierEasing(0.4f, 0.0f, 0.2f, 1.0f)
@@ -86,40 +88,47 @@ fun SmoothLoadingArc(
     strokeWidth: Dp = 2.dp,
 ) {
     val reduceMotion = LocalReduceMotion.current
-    var phase by remember { mutableFloatStateOf(0f) }
+    val phase = remember { mutableFloatStateOf(0f) }
     LaunchedEffect(reduceMotion) {
         if (reduceMotion) return@LaunchedEffect
         val stepPhase = 4f * (SPINNER_FRAME_MS / 5000f)
         while (true) {
             delay(SPINNER_FRAME_MS)
-            phase = (phase + stepPhase) % 4f
+            phase.floatValue = (phase.floatValue + stepPhase) % 4f
         }
     }
-    Canvas(modifier.size(size)) {
-        val stroke = strokeWidth.toPx()
-        val diameter = minOf(this.size.width, this.size.height)
-        if (diameter <= stroke) return@Canvas
-        val cycleIndex = floor(phase).toInt().coerceIn(0, 3)
-        val t = (phase - cycleIndex).coerceIn(0f, 1f)
-        val head = SmoothArcEasing.transform((t / 0.68f).coerceIn(0f, 1f))
-        val tail = SmoothArcEasing.transform(((t - 0.28f) / 0.72f).coerceIn(0f, 1f))
-        val baseSpin = phase * 90f
-        val stepOffset = cycleIndex * 270f
-        val startAngle = (baseSpin + stepOffset + tail * 270f - 90f) % 360f
-        val sweepAngle = 20f + (head - tail).coerceAtLeast(0f) * 270f
-        val inset = stroke / 2f
-        val left = (this.size.width - diameter) / 2f + inset
-        val top = (this.size.height - diameter) / 2f + inset
-        drawArc(
-            color = color,
-            startAngle = startAngle,
-            sweepAngle = sweepAngle,
-            useCenter = false,
-            topLeft = Offset(left, top),
-            size = Size(diameter - stroke, diameter - stroke),
-            style = Stroke(width = stroke, cap = StrokeCap.Round),
-        )
-    }
+    Spacer(
+        modifier.size(size).drawWithCache {
+            val stroke = strokeWidth.toPx()
+            val diameter = minOf(this.size.width, this.size.height)
+            val valid = diameter > stroke
+            val inset = stroke / 2f
+            val topLeft = Offset((this.size.width - diameter) / 2f + inset, (this.size.height - diameter) / 2f + inset)
+            val arcSize = Size((diameter - stroke).coerceAtLeast(0f), (diameter - stroke).coerceAtLeast(0f))
+            val strokeStyle = Stroke(width = stroke, cap = StrokeCap.Round)
+            onDrawBehind {
+                if (!valid) return@onDrawBehind
+                val p = phase.floatValue
+                val cycleIndex = floor(p).toInt().coerceIn(0, 3)
+                val t = (p - cycleIndex).coerceIn(0f, 1f)
+                val head = SmoothArcEasing.transform((t / 0.68f).coerceIn(0f, 1f))
+                val tail = SmoothArcEasing.transform(((t - 0.28f) / 0.72f).coerceIn(0f, 1f))
+                val baseSpin = p * 90f
+                val stepOffset = cycleIndex * 270f
+                val startAngle = (baseSpin + stepOffset + tail * 270f - 90f) % 360f
+                val sweepAngle = 20f + (head - tail).coerceAtLeast(0f) * 270f
+                drawArc(
+                    color = color,
+                    startAngle = startAngle,
+                    sweepAngle = sweepAngle,
+                    useCenter = false,
+                    topLeft = topLeft,
+                    size = arcSize,
+                    style = strokeStyle,
+                )
+            }
+        },
+    )
 }
 
 /**
@@ -134,72 +143,81 @@ fun ReaderPageLoadingIndicator(
     strokeWidth: Dp = 2.6.dp,
 ) {
     val reduceMotion = LocalReduceMotion.current
-    var phase by remember { mutableFloatStateOf(0f) }
+    val phase = remember { mutableFloatStateOf(0f) }
     // CONSTRAINT: Throttle animation updates to ~24fps to avoid excessive GPU repaints on low-end GPUs.
     LaunchedEffect(reduceMotion) {
         if (reduceMotion) return@LaunchedEffect
         val stepPhase = 4f * (SPINNER_FRAME_MS / 4600f)
         while (true) {
             delay(SPINNER_FRAME_MS)
-            phase = (phase + stepPhase) % 4f
+            phase.floatValue = (phase.floatValue + stepPhase) % 4f
         }
     }
-    Canvas(modifier.size(size)) {
-        val stroke = strokeWidth.toPx()
-        val diameter = minOf(this.size.width, this.size.height)
-        if (diameter <= stroke) return@Canvas
-        val inset = stroke / 2f
-        val left = (this.size.width - diameter) / 2f + inset
-        val top = (this.size.height - diameter) / 2f + inset
-        val arcSize = Size(diameter - stroke, diameter - stroke)
-        val topLeft = Offset(left, top)
-        drawArc(
-            color = trackColor.copy(alpha = 0.55f),
-            startAngle = 0f,
-            sweepAngle = 360f,
-            useCenter = false,
-            topLeft = topLeft,
-            size = arcSize,
-            style = Stroke(width = stroke * 0.85f, cap = StrokeCap.Round),
-        )
-        if (reduceMotion) {
-            drawArc(
-                color = color.copy(alpha = 0.85f),
-                startAngle = -90f,
-                sweepAngle = 120f,
-                useCenter = false,
-                topLeft = topLeft,
-                size = arcSize,
-                style = Stroke(width = stroke, cap = StrokeCap.Round),
-            )
-            return@Canvas
-        }
-        val cycleIndex = floor(phase).toInt().coerceIn(0, 3)
-        val t = (phase - cycleIndex).coerceIn(0f, 1f)
-        val head = SmoothArcEasing.transform((t / 0.66f).coerceIn(0f, 1f))
-        val tail = SmoothArcEasing.transform(((t - 0.26f) / 0.74f).coerceIn(0f, 1f))
-        val baseSpin = phase * 90f
-        val stepOffset = cycleIndex * 270f
-        val startAngle = (baseSpin + stepOffset + tail * 270f - 90f) % 360f
-        val sweepAngle = 24f + (head - tail).coerceAtLeast(0f) * 230f
-        // 尾迹层 + 主弧层，形成柔和渐隐追尾感而不依赖昂贵的 SweepGradient shader 每帧重建
-        drawArc(
-            color = color.copy(alpha = 0.28f),
-            startAngle = (startAngle - sweepAngle * 0.35f),
-            sweepAngle = sweepAngle * 0.55f,
-            useCenter = false,
-            topLeft = topLeft,
-            size = arcSize,
-            style = Stroke(width = stroke * 0.9f, cap = StrokeCap.Round),
-        )
-        drawArc(
-            color = color,
-            startAngle = startAngle,
-            sweepAngle = sweepAngle,
-            useCenter = false,
-            topLeft = topLeft,
-            size = arcSize,
-            style = Stroke(width = stroke, cap = StrokeCap.Round),
-        )
-    }
+    Spacer(
+        modifier.size(size).drawWithCache {
+            val stroke = strokeWidth.toPx()
+            val diameter = minOf(this.size.width, this.size.height)
+            val valid = diameter > stroke
+            val inset = stroke / 2f
+            val topLeft = Offset((this.size.width - diameter) / 2f + inset, (this.size.height - diameter) / 2f + inset)
+            val arcSize = Size((diameter - stroke).coerceAtLeast(0f), (diameter - stroke).coerceAtLeast(0f))
+            val trackPaintColor = trackColor.copy(alpha = 0.55f)
+            val reducedColor = color.copy(alpha = 0.85f)
+            val trailColor = color.copy(alpha = 0.28f)
+            val trackStroke = Stroke(width = stroke * 0.85f, cap = StrokeCap.Round)
+            val trailStroke = Stroke(width = stroke * 0.9f, cap = StrokeCap.Round)
+            val mainStroke = Stroke(width = stroke, cap = StrokeCap.Round)
+            onDrawBehind {
+                if (!valid) return@onDrawBehind
+                drawArc(
+                    color = trackPaintColor,
+                    startAngle = 0f,
+                    sweepAngle = 360f,
+                    useCenter = false,
+                    topLeft = topLeft,
+                    size = arcSize,
+                    style = trackStroke,
+                )
+                if (reduceMotion) {
+                    drawArc(
+                        color = reducedColor,
+                        startAngle = -90f,
+                        sweepAngle = 120f,
+                        useCenter = false,
+                        topLeft = topLeft,
+                        size = arcSize,
+                        style = mainStroke,
+                    )
+                    return@onDrawBehind
+                }
+                val p = phase.floatValue
+                val cycleIndex = floor(p).toInt().coerceIn(0, 3)
+                val t = (p - cycleIndex).coerceIn(0f, 1f)
+                val head = SmoothArcEasing.transform((t / 0.66f).coerceIn(0f, 1f))
+                val tail = SmoothArcEasing.transform(((t - 0.26f) / 0.74f).coerceIn(0f, 1f))
+                val baseSpin = p * 90f
+                val stepOffset = cycleIndex * 270f
+                val startAngle = (baseSpin + stepOffset + tail * 270f - 90f) % 360f
+                val sweepAngle = 24f + (head - tail).coerceAtLeast(0f) * 230f
+                drawArc(
+                    color = trailColor,
+                    startAngle = (startAngle - sweepAngle * 0.35f),
+                    sweepAngle = sweepAngle * 0.55f,
+                    useCenter = false,
+                    topLeft = topLeft,
+                    size = arcSize,
+                    style = trailStroke,
+                )
+                drawArc(
+                    color = color,
+                    startAngle = startAngle,
+                    sweepAngle = sweepAngle,
+                    useCenter = false,
+                    topLeft = topLeft,
+                    size = arcSize,
+                    style = mainStroke,
+                )
+            }
+        },
+    )
 }

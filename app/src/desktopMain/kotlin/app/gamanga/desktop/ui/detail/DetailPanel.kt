@@ -32,13 +32,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -83,42 +81,54 @@ internal val LocalBangumiSearch = staticCompositionLocalOf<((String) -> Unit)?> 
 private fun Modifier.verticalFadingEdge(
     showTop: Boolean,
     showBottom: Boolean,
+    fadeColor: Color,
     edgeHeight: Dp = 18.dp,
 ): Modifier {
     if (!showTop && !showBottom) return this
-    return this
-        // CONSTRAINT: BlendMode.DstIn 必须配合 Offscreen 合成层，否则会把透明混合直接穿透到窗口背景。
-        .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
-        .drawWithContent {
+    // CONSTRAINT: 详情面板底色为不透明实心色，直接用前景渐隐遮罩替代 CompositingStrategy.Offscreen + BlendMode.DstIn，
+    // 消除整块章节网格每帧离屏 FBO 分配、清屏与全尺寸 Blit 开销。
+    return this.drawWithCache {
+        val edgePx = edgeHeight.toPx().coerceAtMost(size.height * 0.35f)
+        val transparent = fadeColor.copy(alpha = 0f)
+        val topBrush = if (showTop && edgePx > 0f) {
+            Brush.verticalGradient(
+                colors = listOf(fadeColor, transparent),
+                startY = 0f,
+                endY = edgePx,
+            )
+        } else {
+            null
+        }
+        val bottomStartY = (size.height - edgePx).coerceAtLeast(0f)
+        val bottomBrush = if (showBottom && edgePx > 0f) {
+            Brush.verticalGradient(
+                colors = listOf(transparent, fadeColor),
+                startY = bottomStartY,
+                endY = size.height,
+            )
+        } else {
+            null
+        }
+        val edgeSize = Size(size.width, edgePx)
+        val bottomTopLeft = Offset(0f, bottomStartY)
+        onDrawWithContent {
             drawContent()
-            val edgePx = edgeHeight.toPx().coerceAtMost(size.height * 0.35f)
-            if (edgePx <= 0f) return@drawWithContent
-            if (showTop) {
+            if (topBrush != null) {
                 drawRect(
-                    brush = Brush.verticalGradient(
-                        colors = listOf(Color.Transparent, Color.Black),
-                        startY = 0f,
-                        endY = edgePx,
-                    ),
+                    brush = topBrush,
                     topLeft = Offset.Zero,
-                    size = Size(size.width, edgePx),
-                    blendMode = BlendMode.DstIn,
+                    size = edgeSize,
                 )
             }
-            if (showBottom) {
-                val startY = (size.height - edgePx).coerceAtLeast(0f)
+            if (bottomBrush != null) {
                 drawRect(
-                    brush = Brush.verticalGradient(
-                        colors = listOf(Color.Black, Color.Transparent),
-                        startY = startY,
-                        endY = size.height,
-                    ),
-                    topLeft = Offset(0f, startY),
-                    size = Size(size.width, edgePx),
-                    blendMode = BlendMode.DstIn,
+                    brush = bottomBrush,
+                    topLeft = bottomTopLeft,
+                    size = edgeSize,
                 )
             }
         }
+    }
 }
 
 /** 二级详情面板：封面与元信息、阅读进度、话/卷章节 5 列网格与右键多选操作。 */
@@ -717,6 +727,7 @@ internal fun DetailPanel(
                             .verticalFadingEdge(
                                 showTop = gridState.canScrollBackward,
                                 showBottom = gridState.canScrollForward,
+                                fadeColor = Tokens.Color.BgElevatedSolid,
                             ),
                         horizontalArrangement = Arrangement.spacedBy(Tokens.Space.Sm),
                         verticalArrangement = Arrangement.spacedBy(Tokens.Space.Sm),

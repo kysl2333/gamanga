@@ -1,8 +1,6 @@
 package app.gamanga.desktop.ui.library
 
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -24,10 +22,14 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
@@ -44,6 +46,8 @@ import app.gamanga.desktop.ui.shell.FavoriteActiveTint
 import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
+import app.gamanga.desktop.ui.theme.rememberPacedColorState
+import app.gamanga.desktop.ui.theme.softDropShadow
 import kotlin.math.roundToInt
 
 internal sealed interface ShelfDropTarget {
@@ -192,15 +196,14 @@ internal fun ShelfDragGhostOverlay(controller: ShelfDragDropController) {
         val y = (pointer.y - anchorY).coerceIn(marginPx, maxY).roundToInt()
 
         val cardShape = RoundedCornerShape(Tokens.Radius.Card)
-        val colorSpec = Tokens.Motion.tweenOrSnap<Color>(120, reduced)
-        val cardBorderColor by animateColorAsState(
+        val cardBorderColorState = rememberPacedColorState(
             targetValue = when (hoveredTarget) {
                 is ShelfDropTarget.Category -> Tokens.Color.Accent
                 ShelfDropTarget.FavoriteDock -> FavoriteActiveTint
                 null -> Tokens.Color.BorderHairline
             },
-            animationSpec = colorSpec,
-            label = "shelfGhostCardBorder",
+            durationMs = 120,
+            reduced = reduced,
         )
 
         Column(
@@ -213,20 +216,26 @@ internal fun ShelfDragGhostOverlay(controller: ShelfDragDropController) {
             Box(
                 Modifier
                     .size(width = 72.dp, height = 96.dp)
-                    .shadow(
+                    .softDropShadow(
                         elevation = Tokens.Elevation.Overlay,
-                        shape = cardShape,
-                        clip = false,
-                        ambientColor = Color(0x1E000000),
-                        spotColor = Color(0x30000000),
+                        cornerRadius = Tokens.Radius.Card,
+                        color = Color(0x28000000),
                     )
                     .clip(cardShape)
                     .background(Color(payload.coverColorArgb))
-                    .border(
-                        width = 1.5.dp,
-                        color = cardBorderColor,
-                        shape = cardShape,
-                    ),
+                    .drawWithContent {
+                        drawContent()
+                        val strokePx = 1.5.dp.toPx()
+                        val half = strokePx / 2f
+                        val r = (Tokens.Radius.Card.toPx() - half).coerceAtLeast(0f)
+                        drawRoundRect(
+                            color = cardBorderColorState.value,
+                            topLeft = Offset(half, half),
+                            size = Size(size.width - strokePx, size.height - strokePx),
+                            cornerRadius = CornerRadius(r, r),
+                            style = Stroke(width = strokePx),
+                        )
+                    },
             ) {
                 val uri = payload.coverUri
                 if (uri != null) {
@@ -242,28 +251,28 @@ internal fun ShelfDragGhostOverlay(controller: ShelfDragDropController) {
             }
             Spacer(Modifier.height(6.dp))
             val pillShape = RoundedCornerShape(Tokens.Radius.Capsule)
-            val pillBg by animateColorAsState(
+            val pillBgState = rememberPacedColorState(
                 targetValue = when (hoveredTarget) {
                     is ShelfDropTarget.Category -> Tokens.Color.Accent
                     ShelfDropTarget.FavoriteDock -> FavoriteActiveTint
                     null -> Tokens.Color.BgElevatedSolid
                 },
-                animationSpec = colorSpec,
-                label = "shelfGhostPillBg",
+                durationMs = 120,
+                reduced = reduced,
             )
-            val pillTextColor by animateColorAsState(
+            val pillTextColor by rememberPacedColorState(
                 targetValue = when (hoveredTarget) {
                     is ShelfDropTarget.Category -> Tokens.Color.OnAccent
                     ShelfDropTarget.FavoriteDock -> Color.White
                     null -> Tokens.Color.TextPrimary
                 },
-                animationSpec = colorSpec,
-                label = "shelfGhostPillText",
+                durationMs = 120,
+                reduced = reduced,
             )
-            val pillBorder by animateColorAsState(
+            val pillBorderState = rememberPacedColorState(
                 targetValue = if (hoveredTarget == null) Tokens.Color.BorderHairline else Tokens.Color.BorderHairline.copy(alpha = 0f),
-                animationSpec = colorSpec,
-                label = "shelfGhostPillBorder",
+                durationMs = 120,
+                reduced = reduced,
             )
             val pillText = when (hoveredTarget) {
                 is ShelfDropTarget.Category -> "放入「${hoveredTarget.label}」"
@@ -273,16 +282,26 @@ internal fun ShelfDragGhostOverlay(controller: ShelfDragDropController) {
             Box(
                 Modifier
                     .widthIn(max = 148.dp)
-                    .shadow(
+                    .softDropShadow(
                         elevation = Tokens.Elevation.Overlay,
-                        shape = pillShape,
-                        clip = false,
-                        ambientColor = Color(0x16000000),
-                        spotColor = Color(0x24000000),
+                        cornerRadius = Tokens.Radius.Capsule,
+                        color = Color(0x20000000),
                     )
                     .clip(pillShape)
-                    .background(pillBg)
-                    .border(1.dp, pillBorder, pillShape)
+                    .drawBehind { drawRect(pillBgState.value) }
+                    .drawWithContent {
+                        drawContent()
+                        val strokePx = 1.dp.toPx()
+                        val half = strokePx / 2f
+                        val r = ((size.height / 2f) - half).coerceAtLeast(0f)
+                        drawRoundRect(
+                            color = pillBorderState.value,
+                            topLeft = Offset(half, half),
+                            size = Size(size.width - strokePx, size.height - strokePx),
+                            cornerRadius = CornerRadius(r, r),
+                            style = Stroke(width = strokePx),
+                        )
+                    }
                     .padding(horizontal = 10.dp, vertical = 4.dp),
             ) {
                 MixText(

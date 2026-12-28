@@ -1,6 +1,5 @@
 package app.gamanga.desktop.ui.library
 
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -40,9 +39,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import app.gamanga.desktop.ui.theme.rememberPacedColorState
+import app.gamanga.desktop.ui.theme.rememberPacedFloatState
+import app.gamanga.desktop.ui.theme.softAnimatedDropShadow
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.isPrimaryPressed
 import androidx.compose.ui.input.pointer.isSecondaryPressed
@@ -486,10 +488,10 @@ private fun FavoriteCard(
     val heartHovered by heartInteraction.collectIsHoveredAsState()
     val reduced = LocalReduceMotion.current
     var coords by remember { mutableStateOf<LayoutCoordinates?>(null) }
-    val heartBg by animateColorAsState(
+    val heartBgState = rememberPacedColorState(
         targetValue = if (heartHovered || hovered) Color(0xE0FFFFFF) else Color(0x99FFFFFF),
-        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
-        label = "favCardHeartBg",
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
     )
     Column(
         Modifier
@@ -509,14 +511,24 @@ private fun FavoriteCard(
             },
     ) {
         val coverShape = RoundedCornerShape(Tokens.Radius.Card)
+        val hoverProgressState = rememberPacedFloatState(
+            targetValue = if (hovered) 1f else 0f,
+            durationMs = Tokens.Motion.HoverMs,
+        )
         Box(
             Modifier
                 .fillMaxWidth()
                 .aspectRatio(0.75f)
-                .shadow(
-                    elevation = if (hovered) Tokens.Elevation.Overlay else Tokens.Elevation.Card,
-                    shape = coverShape,
-                    clip = false,
+                .softAnimatedDropShadow(
+                    progressProvider = { hoverProgressState.value },
+                    blurRadius = 11.dp,
+                    cornerRadius = Tokens.Radius.Card,
+                    restOffsetY = 2.dp,
+                    hoverOffsetY = 6.dp,
+                    restSpread = 0.dp,
+                    hoverSpread = 1.dp,
+                    restAlpha = 0.11f,
+                    hoverAlpha = 0.24f,
                 )
                 .clip(coverShape)
                 .background(Tokens.Color.PanelCard)
@@ -584,7 +596,7 @@ private fun FavoriteCard(
                         .size(26.dp)
                         .pressScale(heartInteraction, reduced)
                         .clip(CircleShape)
-                        .background(heartBg)
+                        .drawBehind { drawRect(heartBgState.value) }
                         .hoverable(heartInteraction)
                         .onPointerEvent(PointerEventType.Press) { event ->
                             val change = event.changes.firstOrNull() ?: return@onPointerEvent

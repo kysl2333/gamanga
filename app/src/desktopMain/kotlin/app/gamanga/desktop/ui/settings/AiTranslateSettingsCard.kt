@@ -15,9 +15,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import app.gamanga.desktop.ui.SmoothLoadingArc
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -422,7 +422,7 @@ internal fun AiTranslateSettingsCard(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             if (fetchingModels) {
-                                CircularProgressIndicator(
+                                SmoothLoadingArc(
                                     Modifier.size(12.dp),
                                     strokeWidth = 1.6.dp,
                                     color = Tokens.Color.Indicator,
@@ -521,7 +521,7 @@ internal fun AiTranslateSettingsCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 if (testing) {
-                    CircularProgressIndicator(
+                    SmoothLoadingArc(
                         Modifier.size(15.dp),
                         strokeWidth = 1.8.dp,
                         color = Tokens.Color.Indicator,

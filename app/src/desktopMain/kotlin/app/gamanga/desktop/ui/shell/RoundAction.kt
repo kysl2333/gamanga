@@ -1,9 +1,6 @@
 package app.gamanga.desktop.ui.shell
 
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -26,6 +23,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -33,7 +31,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.compositeOver
@@ -46,6 +44,10 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
+import app.gamanga.desktop.ui.theme.rememberPacedColorState
+import app.gamanga.desktop.ui.theme.rememberPacedFloatState
+import app.gamanga.desktop.ui.theme.softCircleShadow
+import app.gamanga.desktop.ui.theme.softDropShadow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
@@ -126,17 +128,20 @@ internal fun MultiSelectActionBar(
     modifier: Modifier = Modifier,
 ) {
     val reduced = LocalReduceMotion.current
-    val appear by animateFloatAsState(
+    val appearState = rememberPacedFloatState(
         targetValue = if (visible) 1f else 0f,
-        animationSpec = Tokens.Motion.tweenOrSnap(180, reduced, Tokens.Motion.DrawerEasing),
-        label = "multiSelectBarAppear",
+        durationMs = 180,
+        easing = Tokens.Motion.DrawerEasing,
+        reduced = reduced,
     )
-    if (!visible && appear <= 0.01f) return
+    val shown by remember(appearState) { derivedStateOf { appearState.value > 0.01f } }
+    if (!visible && !shown) return
     Row(
         modifier
             .graphicsLayer {
-                alpha = appear
-                translationY = (1f - appear) * 8.dp.toPx()
+                val a = appearState.value
+                alpha = a
+                translationY = (1f - a) * 8.dp.toPx()
             },
         horizontalArrangement = Arrangement.spacedBy(14.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -167,12 +172,14 @@ internal fun TeardropTooltipBubble(
     gap: Dp = 10.dp,
 ) {
     val reduced = LocalReduceMotion.current
-    val progress by animateFloatAsState(
+    val progressState = rememberPacedFloatState(
         targetValue = if (visible) 1f else 0f,
-        animationSpec = Tokens.Motion.tweenOrSnap(140, reduced, Tokens.Motion.DrawerEasing),
-        label = "teardropTooltipAppear",
+        durationMs = 140,
+        easing = Tokens.Motion.DrawerEasing,
+        reduced = reduced,
     )
-    if (!visible && progress <= 0.01f) return
+    val shown by remember(progressState) { derivedStateOf { progressState.value > 0.01f } }
+    if (!visible && !shown) return
     val density = LocalDensity.current
     val bubbleBg = if (Tokens.Color.IsDark) Tokens.Color.BgSunken else Tokens.Color.BgElevatedSolid
     val pillShape = RoundedCornerShape(999.dp)
@@ -212,10 +219,11 @@ internal fun TeardropTooltipBubble(
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
             modifier = Modifier.graphicsLayer {
-                alpha = progress
+                val p = progressState.value
+                alpha = p
                 val shiftDir = if (placeAbove) 1f else -1f
-                translationY = (1f - progress) * 4.dp.toPx() * shiftDir
-                val scale = 0.94f + 0.06f * progress
+                translationY = (1f - p) * 4.dp.toPx() * shiftDir
+                val scale = 0.94f + 0.06f * p
                 scaleX = scale
                 scaleY = scale
             },
@@ -234,12 +242,10 @@ internal fun TeardropTooltipBubble(
             }
             Box(
                 Modifier
-                    .shadow(
+                    .softDropShadow(
                         elevation = 8.dp,
-                        shape = pillShape,
-                        clip = false,
-                        ambientColor = Color(0x16000000),
-                        spotColor = Color(0x22000000),
+                        cornerRadius = 999.dp,
+                        color = Color(0x22000000),
                     )
                     .clip(pillShape)
                     .background(bubbleBg)
@@ -295,10 +301,10 @@ internal fun RoundAction(
         if (initialized) statePulse++ else initialized = true
     }
 
-    val hoverScale by animateFloatAsState(
+    val hoverScaleState = rememberPacedFloatState(
         targetValue = if (hovered && enabled && !reduced) 1.05f else 1f,
-        animationSpec = Tokens.Motion.tweenOrSnap(140, reduced),
-        label = "roundScale",
+        durationMs = 140,
+        reduced = reduced,
     )
     val iconPulse = remember { androidx.compose.animation.core.Animatable(1f) }
     LaunchedEffect(statePulse, reduced) {
@@ -315,16 +321,16 @@ internal fun RoundAction(
             iconPulse.snapTo(1f)
         }
     }
-    val bg by animateColorAsState(
+    val bgState = rememberPacedColorState(
         targetValue = when {
             danger -> Tokens.Color.Danger
             hovered && enabled -> Tokens.Color.HoverNeutral.compositeOver(Tokens.Color.BgElevatedSolid)
             else -> Tokens.Color.BgElevatedSolid
         },
-        animationSpec = Tokens.Motion.tweenOrSnap(140, reduced),
-        label = "roundBg",
+        durationMs = 140,
+        reduced = reduced,
     )
-    val iconTint by animateColorAsState(
+    val iconTintState = rememberPacedColorState(
         targetValue = when {
             danger -> Color.White
             !enabled -> Tokens.Color.TextTertiary.copy(alpha = 0.55f)
@@ -332,8 +338,8 @@ internal fun RoundAction(
             hovered -> Tokens.Color.TextPrimary
             else -> Tokens.Color.TextSecondary
         },
-        animationSpec = Tokens.Motion.tweenOrSnap(150, reduced),
-        label = "roundIconTint",
+        durationMs = 150,
+        reduced = reduced,
     )
 
     Box(
@@ -350,16 +356,17 @@ internal fun RoundAction(
             Modifier
                 .size(52.dp)
                 .pressScale(interaction, reduced)
-                .graphicsLayer { scaleX = hoverScale; scaleY = hoverScale }
-                .shadow(
+                .graphicsLayer {
+                    val s = hoverScaleState.value
+                    scaleX = s
+                    scaleY = s
+                }
+                .softCircleShadow(
                     elevation = 6.dp,
-                    shape = CircleShape,
-                    clip = false,
-                    ambientColor = Color(0x1A000000),
-                    spotColor = Color(0x26000000),
+                    color = Color(0x26000000),
                 )
                 .clip(CircleShape)
-                .background(bg)
+                .drawBehind { drawRect(bgState.value) }
                 .border(1.dp, if (danger) Color.Transparent else Tokens.Color.BorderHairline, CircleShape)
                 .clickable(
                     enabled = enabled,
@@ -372,7 +379,7 @@ internal fun RoundAction(
             Icon(
                 imageVector = icon,
                 contentDescription = description,
-                tint = iconTint,
+                tint = iconTintState.value,
                 modifier = Modifier
                     .size(21.dp)
                     .graphicsLayer {
@@ -448,19 +455,19 @@ internal fun ToolbarIconToggleButton(
             )
         }
     }
-    val bg by animateColorAsState(
+    val bgState = rememberPacedColorState(
         targetValue = if (hovered) Tokens.Color.HoverNeutral.compositeOver(Tokens.Color.PanelCard) else Tokens.Color.PanelCard,
-        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
-        label = "toolbarToggleBg",
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
     )
-    val tint by animateColorAsState(
+    val tintState = rememberPacedColorState(
         targetValue = when {
             active -> Tokens.Color.AccentText
             hovered -> Tokens.Color.TextPrimary
             else -> Tokens.Color.TextSecondary
         },
-        animationSpec = Tokens.Motion.tweenOrSnap(Tokens.Motion.HoverMs, reduced),
-        label = "toolbarToggleTint",
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
     )
     Box(
         modifier = modifier.hoverable(interaction),
@@ -476,7 +483,7 @@ internal fun ToolbarIconToggleButton(
                 .size(size)
                 .pressScale(interaction, reduced)
                 .clip(CircleShape)
-                .background(bg)
+                .drawBehind { drawRect(bgState.value) }
                 .border(1.dp, Tokens.Color.BorderHairline, CircleShape)
                 .clickable(interactionSource = interaction, indication = null, onClick = onClick),
             contentAlignment = Alignment.Center,
@@ -484,7 +491,7 @@ internal fun ToolbarIconToggleButton(
             Icon(
                 imageVector = icon,
                 contentDescription = tooltip,
-                tint = tint,
+                tint = tintState.value,
                 modifier = Modifier
                     .size(iconSize)
                     .graphicsLayer {

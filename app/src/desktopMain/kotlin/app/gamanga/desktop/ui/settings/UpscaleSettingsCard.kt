@@ -150,7 +150,7 @@ internal fun UpscaleSettingsCard(
     ) {
         SettingsRow(
             title = "当前使用模型",
-            help = "ArtCNN 2× 极轻适合核显与 CPU；Real-CUGAN 2× 自动按显卡路由（独显优先 Vulkan、AMD 核显直连 DirectML 独立异步计算队列），纯 CPU 模式禁用。",
+            help = "ArtCNN 2× 极轻适合核显与 CPU；Real-CUGAN 2× 自动按显卡路由（独显优先 Vulkan，核显走 FP16 共享异步计算队列、非翻译态温和预读 1 页并与翻译显存互斥防驱动超时），纯 CPU 模式禁用。",
         ) {
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -188,9 +188,9 @@ internal fun UpscaleSettingsCard(
                 else -> null
             },
             help = if (cpuSafeMode) {
-                "上次 GPU 推理异常中断，已自动回退 CPU；更新显卡驱动后重新开关即可恢复。"
+                "上次 GPU 推理异常中断，已自动回退 CPU 安全模式；更新显卡驱动后重新开关即可恢复。"
             } else {
-                "高精度按显卡自动路由（独显优先 Vulkan，AMD 核显直连 DirectML 独立异步计算队列防桌面卡死）；关闭后高精度超分不可用。"
+                "高精度按显卡自动路由（独显优先 Vulkan，核显走 FP16 共享异步计算队列、非翻译态温和预读 1 页并与翻译显存互斥防驱动重置）；关闭后高精度超分不可用。"
             },
         ) {
             SettingsSwitch(

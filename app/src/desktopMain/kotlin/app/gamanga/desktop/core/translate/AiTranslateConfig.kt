@@ -406,7 +406,7 @@ object AiTranslateRules {
         return cleaned.substring(0, cleaned.offsetByCodePoints(0, maxCodePoints)).trim()
     }
 
-    private fun normalizeGlossaryText(raw: String): String =
+    internal fun normalizeGlossaryText(raw: String): String =
         Normalizer.normalize(raw, Normalizer.Form.NFKC).lowercase(Locale.ROOT)
 
     fun entryKey(entry: AiGlossaryEntry): String =
@@ -616,6 +616,7 @@ object AiTranslateRules {
             appendLine("7. 严格紧凑 JSON 输出：仅输出一个合法 JSON 对象，字段名固定如下：")
             appendLine("""{"items":[{"index":1,"kind":"dialogue","box_2d":[120,580,310,740],"original":"<source text>","translated":"<text strictly in ${targetLang.promptName}>"}]}""")
             appendLine("其中 kind 仅允许 dialogue / narration（严禁输出 sfx）；若图中确实没有任何对白或旁白文字，返回 {\"items\":[]}。")
+            appendLine("可选字段：若本页对白中出现疑似人名、角色称呼或专有名词，可在顶层追加可选数组 \"names\":[{\"original\":\"原文\",\"translated\":\"译名\"}]（每页最多 8 个，没有则省略）。")
             if (extra.isNotEmpty()) {
                 appendLine("8. 用户附加术语与规则：")
                 appendLine(extra)

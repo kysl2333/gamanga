@@ -3,6 +3,9 @@ package app.gamanga.desktop.ui.library
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.hoverable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -29,7 +32,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.input.pointer.pointerHoverIcon
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -41,6 +48,7 @@ import app.gamanga.desktop.model.MangaCategory
 import app.gamanga.desktop.model.MangaTag
 import app.gamanga.desktop.ui.shell.DockIcons
 import app.gamanga.desktop.ui.theme.LocalReduceMotion
+import app.gamanga.desktop.ui.theme.popoverEnterMotion
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
 import app.gamanga.desktop.ui.theme.softDropShadow
@@ -72,6 +80,7 @@ internal fun SaveSmartCollectionDialog(
             Modifier
                 .width(420.dp)
                 .heightIn(max = 580.dp)
+                .popoverEnterMotion(reduced = LocalReduceMotion.current, offsetYDp = 8f)
                 .softDropShadow(elevation = Tokens.Elevation.Overlay, cornerRadius = Tokens.Radius.Card)
                 .clip(shape)
                 .background(Tokens.Color.BgElevatedSolid)
@@ -250,8 +259,21 @@ internal fun SaveSmartCollectionDialog(
                 }
             }
 
+            val pinInteraction = remember { MutableInteractionSource() }
+            val pinHovered by pinInteraction.collectIsHoveredAsState()
+            val pinShape = RoundedCornerShape(Tokens.Radius.Control)
             Row(
-                Modifier.fillMaxWidth().clickable { draft = draft.togglePinned() },
+                Modifier
+                    .clip(pinShape)
+                    .background(if (pinHovered) Tokens.Color.AccentSoft else Color.Transparent)
+                    .hoverable(pinInteraction)
+                    .pointerHoverIcon(PointerIcon.Hand)
+                    .clickable(
+                        interactionSource = pinInteraction,
+                        indication = null,
+                        role = Role.Checkbox,
+                    ) { draft = draft.togglePinned() }
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -262,8 +284,13 @@ internal fun SaveSmartCollectionDialog(
                         .clip(checkShape)
                         .background(if (draft.pinned) Tokens.Color.Accent else insetBg)
                         .then(
-                            if (!draft.pinned) Modifier.border(1.dp, Tokens.Color.BorderHairline, checkShape)
-                            else Modifier,
+                            if (!draft.pinned) {
+                                Modifier.border(
+                                    1.dp,
+                                    if (pinHovered) Tokens.Color.Accent else Tokens.Color.BorderHairline,
+                                    checkShape,
+                                )
+                            } else Modifier,
                         ),
                     contentAlignment = Alignment.Center,
                 ) {

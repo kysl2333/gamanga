@@ -62,6 +62,7 @@ internal fun computeMagnifierCenter(
 internal fun ReaderMagnifierHost(
     enabled: Boolean = true,
     action: ReaderRightClickAction = ReaderRightClickAction.MAGNIFIER,
+    onSecondaryPress: () -> Unit = {},
     onDragZoomStart: () -> Unit = {},
     onDragZoomStepAt: (delta: Float, anchor: Offset) -> Unit = { _, _ -> },
     onDragZoomEnd: () -> Unit = {},
@@ -73,6 +74,7 @@ internal fun ReaderMagnifierHost(
 ) {
     var pointerPos by remember(enabled, action) { mutableStateOf<Offset?>(null) }
     var dragZoomPos by remember(enabled, action) { mutableStateOf<Offset?>(null) }
+    val latestOnSecondaryPress by rememberUpdatedState(onSecondaryPress)
     val latestOnDragZoomStart by rememberUpdatedState(onDragZoomStart)
     val latestOnDragZoom by rememberUpdatedState(onDragZoomStepAt)
     val latestOnDragZoomEnd by rememberUpdatedState(onDragZoomEnd)
@@ -98,6 +100,9 @@ internal fun ReaderMagnifierHost(
                             when (action) {
                                 ReaderRightClickAction.MAGNIFIER -> {
                                     if (secondaryOnly) {
+                                        if (event.type == PointerEventType.Press) {
+                                            latestOnSecondaryPress()
+                                        }
                                         pointerPos = change.position
                                         event.changes.forEach { it.consume() }
                                     } else if (pointerPos != null) {
@@ -108,6 +113,9 @@ internal fun ReaderMagnifierHost(
                                 ReaderRightClickAction.DRAG_ZOOM -> {
                                     if (secondaryOnly) {
                                         if (event.type == PointerEventType.Press || event.type == PointerEventType.Move) {
+                                            if (event.type == PointerEventType.Press) {
+                                                latestOnSecondaryPress()
+                                            }
                                             val prevY = lastDragY
                                             val cur = change.position
                                             // CONSTRAINT: 锁定右键按下时的初始位置作为本次缩放锚点，
@@ -126,7 +134,7 @@ internal fun ReaderMagnifierHost(
                                                         latestOnDragZoomStart()
                                                     }
                                                     lastDragY = cur.y
-                                                    val delta = (dy / 84f) * ReaderSettings.ZOOM_STEP
+                                                    val delta = (dy / 45f) * ReaderSettings.ZOOM_STEP
                                                     latestOnDragZoom(delta, anchor)
                                                 }
                                             }

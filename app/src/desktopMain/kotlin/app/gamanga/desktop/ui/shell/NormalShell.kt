@@ -936,8 +936,12 @@ private fun DockButton(
             hovered && !reduced -> 0.42f
             else -> 0f
         },
-        durationMs = 400,
-        easing = Tokens.Motion.DrawerEasing,
+        durationMs = when {
+            flooded -> 400
+            hovered -> 680
+            else -> 480
+        },
+        easing = if (hovered && !flooded) FastOutSlowInEasing else Tokens.Motion.DrawerEasing,
         reduced = reduced,
     )
     // ---- 下载中动效----

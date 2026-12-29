@@ -3,6 +3,7 @@ pub mod dxgi;
 pub mod onnx_dml_fix;
 pub mod panel;
 pub mod pipeline;
+pub mod shm;
 pub mod upscale;
 pub mod worker;
 

@@ -147,6 +147,39 @@ pub(crate) fn resolve_ort_dll_dir() -> Option<PathBuf> {
     resolve_ort_dll_path().and_then(|p| p.parent().map(Path::to_path_buf))
 }
 
+#[cfg(windows)]
+fn with_pinned_windows_ort_dll_directory<T>(dll_path: &Path, init: impl FnOnce() -> Result<T>) -> Result<T> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetDllDirectoryW(lp_path_name: *const u16) -> i32;
+        fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+    }
+
+    let Some(dir) = dll_path.parent() else {
+        return init();
+    };
+    let mut wide_dir: Vec<u16> = dir.as_os_str().encode_wide().collect();
+    wide_dir.push(0);
+    unsafe {
+        // CONSTRAINT: Temporarily pin the ORT directory and preload co-located DirectML.dll
+        // so standalone workers avoid System32's older DirectML, then reset to default search
+        // order so in-process hosts (JVM/CEF/Skiko) do not retain a mutated DLL search path.
+        let _ = SetDllDirectoryW(wide_dir.as_ptr());
+        let dml = dir.join("DirectML.dll");
+        if dml.is_file() {
+            let mut wide_dml: Vec<u16> = dml.as_os_str().encode_wide().collect();
+            wide_dml.push(0);
+            let _ = LoadLibraryW(wide_dml.as_ptr());
+        }
+        let result = init();
+        let _ = SetDllDirectoryW(std::ptr::null());
+        result
+    }
+}
+
 pub fn init_ort_runtime() -> Result<Environment> {
     let mut guard = SHARED_ORT_ENV
         .lock()
@@ -154,12 +187,20 @@ pub fn init_ort_runtime() -> Result<Environment> {
     if let Some(env) = guard.as_ref() {
         return Ok(env.clone());
     }
-    let builder = if let Some(dll) = resolve_ort_dll_path() {
-        ort::init_from(&dll)?
+    let env = if let Some(dll) = resolve_ort_dll_path() {
+        #[cfg(windows)]
+        {
+            with_pinned_windows_ort_dll_directory(&dll, || {
+                Ok(ort::init_from(&dll)?.with_name("gamanga-ocr").build()?)
+            })?
+        }
+        #[cfg(not(windows))]
+        {
+            ort::init_from(&dll)?.with_name("gamanga-ocr").build()?
+        }
     } else {
-        ort::init()
+        ort::init().with_name("gamanga-ocr").build()?
     };
-    let env = builder.with_name("gamanga-ocr").build()?;
     *guard = Some(env.clone());
     Ok(env)
 }

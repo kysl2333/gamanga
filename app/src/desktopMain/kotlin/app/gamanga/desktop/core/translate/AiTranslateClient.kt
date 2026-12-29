@@ -91,6 +91,11 @@ data class AiTranslateItem(
     }
 }
 
+data class AiSuggestedName(
+    val original: String,
+    val translated: String = "",
+)
+
 data class AiTranslateResult(
     val items: List<AiTranslateItem>,
     val rawText: String,
@@ -102,6 +107,8 @@ data class AiTranslateResult(
     val isPartial: Boolean = false,
     /** 是否通过自动回退到更轻量模型完成（回退结果不写入原高配模型缓存槽位）。 */
     val usedFallbackModel: Boolean = false,
+    /** 本页翻译顺带提取的疑似人名/专有名词候选（会话级展示，关闭阅读器清空）。 */
+    val suggestedNames: List<AiSuggestedName> = emptyList(),
 )
 
 data class AiTestResult(
@@ -861,6 +868,7 @@ object AiTranslateClient {
                         .joinToString("\n\n")
                     onProgress(combinedThinking, cleanContent)
                     val items = parseTranslationItems(cleanContent, cropRect)
+                    val suggested = parseSuggestedNames(cleanContent).ifEmpty { extractHeuristicSuggestedNames(items) }
                     Result.success(
                         AiTranslateResult(
                             items = items,
@@ -869,6 +877,7 @@ object AiTranslateClient {
                             finishReason = parts.finishReason,
                             elapsedMs = elapsed,
                             model = resolveVisionModel(settings),
+                            suggestedNames = suggested,
                         )
                     )
                 }
@@ -1084,7 +1093,8 @@ object AiTranslateClient {
             val systemPrompt = buildString {
                 append("你是专业漫画对白翻译助手。用户已通过本地 OCR 提取了本页漫画的对白文本（按").append(orderHint).append("编号）。\n")
                 append("【目标语言绝对锁定】：必须将每一条原文准确、自然、口语化地翻译为「").append(settings.targetLang.promptName).append("（").append(settings.targetLang.englishName).append("）」，严禁保留原语言或混杂其他语种。\n")
-                append("请严格输出 JSON 对象，格式为：{\"items\":[{\"index\":1,\"translated\":\"译文\"}]}，保持 index 与输入一一对应，不要输出任何额外解释。")
+                append("请严格输出 JSON 对象，格式为：{\"items\":[{\"index\":1,\"translated\":\"译文\"}]}，保持 index 与输入一一对应，不要输出任何额外解释。\n")
+                append("若本页对白中出现疑似人名、角色称呼或专有名词，可在顶层追加可选数组 \"names\":[{\"original\":\"原文\",\"translated\":\"译名\"}]（每页最多 8 个，没有则省略）。")
                 append(glossary)
             }
             val userPayload = buildJsonObject {
@@ -1322,6 +1332,7 @@ object AiTranslateClient {
                         }
                         onProgress(finalThinking, clipStreamPreview(finalCleanContent))
                         val mergedItems = mergeOcrTranslationsFromParsed(regions, finalCleanContent, finalParsedOcr)
+                        val suggested = parseSuggestedNames(finalCleanContent).ifEmpty { extractHeuristicSuggestedNames(mergedItems) }
                         val elapsed = (System.currentTimeMillis() - started + ocrElapsedMs).coerceAtLeast(1L)
                         val modelLabel = if (fallbackFromModel != null) {
                             "$activeModel (自动回退) + OCR($providerLabel)"
@@ -1337,6 +1348,7 @@ object AiTranslateClient {
                                 elapsedMs = elapsed,
                                 model = modelLabel,
                                 usedFallbackModel = fallbackFromModel != null,
+                                suggestedNames = suggested,
                             ),
                         )
                     }
@@ -1384,6 +1396,124 @@ object AiTranslateClient {
         } catch (e: Throwable) {
             Result.failure(IllegalStateException("本地 OCR 协同翻译失败：${e.message ?: e::class.simpleName}", e))
         }
+    }
+
+    private val HONORIFIC_NAME_REGEX = Regex("""([\p{IsHan}\p{InKatakana}ー]{1,8})(?:さん|くん|ちゃん|様|さま|先生|先輩|殿|氏|っち)""")
+    private val KATAKANA_NAME_REGEX = Regex("""[\p{InKatakana}ー]{2,8}""")
+    private val ENGLISH_NAME_REGEX = Regex("""(?<![A-Za-z])(?:[A-Z][a-z]{1,12}(?:\s+[A-Z][a-z]{1,12})?)(?![A-Za-z])""")
+    private val KATAKANA_STOPWORDS = setOf(
+        "ダメ", "ヤバ", "マジ", "キモ", "ウザ", "ホラ", "ヤダ", "イヤ", "ソレ", "コレ", "アレ", "ナニ",
+        "ホント", "バイト", "スマホ", "テレビ", "ゲーム", "クラス", "テスト", "ドア", "ベッド", "バス",
+        "カフェ", "パン", "コーヒー", "ラーメン", "ケーキ", "ジュース", "ノート", "ペン", "バッグ",
+        "スカート", "シャツ", "ドレス", "マンション", "アパート", "コンビニ", "スーパー", "デート",
+        "チャンス", "ピンチ", "ショック", "ストレス", "テンション", "リズム", "イメージ", "レベル",
+        "スタート", "ストップ", "カット", "クリア", "アウト", "セーフ", "トップ", "ラスト", "ファースト",
+        "ゴゴゴ", "ドキドキ", "ワクワク", "キラキラ", "バンバン", "パンパン", "ザワザワ", "ニコニコ",
+        "オマエ", "オレ", "ボク", "ワタシ", "キミ", "アナタ", "アイツ", "コイツ", "ソイツ",
+        "スゴイ", "カワイイ", "カッコイイ", "ヤバイ", "オッケー", "オーケー", "サンキュー", "ハロー",
+    )
+    private val ENGLISH_NAME_STOPWORDS = setOf(
+        "The", "This", "That", "What", "When", "Where", "Why", "How", "Who", "Wait", "Stop",
+        "Look", "Hey", "Yeah", "Yes", "No", "Okay", "Well", "Just", "Now", "Here", "There",
+        "Come", "Let", "Don", "Can", "Will", "Are", "You", "She", "Her", "Him", "His", "Our",
+        "They", "Them", "Please", "Sorry", "Thanks", "Thank", "Hello", "Good", "Great", "Really",
+    )
+    private const val MAX_SUGGESTED_NAMES_PER_PAGE = 8
+    private const val MAX_SUGGESTED_NAME_LEN = 32
+
+    private fun cleanSuggestedName(raw: String): String {
+        val cleaned = AiTranslateRules.cleanToken(raw, MAX_SUGGESTED_NAME_LEN)
+            .trim('"', '\'', '「', '」', '『', '』', '（', '）', '(', ')', '、', '，', ',', '。', '.', '！', '!', '？', '?', '・', '…', ' ')
+        if (cleaned.isEmpty() || cleaned.length > MAX_SUGGESTED_NAME_LEN) return ""
+        if (cleaned.all { it.isDigit() || it.isWhitespace() || !it.isLetterOrDigit() }) return ""
+        return cleaned
+    }
+
+    /**
+     * 静默解析模型顶层可选 `"names"` 字段，任何异常或格式不符均返回空列表，绝不影响主译文解析。
+     */
+    internal fun parseSuggestedNames(raw: String): List<AiSuggestedName> = runCatching {
+        if (raw.isBlank() || !raw.contains("\"names\"")) return@runCatching emptyList()
+        val start = raw.indexOf('{')
+        val end = raw.lastIndexOf('}')
+        if (start < 0 || end <= start) return@runCatching emptyList()
+        val root = json.parseToJsonElement(raw.substring(start, end + 1)) as? JsonObject ?: return@runCatching emptyList()
+        val arr = root["names"] as? JsonArray ?: return@runCatching emptyList()
+        val seen = LinkedHashMap<String, AiSuggestedName>()
+        for (el in arr) {
+            if (seen.size >= MAX_SUGGESTED_NAMES_PER_PAGE) break
+            val candidate = when (el) {
+                is JsonPrimitive -> {
+                    val o = cleanSuggestedName(el.contentOrNull.orEmpty())
+                    if (o.isNotEmpty()) AiSuggestedName(original = o) else null
+                }
+                is JsonObject -> {
+                    val orig = cleanSuggestedName(
+                        (el["original"] as? JsonPrimitive)?.contentOrNull
+                            ?: (el["s"] as? JsonPrimitive)?.contentOrNull
+                            ?: (el["name"] as? JsonPrimitive)?.contentOrNull
+                            .orEmpty(),
+                    )
+                    val trans = cleanSuggestedName(
+                        (el["translated"] as? JsonPrimitive)?.contentOrNull
+                            ?: (el["t"] as? JsonPrimitive)?.contentOrNull
+                            .orEmpty(),
+                    )
+                    if (orig.isNotEmpty()) AiSuggestedName(original = orig, translated = trans) else null
+                }
+                else -> null
+            } ?: continue
+            val key = AiTranslateRules.normalizeGlossaryText(candidate.original)
+            val prev = seen[key]
+            if (prev == null || (prev.translated.isEmpty() && candidate.translated.isNotEmpty())) {
+                seen[key] = candidate
+            }
+        }
+        seen.values.toList()
+    }.getOrDefault(emptyList())
+
+    /**
+     * 免费 OCR 路径（保持扁平 JSON 不变）与未返回 `names` 时的轻量本地专名提取兜底。
+     */
+    internal fun extractHeuristicSuggestedNames(items: List<AiTranslateItem>): List<AiSuggestedName> {
+        if (items.isEmpty()) return emptyList()
+        val seen = LinkedHashMap<String, AiSuggestedName>()
+        fun addCandidate(raw: String) {
+            if (seen.size >= MAX_SUGGESTED_NAMES_PER_PAGE) return
+            val cleaned = cleanSuggestedName(raw)
+            if (cleaned.length < 2) return
+            if (cleaned in KATAKANA_STOPWORDS || cleaned in ENGLISH_NAME_STOPWORDS) return
+            val key = AiTranslateRules.normalizeGlossaryText(cleaned)
+            if (key !in seen) {
+                seen[key] = AiSuggestedName(original = cleaned)
+            }
+        }
+        for (item in items) {
+            val orig = item.original
+            if (orig.isBlank()) continue
+            HONORIFIC_NAME_REGEX.findAll(orig).forEach { m ->
+                addCandidate(m.groupValues[1])
+            }
+            KATAKANA_NAME_REGEX.findAll(orig).forEach { m ->
+                val tok = m.value
+                if (tok.length in 2..8 && tok !in KATAKANA_STOPWORDS) {
+                    addCandidate(tok)
+                }
+            }
+            // 仅抽取非句首的英文大写专名，降低普通句首动词/代词误报
+            ENGLISH_NAME_REGEX.findAll(orig).forEach { m ->
+                val tok = m.value.trim()
+                val firstWord = tok.substringBefore(' ')
+                if (m.range.first > 0 && tok !in ENGLISH_NAME_STOPWORDS && firstWord !in ENGLISH_NAME_STOPWORDS) {
+                    val prev = orig.getOrNull(m.range.first - 1)
+                    if (prev != null && prev !in setOf('.', '!', '?')) {
+                        addCandidate(tok)
+                    }
+                }
+            }
+            if (seen.size >= MAX_SUGGESTED_NAMES_PER_PAGE) break
+        }
+        return seen.values.toList()
     }
 
     internal fun mergeOcrTranslations(

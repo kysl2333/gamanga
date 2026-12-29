@@ -1,8 +1,6 @@
 package app.gamanga.desktop.ui.settings
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -11,12 +9,12 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import app.gamanga.desktop.ui.AppCompactDropdown
+import app.gamanga.desktop.ui.AppDropdownOption
 import app.gamanga.desktop.ui.SmoothLoadingArc
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -27,7 +25,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -69,7 +66,6 @@ internal fun AiTranslateSettingsCard(
     var aiReasoningEffort by remember(storedAi) { mutableStateOf(storedAi.effectiveReasoningEffort) }
     var aiContinuousTranslate by remember(storedAi) { mutableStateOf(storedAi.continuousTranslate) }
     var aiTranslateTwoPages by remember(storedAi) { mutableStateOf(storedAi.translateTwoPages) }
-    var providerMenuOpen by remember { mutableStateOf(false) }
     var fetchedModels by remember { mutableStateOf<List<String>>(emptyList()) }
     var fetchingModels by remember { mutableStateOf(false) }
     var modelMenuOpen by remember { mutableStateOf(false) }
@@ -111,7 +107,7 @@ internal fun AiTranslateSettingsCard(
         .ifBlank { "AI API 接口" }
 
     val aiSummary = if (aiEnabled) {
-        val modeName = if (isFreeTranslateMode) "免费翻译（B站）" else apiModelLabel
+        val modeName = if (isFreeTranslateMode) "免费翻译" else apiModelLabel
         "$modeName · 目标：${aiTargetLang.label}"
     } else {
         "未启用"
@@ -121,7 +117,7 @@ internal fun AiTranslateSettingsCard(
         title = "AI 漫画翻译",
         cardKey = "plugin.ai_translate",
         summary = aiSummary,
-        help = "在阅读器底栏「AI」面板或按 T 使用，支持免费翻译（B站）和自定义 OpenAI 兼容接口。",
+        help = "在阅读器底栏「AI」面板或按 T 使用，支持 B 站免费翻译和自定义 OpenAI 兼容接口。",
         statusColor = if (aiEnabled) Tokens.Color.Success else Tokens.Color.TextTertiary,
         defaultExpanded = aiEnabled,
         headerTrailing = {
@@ -148,7 +144,7 @@ internal fun AiTranslateSettingsCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 SettingsSegmented(
-                    label = "免费翻译（B站）",
+                    label = "免费翻译",
                     selected = isFreeTranslateMode,
                     onClick = {
                         if (!isFreeTranslateMode) {
@@ -157,7 +153,7 @@ internal fun AiTranslateSettingsCard(
                             AiTranslateCache.clear()
                             fetchedModels = emptyList()
                             testResult = null
-                            say("已切换为免费翻译（B站），阅读器实时生效", false)
+                            say("已切换为 B 站免费翻译，阅读器实时生效", false)
                         }
                     },
                 )
@@ -191,7 +187,7 @@ internal fun AiTranslateSettingsCard(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     SettingsSegmented(
-                        label = "2B（极速·配OCR）",
+                        label = "2B",
                         selected = isUltraFast2B,
                         onClick = {
                             if (!isUltraFast2B) {
@@ -232,76 +228,41 @@ internal fun AiTranslateSettingsCard(
                 title = "API 服务商预设",
                 help = aiProvider.hint,
             ) {
-                Box {
-                    val shape = RoundedCornerShape(9.dp)
-                    Row(
-                        Modifier
-                            .clip(shape)
-                            .background(Tokens.Color.BgBase)
-                            .border(1.dp, Tokens.Color.BorderHairline, shape)
-                            .clickable { providerMenuOpen = true }
-                            .padding(horizontal = 12.dp, vertical = 7.dp)
-                            .testTag("plugin-ai-provider-select"),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        MixText(aiProvider.label, color = Tokens.Color.TextPrimary, fontSize = 12.5.sp)
-                        MixText("▾", color = Tokens.Color.TextSecondary, fontSize = 11.sp)
-                    }
-                    DropdownMenu(
-                        expanded = providerMenuOpen,
-                        onDismissRequest = { providerMenuOpen = false },
-                        modifier = Modifier.background(Tokens.Color.BgElevatedSolid),
-                    ) {
-                        AiProviderPreset.entries.filter { it.requiresApiKey }.forEach { preset ->
-                            DropdownMenuItem(
-                                text = {
-                                    Column {
-                                        MixText(
-                                            preset.label,
-                                            color = if (preset == aiProvider) Tokens.Color.AccentText else Tokens.Color.TextPrimary,
-                                            fontSize = 12.5.sp,
-                                            style = Tokens.Type.Body.toTextStyle().copy(
-                                                fontWeight = if (preset == aiProvider) FontWeight.Medium else FontWeight.Normal,
-                                            ),
-                                        )
-                                        if (preset.baseUrl.isNotEmpty()) {
-                                            MixText(
-                                                preset.baseUrl,
-                                                color = Tokens.Color.TextTertiary,
-                                                fontSize = 11.sp,
-                                            )
-                                        }
-                                    }
-                                },
-                                onClick = {
-                                    providerMenuOpen = false
-                                    if (aiProvider == AiProviderPreset.CUSTOM) {
-                                        customBaseUrl = aiBaseUrl
-                                        customModel = aiModel
-                                    }
-                                    aiProvider = preset
-                                    savedApiProvider = preset
-                                    if (preset == AiProviderPreset.CUSTOM) {
-                                        aiBaseUrl = customBaseUrl
-                                        aiModel = customModel
-                                        savedApiBaseUrl = customBaseUrl
-                                        savedApiModel = customModel
-                                    } else {
-                                        aiBaseUrl = preset.baseUrl
-                                        aiModel = preset.defaultModel
-                                        savedApiBaseUrl = preset.baseUrl
-                                        savedApiModel = preset.defaultModel
-                                    }
-                                    AiTranslateStore.save(currentDraft(), repository)
-                                    AiTranslateCache.clear()
-                                    fetchedModels = emptyList()
-                                    testResult = null
-                                },
-                            )
-                        }
-                    }
-                }
+                val apiProviders = remember { AiProviderPreset.entries.filter { it.requiresApiKey } }
+                AppCompactDropdown(
+                    selectedLabel = aiProvider.label,
+                    options = apiProviders.map { preset ->
+                        AppDropdownOption(
+                            label = preset.label,
+                            selected = preset == aiProvider,
+                            onSelect = {
+                                if (aiProvider == AiProviderPreset.CUSTOM) {
+                                    customBaseUrl = aiBaseUrl
+                                    customModel = aiModel
+                                }
+                                aiProvider = preset
+                                savedApiProvider = preset
+                                if (preset == AiProviderPreset.CUSTOM) {
+                                    aiBaseUrl = customBaseUrl
+                                    aiModel = customModel
+                                    savedApiBaseUrl = customBaseUrl
+                                    savedApiModel = customModel
+                                } else {
+                                    aiBaseUrl = preset.baseUrl
+                                    aiModel = preset.defaultModel
+                                    savedApiBaseUrl = preset.baseUrl
+                                    savedApiModel = preset.defaultModel
+                                }
+                                AiTranslateStore.save(currentDraft(), repository)
+                                AiTranslateCache.clear()
+                                fetchedModels = emptyList()
+                                testResult = null
+                            },
+                        )
+                    },
+                    modifier = Modifier.testTag("plugin-ai-provider-select"),
+                    maxTriggerWidth = 220.dp,
+                )
             }
             SettingsDivider()
             SettingsStackRow(

@@ -716,15 +716,16 @@ internal fun SettingsButton(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    val pressed by interaction.collectIsPressedAsState()
+    var pressed by remember { mutableStateOf(false) }
+    LaunchedEffect(enabled) { if (!enabled) pressed = false }
     val shape = RoundedCornerShape(9.dp)
     val reduced = LocalReduceMotion.current
     val bgState = rememberPacedColorState(
         targetValue = when {
-            danger -> if (hovered && enabled) Tokens.Color.HoverNeutral else Tokens.Color.HoverNeutral.copy(alpha = 0f)
             !enabled -> Tokens.Color.BgSunken
-            primary && hovered -> Tokens.Color.AccentHover
+            primary && (hovered || pressed) -> Tokens.Color.AccentHover
             primary -> Tokens.Color.Accent
+            pressed -> Tokens.Color.BgSunken
             hovered -> Tokens.Color.HoverNeutral.compositeOver(Tokens.Color.BgElevatedSolid)
             else -> Tokens.Color.BgElevatedSolid
         },
@@ -732,7 +733,7 @@ internal fun SettingsButton(
         reduced = reduced,
     )
     val liftProgressState = rememberPacedFloatState(
-        targetValue = if (!danger && hovered && enabled && !reduced) 1f else 0f,
+        targetValue = if (hovered && !pressed && enabled && !reduced) 1f else 0f,
         durationMs = 140,
         reduced = reduced,
     )
@@ -746,14 +747,14 @@ internal fun SettingsButton(
         modifier
             .height(32.dp)
             .graphicsLayer {
-                scaleX = if (pressed && enabled) .97f else 1f
-                scaleY = if (pressed && enabled) .97f else 1f
+                scaleX = if (pressed && enabled && !reduced) .97f else 1f
+                scaleY = if (pressed && enabled && !reduced) .97f else 1f
             }
             .softAnimatedDropShadow(
                 cornerRadius = 9.dp,
                 blurRadius = 6.dp,
                 restAlpha = 0f,
-                hoverAlpha = 0.18f,
+                hoverAlpha = 0.14f,
                 restOffsetY = 0.dp,
                 hoverOffsetY = 2.dp,
                 restSpread = 0.dp,
@@ -765,13 +766,17 @@ internal fun SettingsButton(
             .border(
                 1.dp,
                 when {
-                    danger || primary -> Color.Transparent
+                    primary -> Color.Transparent
                     else -> Tokens.Color.BorderHairline
                 },
                 shape,
             )
             .hoverable(interaction)
-            .primaryPress(enabled = enabled, onClick = onClick)
+            .primaryPress(
+                enabled = enabled,
+                onPressedChange = { pressed = it },
+                onClick = onClick,
+            )
             .padding(contentPadding),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
@@ -791,19 +796,34 @@ internal fun SettingsTextButton(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
+    var pressed by remember { mutableStateOf(false) }
+    LaunchedEffect(enabled) { if (!enabled) pressed = false }
     val reduced = LocalReduceMotion.current
     val bgState = rememberPacedColorState(
-        targetValue = if (hovered && enabled) Tokens.Color.HoverNeutral else Tokens.Color.HoverNeutral.copy(alpha = 0f),
+        targetValue = when {
+            !enabled -> Tokens.Color.HoverNeutral.copy(alpha = 0f)
+            pressed -> Tokens.Color.BgSunken
+            hovered -> Tokens.Color.HoverNeutral
+            else -> Tokens.Color.HoverNeutral.copy(alpha = 0f)
+        },
         durationMs = Tokens.Motion.HoverMs,
         reduced = reduced,
     )
     val contentColor = if (enabled) Tokens.Color.TextSecondary else Tokens.Color.TextTertiary
     Row(
         modifier.height(32.dp)
+            .graphicsLayer {
+                scaleX = if (pressed && enabled && !reduced) .97f else 1f
+                scaleY = if (pressed && enabled && !reduced) .97f else 1f
+            }
             .clip(RoundedCornerShape(9.dp))
             .drawBehind { drawRect(bgState.value) }
             .hoverable(interaction)
-            .primaryPress(enabled = enabled, onClick = onClick)
+            .primaryPress(
+                enabled = enabled,
+                onPressedChange = { pressed = it },
+                onClick = onClick,
+            )
             .padding(horizontal = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
@@ -818,24 +838,38 @@ internal fun SettingsTextButton(
 internal fun SettingsSegmented(label: String, selected: Boolean, onClick: () -> Unit) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
+    var pressed by remember { mutableStateOf(false) }
+    val reduced = LocalReduceMotion.current
     val shape = RoundedCornerShape(8.dp)
+    val bgState = rememberPacedColorState(
+        targetValue = when {
+            selected && (hovered || pressed) -> Tokens.Color.AccentHover
+            selected -> Tokens.Color.Accent
+            pressed -> Tokens.Color.BgSunken
+            hovered -> Tokens.Color.HoverNeutral.compositeOver(Tokens.Color.BgElevatedSolid)
+            else -> Tokens.Color.BgElevatedSolid
+        },
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
+    )
     Box(
         Modifier.height(28.dp)
+            .graphicsLayer {
+                scaleX = if (pressed && !reduced) .97f else 1f
+                scaleY = if (pressed && !reduced) .97f else 1f
+            }
             .clip(shape)
-            .background(
-                when {
-                    selected -> Tokens.Color.Accent
-                    hovered -> Tokens.Color.HoverNeutral
-                    else -> Tokens.Color.BgBase
-                }
-            )
+            .drawBehind { drawRect(bgState.value) }
             .border(
                 1.dp,
                 if (selected) Color.Transparent else Tokens.Color.BorderHairline,
                 shape,
             )
             .hoverable(interaction)
-            .primaryPress(onClick = onClick)
+            .primaryPress(
+                onPressedChange = { pressed = it },
+                onClick = onClick,
+            )
             .padding(horizontal = 12.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -958,39 +992,32 @@ internal fun SettingsConfirm(
                 .widthIn(min = 340.dp, max = 440.dp)
                 .softDropShadow(elevation = 24.dp, cornerRadius = Tokens.Radius.Dialog, color = Color(0x28000000))
                 .clip(dialogShape)
-                .background(Tokens.Color.PanelCanvas)
+                .background(Tokens.Color.BgElevatedSolid)
+                .border(1.dp, Tokens.Color.BorderHairline, dialogShape)
                 .padding(22.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             MixText(
                 title,
                 style = Tokens.Type.Subtitle.toTextStyle().copy(fontWeight = FontWeight.SemiBold),
                 color = Tokens.Color.TextPrimary,
             )
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(Tokens.Radius.PanelCard))
-                    .background(Tokens.Color.PanelCard)
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
-            ) {
-                MixText(
-                    message,
-                    color = Tokens.Color.TextSecondary,
-                    fontSize = 12.5.sp,
-                    style = Tokens.Type.Body.toTextStyle().copy(lineHeight = 19.sp),
-                )
-            }
+            MixText(
+                message,
+                color = Tokens.Color.TextSecondary,
+                fontSize = 12.5.sp,
+                style = Tokens.Type.Body.toTextStyle().copy(lineHeight = 19.sp),
+            )
             Row(
-                Modifier.fillMaxWidth(),
+                Modifier.fillMaxWidth().padding(top = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 SettingsTextButton(onClick = onDismiss) {
-                    MixText("取消", color = Tokens.Color.TextSecondary, fontSize = 12.5.sp)
+                    MixText("取消", fontSize = 12.5.sp)
                 }
                 SettingsButton(onClick = onConfirm, danger = true) {
-                    MixText(confirmLabel, color = Tokens.Color.Danger, fontSize = 12.5.sp)
+                    MixText(confirmLabel, fontSize = 12.5.sp)
                 }
             }
         }
@@ -1066,14 +1093,31 @@ internal fun pickFileAsync(
 
 // CONSTRAINT: 桌面端 Modifier.clickable 会将右键也视为点击，按钮热区必须仅响应主键且未被内层消费。
 @OptIn(ExperimentalComposeUiApi::class)
-internal fun Modifier.primaryPress(enabled: Boolean = true, onClick: () -> Unit): Modifier =
-    this.onPointerEvent(PointerEventType.Press) { event ->
-        if (!enabled) return@onPointerEvent
-        if (event.buttons.isPrimaryPressed && event.changes.none { it.isConsumed }) {
-            event.changes.forEach { it.consume() }
-            onClick()
+internal fun Modifier.primaryPress(
+    enabled: Boolean = true,
+    onPressedChange: ((Boolean) -> Unit)? = null,
+    onClick: () -> Unit,
+): Modifier =
+    this
+        .onPointerEvent(PointerEventType.Press) { event ->
+            if (!enabled) return@onPointerEvent
+            if (event.buttons.isPrimaryPressed && event.changes.none { it.isConsumed }) {
+                event.changes.forEach { it.consume() }
+                onPressedChange?.invoke(true)
+                try {
+                    onClick()
+                } finally {
+                    // CONSTRAINT: onClick 可能立即弹出模态对话框或失焦导致收不到 Release，复位按下态防按钮卡死缩小。
+                    onPressedChange?.invoke(false)
+                }
+            }
         }
-    }
+        .onPointerEvent(PointerEventType.Release) {
+            onPressedChange?.invoke(false)
+        }
+        .onPointerEvent(PointerEventType.Exit) {
+            onPressedChange?.invoke(false)
+        }
 
 internal fun showDirectoryDialog(title: String): File? {
     val previousLaf = runCatching { javax.swing.UIManager.getLookAndFeel() }.getOrNull()

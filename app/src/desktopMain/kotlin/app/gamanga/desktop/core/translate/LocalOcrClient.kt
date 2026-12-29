@@ -125,6 +125,8 @@ object LocalOcrClient {
     private val lifecycleGeneration = java.util.concurrent.atomic.AtomicLong(0L)
     private val lifecycleLock = Any()
     private val processLock = Any()
+    private val writerLock = Any()
+    private val consecutiveWorkerGpuCrashes = java.util.concurrent.atomic.AtomicInteger(0)
     private val idleScheduler = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "gamanga-ocr-idle-reaper").apply { isDaemon = true }
     }
@@ -136,6 +138,8 @@ object LocalOcrClient {
     private val upscaleVramCooldowns = java.util.concurrent.atomic.AtomicReference<Map<Long, Long>>(emptyMap())
     private val heavyUpscaleSerialMutex = Mutex()
     private val nextUpscaleTaskId = java.util.concurrent.atomic.AtomicLong(1L)
+    private val nextShmNonce = java.util.concurrent.atomic.AtomicLong(1L)
+    @Volatile private var workerShmUnsupported: Boolean = false
     @Volatile private var lastVramWarnAtMs: Long = 0L
     @Volatile private var lastUpscaleLowVramPacing: Boolean = false
     @Volatile private var lastIntegratedGpuDetected: Boolean? = null
@@ -160,6 +164,7 @@ object LocalOcrClient {
     private const val UMA_HEAVY_INTER_PAGE_COOLDOWN_MS = 150L
     private const val UMA_HEAVY_POST_OCR_BREATHER_MS = 220L
     private const val UMA_HEAVY_OCR_WAIT_MAX_MS = 10_000L
+    private const val WORKER_GPU_CRASH_SAFE_MODE_THRESHOLD = 2
     private var lastUmaHeavyUpscaleDoneMs = 0L
     private const val MID_VRAM_REAL_CUGAN_TILE = 256
     private const val LOW_VRAM_STANDARD_TILE = 384
@@ -186,6 +191,43 @@ object LocalOcrClient {
     /** 仅读取已完成探测的硬件 GPU 缓存（未探测前默认 true，避免冷启动误锁 UI）。 */
     internal fun cachedHardwareGpuAvailable(): Boolean = lastHardwareGpuAvailable != false
 
+    internal fun activeOcrWaitersCount(): Int = activeOcrWaiters.get()
+
+    internal fun recordWorkerGpuCrashForTest(): Boolean = handleWorkerGpuCrash("test_crash")
+
+    internal fun consecutiveWorkerGpuCrashesForTest(): Int = consecutiveWorkerGpuCrashes.get()
+
+    private fun isWorkerProcessCrashError(err: Throwable): Boolean {
+        if (LocalOcrNativeBridge.isLoaded()) return false
+        if (err is java.io.IOException) return true
+        val msg = err.message.orEmpty()
+        if (msg.contains("已意外退出") || msg.contains("写入通道未就绪") || msg.contains("读取通道未就绪")) return true
+        return synchronized(processLock) { process?.isAlive == false }
+    }
+
+    private fun handleWorkerGpuCrash(reason: String): Boolean {
+        val count = consecutiveWorkerGpuCrashes.incrementAndGet()
+        if (count >= WORKER_GPU_CRASH_SAFE_MODE_THRESHOLD) {
+            LocalOcrNativeBridge.gpuSentinel.tripSafeMode(reason)
+            return true
+        }
+        return false
+    }
+
+    private fun sendCancelUpscaleToWorker(taskId: Long) {
+        if (taskId <= 0L || LocalOcrNativeBridge.isLoaded()) return
+        val w = synchronized(processLock) {
+            if (process?.isAlive == true) writer else null
+        } ?: return
+        runCatching {
+            synchronized(writerLock) {
+                w.write("""{"cmd":"cancel_upscale","task_id":$taskId}""")
+                w.newLine()
+                w.flush()
+            }
+        }
+    }
+
     /** 在 IO 线程探测是否存在非软件渲染的硬件 GPU，命中会话缓存后直接返回避免逐页重复枚举 DXGI。 */
     internal fun probeHardwareGpuAvailable(): Boolean {
         lastHardwareGpuAvailable?.let { return it }
@@ -194,7 +236,6 @@ object LocalOcrClient {
         lastHardwareGpuAvailable = hasGpu
         if (info != null) {
             lastIntegratedGpuDetected = info.isIntegratedUma
-            app.gamanga.desktop.core.upscale.RealCuganVulkanRunner.recordPrimaryAdapterName(info.adapterName)
         }
         return hasGpu
     }
@@ -212,7 +253,6 @@ object LocalOcrClient {
         val info = runCatching { Win32FfmInterop.queryPrimaryGpuVramInfo() }.getOrNull()
         if (info != null) {
             lastIntegratedGpuDetected = info.isIntegratedUma
-            app.gamanga.desktop.core.upscale.RealCuganVulkanRunner.recordPrimaryAdapterName(info.adapterName)
             return info.isIntegratedUma
         }
         lastIntegratedGpuProbeFailAtMs = now
@@ -242,6 +282,7 @@ object LocalOcrClient {
         lastIntegratedGpuDetected = null
         lastHardwareGpuAvailable = null
         lastIntegratedGpuProbeFailAtMs = 0L
+        consecutiveWorkerGpuCrashes.set(0)
     }
 
     internal fun recordUpscaleVramFallbackForTest(
@@ -448,9 +489,10 @@ object LocalOcrClient {
             try {
                 rpcMutex.withLock {
                     cancelIdleShutdownLocked()
+                    var effectiveGpu = false
                     try {
                         ensureWorkerReadyLocked()
-                        val effectiveGpu = LocalOcrNativeBridge.gpuSentinel.effectiveGpu(ocrSettings.gpuAcceleration)
+                        effectiveGpu = LocalOcrNativeBridge.gpuSentinel.effectiveGpu(ocrSettings.gpuAcceleration)
                         val req = buildAnalyzeRequestJson(ocrSettings, effectiveGpu, imageFile.absolutePath)
                         val armed = if (LocalOcrNativeBridge.isLoaded()) {
                             LocalOcrNativeBridge.gpuSentinel.beginGpuCall(effectiveGpu, scope = "ocr")
@@ -462,6 +504,9 @@ object LocalOcrClient {
                             val respLine = sendCommandLocked(req)
                             val parsed = parseAnalyzeResponse(respLine)
                             usedGpu = isGpuProviderLabel(parsed.providerUsed)
+                            if (!LocalOcrNativeBridge.isLoaded() && effectiveGpu && usedGpu) {
+                                consecutiveWorkerGpuCrashes.set(0)
+                            }
                             parsed
                         } finally {
                             LocalOcrNativeBridge.gpuSentinel.endGpuCall(
@@ -482,7 +527,12 @@ object LocalOcrClient {
                     } catch (e: kotlinx.coroutines.CancellationException) {
                         throw e
                     } catch (e: Throwable) {
-                        if (!LocalOcrNativeBridge.isLoaded()) shutdownLocked()
+                        if (!LocalOcrNativeBridge.isLoaded()) {
+                            if (effectiveGpu && isWorkerProcessCrashError(e)) {
+                                handleWorkerGpuCrash("isolated_worker_ocr_gpu_crash")
+                            }
+                            shutdownLocked()
+                        }
                         Result.failure(e)
                     }
                 }
@@ -759,7 +809,11 @@ object LocalOcrClient {
         if (countedAsForeground) activeForegroundUpscaleWaiters.incrementAndGet()
         val cancelHandle = kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job]?.invokeOnCompletion { cause ->
             if (cause is kotlinx.coroutines.CancellationException && enteredNative.get()) {
-                LocalOcrNativeBridge.cancelUpscale(taskId)
+                if (LocalOcrNativeBridge.isLoaded()) {
+                    LocalOcrNativeBridge.cancelUpscale(taskId)
+                } else {
+                    idleScheduler.execute { sendCancelUpscaleToWorker(taskId) }
+                }
             }
         }
         try {
@@ -767,6 +821,7 @@ object LocalOcrClient {
                 withSlotLock {
                     cancelIdleShutdownLocked()
                     var lastAvailMb: Long? = null
+                    var executedGpu = false
                     try {
                         lifecycleGeneration.incrementAndGet()
                         val sentinelGpu = LocalOcrNativeBridge.gpuSentinel.effectiveGpu(gpuAcceleration)
@@ -828,6 +883,7 @@ object LocalOcrClient {
                             )
                         }
                         val effectiveGpu = decision.useGpu
+                        executedGpu = effectiveGpu
                         val armed = if (LocalOcrNativeBridge.isLoaded()) {
                             LocalOcrNativeBridge.gpuSentinel.beginGpuCall(effectiveGpu, scope = modelScope)
                         } else {
@@ -839,6 +895,9 @@ object LocalOcrClient {
                                 enteredNative.set(true)
                             }
                             usedGpu = isGpuProviderLabel(providerOf(parsed))
+                            if (!LocalOcrNativeBridge.isLoaded() && effectiveGpu && usedGpu) {
+                                consecutiveWorkerGpuCrashes.set(0)
+                            }
                             val runtimeFallback = effectiveGpu && !usedGpu
                             if (runtimeFallback) {
                                 recordUpscaleVramFallback(
@@ -865,6 +924,20 @@ object LocalOcrClient {
                         recordUpscaleVramFallback(UPSCALE_VRAM_COOLDOWN_MS, avail, modelMinVramMb, gpuThrottled = true)
                         Result.failure(UpscaleGpuThrottledException(e.message ?: "GPU 负载过高", avail))
                     } catch (e: Throwable) {
+                        if (!LocalOcrNativeBridge.isLoaded() && executedGpu && isWorkerProcessCrashError(e)) {
+                            val tripped = handleWorkerGpuCrash("isolated_worker_upscale_gpu_crash")
+                            if (tripped) {
+                                val modelId = if (!isUltraLight && range255) {
+                                    app.gamanga.desktop.core.upscale.UpscaleModelId.REAL_CUGAN_2X
+                                } else {
+                                    app.gamanga.desktop.core.upscale.UpscaleModelId.ARTCNN_C4F32_2X
+                                }
+                                app.gamanga.desktop.core.upscale.MangaUpscaleService.reportProtectionNotice(
+                                    modelId,
+                                    app.gamanga.desktop.core.upscale.UpscaleNoticeKind.GPU_SAFE_MODE,
+                                )
+                            }
+                        }
                         onNonNativeFailure?.invoke()
                         Result.failure(e)
                     }
@@ -1013,6 +1086,121 @@ object LocalOcrClient {
                     availableVramMb = availMb,
                 )
             },
+        )
+    }
+
+    internal fun supportsWorkerShm(): Boolean =
+        Win32FfmInterop.isWindows() && !LocalOcrNativeBridge.isLoaded() && !workerShmUnsupported
+
+    internal fun isWorkerShmUnsupported(): Boolean = workerShmUnsupported
+
+    /**
+     * 独立子进程零磁盘共享内存 2× AI 超分辨率（Windows 匿名页文件映射，零磁盘 I/O）。
+     * 若运行的是尚未包含 `upscale_page_shm` 命令的旧版子进程，则置位降级标志供调用方无缝回退临时文件通道。
+     */
+    suspend fun upscalePageShm(
+        imageBytes: ByteArray,
+        expectedOutBytes: Long,
+        modelFile: File,
+        range255: Boolean,
+        gpuAcceleration: Boolean = true,
+        tileSize: Int = 0,
+        tilePad: Int = 16,
+        maxInputLongSide: Int = 0,
+        maxInputPixels: Long = 0L,
+        isPrefetch: Boolean = false,
+        promotedToForeground: java.util.concurrent.atomic.AtomicBoolean? = null,
+        isUltraLight: Boolean = false,
+    ): Result<LocalUpscaleMemReport> {
+        if (!supportsWorkerShm()) {
+            return Result.failure(UnsupportedOperationException("当前运行环境不支持共享内存通道"))
+        }
+        val safeOutCap = expectedOutBytes.coerceIn(1L, 192L * 1024L * 1024L)
+        return executeUpscaleGuarded(
+            modelFile = modelFile,
+            range255 = range255,
+            gpuAcceleration = gpuAcceleration,
+            requestedTileSize = tileSize,
+            isUltraLight = isUltraLight,
+            isPrefetch = isPrefetch,
+            promotedToForeground = promotedToForeground,
+            withSlotLock = { block -> withWorkerAccess { block() } },
+            invokeNative = { taskId, decision, onEnterNative ->
+                val pid = runCatching { ProcessHandle.current().pid() }.getOrDefault(0L)
+                val nonce = nextShmNonce.getAndIncrement()
+                val inName = "Local\\gamanga_ai_${pid}_in_$nonce"
+                val outName = "Local\\gamanga_ai_${pid}_out_$nonce"
+                val inShm = Win32FfmInterop.createSharedMemory(inName, imageBytes.size.toLong())
+                    ?: run {
+                        workerShmUnsupported = true
+                        throw UnsupportedOperationException("创建共享内存输入缓冲失败，已回退文件通道")
+                    }
+                inShm.use { input ->
+                    val outShm = Win32FfmInterop.createSharedMemory(outName, safeOutCap)
+                        ?: run {
+                            workerShmUnsupported = true
+                            throw UnsupportedOperationException("创建共享内存输出缓冲失败，已回退文件通道")
+                        }
+                    outShm.use { output ->
+                        input.writeBytes(imageBytes)
+                        val req = buildJsonObject {
+                            put("cmd", "upscale_page_shm")
+                            put("in_shm_name", inName)
+                            put("in_len", imageBytes.size)
+                            put("out_shm_name", outName)
+                            put("out_cap", safeOutCap)
+                            put("model_path", modelFile.absolutePath)
+                            put("range_255", range255)
+                            put("tile_size", decision.tileSize)
+                            put("tile_pad", tilePad)
+                            put("gpu", decision.useGpu)
+                            put("ultra_light", isUltraLight)
+                            put("task_id", taskId)
+                            put("allow_cpu_fallback", decision.allowCpuFallback)
+                            if (maxInputLongSide > 0) put("max_input_long_side", maxInputLongSide)
+                            if (maxInputPixels > 0L) put("max_input_pixels", maxInputPixels)
+                        }.toString()
+                        onEnterNative()
+                        val rawLine = sendCommandLocked(req)
+                        if (rawLine.contains("unknown variant `upscale_page_shm`") ||
+                            rawLine.contains("OpenFileMappingW failed") ||
+                            rawLine.contains("MapViewOfFile failed")
+                        ) {
+                            workerShmUnsupported = true
+                            throw UnsupportedOperationException("共享内存通道不可用，已回退文件通道")
+                        }
+                        val header = parseUpscaleHeader(rawLine)
+                        if (header.width !in 1..65536 || header.height !in 1..65536) {
+                            throw IllegalStateException("本地超分辨率输出尺寸异常：${header.width}x${header.height}")
+                        }
+                        val actualBytes = Math.multiplyExact(
+                            Math.multiplyExact(header.width.toLong(), header.height.toLong()),
+                            4L,
+                        )
+                        if (actualBytes > safeOutCap || actualBytes > Int.MAX_VALUE.toLong()) {
+                            throw IllegalStateException("共享内存输出容量不足（需要 $actualBytes 字节，容量 $safeOutCap）")
+                        }
+                        val rgbaBytes = output.readBytes(actualBytes.toInt())
+                        parseUpscaleMemResponse(rawLine, rgbaBytes)
+                    }
+                }
+            },
+            providerOf = { it.providerUsed },
+            withFallbackMeta = { parsed, vramFallback, availMb ->
+                LocalUpscaleMemReport(
+                    rgbaBytes = parsed.rgbaBytes,
+                    width = parsed.width,
+                    height = parsed.height,
+                    inputWidth = parsed.inputWidth,
+                    inputHeight = parsed.inputHeight,
+                    downscaledFrom = parsed.downscaledFrom,
+                    providerUsed = parsed.providerUsed,
+                    elapsedMs = parsed.elapsedMs,
+                    vramFallback = vramFallback,
+                    availableVramMb = availMb,
+                )
+            },
+            onNonNativeFailure = { if (!LocalOcrNativeBridge.isLoaded() && !workerShmUnsupported) shutdownLocked() },
         )
     }
 
@@ -1171,15 +1359,31 @@ object LocalOcrClient {
         synchronized(processLock) {
             if (process?.isAlive == true && writer != null && reader != null) return
             shutdownLegacyProcessLocked()
-            val exe = LocalOcrPluginManager.workerExecutable()
+            val pluginExe = LocalOcrPluginManager.workerExecutable()
+            val devExe = if (System.getProperty("gamanga.devMode") == "true") {
+                val userDir = File(System.getProperty("user.dir") ?: ".")
+                listOf("sidecar/target/release/gamanga-ocr-worker.exe", "../sidecar/target/release/gamanga-ocr-worker.exe")
+                    .map { File(userDir, it) }
+                    .firstOrNull { it.isFile }
+            } else {
+                null
+            }
+            val exe = devExe ?: pluginExe
             if (!exe.isFile) {
                 val dllHint = LocalOcrNativeBridge.lastLoadFailure()?.let { "（DLL 加载失败：$it）" }.orEmpty()
                 throw IllegalStateException("未找到本地 AI 引擎（gamanga_ai_core.dll 或 ${exe.name}）$dllHint")
             }
+            val dllDir = pluginExe.parentFile?.takeIf { it.isDirectory } ?: exe.parentFile
             // CONSTRAINT: 必须丢弃子进程 stderr，防止 ORT / DirectML 日志写满 Windows 4KB 管道缓冲区导致进程死锁。
             val pb = ProcessBuilder(exe.absolutePath)
-                .directory(exe.parentFile)
+                .directory(dllDir)
                 .redirectError(ProcessBuilder.Redirect.DISCARD)
+            if (devExe != null) {
+                val ortDll = File(dllDir, "onnxruntime.dll")
+                if (ortDll.isFile) {
+                    pb.environment()["ORT_DYLIB_PATH"] = ortDll.absolutePath
+                }
+            }
             val p = pb.start()
             process = p
             writer = BufferedWriter(OutputStreamWriter(p.outputStream, Charsets.UTF_8))
@@ -1194,9 +1398,11 @@ object LocalOcrClient {
         }
         val w = writer ?: throw IllegalStateException("OCR Worker 写入通道未就绪")
         val r = reader ?: throw IllegalStateException("OCR Worker 读取通道未就绪")
-        w.write(payloadJson)
-        w.newLine()
-        w.flush()
+        synchronized(writerLock) {
+            w.write(payloadJson)
+            w.newLine()
+            w.flush()
+        }
         return r.readLine() ?: throw IllegalStateException("OCR Worker 已意外退出")
     }
 
@@ -1233,10 +1439,13 @@ object LocalOcrClient {
 
     private fun shutdownLegacyProcessLocked() {
         runCatching {
-            writer?.apply {
-                write("""{"cmd":"shutdown"}""")
-                newLine()
-                flush()
+            val w = writer
+            if (w != null) {
+                synchronized(writerLock) {
+                    w.write("""{"cmd":"shutdown"}""")
+                    w.newLine()
+                    w.flush()
+                }
             }
         }
         runCatching { writer?.close() }

@@ -237,13 +237,22 @@ private fun DownloadsContent(
     }
 
     val reduced = LocalReduceMotion.current
+    var initialEntranceDone by remember(reduced) { mutableStateOf(reduced) }
+    LaunchedEffect(reduced) {
+        if (!reduced) {
+            delay(Tokens.Motion.ExpandEnterMs.toLong() + 60L)
+            initialEntranceDone = true
+        }
+    }
     val collapsed = remember { androidx.compose.runtime.mutableStateMapOf<String, Boolean>() }
     val retainedGroups = remember { androidx.compose.runtime.mutableStateMapOf<String, Boolean>() }
+    val animatingExpandGroups = remember { androidx.compose.runtime.mutableStateMapOf<String, Boolean>() }
     val collapseSnapshot = collapsed.toMap()
     LaunchedEffect(collapseSnapshot, reduced) {
         groups.forEach { (id, _) -> if (collapsed[id] != true) retainedGroups[id] = true }
-        if (!reduced) delay(Tokens.Motion.ExpandExitMs.toLong() + 20L)
+        if (!reduced) delay(maxOf(Tokens.Motion.ExpandEnterMs, Tokens.Motion.ExpandExitMs).toLong() + 20L)
         groups.forEach { (id, _) -> if (collapsed[id] == true) retainedGroups[id] = false }
+        animatingExpandGroups.clear()
     }
     val scope = rememberCoroutineScope()
     val fileDialog = LocalFileDialogState.current
@@ -535,7 +544,15 @@ private fun DownloadsContent(
                             hasDownloading = hasDownloading,
                             hasPaused = hasPaused,
                             expanded = collapsed[mangaId] != true,
-                            onToggle = { collapsed[mangaId] = collapsed[mangaId] != true },
+                            onToggle = {
+                                val nextCollapsed = collapsed[mangaId] != true
+                                if (!nextCollapsed && !reduced) {
+                                    animatingExpandGroups[mangaId] = true
+                                } else {
+                                    animatingExpandGroups.remove(mangaId)
+                                }
+                                collapsed[mangaId] = nextCollapsed
+                            },
                             onOpenDetail = { onOpenDetail(mangaId, title) },
                             onExportAll = if (completedChapters > 0) { { exportAllChapters(mangaId, title, list) } } else null,
                             onMoveToLocal = if (completedChapters > 0) { { pendingTransfer = Triple(mangaId, title, completedChapters) } } else null,
@@ -543,17 +560,34 @@ private fun DownloadsContent(
                     }
                     if (collapsed[mangaId] != true || (!reduced && retainedGroups[mangaId] == true)) items(list, key = { "task:${it.id}" }) { task ->
                         val expanded = collapsed[mangaId] != true
-                        val visibility = remember { Animatable(if (reduced) (if (expanded) 1f else 0f) else .35f) }
+                        // CONSTRAINT: 首次进入下载页时展开项自 0.35f 舒展入场；入场完成后滚动复用直接从 1f 起步防重弹，
+                        // 用户主动点开展开分组时自 0f 完整手风琴展开。
+                        val shouldAnimateClickExpand = expanded && !reduced && animatingExpandGroups[mangaId] == true
+                        val shouldAnimatePageEnter = expanded && !reduced && !initialEntranceDone
+                        val visibility = remember(task.id) {
+                            Animatable(
+                                when {
+                                    reduced -> if (expanded) 1f else 0f
+                                    shouldAnimateClickExpand -> 0f
+                                    shouldAnimatePageEnter -> 0.35f
+                                    expanded -> 1f
+                                    else -> 0f
+                                },
+                            )
+                        }
                         LaunchedEffect(expanded, reduced) {
                             val target = if (expanded) 1f else 0f
-                            if (reduced) visibility.snapTo(target)
-                            else visibility.animateTo(
-                                target,
-                                tween(
-                                    durationMillis = if (expanded) Tokens.Motion.ExpandEnterMs else Tokens.Motion.ExpandExitMs,
-                                    easing = Tokens.Motion.FluidEasing,
-                                ),
-                            )
+                            if (reduced || visibility.value == target) {
+                                visibility.snapTo(target)
+                            } else {
+                                visibility.animateTo(
+                                    target,
+                                    tween(
+                                        durationMillis = if (expanded) Tokens.Motion.ExpandEnterMs else Tokens.Motion.ExpandExitMs,
+                                        easing = Tokens.Motion.SectionEasing,
+                                    ),
+                                )
+                            }
                         }
                         Box(Modifier.fillMaxWidth().clipToBounds().layout { measurable, constraints ->
                             val placeable = measurable.measure(constraints)
@@ -780,12 +814,7 @@ private fun DownloadIconAction(
     val effectiveHover = if (danger) Tokens.Color.Danger else hoverTint
     // CONSTRAINT: 零透明端必须使用同色系 alpha = 0f，禁止 Color.Transparent，避免悬停过渡闪灰。
     val bgState = rememberPacedColorState(
-        targetValue = when {
-            hovered && danger -> Tokens.Color.DangerSoft
-            hovered -> Tokens.Color.HoverNeutral
-            danger -> Tokens.Color.DangerSoft.copy(alpha = 0f)
-            else -> Tokens.Color.HoverNeutral.copy(alpha = 0f)
-        },
+        targetValue = if (hovered) Tokens.Color.HoverNeutral else Tokens.Color.HoverNeutral.copy(alpha = 0f),
         durationMs = Tokens.Motion.HoverMs,
         reduced = reduced,
     )
@@ -1028,7 +1057,7 @@ internal fun DownloadGroupHeader(
     val chevronRotation by rememberPacedFloatState(
         targetValue = if (expanded) 180f else 0f,
         durationMs = Tokens.Motion.ChevronMs,
-        easing = Tokens.Motion.FluidEasing,
+        easing = Tokens.Motion.SectionEasing,
         reduced = reduced,
     )
     Row(

@@ -1,4 +1,4 @@
-//! Unified DXGI 1.6 hardware GPU adapter inspection and UMA integrated GPU classification.
+//! Unified DXGI 1.6 hardware GPU adapter inspection and D3D12 UMA architecture detection.
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GpuAdapterInfo {
@@ -10,105 +10,36 @@ pub struct GpuAdapterInfo {
     pub description: String,
 }
 
-pub const VENDOR_AMD: u32 = 0x1002;
-pub const VENDOR_INTEL: u32 = 0x8086;
-#[cfg(test)]
-pub const VENDOR_NVIDIA: u32 = 0x10DE;
-
 const MIB: u64 = 1024 * 1024;
 const LOW_DEDICATED_UMA_MAX_BYTES: u64 = 512 * MIB;
 const MID_DEDICATED_UMA_MAX_BYTES: u64 = 2560 * MIB;
-const HIGH_DEDICATED_APU_UMA_MAX_BYTES: u64 = 16 * 1024 * MIB;
-
-fn has_ascii_token(lower: &str, token: &str) -> bool {
-    lower
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|part| part == token)
-}
-
-fn is_amd_discrete_rx(lower: &str) -> bool {
-    let tokens: Vec<&str> = lower
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|t| !t.is_empty())
-        .collect();
-    tokens.windows(2).any(|w| {
-        w[0] == "rx" && w[1].len() >= 3 && w[1].bytes().take(3).all(|b| b.is_ascii_digit())
-    })
-}
-
-fn is_amd_apu_name(lower: &str) -> bool {
-    if lower.contains("radeon(tm) graphics")
-        || lower.contains("radeon graphics")
-        || lower.contains("vega ")
-        || lower.contains("8040s")
-        || lower.contains("8050s")
-        || lower.contains("8060s")
-    {
-        return true;
-    }
-    const APU_TOKENS: [&str; 12] = [
-        "610m", "660m", "680m", "740m", "760m", "780m", "820m", "840m", "860m", "880m", "890m",
-        "vega",
-    ];
-    APU_TOKENS.iter().any(|t| has_ascii_token(lower, t))
-}
-
-fn is_intel_discrete_arc(description: &str) -> bool {
-    let lower = description.to_ascii_lowercase();
-    if !lower.contains("arc") {
-        return false;
-    }
-    // Intel Arc A/B-series discrete GPUs carry model tokens such as A380/A770/B580 (or Pro A/B);
-    // Arrow/Lunar/Meteor Lake iGPUs show "Arc(TM) Graphics" or "Arc 130V/140V/140T".
-    let bytes = lower.as_bytes();
-    for i in 0..bytes.len() {
-        let ch = bytes[i];
-        if (ch == b'a' || ch == b'b') && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
-            let digits = bytes[i + 1..].iter().take_while(|b| b.is_ascii_digit()).count();
-            if digits >= 3 {
-                return true;
-            }
-        }
-    }
-    false
-}
 
 /// Classify whether a hardware DXGI adapter is a unified-memory integrated GPU (iGPU/APU).
 ///
-/// CONSTRAINT: On Windows UMA systems (AMD APU / Intel UHD / Iris Xe / Arc iGPU),
-/// `IDXGIAdapter3::QueryVideoMemoryInfo(LOCAL)` returns a shared system-RAM budget (~50% RAM)
-/// rather than the small BIOS carve-out, so callers must distinguish UMA from discrete VRAM.
+/// CONSTRAINT: Prefer the hardware truth from `D3D12_FEATURE_ARCHITECTURE1.UMA` (falling back
+/// to `D3D12_FEATURE_ARCHITECTURE.UMA`). Only when D3D12 device probing is unavailable do we fall
+/// back to pure memory-ratio heuristics, with zero GPU vendor/model name lists.
 pub fn classify_integrated_uma(
-    vendor_id: u32,
+    d3d12_uma: Option<bool>,
     dedicated_bytes: u64,
     shared_bytes: u64,
-    description: &str,
 ) -> bool {
+    if let Some(uma) = d3d12_uma {
+        return uma;
+    }
     if dedicated_bytes <= LOW_DEDICATED_UMA_MAX_BYTES {
         return true;
     }
-    let lower = description.to_ascii_lowercase();
-    if vendor_id == VENDOR_INTEL {
-        return dedicated_bytes <= MID_DEDICATED_UMA_MAX_BYTES && !is_intel_discrete_arc(&lower);
-    }
-    if vendor_id == VENDOR_AMD {
-        if is_amd_discrete_rx(&lower) {
-            return false;
-        }
-        if is_amd_apu_name(&lower) && dedicated_bytes <= HIGH_DEDICATED_APU_UMA_MAX_BYTES {
-            return true;
-        }
-        return dedicated_bytes <= MID_DEDICATED_UMA_MAX_BYTES
-            && shared_bytes >= dedicated_bytes.saturating_mul(2);
-    }
-    false
+    dedicated_bytes <= MID_DEDICATED_UMA_MAX_BYTES
+        && shared_bytes >= dedicated_bytes.saturating_mul(2)
 }
 
 #[cfg(all(target_os = "windows", target_pointer_width = "64"))]
 mod win64 {
     use super::{classify_integrated_uma, GpuAdapterInfo};
+    use std::collections::HashMap;
     use std::ffi::c_void;
-    use std::sync::OnceLock;
+    use std::sync::{Mutex, OnceLock};
 
     #[repr(C)]
     struct Guid {
@@ -141,6 +72,23 @@ mod win64 {
         current_reservation: u64,
     }
 
+    #[repr(C)]
+    pub(super) struct D3D12FeatureDataArchitecture1 {
+        pub node_index: u32,
+        pub tile_based_renderer: i32,
+        pub uma: i32,
+        pub cache_coherent_uma: i32,
+        pub isolated_mmu: i32,
+    }
+
+    #[repr(C)]
+    pub(super) struct D3D12FeatureDataArchitecture {
+        pub node_index: u32,
+        pub tile_based_renderer: i32,
+        pub uma: i32,
+        pub cache_coherent_uma: i32,
+    }
+
     const IID_IDXGIFACTORY1: Guid = Guid {
         data1: 0x770a_ae78,
         data2: 0xf26f,
@@ -159,10 +107,20 @@ mod win64 {
         data3: 0x4310,
         data4: [0xa7, 0x98, 0x80, 0x53, 0xce, 0x3e, 0x93, 0xfd],
     };
+    const IID_ID3D12DEVICE: Guid = Guid {
+        data1: 0x1898_19f1,
+        data2: 0x1db6,
+        data3: 0x4b57,
+        data4: [0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7],
+    };
 
     const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
     const DXGI_MEMORY_SEGMENT_GROUP_LOCAL: u32 = 0;
     const DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE: u32 = 2;
+    const D3D_FEATURE_LEVEL_11_0: u32 = 0xb000;
+    pub(super) const ID3D12DEVICE_CHECK_FEATURE_SUPPORT_SLOT: usize = 13;
+    const D3D12_FEATURE_ARCHITECTURE: u32 = 0;
+    const D3D12_FEATURE_ARCHITECTURE1: u32 = 16;
     const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
 
     #[link(name = "kernel32")]
@@ -173,9 +131,14 @@ mod win64 {
             dw_flags: u32,
         ) -> *mut c_void;
         fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
+        fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
     }
 
     type CreateDxgiFactory1Fn = unsafe extern "system" fn(*const Guid, *mut *mut c_void) -> i32;
+    type D3D12CreateDeviceFn =
+        unsafe extern "system" fn(*mut c_void, u32, *const Guid, *mut *mut c_void) -> i32;
+    type CheckFeatureSupportFn =
+        unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32) -> i32;
     type QueryInterfaceFn =
         unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32;
     type ReleaseFn = unsafe extern "system" fn(*mut c_void) -> u32;
@@ -186,30 +149,49 @@ mod win64 {
     type QueryVideoMemoryInfoFn =
         unsafe extern "system" fn(*mut c_void, u32, u32, *mut DxgiQueryVideoMemoryInfo) -> i32;
 
+    type UmaCacheMap = HashMap<(u32, i32), Option<bool>>;
+
     static CREATE_DXGI_FACTORY1: OnceLock<Option<CreateDxgiFactory1Fn>> = OnceLock::new();
+    static D3D12_CREATE_DEVICE: OnceLock<Option<D3D12CreateDeviceFn>> = OnceLock::new();
+    static D3D12_UMA_BY_LUID: OnceLock<Mutex<UmaCacheMap>> = OnceLock::new();
+
+    fn load_system_proc(dll_name: &str, proc_name: &[u8]) -> Option<*const c_void> {
+        let wide: Vec<u16> = dll_name.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let module = LoadLibraryExW(
+                wide.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            );
+            if module.is_null() {
+                return None;
+            }
+            let proc = GetProcAddress(module, proc_name.as_ptr());
+            if proc.is_null() {
+                FreeLibrary(module);
+                None
+            } else {
+                Some(proc)
+            }
+        }
+    }
 
     fn get_create_dxgi_factory1() -> Option<CreateDxgiFactory1Fn> {
         *CREATE_DXGI_FACTORY1.get_or_init(|| {
-            let dll_name: [u16; 9] = [
-                b'd' as u16, b'x' as u16, b'g' as u16, b'i' as u16, b'.' as u16,
-                b'd' as u16, b'l' as u16, b'l' as u16, 0,
-            ];
-            unsafe {
-                let module = LoadLibraryExW(
-                    dll_name.as_ptr(),
-                    std::ptr::null_mut(),
-                    LOAD_LIBRARY_SEARCH_SYSTEM32,
-                );
-                if module.is_null() {
-                    return None;
-                }
-                let proc = GetProcAddress(module, c"CreateDXGIFactory1".as_ptr().cast::<u8>());
-                if proc.is_null() {
-                    return None;
-                }
-                Some(std::mem::transmute::<*const c_void, CreateDxgiFactory1Fn>(proc))
-            }
+            let proc = load_system_proc("dxgi.dll", c"CreateDXGIFactory1".to_bytes_with_nul())?;
+            unsafe { Some(std::mem::transmute::<*const c_void, CreateDxgiFactory1Fn>(proc)) }
         })
+    }
+
+    fn get_d3d12_create_device() -> Option<D3D12CreateDeviceFn> {
+        *D3D12_CREATE_DEVICE.get_or_init(|| {
+            let proc = load_system_proc("d3d12.dll", c"D3D12CreateDevice".to_bytes_with_nul())?;
+            unsafe { Some(std::mem::transmute::<*const c_void, D3D12CreateDeviceFn>(proc)) }
+        })
+    }
+
+    fn uma_cache() -> &'static Mutex<UmaCacheMap> {
+        D3D12_UMA_BY_LUID.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
     unsafe fn vtable_slot(com_ptr: *mut c_void, idx: usize) -> *const c_void {
@@ -225,6 +207,65 @@ mod win64 {
                 let release: ReleaseFn = std::mem::transmute(vtable_slot(com_ptr, 2));
                 release(com_ptr);
             }
+        }
+    }
+
+    unsafe fn query_d3d12_adapter_uma(adapter: *mut c_void, luid: (u32, i32)) -> Option<bool> {
+        if let Some(&cached) = uma_cache().lock().unwrap_or_else(|e| e.into_inner()).get(&luid) {
+            return cached;
+        }
+        let create_device = match get_d3d12_create_device() {
+            Some(f) => f,
+            None => {
+                uma_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(luid, None);
+                return None;
+            }
+        };
+        unsafe {
+            let mut dev: *mut c_void = std::ptr::null_mut();
+            if create_device(adapter, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12DEVICE, &mut dev) < 0
+                || dev.is_null()
+            {
+                uma_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(luid, None);
+                return None;
+            }
+            let check: CheckFeatureSupportFn =
+                std::mem::transmute(vtable_slot(dev, ID3D12DEVICE_CHECK_FEATURE_SUPPORT_SLOT));
+            let mut arch1: D3D12FeatureDataArchitecture1 = std::mem::zeroed();
+            let result = if check(
+                dev,
+                D3D12_FEATURE_ARCHITECTURE1,
+                (&mut arch1 as *mut D3D12FeatureDataArchitecture1).cast::<c_void>(),
+                std::mem::size_of::<D3D12FeatureDataArchitecture1>() as u32,
+            ) >= 0
+            {
+                Some(arch1.uma != 0)
+            } else {
+                let mut arch0: D3D12FeatureDataArchitecture = std::mem::zeroed();
+                if check(
+                    dev,
+                    D3D12_FEATURE_ARCHITECTURE,
+                    (&mut arch0 as *mut D3D12FeatureDataArchitecture).cast::<c_void>(),
+                    std::mem::size_of::<D3D12FeatureDataArchitecture>() as u32,
+                ) >= 0
+                {
+                    Some(arch0.uma != 0)
+                } else {
+                    None
+                }
+            };
+            com_release(dev);
+            uma_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(luid, result);
+            result
         }
     }
 
@@ -257,7 +298,9 @@ mod win64 {
                     None
                 };
             let description = decode_desc_string(&desc.description);
-            let is_integrated_uma = classify_integrated_uma(desc.vendor_id, dedicated, shared, &description);
+            let luid = (desc.adapter_luid_low, desc.adapter_luid_high);
+            let d3d12_uma = query_d3d12_adapter_uma(adapter3, luid);
+            let is_integrated_uma = classify_integrated_uma(d3d12_uma, dedicated, shared);
             Some(GpuAdapterInfo {
                 vendor_id: desc.vendor_id,
                 dedicated_bytes: dedicated,
@@ -355,31 +398,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn classifies_intel_amd_and_nvidia_adapters_accurately() {
-        // Intel UHD / Iris Xe 128 MB carve-out
-        assert!(classify_integrated_uma(VENDOR_INTEL, 128 * MIB, 16 * 1024 * MIB, "Intel(R) UHD Graphics 770"));
-        assert!(classify_integrated_uma(VENDOR_INTEL, 0, 16 * 1024 * MIB, "Intel(R) Iris(R) Xe Graphics"));
-        // Intel Arrow/Lunar Lake Arc integrated graphics
-        assert!(classify_integrated_uma(VENDOR_INTEL, 128 * MIB, 16 * 1024 * MIB, "Intel(R) Arc(TM) 140V GPU"));
-        assert!(classify_integrated_uma(VENDOR_INTEL, 1024 * MIB, 16 * 1024 * MIB, "Intel(R) Arc(TM) Graphics"));
-        // Intel discrete Arc A770 / B580
-        assert!(!classify_integrated_uma(VENDOR_INTEL, 16 * 1024 * MIB, 16 * 1024 * MIB, "Intel(R) Arc(TM) A770 Graphics"));
-        assert!(!classify_integrated_uma(VENDOR_INTEL, 2048 * MIB, 16 * 1024 * MIB, "Intel(R) Arc(TM) A310"));
-        // AMD Ryzen APU 2021 MB UMA carve-out with 16 GB shared memory
-        assert!(classify_integrated_uma(VENDOR_AMD, 2021 * MIB, 16 * 1024 * MIB, "AMD Radeon(TM) Graphics"));
-        // AMD 8 GB RAM APU (2 GB UMA + 3 GB shared)
-        assert!(classify_integrated_uma(VENDOR_AMD, 2048 * MIB, 3072 * MIB, "AMD Radeon(TM) Graphics"));
-        // AMD 4 GB / 8 GB UMA Ryzen AI APU
-        assert!(classify_integrated_uma(VENDOR_AMD, 4096 * MIB, 16 * 1024 * MIB, "AMD Radeon 890M Graphics"));
-        assert!(classify_integrated_uma(VENDOR_AMD, 8192 * MIB, 16 * 1024 * MIB, "AMD Radeon 890M Graphics"));
-        assert!(classify_integrated_uma(VENDOR_AMD, 8192 * MIB, 24 * 1024 * MIB, "AMD Radeon(TM) 8060S Graphics"));
-        // AMD 2 GB discrete RX 550 must stay discrete
-        assert!(!classify_integrated_uma(VENDOR_AMD, 2048 * MIB, 16 * 1024 * MIB, "Radeon RX 550 Series"));
-        // AMD 512 MB legacy APU
-        assert!(classify_integrated_uma(VENDOR_AMD, 512 * MIB, 8 * 1024 * MIB, "AMD Radeon(TM) Vega 8 Graphics"));
-        // AMD RX 6600 discrete 8 GB GPU
-        assert!(!classify_integrated_uma(VENDOR_AMD, 8192 * MIB, 16 * 1024 * MIB, "AMD Radeon RX 6600"));
-        // NVIDIA RTX 4060 discrete 8 GB GPU
-        assert!(!classify_integrated_uma(VENDOR_NVIDIA, 8192 * MIB, 16 * 1024 * MIB, "NVIDIA GeForce RTX 4060"));
+    fn classifies_uma_from_d3d12_truth_with_memory_ratio_fallback() {
+        // D3D12 hardware truth always wins regardless of VRAM carve-out size or vendor.
+        assert!(classify_integrated_uma(Some(true), 16 * 1024 * MIB, 24 * 1024 * MIB));
+        assert!(classify_integrated_uma(Some(true), 128 * MIB, 8 * 1024 * MIB));
+        assert!(!classify_integrated_uma(Some(false), 2048 * MIB, 16 * 1024 * MIB));
+        assert!(!classify_integrated_uma(Some(false), 512 * MIB, 16 * 1024 * MIB));
+        assert!(!classify_integrated_uma(Some(false), 12 * 1024 * MIB, 16 * 1024 * MIB));
+
+        // Pure numeric fallback when D3D12 probing is unavailable.
+        assert!(classify_integrated_uma(None, 0, 16 * 1024 * MIB));
+        assert!(classify_integrated_uma(None, 512 * MIB, 8 * 1024 * MIB));
+        assert!(classify_integrated_uma(None, 2048 * MIB, 8 * 1024 * MIB));
+        assert!(!classify_integrated_uma(None, 2048 * MIB, 3072 * MIB));
+        assert!(!classify_integrated_uma(None, 8192 * MIB, 16 * 1024 * MIB));
+    }
+
+    #[cfg(all(target_os = "windows", target_pointer_width = "64"))]
+    #[test]
+    fn d3d12_architecture_abi_layouts_match_win64_sdk() {
+        use super::win64::*;
+        use std::mem::{offset_of, size_of};
+
+        assert_eq!(size_of::<D3D12FeatureDataArchitecture1>(), 20);
+        assert_eq!(offset_of!(D3D12FeatureDataArchitecture1, uma), 8);
+        assert_eq!(size_of::<D3D12FeatureDataArchitecture>(), 16);
+        assert_eq!(offset_of!(D3D12FeatureDataArchitecture, uma), 8);
+        assert_eq!(ID3D12DEVICE_CHECK_FEATURE_SUPPORT_SLOT, 13);
     }
 }

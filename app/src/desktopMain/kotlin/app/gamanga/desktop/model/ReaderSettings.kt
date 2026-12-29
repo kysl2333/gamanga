@@ -89,7 +89,7 @@ enum class AntiMoireMode(val label: String, val prefValue: String) {
  *
  * [zoom] 是「适应高度」基准宽度的倍率：1.0 = 页面按视口高度完整显示（默认
  * 显示方式）。竖向连续模式下表现为列宽；单页/双页模式下经布局尺寸直接
- * 缩放图片本体。0.4×~4.0× 两种模式通用。
+ * 缩放图片本体。0.4×~6.0× 两种模式通用。
  */
 data class ReaderSettings(
     val mode: ReaderMode = ReaderMode.VERTICAL,
@@ -107,11 +107,11 @@ data class ReaderSettings(
 
     companion object {
         const val ZOOM_MIN = 0.4f
-        const val ZOOM_MAX = 4.0f
+        const val ZOOM_MAX = 6.0f
         const val ZOOM_STEP = 0.14f
-        // CONSTRAINT: 缩放采用乘法等比步进（每档 22%），确保从 0.4x 到 4.0x 全程视觉缩放速率恒定，
+        // CONSTRAINT: 缩放采用乘法等比步进（每档 28%），确保从 0.4x 到 6.0x 全程视觉缩放速率恒定，
         // 避免线性加法在高倍率（填满屏幕后）出现“越放大越慢”的粘滞感。
-        const val ZOOM_FACTOR_PER_STEP = 1.22f
+        const val ZOOM_FACTOR_PER_STEP = 1.28f
 
         fun scaleZoom(currentZoom: Float, steps: Float): Float {
             if (!currentZoom.isFinite() || currentZoom <= 0f) return 1.0f

@@ -1,6 +1,8 @@
 package app.gamanga.desktop.ui.reader
 
 import androidx.compose.animation.*
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.Easing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Box
@@ -10,7 +12,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.dp
 import app.gamanga.desktop.ui.theme.Tokens
+import app.gamanga.desktop.ui.theme.shadowBleedHost
 
 /** 目标尺寸只测一次，三个绘制层读取同一进度，避免逐帧Fit或退场结束才跳变。 */
 @Composable
@@ -57,6 +61,9 @@ internal fun ReaderViewportMotion(
     }
 }
 
+internal val ReaderPanelEnterEasing: Easing = Tokens.Motion.PanelEnterEasing
+internal val ReaderPanelExitEasing: Easing = Tokens.Motion.PanelExitEasing
+
 @Composable
 internal fun ReaderPanelMotion(
     settingsOpen: Boolean,
@@ -69,38 +76,40 @@ internal fun ReaderPanelMotion(
     val displayChapters = if (settingsOpen || chaptersOpen) chaptersOpen else lastChapters
     SideEffect { if (settingsOpen || chaptersOpen) lastChapters = chaptersOpen }
     val anchor = TransformOrigin(0.5f, 1f)
+    val shadowBleed = 44.dp
     AnimatedVisibility(
         visible = settingsOpen || chaptersOpen,
+        modifier = Modifier.shadowBleedHost(shadowBleed),
         enter = if (reducedMotion) {
             EnterTransition.None
         } else {
             slideInVertically(
-                animationSpec = tween(Tokens.Motion.PanelEnterMs, easing = Tokens.Motion.EmphasizedDecelerate),
-                initialOffsetY = { it / 8 },
+                animationSpec = tween(420, easing = ReaderPanelEnterEasing),
+                initialOffsetY = { it / 10 },
             ) + fadeIn(
-                animationSpec = tween(220, easing = Tokens.Motion.EmphasizedDecelerate),
+                animationSpec = tween(340, delayMillis = 20, easing = ReaderPanelEnterEasing),
             ) + scaleIn(
-                initialScale = 0.96f,
+                initialScale = 0.94f,
                 transformOrigin = anchor,
-                animationSpec = tween(Tokens.Motion.PanelEnterMs, easing = Tokens.Motion.EmphasizedDecelerate),
+                animationSpec = tween(420, easing = ReaderPanelEnterEasing),
             )
         },
         exit = if (reducedMotion) {
             ExitTransition.None
         } else {
             slideOutVertically(
-                animationSpec = tween(Tokens.Motion.PanelExitMs, easing = Tokens.Motion.EmphasizedAccelerate),
-                targetOffsetY = { it / 10 },
+                animationSpec = tween(300, easing = ReaderPanelExitEasing),
+                targetOffsetY = { it / 12 },
             ) + fadeOut(
-                animationSpec = tween(150, easing = Tokens.Motion.EmphasizedAccelerate),
+                animationSpec = tween(240, easing = ReaderPanelExitEasing),
             ) + scaleOut(
-                targetScale = 0.97f,
+                targetScale = 0.95f,
                 transformOrigin = anchor,
-                animationSpec = tween(Tokens.Motion.PanelExitMs, easing = Tokens.Motion.EmphasizedAccelerate),
+                animationSpec = tween(300, easing = ReaderPanelExitEasing),
             )
         },
     ) {
-        Box(Modifier.padding(bottom = ReaderSettingsGap)) {
+        Box(Modifier.padding(shadowBleed).padding(bottom = ReaderSettingsGap)) {
             if (displayChapters) chapters() else settings()
         }
     }

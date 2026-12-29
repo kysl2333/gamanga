@@ -72,6 +72,7 @@ object PluginPaths {
         if (trimmed.isEmpty()) {
             customRootOverride = null
             cachedRoot = null
+            app.gamanga.desktop.core.webview.CefRuntime.invalidateSizeCache()
             repository.setPrefAsync(PREF_PLUGIN_ROOT, "")
             return null
         }
@@ -84,6 +85,7 @@ object PluginPaths {
         runCatching { dir.mkdirs() }
         customRootOverride = dir.absolutePath
         cachedRoot = CachedRootDir(dir.absolutePath, dir)
+        app.gamanga.desktop.core.webview.CefRuntime.invalidateSizeCache()
         repository.setPrefAsync(PREF_PLUGIN_ROOT, dir.absolutePath)
         return null
     }

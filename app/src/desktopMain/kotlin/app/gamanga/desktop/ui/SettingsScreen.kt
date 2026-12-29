@@ -313,7 +313,7 @@ internal fun SettingsSidebar(
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
             if (query.isNotBlank()) {
                 MixText(
-                    "匹配项（${searchHits.size}）",
+                    "匹配项 · ${searchHits.size}",
                     color = Tokens.Color.TextTertiary,
                     fontSize = 11.sp,
                     modifier = Modifier.padding(start = 10.dp, top = 12.dp, bottom = 6.dp),
@@ -372,7 +372,7 @@ private fun SettingsSearchResultRow(
                 when {
                     hovered -> Tokens.Color.HoverNeutral
                     active -> Tokens.Color.AccentSoft
-                    else -> Color.Transparent
+                    else -> Tokens.Color.HoverNeutral.copy(alpha = 0f)
                 },
             )
             .hoverable(interaction)

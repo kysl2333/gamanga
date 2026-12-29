@@ -33,6 +33,7 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import app.gamanga.desktop.ui.theme.shadowBleedHost
 import app.gamanga.desktop.ui.theme.softDropShadow
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -186,6 +187,7 @@ fun UndoBar(state: UndoState, modifier: Modifier = Modifier) {
     LaunchedEffect(request) { if (request != null) last = request }
 
     val reduced = LocalReduceMotion.current
+    val shadowBleed = 28.dp
     AnimatedVisibility(
         visible = request != null,
         enter = if (reduced) {
@@ -217,14 +219,17 @@ fun UndoBar(state: UndoState, modifier: Modifier = Modifier) {
         // 不再用写死的 32dp —— dock 一旦改了推荐按钮尺寸，条子会自动跟着对齐。
         modifier = modifier
             .padding(bottom = UndoBarBottomOffset)
-            .offset(x = DockMetrics.centerOffsetX),
+            .offset(x = DockMetrics.centerOffsetX)
+            .shadowBleedHost(shadowBleed),
     ) {
-        UndoBarContent(
-            text = (request ?: last)?.text.orEmpty(),
-            seq = state.seq,
-            durationMs = state.durationMs,
-            onUndo = { state.undo() },
-        )
+        Box(Modifier.padding(shadowBleed)) {
+            UndoBarContent(
+                text = (request ?: last)?.text.orEmpty(),
+                seq = state.seq,
+                durationMs = state.durationMs,
+                onUndo = { state.undo() },
+            )
+        }
     }
 }
 

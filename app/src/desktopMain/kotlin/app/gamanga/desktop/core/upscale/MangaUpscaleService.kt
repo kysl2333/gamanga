@@ -62,21 +62,21 @@ data class UpscaleVramNotice(
  * 漫画页 2× AI 超分辨率调度与有界内存 LRU 缓存。
  *
  * CONSTRAINT: 仅在阅读器前台页稳定显示后异步触发，快滑离开视口即取消排队不占用 GPU；
- * 高分辨率原图自动按安全上限预降采样后再执行 2× 超分，结果存入独立 192 MB LRU 缓存池，
+ * 高分辨率原图自动按安全上限预降采样后再执行 2× 超分，结果存入按本机内存自适应（96/144/192 MiB）的独立 LRU 缓存池，
  * 阅读器关闭或卸载模型时立即释放。
  */
 object MangaUpscaleService {
 
     private const val MIB = 1024L * 1024L
     private const val GIB = 1024L * MIB
-    private const val DEFAULT_CACHE_BYTES = 192L * MIB
-    private const val NATIVE_RECLAIM_THRESHOLD = 64L * MIB
+    private const val DEFAULT_CACHE_BYTES = 144L * MIB
+    private const val NATIVE_RECLAIM_THRESHOLD = 48L * MIB
 
     internal fun computeAdaptiveUpscaleCacheBytes(totalSystemRamBytes: Long): Long = when {
         totalSystemRamBytes <= 0L -> DEFAULT_CACHE_BYTES
-        totalSystemRamBytes <= 8L * GIB -> 112L * MIB
+        totalSystemRamBytes <= 8L * GIB -> 96L * MIB
         totalSystemRamBytes <= 16L * GIB -> DEFAULT_CACHE_BYTES
-        else -> 256L * MIB
+        else -> 192L * MIB
     }
 
     private val MAX_CACHE_BYTES: Long = computeAdaptiveUpscaleCacheBytes(
@@ -152,6 +152,93 @@ object MangaUpscaleService {
     internal fun isPrefetchBlocked(model: UpscaleModelId, translateActive: Boolean = false): Boolean =
         LocalOcrClient.isUpscalePrefetchDisabledFor(model.range255, model.isUltraLight, translateActive)
 
+    internal data class UpscalePerfTelemetry(
+        val emaElapsedMs: Long,
+        val lastUsedGpu: Boolean,
+        val sampleCount: Int,
+    )
+
+    private val perfTelemetry = java.util.concurrent.ConcurrentHashMap<UpscaleModelId, UpscalePerfTelemetry>()
+
+    internal fun recordUpscalePerformance(
+        model: UpscaleModelId,
+        elapsedMs: Long,
+        usedGpu: Boolean,
+    ) {
+        if (elapsedMs < 0L) return
+        val safeMs = elapsedMs.coerceAtMost(60_000L)
+        perfTelemetry.compute(model) { _, prev ->
+            when {
+                prev == null -> UpscalePerfTelemetry(emaElapsedMs = safeMs, lastUsedGpu = usedGpu, sampleCount = 1)
+                // CONSTRAINT: 首帧包含 ONNX 模型读盘与 DirectML 算子编译冷启动耗时，第 2 帧用真实热态重置 EMA 避免连续数页被冷启动毒化。
+                prev.sampleCount == 1 -> UpscalePerfTelemetry(emaElapsedMs = safeMs, lastUsedGpu = usedGpu, sampleCount = 2)
+                else -> {
+                    val ema = kotlin.math.round(prev.emaElapsedMs * 0.65 + safeMs * 0.35).toLong()
+                    UpscalePerfTelemetry(emaElapsedMs = ema, lastUsedGpu = usedGpu, sampleCount = prev.sampleCount + 1)
+                }
+            }
+        }
+    }
+
+    internal fun resetPerfTelemetryForTest() {
+        perfTelemetry.clear()
+    }
+
+    /**
+     * 基于硬件 UMA 架构真值与实测 EMA 单页耗时动态决策超分预读页数，避免任何显卡型号硬编码名单。
+     */
+    internal fun resolveAdaptivePrefetchLookahead(
+        model: UpscaleModelId,
+        isDoublePage: Boolean,
+        isIntegratedUma: Boolean,
+        translateActive: Boolean,
+        activeOcrWaiters: Int,
+        vramConstrained: Boolean,
+        lowVramPacing: Boolean,
+        gpuSafeMode: Boolean,
+        telemetry: UpscalePerfTelemetry?,
+    ): Int {
+        if (model.requiresGpu && (gpuSafeMode || vramConstrained)) return 0
+        val heavyModel = !model.isUltraLight && model.range255
+        if (heavyModel && isIntegratedUma && (translateActive || activeOcrWaiters > 0)) return 0
+        if (telemetry != null && telemetry.sampleCount >= 2 && !telemetry.lastUsedGpu && telemetry.emaElapsedMs > 1200L) return 0
+        if (model.isUltraLight) {
+            if (telemetry != null && telemetry.sampleCount >= 2 && telemetry.emaElapsedMs > 2500L) return 0
+            if (isIntegratedUma || vramConstrained || lowVramPacing || gpuSafeMode) return 1
+            return if (isDoublePage) 4 else 2
+        }
+        if (isIntegratedUma) {
+            // CONSTRAINT: 核显高精度首帧完成前绝不并发预读；首帧未极端卡死（<=8s）即放行串行预读 1 页，
+            // 热态实测 <= 4500ms（受 Rust 单瓦片硬熔断保护）保持预读 1 页。
+            if (telemetry == null || !telemetry.lastUsedGpu) return 0
+            val threshold = if (telemetry.sampleCount == 1) 8000L else 4500L
+            return if (telemetry.emaElapsedMs <= threshold) 1 else 0
+        }
+        if (telemetry != null && telemetry.sampleCount >= 2 && telemetry.emaElapsedMs > 2800L) return 0
+        if (lowVramPacing || (telemetry != null && telemetry.sampleCount >= 2 && telemetry.emaElapsedMs > 1200L)) return 1
+        return if (isDoublePage) 4 else 2
+    }
+
+    internal fun resolvePrefetchLookahead(
+        model: UpscaleModelId,
+        isDoublePage: Boolean,
+        translateActive: Boolean,
+    ): Int = resolveAdaptivePrefetchLookahead(
+        model = model,
+        isDoublePage = isDoublePage,
+        isIntegratedUma = LocalOcrClient.cachedIntegratedGpuDetected(),
+        translateActive = translateActive,
+        activeOcrWaiters = LocalOcrClient.activeOcrWaitersCount(),
+        vramConstrained = LocalOcrClient.isUpscaleVramConstrained(
+            LocalOcrClient.requiredMinVramMb(model.range255, model.isUltraLight),
+        ) || _vramFallbackNotice.value?.let {
+            it.model == model && (it.kind == UpscaleNoticeKind.VRAM_FALLBACK || it.kind == UpscaleNoticeKind.GPU_THROTTLED)
+        } == true,
+        lowVramPacing = LocalOcrClient.isUpscaleLowVramPacing(),
+        gpuSafeMode = LocalOcrNativeBridge.gpuSentinel.isCpuSafeMode(),
+        telemetry = perfTelemetry[model],
+    )
+
     private fun clearVramFallback(model: UpscaleModelId, expectedCacheGen: Long? = null) {
         synchronized(cacheLock) {
             if (expectedCacheGen != null && cacheGeneration.get() != expectedCacheGen) return
@@ -198,6 +285,9 @@ object MangaUpscaleService {
         val maxPixels = if (isTallWebtoon) MAX_WEBTOON_PIXELS else MAX_NORMAL_PIXELS
         return pixels <= maxPixels
     }
+
+    private fun isValidUpscaleInputDims(width: Int, height: Int): Boolean =
+        width >= 64 && height >= 64 && isWithinAiDecodeBudget(width, height)
 
     /**
      * 纯函数：计算超分辨率需要立即补齐的后续页面（默认盯住后 1 页，双页可补下一跨页）。
@@ -332,8 +422,8 @@ object MangaUpscaleService {
         headers: Map<String, String> = emptyMap(),
     ): Boolean {
         if (url.isNullOrBlank()) return false
-        val st = _pageStatus.value[statusKey(url, model, headers)]
-        return st is UpscalePageStatus.Failed
+        val sKey = statusKey(url, model, headers)
+        return _pageStatus.value[sKey] is UpscalePageStatus.Failed
     }
 
     internal data class PrefetchTarget(
@@ -492,7 +582,9 @@ object MangaUpscaleService {
         expectedCacheGen: Long,
     ): Boolean {
         val incoming = payload.totalBytes
-        if (incoming > MAX_CACHE_BYTES) return false
+        if (incoming > MAX_CACHE_BYTES) {
+            return false
+        }
         var written = false
         val shouldReclaim = synchronized(cacheLock) {
             if (cacheGeneration.get() != expectedCacheGen) return@synchronized false
@@ -627,14 +719,14 @@ object MangaUpscaleService {
         val detectedExt = detectWorkerImageExt(rawBytes)
         if (detectedExt != null) {
             val headerDims = readEncodedHeaderDimensions(rawBytes)
-            if (headerDims != null && !isWithinAiDecodeBudget(headerDims.first, headerDims.second)) {
+            if (headerDims != null && !isValidUpscaleInputDims(headerDims.first, headerDims.second)) {
                 return PreparedUpscaleInput.Unavailable
             }
         }
         val (dims, workerBytes, workerExt, downscaledFrom) = runCatching {
             ImageCache.decodeSkiaImage(rawBytes).use { img ->
                 val d = img.width to img.height
-                if (d.first < 64 || d.second < 64 || !isWithinAiDecodeBudget(d.first, d.second)) {
+                if (!isValidUpscaleInputDims(d.first, d.second)) {
                     return@use null
                 }
                 if (!shouldUpscaleImage(d.first, d.second)) {
@@ -662,7 +754,12 @@ object MangaUpscaleService {
 
     private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 
-    private fun downscaleImageToPng(img: org.jetbrains.skia.Image, targetW: Int, targetH: Int): ByteArray? {
+    private inline fun <T> withDownscaledImage(
+        img: org.jetbrains.skia.Image,
+        targetW: Int,
+        targetH: Int,
+        block: (org.jetbrains.skia.Image) -> T,
+    ): T {
         return org.jetbrains.skia.Surface.makeRasterN32Premul(targetW, targetH).use { surface ->
             val srcRect = org.jetbrains.skia.Rect.makeWH(img.width.toFloat(), img.height.toFloat())
             val dstRect = org.jetbrains.skia.Rect.makeWH(targetW.toFloat(), targetH.toFloat())
@@ -674,11 +771,14 @@ object MangaUpscaleService {
                 null,
                 true,
             )
-            surface.makeImageSnapshot().use { snap ->
-                snap.encodeToData(org.jetbrains.skia.EncodedImageFormat.PNG)?.use { it.bytes }
-            }
+            surface.makeImageSnapshot().use(block)
         }
     }
+
+    private fun downscaleImageToPng(img: org.jetbrains.skia.Image, targetW: Int, targetH: Int): ByteArray? =
+        withDownscaledImage(img, targetW, targetH) { snap ->
+            snap.encodeToData(org.jetbrains.skia.EncodedImageFormat.PNG)?.use { it.bytes }
+        }
 
     private suspend fun runUpscalePipeline(
         url: String,
@@ -708,130 +808,121 @@ object MangaUpscaleService {
             }
         }
         updateStatus(sKey, UpscalePageStatus.Processing, expectedCacheGen = startCacheGen)
-        // CONSTRAINT: 高精度（Real-CUGAN）优先走 NCNN + Vulkan FP16 独立计算队列，
-        // 若 Vulkan 不可用、受硬件黑名单（如 RTX 50 系）跳过或运行时失败，则自动无缝回退 DirectML。
-        if (model == UpscaleModelId.REAL_CUGAN_2X &&
-            RealCuganVulkanRunner.isReadyAndAllowed(adapterName = RealCuganVulkanRunner.probePrimaryAdapterName())
-        ) {
-            when (
-                val attempt = tryRunRealCuganVulkan(
-                    url = url,
-                    headers = headers,
-                    model = model,
-                    allowVerticalTiling = allowVerticalTiling,
-                    maxSide = maxSide,
-                    maxPixels = maxPixels,
-                    key = key,
-                    sKey = sKey,
-                    startCacheGen = startCacheGen,
-                    mediaAccess = mediaAccess,
-                )
-            ) {
-                is VulkanAttempt.Done -> return@withContext attempt.payload
-                VulkanAttempt.Abort -> return@withContext null
-                VulkanAttempt.FallbackToDirectMl -> {
-                    if (!LocalOcrPluginManager.isPackInstalled(LocalOcrPackId.BASE_RUNTIME) ||
-                        !MangaUpscalePluginManager.resolveModelFile(model).isFile
-                    ) {
-                        updateStatus(sKey, UpscalePageStatus.Failed, expectedCacheGen = startCacheGen)
-                        return@withContext null
+        val hasDirectMlOnnx = LocalOcrPluginManager.isPackInstalled(LocalOcrPackId.BASE_RUNTIME) &&
+            MangaUpscalePluginManager.isOnnxModelInstalled(model)
+        val canUseVulkanFallback = model == UpscaleModelId.REAL_CUGAN_2X &&
+            !LocalOcrNativeBridge.gpuSentinel.isCpuSafeMode() &&
+            RealCuganVulkanRunner.isReadyAndAllowed(isIntegratedUma = LocalOcrClient.isIntegratedGpuDetected())
+        // CONSTRAINT: 高精度（Real-CUGAN）优先走常驻 DirectML ONNX（~340ms/页、零磁盘 I/O）；
+        // 仅在缺少 ONNX/推理底座或 DirectML 执行失败时才启用独立 NCNN-Vulkan 套件（~2900ms/页）。
+        if (!hasDirectMlOnnx) {
+            if (canUseVulkanFallback) {
+                when (
+                    val attempt = tryRunRealCuganVulkan(
+                        url = url,
+                        headers = headers,
+                        model = model,
+                        allowVerticalTiling = allowVerticalTiling,
+                        maxSide = maxSide,
+                        maxPixels = maxPixels,
+                        key = key,
+                        sKey = sKey,
+                        startCacheGen = startCacheGen,
+                        mediaAccess = mediaAccess,
+                    )
+                ) {
+                    is VulkanAttempt.Done -> return@withContext attempt.payload
+                    VulkanAttempt.Abort, VulkanAttempt.Failed -> Unit
+                }
+            }
+            updateStatus(sKey, UpscalePageStatus.Failed, expectedCacheGen = startCacheGen)
+            return@withContext null
+        }
+        // CONSTRAINT: 进程内 ABI v2+ DLL 走 FFM 内存直传，独立子进程优先走 Windows 匿名共享内存 IPC（均零磁盘写入）；
+        // 仅当运行旧版未支持共享内存的 .exe 时回退原有临时文件通道以保持 100% 兼容。
+        try {
+            val useInProcessMem = LocalOcrNativeBridge.ensureLoaded() != null && LocalOcrNativeBridge.supportsMemoryApi()
+            val useWorkerShm = !useInProcessMem && LocalOcrClient.supportsWorkerShm()
+            if (useInProcessMem || useWorkerShm) {
+                return@withContext when (
+                    val dmlAttempt = runUpscalePipelineInMemory(
+                        url = url,
+                        headers = headers,
+                        model = model,
+                        gpuAcceleration = gpuAcceleration,
+                        allowVerticalTiling = allowVerticalTiling,
+                        maxSide = maxSide,
+                        maxPixels = maxPixels,
+                        key = key,
+                        sKey = sKey,
+                        startCacheGen = startCacheGen,
+                        isPrefetch = isPrefetch,
+                        promotedToForeground = promotedToForeground,
+                        mediaAccess = mediaAccess,
+                        useWorkerShm = useWorkerShm,
+                    )
+                ) {
+                    is DmlMemoryAttempt.Done -> dmlAttempt.payload
+                    DmlMemoryAttempt.Abort -> null
+                    DmlMemoryAttempt.FallbackToFile -> {
+                        runUpscalePipelineFile(
+                            url = url,
+                            headers = headers,
+                            model = model,
+                            gpuAcceleration = gpuAcceleration,
+                            allowVerticalTiling = allowVerticalTiling,
+                            maxSide = maxSide,
+                            maxPixels = maxPixels,
+                            key = key,
+                            sKey = sKey,
+                            startCacheGen = startCacheGen,
+                            isPrefetch = isPrefetch,
+                            promotedToForeground = promotedToForeground,
+                            mediaAccess = mediaAccess,
+                            canUseVulkanFallback = canUseVulkanFallback,
+                        )
+                    }
+                    DmlMemoryAttempt.ExecutionFailed -> {
+                        if (!canUseVulkanFallback || LocalOcrNativeBridge.gpuSentinel.isCpuSafeMode()) {
+                            null
+                        } else {
+                            when (
+                                val attempt = tryRunRealCuganVulkan(
+                                    url = url,
+                                    headers = headers,
+                                    model = model,
+                                    allowVerticalTiling = allowVerticalTiling,
+                                    maxSide = maxSide,
+                                    maxPixels = maxPixels,
+                                    key = key,
+                                    sKey = sKey,
+                                    startCacheGen = startCacheGen,
+                                    mediaAccess = mediaAccess,
+                                )
+                            ) {
+                                is VulkanAttempt.Done -> attempt.payload
+                                VulkanAttempt.Abort, VulkanAttempt.Failed -> null
+                            }
+                        }
                     }
                 }
             }
-        }
-        // CONSTRAINT: ABI v2+ 进程内 DLL 走全内存零磁盘通道（Rust 侧直接解码、SIMD 预降采样并直出 RGBA8888），
-        // 旧版 ABI v1 DLL 或外部 .exe 回退原有临时文件通道以保持 100% 兼容。
-        try {
-            if (LocalOcrNativeBridge.ensureLoaded() != null && LocalOcrNativeBridge.supportsMemoryApi()) {
-                return@withContext runUpscalePipelineInMemory(
-                    url = url,
-                    headers = headers,
-                    model = model,
-                    gpuAcceleration = gpuAcceleration,
-                    allowVerticalTiling = allowVerticalTiling,
-                    maxSide = maxSide,
-                    maxPixels = maxPixels,
-                    key = key,
-                    sKey = sKey,
-                    startCacheGen = startCacheGen,
-                    isPrefetch = isPrefetch,
-                    promotedToForeground = promotedToForeground,
-                    mediaAccess = mediaAccess,
-                )
-            }
-            val tmpDir = File(System.getProperty("java.io.tmpdir"), "gamanga-upscale-tmp").apply { mkdirs() }
-            val token = UUID.randomUUID().toString().replace("-", "").take(12)
-            val prepared = prepareInputFile(url, headers, mediaAccess, tmpDir, token)
-            val ready = when (prepared) {
-                is PreparedUpscaleInput.Ready -> prepared
-                PreparedUpscaleInput.Unavailable -> {
-                    updateStatus(sKey, UpscalePageStatus.Failed, expectedCacheGen = startCacheGen)
-                    return@withContext null
-                }
-            }
-            val dims = ready.dims
-            val inFile = ready.file
-            val downscaledFrom = ready.downscaledFrom
-            // CONSTRAINT: 新版 DLL 按 .grgba 扩展名直写零解码 Raw RGBA，旧版 DLL 会忽略扩展名写 PNG，
-            // decodePayloadForUpscaleFile 自动按文件头识别两种格式，保持 100% 向后兼容。
-            val outFile = File(tmpDir, "out_$token.grgba")
-            try {
-                val modelFile = MangaUpscalePluginManager.resolveModelFile(model)
-                val result = LocalOcrClient.upscalePage(
-                    imageFile = inFile,
-                    outputFile = outFile,
-                    modelFile = modelFile,
-                    range255 = model.range255,
-                    gpuAcceleration = gpuAcceleration,
-                    isPrefetch = isPrefetch,
-                    promotedToForeground = promotedToForeground,
-                    isUltraLight = model.isUltraLight,
-                )
-                val report = result.getOrElse { err ->
-                    handleUpscaleError(err, model, sKey, startCacheGen)
-                    return@withContext null
-                }
-                if (!outFile.isFile || outFile.length() <= 0L) {
-                    updateStatus(sKey, UpscalePageStatus.Failed, expectedCacheGen = startCacheGen)
-                    return@withContext null
-                }
-                val decoded = ImageCache.decodePayloadForUpscaleFile(
-                    file = outFile,
-                    maxSide = maxOf(maxSide, 4096),
-                    maxPixels = maxOf(maxPixels, 16_000_000L),
-                    allowVerticalTiling = allowVerticalTiling,
-                )
-                if (!putCacheIfFresh(key, decoded, startCacheGen)) return@withContext null
-                val finalStatus = if (downscaledFrom != null) {
-                    UpscalePageStatus.AppliedDownscaled(
-                        origWidth = downscaledFrom.first,
-                        origHeight = downscaledFrom.second,
-                        targetWidth = dims.first,
-                        targetHeight = dims.second,
-                    )
-                } else {
-                    UpscalePageStatus.Applied
-                }
-                updateStatus(sKey, finalStatus, expectedCacheGen = startCacheGen)
-                if (report.vramFallback) {
-                    reportVramFallback(model, report.availableVramMb, expectedCacheGen = startCacheGen)
-                } else {
-                    clearVramFallback(model, expectedCacheGen = startCacheGen)
-                }
-                val sizeDesc = if (downscaledFrom != null) {
-                    "downscale=${downscaledFrom.first}x${downscaledFrom.second}->${dims.first}x${dims.second}->${report.width}x${report.height}"
-                } else {
-                    "${dims.first}x${dims.second}->${report.width}x${report.height}"
-                }
-                AppLog.i(
-                    "Upscale",
-                    "model=${model.id} provider=${report.providerUsed} $sizeDesc elapsedMs=${report.elapsedMs}",
-                )
-                decoded
-            } finally {
-                runCatching { inFile.delete() }
-                runCatching { outFile.delete() }
-            }
+            return@withContext runUpscalePipelineFile(
+                url = url,
+                headers = headers,
+                model = model,
+                gpuAcceleration = gpuAcceleration,
+                allowVerticalTiling = allowVerticalTiling,
+                maxSide = maxSide,
+                maxPixels = maxPixels,
+                key = key,
+                sKey = sKey,
+                startCacheGen = startCacheGen,
+                isPrefetch = isPrefetch,
+                promotedToForeground = promotedToForeground,
+                mediaAccess = mediaAccess,
+                canUseVulkanFallback = canUseVulkanFallback,
+            )
         } catch (e: CancellationException) {
             clearProcessingStatus(sKey, expectedCacheGen = startCacheGen)
             throw e
@@ -842,10 +933,187 @@ object MangaUpscaleService {
         }
     }
 
+    private suspend fun runUpscalePipelineFile(
+        url: String,
+        headers: Map<String, String>,
+        model: UpscaleModelId,
+        gpuAcceleration: Boolean,
+        allowVerticalTiling: Boolean,
+        maxSide: Int,
+        maxPixels: Long,
+        key: String,
+        sKey: String,
+        startCacheGen: Long,
+        isPrefetch: Boolean,
+        promotedToForeground: AtomicBoolean,
+        mediaAccess: MediaAccess,
+        canUseVulkanFallback: Boolean,
+    ): PageBitmapPayload? {
+        val tmpDir = File(System.getProperty("java.io.tmpdir"), "gamanga-upscale-tmp").apply { mkdirs() }
+        val token = UUID.randomUUID().toString().replace("-", "").take(12)
+        val prepared = prepareInputFile(url, headers, mediaAccess, tmpDir, token)
+        val ready = when (prepared) {
+            is PreparedUpscaleInput.Ready -> prepared
+            PreparedUpscaleInput.Unavailable -> {
+                updateStatus(sKey, UpscalePageStatus.Failed, expectedCacheGen = startCacheGen)
+                return null
+            }
+        }
+        val dims = ready.dims
+        val inFile = ready.file
+        val downscaledFrom = ready.downscaledFrom
+        // CONSTRAINT: 新版 DLL 按 .grgba 扩展名直写零解码 Raw RGBA，旧版 DLL 会忽略扩展名写 PNG，
+        // decodePayloadForUpscaleFile 自动按文件头识别两种格式，保持 100% 向后兼容。
+        val outFile = File(tmpDir, "out_$token.grgba")
+        return try {
+            val modelFile = MangaUpscalePluginManager.resolveModelFile(model)
+            val result = LocalOcrClient.upscalePage(
+                imageFile = inFile,
+                outputFile = outFile,
+                modelFile = modelFile,
+                range255 = model.range255,
+                gpuAcceleration = gpuAcceleration,
+                isPrefetch = isPrefetch,
+                promotedToForeground = promotedToForeground,
+                isUltraLight = model.isUltraLight,
+            )
+            val report = result.getOrElse { err ->
+                handleUpscaleError(err, model, sKey, startCacheGen)
+                // CONSTRAINT: 文件通道非限流/非安全模式失败时与内存通道一致尝试 Vulkan 兜底。
+                if (canUseVulkanFallback &&
+                    err !is app.gamanga.desktop.core.translate.UpscaleGpuThrottledException &&
+                    !LocalOcrNativeBridge.gpuSentinel.isCpuSafeMode()
+                ) {
+                    when (
+                        val attempt = tryRunRealCuganVulkan(
+                            url = url,
+                            headers = headers,
+                            model = model,
+                            allowVerticalTiling = allowVerticalTiling,
+                            maxSide = maxSide,
+                            maxPixels = maxPixels,
+                            key = key,
+                            sKey = sKey,
+                            startCacheGen = startCacheGen,
+                            mediaAccess = mediaAccess,
+                        )
+                    ) {
+                        is VulkanAttempt.Done -> return attempt.payload
+                        VulkanAttempt.Abort, VulkanAttempt.Failed -> Unit
+                    }
+                }
+                return null
+            }
+            if (!outFile.isFile || outFile.length() <= 0L) {
+                updateStatus(sKey, UpscalePageStatus.Failed, expectedCacheGen = startCacheGen)
+                return null
+            }
+            val decoded = ImageCache.decodePayloadForUpscaleFile(
+                file = outFile,
+                maxSide = maxOf(maxSide, 4096),
+                maxPixels = maxOf(maxPixels, 16_000_000L),
+                allowVerticalTiling = allowVerticalTiling,
+            )
+            if (!putCacheIfFresh(key, decoded, startCacheGen)) {
+                clearProcessingStatus(sKey, expectedCacheGen = startCacheGen)
+                return null
+            }
+            val finalStatus = if (downscaledFrom != null) {
+                UpscalePageStatus.AppliedDownscaled(
+                    origWidth = downscaledFrom.first,
+                    origHeight = downscaledFrom.second,
+                    targetWidth = dims.first,
+                    targetHeight = dims.second,
+                )
+            } else {
+                UpscalePageStatus.Applied
+            }
+            val sizeDesc = if (downscaledFrom != null) {
+                "downscale=${downscaledFrom.first}x${downscaledFrom.second}->${dims.first}x${dims.second}->${report.width}x${report.height}"
+            } else {
+                "${dims.first}x${dims.second}->${report.width}x${report.height}"
+            }
+            AppLog.i(
+                "Upscale",
+                "model=${model.id} provider=${report.providerUsed} mode=file $sizeDesc elapsedMs=${report.elapsedMs}",
+            )
+            // CONSTRAINT: 先写入 perfTelemetry 再发射 pageStatus，确保下游预超分协程唤醒时能立刻读到最新样本。
+            recordUpscalePerformance(
+                model = model,
+                elapsedMs = report.elapsedMs,
+                usedGpu = LocalOcrClient.isGpuProviderLabel(report.providerUsed),
+            )
+            updateStatus(sKey, finalStatus, expectedCacheGen = startCacheGen)
+            if (report.vramFallback) {
+                reportVramFallback(model, report.availableVramMb, expectedCacheGen = startCacheGen)
+            } else {
+                clearVramFallback(model, expectedCacheGen = startCacheGen)
+            }
+            decoded
+        } finally {
+            runCatching { inFile.delete() }
+            runCatching { outFile.delete() }
+        }
+    }
+
     private sealed interface VulkanAttempt {
         data class Done(val payload: PageBitmapPayload) : VulkanAttempt
         data object Abort : VulkanAttempt
-        data object FallbackToDirectMl : VulkanAttempt
+        data object Failed : VulkanAttempt
+    }
+
+    private sealed interface DmlMemoryAttempt {
+        data class Done(val payload: PageBitmapPayload) : DmlMemoryAttempt
+        data object Abort : DmlMemoryAttempt
+        data object FallbackToFile : DmlMemoryAttempt
+        data object ExecutionFailed : DmlMemoryAttempt
+    }
+
+    private suspend fun prepareProVulkanInputFile(
+        url: String,
+        headers: Map<String, String>,
+        mediaAccess: MediaAccess,
+        tmpDir: File,
+        token: String,
+    ): PreparedUpscaleInput {
+        val rawBytes = ImageCache.fetchRawBytesForUpscale(url, headers, mediaAccess) ?: return PreparedUpscaleInput.Unavailable
+        if (rawBytes.size > MAX_AI_INPUT_ENCODED_BYTES) {
+            return PreparedUpscaleInput.Unavailable
+        }
+        val headerDims = readEncodedHeaderDimensions(rawBytes)
+        if (headerDims != null && !isValidUpscaleInputDims(headerDims.first, headerDims.second)) {
+            return PreparedUpscaleInput.Unavailable
+        }
+        val prepared = runCatching {
+            ImageCache.decodeSkiaImage(rawBytes).use { img ->
+                val d = img.width to img.height
+                if (!isValidUpscaleInputDims(d.first, d.second)) {
+                    return@use null
+                }
+                val target = if (!shouldUpscaleImage(d.first, d.second)) {
+                    computeForceDownscaleTarget(d.first, d.second)
+                } else {
+                    null
+                }
+                if (target != null) {
+                    withDownscaledImage(img, target.first, target.second) { snap ->
+                        val png = RealCuganVulkanRunner.encodeProNormalizedPng(snap) ?: return@use null
+                        Triple(target, png, d)
+                    }
+                } else {
+                    val png = RealCuganVulkanRunner.encodeProNormalizedPng(img) ?: return@use null
+                    Triple(d, png, null)
+                }
+            }
+        }.getOrNull() ?: return PreparedUpscaleInput.Unavailable
+        val inFile = File(tmpDir, "vk_in_$token.png")
+        try {
+            inFile.writeBytes(prepared.second)
+        } catch (t: Throwable) {
+            runCatching { inFile.delete() }
+            throw t
+        }
+        return PreparedUpscaleInput.Ready(prepared.first, inFile, prepared.third)
     }
 
     private suspend fun tryRunRealCuganVulkan(
@@ -862,7 +1130,7 @@ object MangaUpscaleService {
     ): VulkanAttempt {
         val tmpDir = File(System.getProperty("java.io.tmpdir"), "gamanga-upscale-tmp").apply { mkdirs() }
         val token = UUID.randomUUID().toString().replace("-", "").take(12)
-        val prepared = prepareInputFile(url, headers, mediaAccess, tmpDir, token)
+        val prepared = prepareProVulkanInputFile(url, headers, mediaAccess, tmpDir, token)
         val ready = when (prepared) {
             is PreparedUpscaleInput.Ready -> prepared
             PreparedUpscaleInput.Unavailable -> {
@@ -873,6 +1141,14 @@ object MangaUpscaleService {
         val inFile = ready.file
         val outFile = File(tmpDir, "vk_out_$token.png")
         return try {
+            val inputMonochrome = ImageCache.peekTiles(
+                url = url,
+                headers = headers,
+                maxSide = maxSide,
+                maxPixels = maxPixels,
+                allowVerticalTiling = allowVerticalTiling,
+                mediaAccess = mediaAccess,
+            )?.isMonochrome
             val isUma = LocalOcrClient.isIntegratedGpuDetected()
             val report = RealCuganVulkanRunner.upscaleImage(
                 inputFile = inFile,
@@ -880,16 +1156,26 @@ object MangaUpscaleService {
                 expectedInputDims = ready.dims,
                 isIntegratedUma = isUma,
             ).getOrElse { err ->
-                AppLog.w("Upscale", "NCNN-Vulkan 执行失败，将回退 DirectML：${err.message}")
-                return VulkanAttempt.FallbackToDirectMl
+                AppLog.w("Upscale", "NCNN-Vulkan 执行失败，终止本页超分：${err.message}")
+                updateStatus(sKey, UpscalePageStatus.Failed, expectedCacheGen = startCacheGen)
+                return VulkanAttempt.Failed
             }
-            val decoded = ImageCache.decodePayloadForUpscaleFile(
+            val decoded = RealCuganVulkanRunner.decodeProRestoredPayload(
                 file = outFile,
                 maxSide = maxOf(maxSide, 4096),
                 maxPixels = maxOf(maxPixels, 16_000_000L),
                 allowVerticalTiling = allowVerticalTiling,
-            )
-            if (!putCacheIfFresh(key, decoded, startCacheGen)) return VulkanAttempt.Abort
+            ) ?: throw IllegalStateException("Vulkan 输出图像读取失败")
+            if (RealCuganVulkanRunner.detectUpscaleArtifactCorruption(inputMonochrome, decoded)) {
+                RealCuganVulkanRunner.tripCircuitBreaker("检测到 Vulkan 输出花屏伪影")
+                AppLog.w("Upscale", "NCNN-Vulkan 输出疑似花屏伪影，已在本会话熔断并终止本页超分")
+                updateStatus(sKey, UpscalePageStatus.Failed, expectedCacheGen = startCacheGen)
+                return VulkanAttempt.Failed
+            }
+            if (!putCacheIfFresh(key, decoded, startCacheGen)) {
+                clearProcessingStatus(sKey, expectedCacheGen = startCacheGen)
+                return VulkanAttempt.Abort
+            }
             val downscaledFrom = ready.downscaledFrom
             val finalStatus = if (downscaledFrom != null) {
                 UpscalePageStatus.AppliedDownscaled(
@@ -901,8 +1187,6 @@ object MangaUpscaleService {
             } else {
                 UpscalePageStatus.Applied
             }
-            updateStatus(sKey, finalStatus, expectedCacheGen = startCacheGen)
-            clearVramFallback(model, expectedCacheGen = startCacheGen)
             val sizeDesc = if (downscaledFrom != null) {
                 "downscale=${downscaledFrom.first}x${downscaledFrom.second}->${ready.dims.first}x${ready.dims.second}->${report.width}x${report.height}"
             } else {
@@ -912,13 +1196,18 @@ object MangaUpscaleService {
                 "Upscale",
                 "model=${model.id} provider=${report.providerUsed} $sizeDesc elapsedMs=${report.elapsedMs}",
             )
+            // CONSTRAINT: 先写入 perfTelemetry 再发射 pageStatus，确保下游预超分协程唤醒时能立刻读到最新样本。
+            recordUpscalePerformance(model = model, elapsedMs = report.elapsedMs, usedGpu = true)
+            updateStatus(sKey, finalStatus, expectedCacheGen = startCacheGen)
+            clearVramFallback(model, expectedCacheGen = startCacheGen)
             VulkanAttempt.Done(decoded)
         } catch (e: CancellationException) {
             clearProcessingStatus(sKey, expectedCacheGen = startCacheGen)
             throw e
         } catch (t: Exception) {
-            AppLog.w("Upscale", "NCNN-Vulkan 结果解码失败，将回退 DirectML：${t.message}")
-            VulkanAttempt.FallbackToDirectMl
+            AppLog.w("Upscale", "NCNN-Vulkan 结果解码失败，终止本页超分：${t.message}")
+            updateStatus(sKey, UpscalePageStatus.Failed, expectedCacheGen = startCacheGen)
+            VulkanAttempt.Failed
         } finally {
             runCatching { inFile.delete() }
             runCatching { outFile.delete() }
@@ -939,68 +1228,96 @@ object MangaUpscaleService {
         isPrefetch: Boolean,
         promotedToForeground: AtomicBoolean,
         mediaAccess: MediaAccess,
-    ): PageBitmapPayload? {
+        useWorkerShm: Boolean = false,
+    ): DmlMemoryAttempt {
         val rawBytes = ImageCache.fetchRawBytesForUpscale(url, headers, mediaAccess, allowGrgb = true)
         if (rawBytes == null || rawBytes.isEmpty() || rawBytes.size > MAX_AI_INPUT_ENCODED_BYTES) {
             updateStatus(sKey, UpscalePageStatus.Failed, expectedCacheGen = startCacheGen)
-            return null
+            return DmlMemoryAttempt.Abort
         }
-        val (workerBytes, needsDownscale) = runCatching {
+        val prepared = runCatching {
             val grgbDims = ImageCache.parseGrgbHeader(rawBytes)
             if (grgbDims != null && ImageCache.isCompleteGrgbFrame(rawBytes)) {
-                if (grgbDims.first < 64 || grgbDims.second < 64 || !isWithinAiDecodeBudget(grgbDims.first, grgbDims.second)) {
-                    return@runCatching null
-                }
-                rawBytes to !shouldUpscaleImage(grgbDims.first, grgbDims.second)
+                if (!isValidUpscaleInputDims(grgbDims.first, grgbDims.second)) return@runCatching null
+                val needsDown = !shouldUpscaleImage(grgbDims.first, grgbDims.second)
+                val eff = if (needsDown) computeForceDownscaleTarget(grgbDims.first, grgbDims.second) ?: grgbDims else grgbDims
+                Triple(rawBytes, needsDown, eff)
             } else if (detectWorkerImageExt(rawBytes) != null) {
                 // CONSTRAINT: Read only the encoded header to check dimensions and safety budgets
-                // before copying bytes across FFM or decoding full pixel buffers in Rust.
+                // before copying bytes across FFM/SHM or decoding full pixel buffers in Rust.
                 val dims = readEncodedHeaderDimensions(rawBytes) ?: return@runCatching null
-                if (dims.first < 64 || dims.second < 64 || !isWithinAiDecodeBudget(dims.first, dims.second)) {
-                    return@runCatching null
-                }
-                rawBytes to !shouldUpscaleImage(dims.first, dims.second)
+                if (!isValidUpscaleInputDims(dims.first, dims.second)) return@runCatching null
+                val needsDown = !shouldUpscaleImage(dims.first, dims.second)
+                val eff = if (needsDown) computeForceDownscaleTarget(dims.first, dims.second) ?: dims else dims
+                Triple(rawBytes, needsDown, eff)
             } else {
                 ImageCache.decodeSkiaImage(rawBytes).use { img ->
-                    if (img.width < 64 || img.height < 64 || !isWithinAiDecodeBudget(img.width, img.height)) {
-                        return@use null
-                    }
+                    val rawDims = img.width to img.height
+                    if (!isValidUpscaleInputDims(rawDims.first, rawDims.second)) return@use null
                     val shouldDownscale = !shouldUpscaleImage(img.width, img.height)
                     // CONSTRAINT: Pre-downscale oversized non-standard inputs (GRGB/JXL/BMP) before
-                    // PNG encoding so full-resolution buffers are never re-encoded across FFM.
-                    val bytes = if (shouldDownscale) {
+                    // PNG encoding so full-resolution buffers are never re-encoded across FFM/SHM.
+                    val (bytes, eff) = if (shouldDownscale) {
                         val target = computeForceDownscaleTarget(img.width, img.height)
                         if (target != null) {
-                            downscaleImageToPng(img, target.first, target.second)
+                            (downscaleImageToPng(img, target.first, target.second) ?: return@use null) to target
                         } else {
-                            img.encodeToData(org.jetbrains.skia.EncodedImageFormat.PNG)?.use { it.bytes }
+                            (img.encodeToData(org.jetbrains.skia.EncodedImageFormat.PNG)?.use { it.bytes } ?: return@use null) to rawDims
                         }
                     } else {
-                        img.encodeToData(org.jetbrains.skia.EncodedImageFormat.PNG)?.use { it.bytes }
-                    } ?: return@use null
-                    bytes to false
+                        (img.encodeToData(org.jetbrains.skia.EncodedImageFormat.PNG)?.use { it.bytes } ?: return@use null) to rawDims
+                    }
+                    Triple(bytes, false, eff)
                 }
             }
         }.getOrNull() ?: run {
             updateStatus(sKey, UpscalePageStatus.Failed, expectedCacheGen = startCacheGen)
-            return null
+            return DmlMemoryAttempt.Abort
         }
+        val (workerBytes, needsDownscale, effDims) = prepared
         return try {
             val modelFile = MangaUpscalePluginManager.resolveModelFile(model)
-            val result = LocalOcrClient.upscalePageMem(
-                imageBytes = workerBytes,
-                modelFile = modelFile,
-                range255 = model.range255,
-                gpuAcceleration = gpuAcceleration,
-                maxInputLongSide = if (needsDownscale) FORCE_INPUT_MAX_LONG_SIDE else 0,
-                maxInputPixels = if (needsDownscale) FORCE_INPUT_MAX_PIXELS else 0L,
-                isPrefetch = isPrefetch,
-                promotedToForeground = promotedToForeground,
-                isUltraLight = model.isUltraLight,
-            )
+            val result = if (useWorkerShm) {
+                // 宽/高各预留 4px 安全冗余防止浮点取整超容，严格限制 <= 192 MiB。
+                val outW = (effDims.first.toLong() * 2L + 4L)
+                val outH = (effDims.second.toLong() * 2L + 4L)
+                val expectedOutBytes = (outW * outH * 4L).coerceIn(1L, 192L * 1024L * 1024L)
+                LocalOcrClient.upscalePageShm(
+                    imageBytes = workerBytes,
+                    expectedOutBytes = expectedOutBytes,
+                    modelFile = modelFile,
+                    range255 = model.range255,
+                    gpuAcceleration = gpuAcceleration,
+                    maxInputLongSide = if (needsDownscale) FORCE_INPUT_MAX_LONG_SIDE else 0,
+                    maxInputPixels = if (needsDownscale) FORCE_INPUT_MAX_PIXELS else 0L,
+                    isPrefetch = isPrefetch,
+                    promotedToForeground = promotedToForeground,
+                    isUltraLight = model.isUltraLight,
+                )
+            } else {
+                LocalOcrClient.upscalePageMem(
+                    imageBytes = workerBytes,
+                    modelFile = modelFile,
+                    range255 = model.range255,
+                    gpuAcceleration = gpuAcceleration,
+                    maxInputLongSide = if (needsDownscale) FORCE_INPUT_MAX_LONG_SIDE else 0,
+                    maxInputPixels = if (needsDownscale) FORCE_INPUT_MAX_PIXELS else 0L,
+                    isPrefetch = isPrefetch,
+                    promotedToForeground = promotedToForeground,
+                    isUltraLight = model.isUltraLight,
+                )
+            }
             val report = result.getOrElse { err ->
+                if (useWorkerShm && LocalOcrClient.isWorkerShmUnsupported()) {
+                    return DmlMemoryAttempt.FallbackToFile
+                }
                 handleUpscaleError(err, model, sKey, startCacheGen)
-                return null
+                // CONSTRAINT: 显存/GPU 限流保护态严禁再回退拉起更重的外部 Vulkan 子进程，避免加剧 TDR 风险。
+                return if (err is app.gamanga.desktop.core.translate.UpscaleGpuThrottledException) {
+                    DmlMemoryAttempt.Abort
+                } else {
+                    DmlMemoryAttempt.ExecutionFailed
+                }
             }
             val decoded = ImageCache.decodePayloadFromRawRgba(
                 rgbaBytes = report.rgbaBytes,
@@ -1010,7 +1327,10 @@ object MangaUpscaleService {
                 maxPixels = maxOf(maxPixels, 16_000_000L),
                 allowVerticalTiling = allowVerticalTiling,
             )
-            if (!putCacheIfFresh(key, decoded, startCacheGen)) return null
+            if (!putCacheIfFresh(key, decoded, startCacheGen)) {
+                clearProcessingStatus(sKey, expectedCacheGen = startCacheGen)
+                return DmlMemoryAttempt.Abort
+            }
             val downscaledFrom = report.downscaledFrom
             val finalStatus = if (downscaledFrom != null) {
                 UpscalePageStatus.AppliedDownscaled(
@@ -1022,29 +1342,36 @@ object MangaUpscaleService {
             } else {
                 UpscalePageStatus.Applied
             }
+            val sizeDesc = if (downscaledFrom != null) {
+                "downscale=${downscaledFrom.first}x${downscaledFrom.second}->${report.inputWidth}x${report.inputHeight}->${report.width}x${report.height}"
+            } else {
+                "${report.inputWidth}x${report.inputHeight}->${report.width}x${report.height}"
+            }
+            val modeTag = if (useWorkerShm) "shm" else "mem"
+            AppLog.i(
+                "Upscale",
+                "model=${model.id} provider=${report.providerUsed} mode=$modeTag $sizeDesc elapsedMs=${report.elapsedMs}",
+            )
+            // CONSTRAINT: 先写入 perfTelemetry 再发射 pageStatus，确保下游预超分协程唤醒时能立刻读到最新样本。
+            recordUpscalePerformance(
+                model = model,
+                elapsedMs = report.elapsedMs,
+                usedGpu = LocalOcrClient.isGpuProviderLabel(report.providerUsed),
+            )
             updateStatus(sKey, finalStatus, expectedCacheGen = startCacheGen)
             if (report.vramFallback) {
                 reportVramFallback(model, report.availableVramMb, expectedCacheGen = startCacheGen)
             } else {
                 clearVramFallback(model, expectedCacheGen = startCacheGen)
             }
-            val sizeDesc = if (downscaledFrom != null) {
-                "downscale=${downscaledFrom.first}x${downscaledFrom.second}->${report.inputWidth}x${report.inputHeight}->${report.width}x${report.height}"
-            } else {
-                "${report.inputWidth}x${report.inputHeight}->${report.width}x${report.height}"
-            }
-            AppLog.i(
-                "Upscale",
-                "model=${model.id} provider=${report.providerUsed} mode=mem $sizeDesc elapsedMs=${report.elapsedMs}",
-            )
-            decoded
+            DmlMemoryAttempt.Done(decoded)
         } catch (e: CancellationException) {
             clearProcessingStatus(sKey, expectedCacheGen = startCacheGen)
             throw e
         } catch (t: Throwable) {
             AppLog.w("Upscale", "超分处理异常 model=${model.id}: ${t.message}")
             updateStatus(sKey, UpscalePageStatus.Failed, expectedCacheGen = startCacheGen)
-            null
+            DmlMemoryAttempt.ExecutionFailed
         }
     }
 

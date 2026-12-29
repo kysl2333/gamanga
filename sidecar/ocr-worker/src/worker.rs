@@ -57,6 +57,31 @@ pub enum WorkerCommand {
         #[serde(default = "default_true")]
         allow_cpu_fallback: bool,
     },
+    UpscalePageShm {
+        in_shm_name: String,
+        in_len: usize,
+        out_shm_name: String,
+        out_cap: usize,
+        model_path: String,
+        #[serde(default)]
+        range_255: bool,
+        #[serde(default = "default_tile_size")]
+        tile_size: u32,
+        #[serde(default = "default_tile_pad")]
+        tile_pad: u32,
+        #[serde(default = "default_true")]
+        gpu: bool,
+        #[serde(default)]
+        max_input_long_side: u32,
+        #[serde(default)]
+        max_input_pixels: u64,
+        #[serde(default)]
+        ultra_light: bool,
+        #[serde(default)]
+        task_id: u64,
+        #[serde(default = "default_true")]
+        allow_cpu_fallback: bool,
+    },
     DetectPanels {
         image_path: String,
         #[serde(default)]
@@ -69,6 +94,10 @@ pub enum WorkerCommand {
         confidence_threshold: f32,
         #[serde(default = "default_panel_max_side")]
         max_side: u32,
+    },
+    CancelUpscale {
+        #[serde(default)]
+        task_id: u64,
     },
     Unload {
         #[serde(default)]
@@ -411,21 +440,25 @@ pub fn handle_upscale_mem_locked(
             );
         }
     };
+    let (resp, rgba) = run_upscale_mem_core(state_mutex, &req, img_bytes, started);
+    (serialize_response(&resp), rgba)
+}
+
+fn run_upscale_mem_core(
+    state_mutex: &Mutex<WorkerState>,
+    req: &UpscaleMemRequest,
+    img_bytes: &[u8],
+    started: Instant,
+) -> (WorkerResponse, Option<Vec<u8>>) {
     let _cancel_guard = CancelTaskGuard(req.task_id);
     if is_upscale_task_cancelled(req.task_id) {
-        return (
-            serialize_response(&upscale_err_response(started, UpscaleRunError::Cancelled)),
-            None,
-        );
+        return (upscale_err_response(started, UpscaleRunError::Cancelled), None);
     }
     let decoded = match crate::upscale::decode_input_bytes_with_alpha(img_bytes) {
         Ok(i) => i,
         Err(e) => {
             return (
-                serialize_response(&WorkerResponse::err(
-                    Some(started.elapsed().as_millis()),
-                    e.to_string(),
-                )),
+                WorkerResponse::err(Some(started.elapsed().as_millis()), e.to_string()),
                 None,
             );
         }
@@ -435,10 +468,10 @@ pub fn handle_upscale_mem_locked(
     let (orig_w, orig_h) = decoded_rgb.dimensions();
     if !is_upscale_input_size_valid(orig_w, orig_h) {
         return (
-            serialize_response(&WorkerResponse::err(
+            WorkerResponse::err(
                 Some(started.elapsed().as_millis()),
                 format!("Input image too small for upscaling: {}x{}", orig_w, orig_h),
-            )),
+            ),
             None,
         );
     }
@@ -449,10 +482,7 @@ pub fn handle_upscale_mem_locked(
             Ok(resized) => (resized, Some((orig_w, orig_h))),
             Err(e) => {
                 return (
-                    serialize_response(&WorkerResponse::err(
-                        Some(started.elapsed().as_millis()),
-                        e.to_string(),
-                    )),
+                    WorkerResponse::err(Some(started.elapsed().as_millis()), e.to_string()),
                     None,
                 );
             }
@@ -477,13 +507,10 @@ pub fn handle_upscale_mem_locked(
         req.allow_cpu_fallback,
     ) {
         Ok(pair) => pair,
-        Err(e) => return (serialize_response(&upscale_err_response(started, e)), None),
+        Err(e) => return (upscale_err_response(started, e), None),
     };
     if is_upscale_task_cancelled(req.task_id) {
-        return (
-            serialize_response(&upscale_err_response(started, UpscaleRunError::Cancelled)),
-            None,
-        );
+        return (upscale_err_response(started, UpscaleRunError::Cancelled), None);
     }
     let (ow, oh, rgba) = match raw_out {
         crate::upscale::RawUpscaledImage::Luma(y_img) if !grayscale => {
@@ -493,10 +520,7 @@ pub fn handle_upscale_mem_locked(
                     Ok(resized) => Some(resized),
                     Err(e) => {
                         return (
-                            serialize_response(&WorkerResponse::err(
-                                Some(started.elapsed().as_millis()),
-                                e.to_string(),
-                            )),
+                            WorkerResponse::err(Some(started.elapsed().as_millis()), e.to_string()),
                             None,
                         );
                     }
@@ -507,10 +531,7 @@ pub fn handle_upscale_mem_locked(
                 Ok(buf) => (ow, oh, buf),
                 Err(e) => {
                     return (
-                        serialize_response(&WorkerResponse::err(
-                            Some(started.elapsed().as_millis()),
-                            e.to_string(),
-                        )),
+                        WorkerResponse::err(Some(started.elapsed().as_millis()), e.to_string()),
                         None,
                     );
                 }
@@ -521,10 +542,7 @@ pub fn handle_upscale_mem_locked(
                 Ok(pair) => pair,
                 Err(e) => {
                     return (
-                        serialize_response(&WorkerResponse::err(
-                            Some(started.elapsed().as_millis()),
-                            e.to_string(),
-                        )),
+                        WorkerResponse::err(Some(started.elapsed().as_millis()), e.to_string()),
                         None,
                     );
                 }
@@ -536,10 +554,7 @@ pub fn handle_upscale_mem_locked(
                     Ok(resized) => Some(resized),
                     Err(e) => {
                         return (
-                            serialize_response(&WorkerResponse::err(
-                                Some(started.elapsed().as_millis()),
-                                e.to_string(),
-                            )),
+                            WorkerResponse::err(Some(started.elapsed().as_millis()), e.to_string()),
                             None,
                         );
                     }
@@ -571,7 +586,7 @@ pub fn handle_upscale_mem_locked(
         gpu_throttled: None,
         error: None,
     };
-    (serialize_response(&resp), Some(rgba))
+    (resp, Some(rgba))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -735,6 +750,71 @@ pub fn handle_json_command_locked(state_mutex: &Mutex<WorkerState>, raw_json: &s
             return (serialize_response(&resp), false);
         }
     };
+
+    if let WorkerCommand::UpscalePageShm {
+        in_shm_name,
+        in_len,
+        out_shm_name,
+        out_cap,
+        model_path,
+        range_255,
+        tile_size,
+        tile_pad,
+        gpu,
+        max_input_long_side,
+        max_input_pixels,
+        ultra_light,
+        task_id,
+        allow_cpu_fallback,
+    } = cmd
+    {
+        let started = Instant::now();
+        if is_upscale_task_cancelled(task_id) {
+            clear_upscale_task_cancelled(task_id);
+            return (
+                serialize_response(&upscale_err_response(started, UpscaleRunError::Cancelled)),
+                false,
+            );
+        }
+        let req = UpscaleMemRequest {
+            model_path,
+            range_255,
+            tile_size,
+            tile_pad,
+            gpu,
+            max_input_long_side,
+            max_input_pixels,
+            ultra_light,
+            task_id,
+            allow_cpu_fallback,
+        };
+        let (resp, rgba_opt) = match crate::shm::with_shm_bytes(&in_shm_name, in_len, |img_bytes| {
+            run_upscale_mem_core(state_mutex, &req, img_bytes, started)
+        }) {
+            Ok(pair) => pair,
+            Err(e) => {
+                return (
+                    serialize_response(&WorkerResponse::err(
+                        Some(started.elapsed().as_millis()),
+                        e.to_string(),
+                    )),
+                    false,
+                );
+            }
+        };
+        if let Some(rgba) = rgba_opt {
+            if let Err(e) = crate::shm::write_shm_bytes(&out_shm_name, out_cap, &rgba) {
+                return (
+                    serialize_response(&WorkerResponse::err(
+                        Some(started.elapsed().as_millis()),
+                        e.to_string(),
+                    )),
+                    false,
+                );
+            }
+        }
+        return (serialize_response(&resp), false);
+    }
 
     if let WorkerCommand::UpscalePage {
         image_path,
@@ -1103,6 +1183,13 @@ fn handle_parsed_command(state: &mut WorkerState, cmd: WorkerCommand) -> (String
             };
             (r, false)
         }
+        WorkerCommand::CancelUpscale { task_id } => {
+            crate::upscale::mark_upscale_task_cancelled(task_id);
+            (
+                WorkerResponse::ok(state.current_provider(), Some(started.elapsed().as_millis())),
+                false,
+            )
+        }
         WorkerCommand::Unload { target } => {
             match target.as_str() {
                 "upscale" => {
@@ -1127,6 +1214,13 @@ fn handle_parsed_command(state: &mut WorkerState, cmd: WorkerCommand) -> (String
                 false,
             )
         }
+        WorkerCommand::UpscalePageShm { .. } => (
+            WorkerResponse::err(
+                Some(started.elapsed().as_millis()),
+                "upscale_page_shm requires handle_json_command_locked".to_string(),
+            ),
+            false,
+        ),
         WorkerCommand::Shutdown => {
             let provider = state.current_provider();
             state.unload_all();
@@ -1274,5 +1368,19 @@ mod tests {
         assert_eq!(parsed["ok"].as_bool(), Some(true));
         assert_eq!(parsed["provider"].as_str(), Some("classic"));
         assert!(parsed["panels"].is_array());
+    }
+
+    #[test]
+    fn cancel_upscale_command_marks_task_cancelled() {
+        let state = Mutex::new(WorkerState::default());
+        let tid = 987654321u64;
+        clear_upscale_task_cancelled(tid);
+        let req = serde_json::json!({ "cmd": "cancel_upscale", "task_id": tid }).to_string();
+        let (resp, should_exit) = handle_json_command_locked(&state, &req);
+        assert!(!should_exit);
+        let parsed: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(parsed["ok"].as_bool(), Some(true));
+        assert!(is_upscale_task_cancelled(tid));
+        clear_upscale_task_cancelled(tid);
     }
 }

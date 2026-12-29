@@ -52,6 +52,7 @@ import kotlin.math.roundToInt
 
 internal sealed interface ShelfDropTarget {
     data class Category(val categoryId: String, val label: String) : ShelfDropTarget
+    data class RemoveFromCategory(val categoryId: String, val label: String) : ShelfDropTarget
     data object FavoriteDock : ShelfDropTarget
 }
 
@@ -105,32 +106,54 @@ internal class ShelfDragDropController {
     var hoveredTarget by mutableStateOf<ShelfDropTarget?>(null)
         private set
 
-    private val targets = LinkedHashMap<ShelfDropTarget, Rect>()
+    // CONSTRAINT: 按归属源（inline / floating / dock）隔离注册表，防止悬浮分类条退场动画延迟 dispose 时
+    // 误删行内分类栏刚注册的同名热区，导致拖拽分类失效。
+    private val targetsByOwner = LinkedHashMap<String, LinkedHashMap<ShelfDropTarget, Rect>>()
+
+    private fun mergedTargets(): Map<ShelfDropTarget, Rect> {
+        val merged = LinkedHashMap<ShelfDropTarget, Rect>()
+        for (ownerMap in targetsByOwner.values) {
+            merged.putAll(ownerMap)
+        }
+        return merged
+    }
 
     val isDragging: Boolean
         get() = activeDrag != null
 
-    fun registerTarget(target: ShelfDropTarget, boundsInRoot: Rect) {
+    fun registerTarget(target: ShelfDropTarget, boundsInRoot: Rect, owner: String = "default") {
         if (boundsInRoot.width <= 0f || boundsInRoot.height <= 0f) {
-            targets.remove(target)
-            if (hoveredTarget == target) {
-                hoveredTarget = null
-            }
+            unregisterTarget(target, owner)
             return
         }
-        targets[target] = boundsInRoot
+        targetsByOwner.getOrPut(owner) { LinkedHashMap() }[target] = boundsInRoot
     }
 
-    fun unregisterTarget(target: ShelfDropTarget) {
-        targets.remove(target)
-        if (hoveredTarget == target) {
+    fun unregisterTarget(target: ShelfDropTarget, owner: String = "default") {
+        val map = targetsByOwner[owner] ?: return
+        map.remove(target)
+        if (map.isEmpty()) targetsByOwner.remove(owner)
+        if (hoveredTarget == target && targetsByOwner.values.none { target in it }) {
+            hoveredTarget = null
+        }
+    }
+
+    fun unregisterOwner(owner: String) {
+        val removed = targetsByOwner.remove(owner) ?: return
+        val cur = hoveredTarget
+        if (cur != null && cur in removed && targetsByOwner.values.none { cur in it }) {
             hoveredTarget = null
         }
     }
 
     fun unregisterAllCategoryTargets() {
-        targets.keys.removeAll { it is ShelfDropTarget.Category }
-        if (hoveredTarget is ShelfDropTarget.Category) {
+        val iter = targetsByOwner.values.iterator()
+        while (iter.hasNext()) {
+            val map = iter.next()
+            map.keys.removeAll { it is ShelfDropTarget.Category || it is ShelfDropTarget.RemoveFromCategory }
+            if (map.isEmpty()) iter.remove()
+        }
+        if (hoveredTarget is ShelfDropTarget.Category || hoveredTarget is ShelfDropTarget.RemoveFromCategory) {
             hoveredTarget = null
         }
     }
@@ -146,7 +169,7 @@ internal class ShelfDragDropController {
         pointerInRoot = positionInRoot
         hoveredTarget = resolveShelfDropTarget(
             pointerInRoot = positionInRoot,
-            targets = targets,
+            targets = mergedTargets(),
             expandPx = expandPx,
             currentHovered = hoveredTarget,
         )
@@ -199,6 +222,7 @@ internal fun ShelfDragGhostOverlay(controller: ShelfDragDropController) {
         val cardBorderColorState = rememberPacedColorState(
             targetValue = when (hoveredTarget) {
                 is ShelfDropTarget.Category -> Tokens.Color.Accent
+                is ShelfDropTarget.RemoveFromCategory -> Tokens.Color.Danger
                 ShelfDropTarget.FavoriteDock -> FavoriteActiveTint
                 null -> Tokens.Color.BorderHairline
             },
@@ -254,6 +278,7 @@ internal fun ShelfDragGhostOverlay(controller: ShelfDragDropController) {
             val pillBgState = rememberPacedColorState(
                 targetValue = when (hoveredTarget) {
                     is ShelfDropTarget.Category -> Tokens.Color.Accent
+                    is ShelfDropTarget.RemoveFromCategory -> Tokens.Color.Danger
                     ShelfDropTarget.FavoriteDock -> FavoriteActiveTint
                     null -> Tokens.Color.BgElevatedSolid
                 },
@@ -263,6 +288,7 @@ internal fun ShelfDragGhostOverlay(controller: ShelfDragDropController) {
             val pillTextColor by rememberPacedColorState(
                 targetValue = when (hoveredTarget) {
                     is ShelfDropTarget.Category -> Tokens.Color.OnAccent
+                    is ShelfDropTarget.RemoveFromCategory -> Color.White
                     ShelfDropTarget.FavoriteDock -> Color.White
                     null -> Tokens.Color.TextPrimary
                 },
@@ -276,6 +302,7 @@ internal fun ShelfDragGhostOverlay(controller: ShelfDragDropController) {
             )
             val pillText = when (hoveredTarget) {
                 is ShelfDropTarget.Category -> "放入「${hoveredTarget.label}」"
+                is ShelfDropTarget.RemoveFromCategory -> "移出「${hoveredTarget.label}」"
                 ShelfDropTarget.FavoriteDock -> if (payload.isFavorite) "已在收藏" else "松手收藏"
                 null -> payload.title
             }

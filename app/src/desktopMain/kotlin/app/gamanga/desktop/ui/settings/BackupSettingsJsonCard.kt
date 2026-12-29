@@ -17,9 +17,10 @@ internal fun BackupSettingsJsonCard(
     onImport: (File) -> Unit,
 ) {
     SettingsCollapsibleCard(
-        title = "纯配置导出与导入（JSON）",
+        title = "纯配置导出与导入",
         cardKey = "backup.settings_json",
-        summary = "仅迁移界面、阅读、快捷键与插件参数（自动剔除密钥与本机路径）",
+        summary = "仅迁移界面、阅读、快捷键与插件参数",
+        help = "导出为 JSON 文件，自动剔除密钥与本机路径。",
         defaultExpanded = false,
     ) {
         SettingsRow(

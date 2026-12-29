@@ -13,10 +13,11 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.VerticalScrollbar
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -32,12 +33,15 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
+import app.gamanga.desktop.ui.theme.crispCapsuleSurface
 import app.gamanga.desktop.ui.theme.softDropShadow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
@@ -50,30 +54,32 @@ import androidx.compose.foundation.rememberScrollbarAdapter
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Checkbox
-import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.Icon
-import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import app.gamanga.desktop.ui.theme.pressScale
 import app.gamanga.desktop.ui.theme.rememberPacedColorState
@@ -84,15 +90,26 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.input.pointer.isPrimaryPressed
+import androidx.compose.ui.input.pointer.isSecondaryPressed
+import androidx.compose.ui.input.pointer.pointerHoverIcon
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
+import kotlin.math.abs
 import kotlin.math.roundToInt
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -114,6 +131,7 @@ import app.gamanga.desktop.ui.shell.DockReservedHeight
 import app.gamanga.desktop.ui.shell.TextAction
 import app.gamanga.desktop.ui.theme.AppFont
 import app.gamanga.desktop.ui.theme.LocalReduceMotion
+import app.gamanga.desktop.ui.theme.popoverEnterMotion
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
 
@@ -184,6 +202,21 @@ internal fun shouldShowFloatingCategoryDropBar(
     inlineBarVisible: Boolean,
 ): Boolean = isDragging && showShelfCategories && hasCategories && !inlineBarVisible
 
+internal fun reorderShelfCategoryIds(
+    currentIds: List<String>,
+    draggedId: String,
+    targetIndex: Int,
+): List<String> {
+    val fromIndex = currentIds.indexOf(draggedId)
+    if (fromIndex < 0) return currentIds
+    val clampedTarget = targetIndex.coerceIn(0, currentIds.lastIndex)
+    if (fromIndex == clampedTarget) return currentIds
+    val mutable = currentIds.toMutableList()
+    val moved = mutable.removeAt(fromIndex)
+    mutable.add(clampedTarget, moved)
+    return mutable
+}
+
 @Composable
 internal fun ShelfCategoryBar(
     allItems: List<LibraryRepository.ShelfItem>,
@@ -194,21 +227,37 @@ internal fun ShelfCategoryBar(
     onSelect: (ShelfCategoryFilter) -> Unit,
     onManageCategories: () -> Unit,
     onOpenUpdateFeed: () -> Unit,
+    onReorderCategories: ((List<String>) -> Unit)? = null,
     showUpdateFeedButton: Boolean = true,
     registerDropTargets: Boolean = true,
 ) {
-    val categoryCounts = remember(allItems, categories, categoryMap) {
-        categories.associate { cat ->
+    var draggingCategoryId by remember { mutableStateOf<String?>(null) }
+    var dragOffsetX by remember { mutableFloatStateOf(0f) }
+    var dragInitialOrder by remember { mutableStateOf<List<String>>(emptyList()) }
+    var localCategoryOrder by remember { mutableStateOf(categories.map { it.id }) }
+    LaunchedEffect(categories, draggingCategoryId) {
+        if (draggingCategoryId == null) {
+            localCategoryOrder = categories.map { it.id }
+        }
+    }
+    val orderedCategories = remember(categories, localCategoryOrder) {
+        val byId = categories.associateBy { it.id }
+        val sorted = localCategoryOrder.mapNotNull { byId[it] }
+        val remaining = categories.filter { it.id !in localCategoryOrder }
+        sorted + remaining
+    }
+    val categoryCounts = remember(allItems, orderedCategories, categoryMap) {
+        orderedCategories.associate { cat ->
             cat.id to allItems.count { cat.id in categoryMap[it.entry.id].orEmpty() }
         }
     }
     val uncategorizedCount = remember(allItems, categoryMap) {
         allItems.count { categoryMap[it.entry.id].isNullOrEmpty() }
     }
-    val orderedPills = remember(allItems.size, categories, categoryCounts, uncategorizedCount, selected) {
+    val orderedPills = remember(allItems.size, orderedCategories, categoryCounts, uncategorizedCount, selected) {
         orderedShelfCategoryPills(
             allCount = allItems.size,
-            categories = categories,
+            categories = orderedCategories,
             categoryCounts = categoryCounts,
             uncategorizedCount = uncategorizedCount,
             selected = selected,
@@ -238,10 +287,10 @@ internal fun ShelfCategoryBar(
         }
     }
 
-    val canonicalPills = remember(allItems.size, categories, categoryCounts, uncategorizedCount) {
+    val canonicalPills = remember(allItems.size, orderedCategories, categoryCounts, uncategorizedCount) {
         orderedShelfCategoryPills(
             allCount = allItems.size,
-            categories = categories,
+            categories = orderedCategories,
             categoryCounts = categoryCounts,
             uncategorizedCount = uncategorizedCount,
             selected = ShelfCategoryFilter.All,
@@ -266,11 +315,12 @@ internal fun ShelfCategoryBar(
     val reduced = LocalReduceMotion.current
     val density = LocalDensity.current
     val pillGapPx = with(density) { 8.dp.toPx() }
+    val dragThresholdPx = remember(density) { with(density) { 6.dp.toPx() } }
     val measuredWidths = remember { mutableStateMapOf<String, Int>() }
     val expandProgressState = rememberPacedFloatState(
         targetValue = if (expanded && hasStack) 1f else 0f,
-        durationMs = Tokens.Motion.DrawerMs,
-        easing = Tokens.Motion.DrawerEasing,
+        durationMs = if (expanded && hasStack) Tokens.Motion.ExpandEnterMs else Tokens.Motion.ExpandExitMs,
+        easing = Tokens.Motion.SectionEasing,
         reduced = reduced,
     )
     val stackInteraction = remember { MutableInteractionSource() }
@@ -299,10 +349,25 @@ internal fun ShelfCategoryBar(
         if (orderedPills.isEmpty()) 0f
         else orderedPills.sumOf { measuredWidths[it.key] ?: 0 } + pillGapPx * (orderedPills.size - 1)
     }
+    val latestOrderedPills by rememberUpdatedState(orderedPills)
+    val latestExpandedXByKey by rememberUpdatedState(expandedXByKey)
+    val latestSelected by rememberUpdatedState(selected)
+    val latestOnReorderCategories by rememberUpdatedState(onReorderCategories)
+    val latestHandlePillTap by rememberUpdatedState(::handlePillTap)
     val restPeekPx = with(density) { (peekCount * 6).dp.toPx() }
     val hoverBreathPx = with(density) { if (hasStack) 6.dp.toPx() else 0f }
     val collapsedWidthPx = primaryWidthPx + restPeekPx + hoverBreathPx
     val scrollState = rememberScrollState()
+
+    val selectedCategoryForRemove = remember(selected, orderedCategories) {
+        val catFilter = selected as? ShelfCategoryFilter.Category ?: return@remember null
+        orderedCategories.firstOrNull { it.id == catFilter.id }
+    }
+    DisposableEffect(dragController) {
+        onDispose {
+            dragController?.unregisterOwner("inline")
+        }
+    }
 
     Row(
         Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 6.dp),
@@ -312,9 +377,9 @@ internal fun ShelfCategoryBar(
         Row(
             Modifier
                 .weight(1f)
-                .horizontalScroll(scrollState, enabled = expanded && hasStack),
+                .horizontalScroll(scrollState, enabled = expanded && hasStack && draggingCategoryId == null),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Box(
                 Modifier
@@ -338,8 +403,6 @@ internal fun ShelfCategoryBar(
                     .hoverable(stackInteraction),
                 contentAlignment = Alignment.CenterStart,
             ) {
-                // 收起态叠层背板：始终与当前首位胶囊同宽并向右微偏移露边，确保无论哪个分类在首位都有清晰叠层感，
-                // 悬停时随 peekStepDpState 微微向外探出，展开时平滑淡出由真实胶囊接管。
                 val showStackBack by remember(hasStack, primaryWidthPx) {
                     derivedStateOf {
                         hasStack && primaryWidthPx > 0f && (1f - expandProgressState.value * 1.9f) > 0.01f
@@ -347,6 +410,8 @@ internal fun ShelfCategoryBar(
                 }
                 if (showStackBack) {
                     val primaryWidthDp = with(density) { primaryWidthPx.toDp() }
+                    val stackBackBg = Tokens.Color.BgElevatedSolid
+                    val stackBackBorder = Tokens.Color.BorderHairline
                     for (layer in peekCount downTo 1) {
                         Box(
                             Modifier
@@ -359,9 +424,10 @@ internal fun ShelfCategoryBar(
                                     translationX = layer * peekStepDpState.value.dp.toPx() * (1f - p)
                                     alpha = (if (layer == 1) 0.86f else 0.56f) * stackBackAlpha
                                 }
-                                .clip(RoundedCornerShape(Tokens.Radius.Capsule))
-                                .background(Tokens.Color.BgElevatedSolid)
-                                .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(Tokens.Radius.Capsule))
+                                .crispCapsuleSurface(
+                                    bgProvider = { stackBackBg },
+                                    borderProvider = { stackBackBorder },
+                                )
                                 .clickable(
                                     interactionSource = remember { MutableInteractionSource() },
                                     indication = null,
@@ -382,8 +448,8 @@ internal fun ShelfCategoryBar(
                         }
                         val animXState = rememberPacedFloatState(
                             targetValue = targetX,
-                            durationMs = Tokens.Motion.DrawerMs,
-                            easing = Tokens.Motion.DrawerEasing,
+                            durationMs = if (expanded && hasStack) Tokens.Motion.ExpandEnterMs else Tokens.Motion.ExpandExitMs,
+                            easing = Tokens.Motion.SectionEasing,
                             reduced = reduced,
                         )
                         val clickable by remember(isPrimary, expanded) {
@@ -392,18 +458,26 @@ internal fun ShelfCategoryBar(
                             }
                         }
                         val categoryFilter = pill.filter as? ShelfCategoryFilter.Category
+                        val isDraggingThisPill = categoryFilter != null && draggingCategoryId == categoryFilter.id
+                        val canDragReorder = categoryFilter != null &&
+                            selected != categoryFilter &&
+                            expanded &&
+                            !isDragging &&
+                            orderedCategories.size > 1 &&
+                            onReorderCategories != null
                         val dropTarget = categoryFilter?.let { ShelfDropTarget.Category(it.id, pill.label) }
-                        val canAcceptDrop = registerDropTargets && dropTarget != null && (isPrimary || expanded)
-                        val isDropAvailable = canAcceptDrop && isDragging
+                        val canAcceptDrop = registerDropTargets && isDragging && dropTarget != null && (isPrimary || expanded)
+                        val isDropAvailable = canAcceptDrop
                         val isDropHovered = dropTarget != null && hoveredDropTarget == dropTarget
                         var baseBounds by remember { mutableStateOf<Rect?>(null) }
+                        val pillCoordsRef = remember { arrayOfNulls<LayoutCoordinates>(1) }
                         DisposableEffect(dragController, dropTarget, canAcceptDrop) {
                             if (!canAcceptDrop && dropTarget != null) {
-                                dragController?.unregisterTarget(dropTarget)
+                                dragController?.unregisterTarget(dropTarget, owner = "inline")
                             }
                             onDispose {
                                 if (dropTarget != null) {
-                                    dragController?.unregisterTarget(dropTarget)
+                                    dragController?.unregisterTarget(dropTarget, owner = "inline")
                                 }
                             }
                         }
@@ -411,8 +485,9 @@ internal fun ShelfCategoryBar(
                             val bounds = baseBounds
                             if (dragController != null && dropTarget != null && canAcceptDrop && bounds != null) {
                                 snapshotFlow { animXState.value }.collect { x ->
-                                    // CONSTRAINT: baseBounds 在 graphicsLayer 之前采集，叠加 animX 得到胶囊真实屏幕热区。
-                                    dragController.registerTarget(dropTarget, bounds.translate(x, 0f))
+                                    // CONSTRAINT: baseBounds 在 graphicsLayer 之前采集，叠加 animX 得到胶囊真实屏幕热区，
+                                    // 且仅在漫画拖拽期采集以消除普通点击展开时的额外协程唤醒。
+                                    dragController.registerTarget(dropTarget, bounds.translate(x, 0f), owner = "inline")
                                 }
                             }
                         }
@@ -420,13 +495,20 @@ internal fun ShelfCategoryBar(
                             label = pill.label,
                             count = pill.count,
                             active = pill.filter == selected,
-                            enabled = clickable,
+                            enabled = clickable && draggingCategoryId == null,
+                            enableBuiltInClick = !canDragReorder,
                             isDropAvailable = isDropAvailable,
-                            isDropHovered = isDropHovered,
+                            isDropHovered = isDropHovered || isDraggingThisPill,
                             onClick = { handlePillTap(pill.filter) },
                             modifier = Modifier
                                 .wrapContentWidth(align = Alignment.Start, unbounded = true)
-                                .zIndex(if (isPrimary) 50f else (40 - rank).toFloat())
+                                .zIndex(
+                                    when {
+                                        isDraggingThisPill -> 100f
+                                        isPrimary -> 50f
+                                        else -> (40 - rank).toFloat()
+                                    },
+                                )
                                 .onSizeChanged { sz ->
                                     if (sz.width > 0 && measuredWidths[pill.key] != sz.width) {
                                         measuredWidths[pill.key] = sz.width
@@ -442,19 +524,178 @@ internal fun ShelfCategoryBar(
                                     }
                                 )
                                 .graphicsLayer {
-                                    translationX = animXState.value
-                                    alpha = if (isPrimary) {
+                                    translationX = if (isDraggingThisPill) {
+                                        (expandedXByKey[pill.key] ?: 0f) + dragOffsetX
+                                    } else {
+                                        animXState.value
+                                    }
+                                    if (isDraggingThisPill && !reduced) {
+                                        scaleX = 1.04f
+                                        scaleY = 1.04f
+                                    }
+                                    alpha = if (isPrimary || isDraggingThisPill) {
                                         1f
                                     } else {
                                         ((expandProgressState.value - 0.08f) / 0.72f).coerceIn(0f, 1f)
                                     }
-                                },
+                                }
+                                // CONSTRAINT: pointerInput 必须放在 graphicsLayer 之后并基于 localToRoot 差分计算位移，
+                                // 否则命中区停留在 x=0 被首位胶囊遮挡且平移自身会产生坐标震荡。
+                                .onGloballyPositioned { coords -> pillCoordsRef[0] = coords }
+                                .then(
+                                    if (canDragReorder) {
+                                        val catId = categoryFilter.id
+                                        Modifier
+                                            .pointerHoverIcon(PointerIcon.Hand)
+                                            .pointerInput(catId, expanded, orderedCategories.size, dragThresholdPx) {
+                                                awaitEachGesture {
+                                                    val downEvent = awaitPointerEvent(PointerEventPass.Main)
+                                                    if (downEvent.type != PointerEventType.Press) return@awaitEachGesture
+                                                    if (!downEvent.buttons.isPrimaryPressed || downEvent.buttons.isSecondaryPressed) {
+                                                        return@awaitEachGesture
+                                                    }
+                                                    val down = downEvent.changes.firstOrNull() ?: return@awaitEachGesture
+                                                    if (down.isConsumed || !down.pressed) return@awaitEachGesture
+                                                    val pointerId = down.id
+                                                    val startRootX = pillCoordsRef[0]
+                                                        ?.takeIf { it.isAttached }
+                                                        ?.localToRoot(down.position)?.x
+                                                        ?: down.position.x
+                                                    var lastRootX = startRootX
+                                                    var dragging = false
+                                                    var finished = false
+                                                    var pendingVisibleIds: List<String>? = null
+                                                    try {
+                                                        while (true) {
+                                                            val event = awaitPointerEvent(PointerEventPass.Main)
+                                                            val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                                                            val curRootX = pillCoordsRef[0]
+                                                                ?.takeIf { it.isAttached }
+                                                                ?.localToRoot(change.position)?.x
+                                                                ?: change.position.x
+                                                            if (!change.pressed) {
+                                                                if (dragging) {
+                                                                    change.consume()
+                                                                    finished = true
+                                                                    val committed = localCategoryOrder
+                                                                    val initial = dragInitialOrder
+                                                                    draggingCategoryId = null
+                                                                    dragOffsetX = 0f
+                                                                    if (committed != initial) {
+                                                                        latestOnReorderCategories?.invoke(committed)
+                                                                    }
+                                                                } else if (!change.isConsumed) {
+                                                                    change.consume()
+                                                                    latestHandlePillTap(pill.filter)
+                                                                }
+                                                                break
+                                                            }
+                                                            val deltaRootX = curRootX - lastRootX
+                                                            lastRootX = curRootX
+                                                            if (!dragging) {
+                                                                if (change.isConsumed) break
+                                                                if (abs(curRootX - startRootX) >= dragThresholdPx) {
+                                                                    dragging = true
+                                                                    change.consume()
+                                                                    draggingCategoryId = catId
+                                                                    dragOffsetX = curRootX - startRootX
+                                                                    dragInitialOrder = localCategoryOrder
+                                                                }
+                                                            } else {
+                                                                change.consume()
+                                                                dragOffsetX += deltaRootX
+                                                                val curXMap = latestExpandedXByKey
+                                                                val myX = curXMap[pill.key] ?: continue
+                                                                val myW = (measuredWidths[pill.key] ?: 0).toFloat()
+                                                                val draggedCenter = myX + dragOffsetX + myW * 0.5f
+                                                                val customPills = latestOrderedPills.filter {
+                                                                    it.filter is ShelfCategoryFilter.Category && it.filter != latestSelected
+                                                                }
+                                                                val visibleIds = customPills.map { (it.filter as ShelfCategoryFilter.Category).id }
+                                                                if (pendingVisibleIds != null) {
+                                                                    if (visibleIds != pendingVisibleIds) continue
+                                                                    pendingVisibleIds = null
+                                                                }
+                                                                val currentIdx = visibleIds.indexOf(catId)
+                                                                if (currentIdx < 0) continue
+                                                                var targetCustomIdx = currentIdx
+                                                                for (i in customPills.indices) {
+                                                                    if (i == currentIdx) continue
+                                                                    val sibling = customPills[i]
+                                                                    val sibX = curXMap[sibling.key] ?: continue
+                                                                    val sibW = (measuredWidths[sibling.key] ?: 0).toFloat()
+                                                                    val sibCenter = sibX + sibW * 0.5f
+                                                                    if (i < currentIdx && draggedCenter < sibCenter) {
+                                                                        targetCustomIdx = i
+                                                                        break
+                                                                    }
+                                                                    if (i > currentIdx && draggedCenter > sibCenter) {
+                                                                        targetCustomIdx = i
+                                                                    }
+                                                                }
+                                                                if (targetCustomIdx != currentIdx) {
+                                                                    val targetCatId = (customPills[targetCustomIdx].filter as ShelfCategoryFilter.Category).id
+                                                                    val targetOrderIdx = localCategoryOrder.indexOf(targetCatId)
+                                                                    if (targetOrderIdx >= 0) {
+                                                                        val deltaX = if (targetCustomIdx > currentIdx) {
+                                                                            var span = 0f
+                                                                            for (k in (currentIdx + 1)..targetCustomIdx) {
+                                                                                span += (measuredWidths[customPills[k].key] ?: 0).toFloat() + pillGapPx
+                                                                            }
+                                                                            span
+                                                                        } else {
+                                                                            val sibX = curXMap[customPills[targetCustomIdx].key] ?: myX
+                                                                            -(myX - sibX)
+                                                                        }
+                                                                        localCategoryOrder = reorderShelfCategoryIds(
+                                                                            currentIds = localCategoryOrder,
+                                                                            draggedId = catId,
+                                                                            targetIndex = targetOrderIdx,
+                                                                        )
+                                                                        pendingVisibleIds = visibleIds.toMutableList().apply {
+                                                                            val moved = removeAt(currentIdx)
+                                                                            add(targetCustomIdx, moved)
+                                                                        }
+                                                                        dragOffsetX -= deltaX
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    } finally {
+                                                        if (dragging && !finished) {
+                                                            localCategoryOrder = dragInitialOrder
+                                                            draggingCategoryId = null
+                                                            dragOffsetX = 0f
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                    } else {
+                                        Modifier
+                                    }
+                                ),
                         )
                     }
                 }
             }
             AnimatedVisibility(
-                visible = expanded || !hasStack,
+                visible = isDragging && selectedCategoryForRemove != null && registerDropTargets,
+                enter = Tokens.Motion.popoverEnter(reduced),
+                exit = Tokens.Motion.popoverExit(reduced),
+            ) {
+                val cat = selectedCategoryForRemove
+                if (cat != null) {
+                    CategoryRemoveDropChip(
+                        categoryId = cat.id,
+                        categoryLabel = cat.name,
+                        owner = "inline",
+                        dragController = dragController,
+                        hoveredDropTarget = hoveredDropTarget,
+                    )
+                }
+            }
+            AnimatedVisibility(
+                visible = (expanded || !hasStack) && !isDragging,
                 enter = Tokens.Motion.popoverEnter(reduced),
                 exit = Tokens.Motion.popoverExit(reduced),
             ) {
@@ -478,7 +719,7 @@ internal fun ShelfCategoryBar(
 
 /**
  * 书架下滑隐藏行内分类栏后，拖拽漫画卡片时在顶部弹出的悬浮分类投放条。
- * 接管 [ShelfDropTarget.Category] 命中热区，使任意滚动位置都能将卡片拖入分类。
+ * 接管 [ShelfDropTarget.Category] 与 [ShelfDropTarget.RemoveFromCategory] 命中热区，使任意滚动位置都能归类或移出。
  */
 @Composable
 internal fun FloatingCategoryDropBar(
@@ -497,7 +738,16 @@ internal fun FloatingCategoryDropBar(
             cat.id to allItems.count { cat.id in categoryMap[it.entry.id].orEmpty() }
         }
     }
+    val selectedCategoryForRemove = remember(selected, categories) {
+        val catFilter = selected as? ShelfCategoryFilter.Category ?: return@remember null
+        categories.firstOrNull { it.id == catFilter.id }
+    }
     val scrollState = rememberScrollState()
+    DisposableEffect(dragController) {
+        onDispose {
+            dragController?.unregisterOwner("floating")
+        }
+    }
 
     AnimatedVisibility(
         visible = visible,
@@ -509,6 +759,8 @@ internal fun FloatingCategoryDropBar(
         else fadeOut(tween(130, easing = Tokens.Motion.EmphasizedAccelerate)) +
             slideOutVertically(tween(150, easing = Tokens.Motion.EmphasizedAccelerate)) { -it / 2 },
     ) {
+        val floatingBg = Tokens.Color.BgElevatedSolid.copy(alpha = 0.96f)
+        val floatingBorder = Tokens.Color.BorderHairline
         Row(
             Modifier
                 .softDropShadow(
@@ -517,9 +769,10 @@ internal fun FloatingCategoryDropBar(
                     offsetY = 4.dp,
                     color = Color(0x20000000),
                 )
-                .clip(RoundedCornerShape(Tokens.Radius.Capsule))
-                .background(Tokens.Color.BgElevatedSolid.copy(alpha = 0.96f))
-                .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(Tokens.Radius.Capsule))
+                .crispCapsuleSurface(
+                    bgProvider = { floatingBg },
+                    borderProvider = { floatingBorder },
+                )
                 .padding(horizontal = 14.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -542,13 +795,13 @@ internal fun FloatingCategoryDropBar(
                         var bounds by remember { mutableStateOf<Rect?>(null) }
                         DisposableEffect(dragController, dropTarget) {
                             onDispose {
-                                dragController?.unregisterTarget(dropTarget)
+                                dragController?.unregisterTarget(dropTarget, owner = "floating")
                             }
                         }
                         LaunchedEffect(dragController, dropTarget, bounds) {
                             val rect = bounds
                             if (dragController != null && rect != null) {
-                                dragController.registerTarget(dropTarget, rect)
+                                dragController.registerTarget(dropTarget, rect, owner = "floating")
                             }
                         }
                         CategoryFilterChip(
@@ -565,8 +818,80 @@ internal fun FloatingCategoryDropBar(
                         )
                     }
                 }
+                if (selectedCategoryForRemove != null) {
+                    CategoryRemoveDropChip(
+                        categoryId = selectedCategoryForRemove.id,
+                        categoryLabel = selectedCategoryForRemove.name,
+                        owner = "floating",
+                        dragController = dragController,
+                        hoveredDropTarget = hoveredDropTarget,
+                    )
+                }
             }
         }
+    }
+}
+
+@Composable
+private fun CategoryRemoveDropChip(
+    categoryId: String,
+    categoryLabel: String,
+    owner: String,
+    dragController: ShelfDragDropController?,
+    hoveredDropTarget: ShelfDropTarget?,
+) {
+    val reduced = LocalReduceMotion.current
+    val dropTarget = remember(categoryId, categoryLabel) {
+        ShelfDropTarget.RemoveFromCategory(categoryId, categoryLabel)
+    }
+    val isHovered = hoveredDropTarget == dropTarget
+    var bounds by remember { mutableStateOf<Rect?>(null) }
+    DisposableEffect(dragController, dropTarget, owner) {
+        onDispose {
+            dragController?.unregisterTarget(dropTarget, owner = owner)
+        }
+    }
+    LaunchedEffect(dragController, dropTarget, owner, bounds) {
+        val rect = bounds
+        if (dragController != null && rect != null) {
+            dragController.registerTarget(dropTarget, rect, owner = owner)
+        }
+    }
+    val bgState = rememberPacedColorState(
+        targetValue = if (isHovered) Tokens.Color.Danger else Tokens.Color.BgElevatedSolid,
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
+    )
+    val borderState = rememberPacedColorState(
+        targetValue = if (isHovered) Tokens.Color.Danger else Tokens.Color.Danger.copy(alpha = 0.62f),
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
+    )
+    Row(
+        Modifier
+            .height(30.dp)
+            .onGloballyPositioned { coords -> bounds = coords.boundsInRoot() }
+            .crispCapsuleSurface(
+                bgProvider = { bgState.value },
+                borderProvider = { borderState.value },
+            )
+            .padding(horizontal = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Icon(
+            imageVector = DockIcons.Trash,
+            contentDescription = "移出当前分类",
+            tint = if (isHovered) Color.White else Tokens.Color.Danger,
+            modifier = Modifier.size(13.dp),
+        )
+        MixText(
+            text = "移出",
+            style = Tokens.Type.Caption.toTextStyle().copy(
+                fontWeight = if (isHovered) FontWeight.SemiBold else FontWeight.Medium,
+            ),
+            color = if (isHovered) Color.White else Tokens.Color.Danger,
+        )
     }
 }
 
@@ -578,6 +903,7 @@ private fun CategoryFilterChip(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    enableBuiltInClick: Boolean = true,
     isDropAvailable: Boolean = false,
     isDropHovered: Boolean = false,
 ) {
@@ -585,9 +911,6 @@ private fun CategoryFilterChip(
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val accentFilled = active || isDropHovered
-    val capsuleShape = RoundedCornerShape(Tokens.Radius.Capsule)
-    // CONSTRAINT: 胶囊位于固定 30.dp 高度与 horizontalScroll 裁剪容器内，拖拽悬停禁止放大 scale，
-    // 避免左右圆弧被父裁剪裁成直线；同时对背景与边框颜色统一做平滑动画并禁用拖拽期间的 hoverable，消除左右晃动闪烁。
     val bgState = rememberPacedColorState(
         targetValue = when {
             accentFilled -> Tokens.Color.Accent
@@ -597,10 +920,10 @@ private fun CategoryFilterChip(
         durationMs = Tokens.Motion.HoverMs,
         reduced = reduced,
     )
-    val borderColor by rememberPacedColorState(
+    val borderColorState = rememberPacedColorState(
         targetValue = when {
             accentFilled -> Tokens.Color.Accent
-            isDropAvailable -> Tokens.Color.Indicator.copy(alpha = 0.55f)
+            isDropAvailable -> Tokens.Color.Indicator.copy(alpha = 0.65f)
             else -> Tokens.Color.BorderHairline
         },
         durationMs = Tokens.Motion.HoverMs,
@@ -609,18 +932,19 @@ private fun CategoryFilterChip(
     Row(
         modifier
             .height(30.dp)
-            .clip(capsuleShape)
-            .drawBehind { drawRect(bgState.value) }
-            .border(
-                1.dp,
-                borderColor,
-                capsuleShape,
+            .crispCapsuleSurface(
+                bgProvider = { bgState.value },
+                borderProvider = { borderColorState.value },
             )
             .then(
                 if (enabled && !isDropAvailable) {
-                    Modifier
-                        .hoverable(interaction)
-                        .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+                    if (enableBuiltInClick) {
+                        Modifier
+                            .hoverable(interaction)
+                            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+                    } else {
+                        Modifier.hoverable(interaction)
+                    }
                 } else {
                     Modifier
                 }
@@ -658,12 +982,14 @@ private fun CategoryManageIconChip(
         durationMs = Tokens.Motion.HoverMs,
         reduced = reduced,
     )
+    val borderHairline = Tokens.Color.BorderHairline
     Box(
         Modifier
             .size(30.dp)
-            .clip(CircleShape)
-            .drawBehind { drawRect(bgState.value) }
-            .border(1.dp, Tokens.Color.BorderHairline, CircleShape)
+            .crispCapsuleSurface(
+                bgProvider = { bgState.value },
+                borderProvider = { borderHairline },
+            )
             .hoverable(interaction)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick),
         contentAlignment = Alignment.Center,
@@ -687,12 +1013,14 @@ private fun CategoryActionChip(
         durationMs = Tokens.Motion.HoverMs,
         reduced = reduced,
     )
+    val borderHairline = Tokens.Color.BorderHairline
     Row(
         Modifier
             .height(30.dp)
-            .clip(RoundedCornerShape(Tokens.Radius.Capsule))
-            .drawBehind { drawRect(bgState.value) }
-            .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(Tokens.Radius.Capsule))
+            .crispCapsuleSurface(
+                bgProvider = { bgState.value },
+                borderProvider = { borderHairline },
+            )
             .hoverable(interaction)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
             .padding(horizontal = 11.dp),
@@ -741,46 +1069,48 @@ internal fun CategoryManagerDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
-        Surface(
-            modifier = Modifier
+        val dialogShape = RoundedCornerShape(Tokens.Radius.Dialog)
+        // CONSTRAINT: 弹窗外层直接用 Column + clip + background(PanelCanvas)，避免 Material3 Surface 内部
+        // graphicsLayer 与外层 popoverEnterMotion(ModulateAlpha) 嵌套时在 Skia 丢失外层画布底色。
+        Column(
+            Modifier
                 .width(448.dp)
+                .popoverEnterMotion(reduced = LocalReduceMotion.current, offsetYDp = 8f)
                 .softDropShadow(
                     elevation = 22.dp,
                     cornerRadius = Tokens.Radius.Dialog,
                     offsetY = 8.dp,
                     color = Color(0x24000000),
-                ),
-            shape = RoundedCornerShape(Tokens.Radius.Dialog),
-            color = Tokens.Color.PanelCanvas,
+                )
+                .clip(dialogShape)
+                .background(Tokens.Color.PanelCanvas)
+                .padding(horizontal = 22.dp, vertical = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            Column(
-                Modifier.padding(horizontal = 22.dp, vertical = 20.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
-            ) {
-                Row(
-                    Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Icon(
-                        imageVector = DockIcons.Sliders,
-                        contentDescription = null,
-                        tint = Tokens.Color.AccentText,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Box(Modifier.fillMaxWidth()) {
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 36.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
                         MixText(
                             "管理书架分类",
                             style = Tokens.Type.Subtitle.toTextStyle().copy(fontWeight = FontWeight.SemiBold),
                             color = Tokens.Color.TextPrimary,
+                            textAlign = TextAlign.Center,
                         )
                         MixText(
                             "共 ${categories.size} 个自定义分类 · 支持新建、重命名与删除",
                             style = Tokens.Type.Caption.toTextStyle(),
                             color = Tokens.Color.TextTertiary,
+                            textAlign = TextAlign.Center,
                         )
                     }
-                    DialogCloseIconButton(onClick = onDismiss)
+                    Box(Modifier.align(Alignment.TopEnd)) {
+                        DialogCloseIconButton(onClick = onDismiss)
+                    }
                 }
 
                 Row(
@@ -836,12 +1166,13 @@ internal fun CategoryManagerDialog(
                         }
                     }
                 } else {
-                    LazyColumn(
-                        Modifier
-                            .fillMaxWidth()
-                            .height(minOf(276.dp, (categories.size * 52 + 6).dp)),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
+                    val listState = rememberLazyListState()
+                    Box(Modifier.fillMaxWidth().heightIn(max = 280.dp)) {
+                        LazyColumn(
+                            state = listState,
+                            modifier = Modifier.fillMaxWidth().padding(end = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
                         items(categories, key = { it.id }) { cat ->
                             val isEditing = editingId == cat.id
                             val reduced = LocalReduceMotion.current
@@ -929,6 +1260,11 @@ internal fun CategoryManagerDialog(
                                 }
                             }
                         }
+                        }
+                        VerticalScrollbar(
+                            adapter = rememberScrollbarAdapter(listState),
+                            modifier = Modifier.align(Alignment.CenterEnd).fillMaxHeight(),
+                        )
                     }
                 }
 
@@ -937,54 +1273,78 @@ internal fun CategoryManagerDialog(
                 }
 
                 Row(
-                    Modifier.fillMaxWidth().padding(top = 2.dp),
-                    horizontalArrangement = Arrangement.End,
+                    Modifier.fillMaxWidth().padding(top = 4.dp),
+                    horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     CategoryPrimaryPillButton(
                         text = "完成",
                         enabled = true,
                         onClick = onDismiss,
+                        minWidth = 112.dp,
                     )
                 }
             }
         }
-    }
 
     pendingDeleteCategory?.let { target ->
         val count = categoryCounts[target.id] ?: 0
-        AlertDialog(
+        Dialog(
             onDismissRequest = { pendingDeleteCategory = null },
-            shape = RoundedCornerShape(Tokens.Radius.Dialog),
-            containerColor = Tokens.Color.PanelCanvas,
-            titleContentColor = Tokens.Color.TextPrimary,
-            textContentColor = Tokens.Color.TextSecondary,
-            title = {
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+        ) {
+            val confirmShape = RoundedCornerShape(Tokens.Radius.Dialog)
+            Column(
+                Modifier
+                    .width(360.dp)
+                    .popoverEnterMotion(reduced = LocalReduceMotion.current, offsetYDp = 8f)
+                    .softDropShadow(
+                        elevation = 22.dp,
+                        cornerRadius = Tokens.Radius.Dialog,
+                        offsetY = 8.dp,
+                        color = Color(0x24000000),
+                    )
+                    .clip(confirmShape)
+                    .background(Tokens.Color.PanelCanvas)
+                    .padding(horizontal = 24.dp, vertical = 22.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
                 MixText(
                     "删除分类「${target.name}」？",
                     style = Tokens.Type.Subtitle.toTextStyle().copy(fontWeight = FontWeight.SemiBold),
                     color = Tokens.Color.TextPrimary,
+                    textAlign = TextAlign.Center,
                 )
-            },
-            text = {
                 MixText(
                     if (count > 0) "该分类下有 $count 部漫画，仅移出此分类，书架漫画不受影响。"
                     else "删除后不可恢复。",
-                    style = Tokens.Type.Body.toTextStyle(),
+                    style = Tokens.Type.Caption.toTextStyle(),
                     color = Tokens.Color.TextSecondary,
+                    textAlign = TextAlign.Center,
                 )
-            },
-            confirmButton = {
-                TextAction("删除分类", danger = true, onClick = {
-                    if (editingId == target.id) editingId = null
-                    pendingDeleteCategory = null
-                    onDelete(target.id)
-                })
-            },
-            dismissButton = {
-                TextAction("取消", onClick = { pendingDeleteCategory = null })
-            },
-        )
+                Row(
+                    Modifier.fillMaxWidth().padding(top = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    CategorySecondaryPillButton(
+                        text = "取消",
+                        onClick = { pendingDeleteCategory = null },
+                        minWidth = 96.dp,
+                    )
+                    CategoryDangerPillButton(
+                        text = "删除分类",
+                        onClick = {
+                            if (editingId == target.id) editingId = null
+                            pendingDeleteCategory = null
+                            onDelete(target.id)
+                        },
+                        minWidth = 104.dp,
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -1055,6 +1415,7 @@ private fun CategoryPrimaryPillButton(
     text: String,
     enabled: Boolean,
     onClick: () -> Unit,
+    minWidth: Dp = 64.dp,
 ) {
     val reduced = LocalReduceMotion.current
     val interaction = remember { MutableInteractionSource() }
@@ -1070,8 +1431,10 @@ private fun CategoryPrimaryPillButton(
     )
     Box(
         Modifier
-            .height(34.dp)
-            .clip(RoundedCornerShape(Tokens.Radius.Control))
+            .widthIn(min = minWidth)
+            .height(36.dp)
+            .pressScale(interaction, reduced)
+            .clip(RoundedCornerShape(Tokens.Radius.PanelControl))
             .drawBehind { drawRect(bgState.value) }
             .then(
                 if (enabled) {
@@ -1094,8 +1457,77 @@ private fun CategoryPrimaryPillButton(
 }
 
 @Composable
+private fun CategorySecondaryPillButton(
+    text: String,
+    onClick: () -> Unit,
+    minWidth: Dp = 64.dp,
+) {
+    val reduced = LocalReduceMotion.current
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val bgState = rememberPacedColorState(
+        targetValue = if (hovered) Tokens.Color.HoverNeutral.compositeOver(Tokens.Color.PanelCard) else Tokens.Color.PanelCard,
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
+    )
+    Box(
+        Modifier
+            .widthIn(min = minWidth)
+            .height(36.dp)
+            .pressScale(interaction, reduced)
+            .clip(RoundedCornerShape(Tokens.Radius.PanelControl))
+            .drawBehind { drawRect(bgState.value) }
+            .hoverable(interaction)
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .padding(horizontal = 16.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        MixText(
+            text = text,
+            style = Tokens.Type.Caption.toTextStyle().copy(fontWeight = FontWeight.Medium),
+            color = Tokens.Color.TextPrimary,
+        )
+    }
+}
+
+@Composable
+private fun CategoryDangerPillButton(
+    text: String,
+    onClick: () -> Unit,
+    minWidth: Dp = 64.dp,
+) {
+    val reduced = LocalReduceMotion.current
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val bgState = rememberPacedColorState(
+        targetValue = if (hovered) Tokens.Color.DangerHover else Tokens.Color.Danger,
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
+    )
+    Box(
+        Modifier
+            .widthIn(min = minWidth)
+            .height(36.dp)
+            .pressScale(interaction, reduced)
+            .clip(RoundedCornerShape(Tokens.Radius.PanelControl))
+            .drawBehind { drawRect(bgState.value) }
+            .hoverable(interaction)
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .padding(horizontal = 16.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        MixText(
+            text = text,
+            style = Tokens.Type.Caption.toTextStyle().copy(fontWeight = FontWeight.SemiBold),
+            color = Color.White,
+        )
+    }
+}
+
+@Composable
 internal fun AssignCategoryDialog(
     title: String,
+    subtitle: String? = null,
     categories: List<MangaCategory>,
     initialSelectedIds: Set<String>,
     onCreateCategory: (String) -> Result<MangaCategory>,
@@ -1106,110 +1538,250 @@ internal fun AssignCategoryDialog(
     var draftName by remember { mutableStateOf("") }
     var errorMsg by remember { mutableStateOf<String?>(null) }
 
-    AlertDialog(
+    fun submitCreateAndSelect() {
+        if (draftName.isBlank()) return
+        onCreateCategory(draftName).fold(
+            onSuccess = { created ->
+                selectedIds = selectedIds + created.id
+                draftName = ""
+                errorMsg = null
+            },
+            onFailure = { err -> errorMsg = err.message ?: "创建失败" },
+        )
+    }
+
+    Dialog(
         onDismissRequest = onDismiss,
-        containerColor = Tokens.Color.BgElevatedSolid,
-        titleContentColor = Tokens.Color.TextPrimary,
-        textContentColor = Tokens.Color.TextSecondary,
-        title = {
-            MixText(title, style = Tokens.Type.Subtitle.toTextStyle(), color = Tokens.Color.TextPrimary)
-        },
-        text = {
-            Column(Modifier.width(380.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                if (categories.isEmpty()) {
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        val dialogShape = RoundedCornerShape(Tokens.Radius.Dialog)
+        Column(
+            Modifier
+                .width(420.dp)
+                .popoverEnterMotion(reduced = LocalReduceMotion.current, offsetYDp = 8f)
+                .softDropShadow(
+                    elevation = 22.dp,
+                    cornerRadius = Tokens.Radius.Dialog,
+                    offsetY = 8.dp,
+                    color = Color(0x24000000),
+                )
+                .clip(dialogShape)
+                .background(Tokens.Color.PanelCanvas)
+                .padding(horizontal = 22.dp, vertical = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Box(Modifier.fillMaxWidth()) {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 36.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
                     MixText(
-                        "当前还没有分类，可在下方输入名称直接新建。",
-                        style = Tokens.Type.Caption.toTextStyle(),
-                        color = Tokens.Color.TextSecondary,
+                        text = title,
+                        style = Tokens.Type.Subtitle.toTextStyle().copy(fontWeight = FontWeight.SemiBold),
+                        color = Tokens.Color.TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center,
                     )
-                } else {
-                    LazyColumn(
-                        Modifier
-                            .fillMaxWidth()
-                            .height(minOf(220.dp, (categories.size * 44 + 12).dp))
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(Tokens.Color.BgSunken)
-                            .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(10.dp))
-                            .padding(6.dp),
+                    if (!subtitle.isNullOrBlank()) {
+                        MixText(
+                            text = subtitle,
+                            style = Tokens.Type.Caption.toTextStyle(),
+                            color = Tokens.Color.TextTertiary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
+                }
+                Box(Modifier.align(Alignment.TopEnd)) {
+                    DialogCloseIconButton(onClick = onDismiss)
+                }
+            }
+
+            if (categories.isEmpty()) {
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(104.dp)
+                        .clip(RoundedCornerShape(Tokens.Radius.PanelCard))
+                        .background(Tokens.Color.PanelCard),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        MixText(
+                            "当前还没有自定义分类",
+                            style = Tokens.Type.Body.toTextStyle().copy(fontWeight = FontWeight.Medium),
+                            color = Tokens.Color.TextSecondary,
+                        )
+                        MixText(
+                            "在下方输入名称即可快速新建并勾选",
+                            style = Tokens.Type.Caption.toTextStyle(),
+                            color = Tokens.Color.TextTertiary,
+                        )
+                    }
+                }
+            } else {
+                val listState = rememberLazyListState()
+                Box(Modifier.fillMaxWidth().heightIn(max = 260.dp)) {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.fillMaxWidth().padding(end = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         items(categories, key = { it.id }) { cat ->
                             val checked = cat.id in selectedIds
+                            val reduced = LocalReduceMotion.current
+                            val rowInteraction = remember { MutableInteractionSource() }
+                            val rowHovered by rowInteraction.collectIsHoveredAsState()
+                            val rowBgState = rememberPacedColorState(
+                                targetValue = when {
+                                    checked -> Tokens.Color.AccentSoft.compositeOver(Tokens.Color.PanelCard)
+                                    rowHovered -> Tokens.Color.HoverNeutral.compositeOver(Tokens.Color.PanelCard)
+                                    else -> Tokens.Color.PanelCard
+                                },
+                                durationMs = Tokens.Motion.HoverMs,
+                                reduced = reduced,
+                            )
+                            val checkBgState = rememberPacedColorState(
+                                targetValue = if (checked) Tokens.Color.Accent else Tokens.Color.BgSunken,
+                                durationMs = Tokens.Motion.HoverMs,
+                                reduced = reduced,
+                            )
                             Row(
                                 Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(if (checked) Tokens.Color.HoverNeutral else Tokens.Color.BgElevatedSolid)
-                                    .clickable {
+                                    .clip(RoundedCornerShape(Tokens.Radius.PanelCard))
+                                    .drawBehind { drawRect(rowBgState.value) }
+                                    .hoverable(rowInteraction)
+                                    .clickable(interactionSource = rowInteraction, indication = null) {
                                         selectedIds = if (checked) selectedIds - cat.id else selectedIds + cat.id
                                     }
-                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                    .padding(horizontal = 14.dp, vertical = 11.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
                             ) {
-                                Checkbox(
-                                    checked = checked,
-                                    onCheckedChange = { on ->
-                                        selectedIds = if (on) selectedIds + cat.id else selectedIds - cat.id
-                                    },
-                                    colors = CheckboxDefaults.colors(
-                                        checkedColor = Tokens.Color.Indicator,
-                                        checkmarkColor = if (Tokens.Color.IsDark) Tokens.Color.BgElevatedSolid else Tokens.Color.OnAccent,
-                                        uncheckedColor = Tokens.Color.TextTertiary,
-                                    ),
-                                )
+                                val checkBorderColor = Tokens.Color.BorderHairline
+                                Box(
+                                    Modifier
+                                        .size(20.dp)
+                                        .clip(CircleShape)
+                                        .drawBehind {
+                                            drawCircle(checkBgState.value)
+                                            if (!checked) {
+                                                drawCircle(
+                                                    color = checkBorderColor,
+                                                    radius = size.minDimension / 2f - 0.75.dp.toPx(),
+                                                    style = Stroke(width = 1.5.dp.toPx()),
+                                                )
+                                            }
+                                        },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    if (checked) {
+                                        val checkTint = Tokens.Color.OnAccent
+                                        Canvas(Modifier.size(11.dp)) {
+                                            val strokePx = 1.8.dp.toPx()
+                                            val mid = Offset(size.width * 0.42f, size.height * 0.78f)
+                                            drawLine(
+                                                color = checkTint,
+                                                start = Offset(size.width * 0.16f, size.height * 0.52f),
+                                                end = mid,
+                                                strokeWidth = strokePx,
+                                                cap = StrokeCap.Round,
+                                            )
+                                            drawLine(
+                                                color = checkTint,
+                                                start = mid,
+                                                end = Offset(size.width * 0.86f, size.height * 0.24f),
+                                                strokeWidth = strokePx,
+                                                cap = StrokeCap.Round,
+                                            )
+                                        }
+                                    }
+                                }
                                 MixText(
                                     text = cat.name,
-                                    style = Tokens.Type.Body.toTextStyle(),
-                                    color = Tokens.Color.TextPrimary,
+                                    style = Tokens.Type.Body.toTextStyle().copy(
+                                        fontWeight = if (checked) FontWeight.SemiBold else FontWeight.Medium,
+                                    ),
+                                    color = if (checked) Tokens.Color.AccentText else Tokens.Color.TextPrimary,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
                                 )
                             }
                         }
                     }
-                }
-
-                Row(
-                    Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    CompactTextInput(
-                        value = draftName,
-                        onValueChange = { draftName = it; errorMsg = null },
-                        placeholder = "新建分类并勾选…",
-                        modifier = Modifier.weight(1f),
+                    VerticalScrollbar(
+                        adapter = rememberScrollbarAdapter(listState),
+                        modifier = Modifier.align(Alignment.CenterEnd).fillMaxHeight(),
                     )
-                    TextAction(
-                        text = "添加",
-                        idleColor = Tokens.Color.AccentText,
-                        enabled = draftName.isNotBlank(),
-                        onClick = {
-                            onCreateCategory(draftName).fold(
-                                onSuccess = { created ->
-                                    selectedIds = selectedIds + created.id
-                                    draftName = ""
-                                    errorMsg = null
-                                },
-                                onFailure = { err -> errorMsg = err.message ?: "创建失败" },
-                            )
-                        },
-                    )
-                }
-
-                errorMsg?.let { msg ->
-                    MixText(msg, style = Tokens.Type.Caption.toTextStyle(), color = Tokens.Color.Danger)
                 }
             }
-        },
-        confirmButton = {
-            TextAction("确定", idleColor = Tokens.Color.AccentText, onClick = { onSave(selectedIds) })
-        },
-        dismissButton = {
-            TextAction("取消", onClick = onDismiss)
-        },
-    )
+
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                CompactTextInput(
+                    value = draftName,
+                    onValueChange = { draftName = it; errorMsg = null },
+                    placeholder = "新建分类并勾选，回车快速添加…",
+                    modifier = Modifier
+                        .weight(1f)
+                        .onPreviewKeyEvent { e ->
+                            if (e.type == KeyEventType.KeyDown && (e.key == Key.Enter || e.key == Key.NumPadEnter)) {
+                                submitCreateAndSelect()
+                                true
+                            } else {
+                                false
+                            }
+                        },
+                )
+                CategoryPrimaryPillButton(
+                    text = "新建",
+                    enabled = draftName.isNotBlank(),
+                    onClick = ::submitCreateAndSelect,
+                )
+            }
+
+            errorMsg?.let { msg ->
+                MixText(
+                    msg,
+                    style = Tokens.Type.Caption.toTextStyle(),
+                    color = Tokens.Color.Danger,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+
+            Row(
+                Modifier.fillMaxWidth().padding(top = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                CategorySecondaryPillButton(
+                    text = "取消",
+                    onClick = onDismiss,
+                    minWidth = 96.dp,
+                )
+                CategoryPrimaryPillButton(
+                    text = "保存",
+                    enabled = true,
+                    onClick = { onSave(selectedIds) },
+                    minWidth = 108.dp,
+                )
+            }
+        }
+    }
 }
 
 @Composable

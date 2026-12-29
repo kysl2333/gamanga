@@ -32,6 +32,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
@@ -138,13 +139,13 @@ internal fun DockCustomizationCard(
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     MixText(
-                        text = "菜单栏（Dock）定制",
+                        text = "菜单栏定制",
                         color = Tokens.Color.TextPrimary,
                         fontSize = 14.sp,
                         style = Tokens.Type.Body.copy(size = 14.sp, weight = FontWeight.SemiBold).toTextStyle(),
                     )
                     MixText(
-                        text = "拖动行首把手调整图标顺序，右侧开关控制显隐（仅「书架」与「设置」常驻）。",
+                        text = "拖动行首把手调整图标顺序，右侧开关控制显隐，书架与设置常驻。",
                         color = Tokens.Color.TextTertiary,
                         fontSize = 11.sp,
                         style = Tokens.Type.Micro.toTextStyle(),
@@ -358,7 +359,7 @@ internal fun DockCustomizationCard(
                                     .background(
                                         when {
                                             isDragging -> Tokens.Color.BgElevatedSolid
-                                            hovered -> Tokens.Color.BgSunken
+                                            hovered -> Tokens.Color.HoverNeutral.compositeOver(Tokens.Color.BgBase)
                                             else -> Tokens.Color.BgBase
                                         }
                                     )
@@ -589,7 +590,7 @@ private fun OrderStepButton(
         modifier = Modifier
             .size(22.dp)
             .clip(RoundedCornerShape(6.dp))
-            .background(if (hovered && enabled) Tokens.Color.BgSunken else Color.Transparent)
+            .background(if (hovered && enabled) Tokens.Color.HoverNeutral else Color.Transparent)
             .then(if (enabled) Modifier.pointerHoverIcon(PointerIcon.Hand) else Modifier)
             .hoverable(interaction)
             .clickable(enabled = enabled, interactionSource = interaction, indication = null, onClick = onClick),

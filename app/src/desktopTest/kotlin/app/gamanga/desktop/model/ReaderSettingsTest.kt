@@ -51,7 +51,7 @@ class ReaderSettingsTest {
         assertEquals(ReaderSettings.ZOOM_FACTOR_PER_STEP, from2 / 2.0f, 0.01f)
         // 高倍率下单步增量必须大于低倍率，避免放大后变慢
         kotlin.test.assertTrue((from2 - 2.0f) > (from1 - 1.0f))
-        assertEquals(ReaderSettings.ZOOM_MAX, ReaderSettings.scaleZoom(3.8f, 2f))
+        assertEquals(ReaderSettings.ZOOM_MAX, ReaderSettings.scaleZoom(5.0f, 2f))
         assertEquals(ReaderSettings.ZOOM_MIN, ReaderSettings.scaleZoom(0.45f, -2f))
     }
 

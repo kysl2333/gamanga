@@ -308,6 +308,28 @@ internal object SafeFileOps {
         Files.newDirectoryStream(dir).use { !it.iterator().hasNext() }
     }.getOrDefault(false)
 
+    /** 带短暂退避重试删除单个文件，应对 Windows 刚关闭句柄或杀毒软件实时扫描导致的瞬时占用。 */
+    suspend fun deleteQuietlyWithRetry(file: java.io.File, attempts: Int = 4, delayMs: Long = 60L): Boolean {
+        if (!file.exists()) return true
+        repeat(attempts.coerceAtLeast(1)) { idx ->
+            if (runCatching { file.delete() }.getOrDefault(false) || !file.exists()) return true
+            if (idx < attempts - 1) kotlinx.coroutines.delay(delayMs)
+        }
+        return !file.exists()
+    }
+
+    /** 带短暂退避重试删除目录，复用 [deleteTreeSafelyNoFollow] 拒绝跟随符号链接/联结越界。 */
+    suspend fun deleteDirQuietlyWithRetry(dir: java.io.File, attempts: Int = 4, delayMs: Long = 60L): Boolean {
+        val path = dir.toPath().toAbsolutePath().normalize()
+        if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) return true
+        repeat(attempts.coerceAtLeast(1)) { idx ->
+            runCatching { deleteTreeSafelyNoFollow(path, boundaryRoot = path.parent) }
+            if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) return true
+            if (idx < attempts - 1) kotlinx.coroutines.delay(delayMs)
+        }
+        return !Files.exists(path, LinkOption.NOFOLLOW_LINKS)
+    }
+
     private fun isWindows(): Boolean =
         System.getProperty("os.name").orEmpty().lowercase().contains("win")
 }

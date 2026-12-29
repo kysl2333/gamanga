@@ -2,6 +2,8 @@ package app.gamanga.desktop.ui.theme
 
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -363,5 +365,37 @@ fun Modifier.badgeCircleShadow(): Modifier = drawWithCache {
             radius = size.minDimension * 0.5f + expand,
             center = Offset(size.width * 0.5f, size.height * 0.5f + dy),
         )
+    }
+}
+
+/**
+ * 为内含 `AnimatedVisibility(fadeIn/fadeOut)` + `softDropShadow` 的浮层提供零占位阴影溢出空间：
+ * 内层加 `Modifier.padding(bleed)` 让淡入淡出离屏层容纳完整高斯柔光阴影（消除点击瞬间硬直角黑框），
+ * 外层用本 Modifier 将布局尺寸还原回净内容宽高，外部对齐与间距保持不变。
+ */
+fun Modifier.shadowBleedHost(bleed: Dp): Modifier = layout { measurable, constraints ->
+    val padPx = bleed.roundToPx().coerceAtLeast(0)
+    val expanded = if (padPx == 0) {
+        constraints
+    } else {
+        val maxW = if (constraints.hasBoundedWidth) {
+            (constraints.maxWidth.toLong() + padPx * 2L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        } else {
+            Constraints.Infinity
+        }
+        val maxH = if (constraints.hasBoundedHeight) {
+            (constraints.maxHeight.toLong() + padPx * 2L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        } else {
+            Constraints.Infinity
+        }
+        val minW = if (constraints.minWidth > 0) (constraints.minWidth + padPx * 2).coerceAtMost(maxW) else 0
+        val minH = if (constraints.minHeight > 0) (constraints.minHeight + padPx * 2).coerceAtMost(maxH) else 0
+        constraints.copy(minWidth = minW, maxWidth = maxW, minHeight = minH, maxHeight = maxH)
+    }
+    val placeable = measurable.measure(expanded)
+    val outW = (placeable.width - padPx * 2).coerceAtLeast(0)
+    val outH = (placeable.height - padPx * 2).coerceAtLeast(0)
+    layout(outW, outH) {
+        placeable.place(-padPx, -padPx)
     }
 }

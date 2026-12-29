@@ -64,14 +64,14 @@ internal object SettingsSearchIndex {
             id = "general.theme_mode",
             category = SettingsCategory.GENERAL,
             cardKey = "general.appearance",
-            title = "主题模式（跟随系统 / 亮色 / 深色）",
+            title = "主题模式",
             keywords = listOf("主题", "外观", "深色", "暗黑", "夜间", "亮色", "跟随系统", "dark", "theme"),
         ),
         SettingsSearchItem(
             id = "general.accent_palette",
             category = SettingsCategory.GENERAL,
             cardKey = "general.appearance",
-            title = "亮色主题色（晴空蓝 / 樱花粉 / 薄荷绿 / 纯白）",
+            title = "亮色主题色",
             keywords = listOf("主题色", "配色", "晴空蓝", "樱花粉", "薄荷绿", "纯白", "黑白灰", "皮肤", "accent"),
         ),
         SettingsSearchItem(
@@ -157,7 +157,7 @@ internal object SettingsSearchIndex {
             id = "source.self_hosted",
             category = SettingsCategory.LIBRARY,
             cardKey = "source.self_hosted",
-            title = "自建书库（Komga / Kavita / OPDS）",
+            title = "自建书库",
             keywords = listOf("自建", "书库", "komga", "kavita", "opds", "局域网", "nas", "docker"),
         ),
         // 存储
@@ -202,7 +202,7 @@ internal object SettingsSearchIndex {
             id = "source.plugins",
             category = SettingsCategory.PLUGIN_SOURCES,
             cardKey = "source.plugins",
-            title = "漫画源插件（JS）",
+            title = "漫画源插件",
             keywords = listOf("插件", "js", "脚本", "漫画源", "venera", "导入", "仓库", "index.json", "自动检查", "脚本更新", "更新提示"),
         ),
         SettingsSearchItem(
@@ -239,21 +239,28 @@ internal object SettingsSearchIndex {
             category = SettingsCategory.AI_PLUGINS,
             cardKey = "plugin.upscale",
             title = "超分辨率",
-            keywords = listOf("超分", "超分辨率", "画质", "轻量", "高精度", "span", "real-cugan", "cugan", "2x", "upscale", "gpu", "directml"),
+            keywords = listOf("超分", "超分辨率", "画质", "轻量", "高精度", "artcnn", "real-cugan", "cugan", "vulkan", "2x", "upscale", "gpu", "directml"),
+        ),
+        SettingsSearchItem(
+            id = "plugin.panel_detector",
+            category = SettingsCategory.AI_PLUGINS,
+            cardKey = "plugin.panel_detector",
+            title = "AI 分镜导览",
+            keywords = listOf("分镜", "分格", "导览", "rf-detr", "panel", "ai"),
         ),
         SettingsSearchItem(
             id = "plugin.browser",
             category = SettingsCategory.AI_PLUGINS,
             cardKey = "plugin.browser",
-            title = "内嵌浏览器内核（JCEF）",
+            title = "内嵌浏览器内核",
             keywords = listOf("浏览器", "jcef", "cef", "cloudflare", "登录", "内核"),
         ),
         SettingsSearchItem(
             id = "plugin.root",
             category = SettingsCategory.AI_PLUGINS,
             cardKey = "plugin.root",
-            title = "统一插件存放目录",
-            keywords = listOf("插件目录", "纯英文", "ascii", "plugins", "路径", "根目录"),
+            title = "扩展组件与存储",
+            keywords = listOf("插件目录", "纯英文", "ascii", "plugins", "路径", "根目录", "组件", "存储", "下载线路", "镜像", "底座", "vulkan"),
         ),
         // 备份与同步
         SettingsSearchItem(
@@ -267,7 +274,7 @@ internal object SettingsSearchIndex {
             id = "backup.settings_json",
             category = SettingsCategory.BACKUP_SYNC,
             cardKey = "backup.settings_json",
-            title = "纯配置导出与导入（JSON）",
+            title = "纯配置导出与导入",
             keywords = listOf("配置", "json", "导出", "导入", "脱敏", "恢复默认", "偏好"),
         ),
         SettingsSearchItem(

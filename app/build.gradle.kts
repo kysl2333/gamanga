@@ -159,8 +159,9 @@ tasks.withType<Test>().configureEach {
 }
 
 // CONSTRAINT:
-// 1) Skia 像素位于 Native 堆外，Java 堆仅存轻量外壳。显式收紧 -Xms/-Xmx 并启用 G1 并发周期回收，
-//    避免老年代长期不标记导致已淘汰位图的 Native 内存滞留；-XX:MaxGCPauseMillis=16 控制单次停顿不掉帧。
+// 1) Skia 像素位于 Native 堆外，Java 堆仅存轻量外壳。显式收紧 -Xms/-Xmx 并启用 G1 并发周期回收
+//    与 ExplicitGCInvokesConcurrent，让淘汰节流 System.gc() 走后台并发回收堆外 SkBitmap 原生像素而不阻塞绘制线程；
+//    -XX:MaxGCPauseMillis=16 控制单次停顿不掉帧。
 // 2) JDK 17+ 模块封装下必须放开 sun.awt / sun.awt.windows，否则 JCEF OSR 无法获取 GraphicsConfiguration。
 val appJvmArgs = listOf(
     "-Xms64m",
@@ -170,6 +171,7 @@ val appJvmArgs = listOf(
     "-XX:+UseCompactObjectHeaders",
     "-XX:MaxGCPauseMillis=16",
     "-XX:+G1PeriodicGCInvokesConcurrent",
+    "-XX:+ExplicitGCInvokesConcurrent",
     "-XX:G1PeriodicGCInterval=10000",
     "-XX:G1PeriodicGCSystemLoadThreshold=0",
     "--enable-native-access=ALL-UNNAMED",

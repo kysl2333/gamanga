@@ -14,6 +14,9 @@ import app.gamanga.desktop.source.SourceManga
 import app.gamanga.desktop.source.isSupportedArchivePath
 import app.gamanga.desktop.source.sourceNameOf
 import app.gamanga.desktop.ui.ImageCache
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.sync.withPermit
 import java.awt.Desktop
 import java.io.File
 import java.net.URI
@@ -346,6 +349,7 @@ internal object LocalLibraryTransfer {
             }.getOrDefault(emptyList())
         }
 
+        val pendingTargets = mutableListOf<Triple<Path, Path, String?>>()
         children.forEach { raw ->
             if (!shouldContinue()) return null
             val child = raw.toAbsolutePath().normalize()
@@ -394,25 +398,56 @@ internal object LocalLibraryTransfer {
                     retryTopTargets.add(topTarget)
                 }
                 val fp = prefetchedFingerprints[target] ?: computePathFingerprint(target, ignoreRules, normRoot)
-                val inspected = runCatching {
-                    LocalMangaSource.inspectPath(target, forceRefresh = true, ignoreRules = ignoreRules, scanRoot = normRoot)
-                }.getOrNull()
-                if (inspected != null && inspected.second.isNotEmpty()) {
-                    imports.add(
-                        StagedLocalImport(
-                            targetPath = target,
-                            manga = inspected.first,
-                            chapters = inspected.second,
-                            addToShelf = false,
-                            addedAt = null,
-                            fingerprint = fp,
-                            countAsAdded = true,
-                        )
-                    )
-                    knownPaths.add(target)
-                } else if (Files.isRegularFile(target) && isSupportedArchivePath(target)) {
-                    retryTopTargets.add(topTarget)
+                knownPaths.add(target)
+                pendingTargets.add(Triple(target, topTarget, fp))
+            }
+        }
+        val inspectResults: List<Pair<app.gamanga.desktop.source.SourceManga, List<app.gamanga.desktop.source.SourceChapter>>?> =
+            if (pendingTargets.size >= 3) {
+                val workers = minOf(pendingTargets.size, (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 6))
+                val out = arrayOfNulls<Pair<app.gamanga.desktop.source.SourceManga, List<app.gamanga.desktop.source.SourceChapter>>>(pendingTargets.size)
+                val sem = kotlinx.coroutines.sync.Semaphore(workers)
+                kotlinx.coroutines.runBlocking {
+                    kotlinx.coroutines.coroutineScope {
+                        pendingTargets.mapIndexed { idx, (target, _, _) ->
+                            async(kotlinx.coroutines.Dispatchers.IO) {
+                                sem.withPermit {
+                                    if (!shouldContinue()) return@withPermit
+                                    out[idx] = runCatching {
+                                        LocalMangaSource.inspectPath(target, forceRefresh = true, ignoreRules = ignoreRules, scanRoot = normRoot)
+                                    }.getOrNull()
+                                }
+                            }
+                        }.awaitAll()
+                    }
                 }
+                if (Thread.currentThread().isInterrupted || !shouldContinue()) return null
+                out.toList()
+            } else {
+                pendingTargets.map { (target, _, _) ->
+                    if (!shouldContinue()) return null
+                    runCatching {
+                        LocalMangaSource.inspectPath(target, forceRefresh = true, ignoreRules = ignoreRules, scanRoot = normRoot)
+                    }.getOrNull()
+                }
+            }
+        if (!shouldContinue()) return null
+        pendingTargets.forEachIndexed { idx, (target, topTarget, fp) ->
+            val inspected = inspectResults[idx]
+            if (inspected != null && inspected.second.isNotEmpty()) {
+                imports.add(
+                    StagedLocalImport(
+                        targetPath = target,
+                        manga = inspected.first,
+                        chapters = inspected.second,
+                        addToShelf = false,
+                        addedAt = null,
+                        fingerprint = fp,
+                        countAsAdded = true,
+                    )
+                )
+            } else if (Files.isRegularFile(target) && isSupportedArchivePath(target)) {
+                retryTopTargets.add(topTarget)
             }
         }
 

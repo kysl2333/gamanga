@@ -48,6 +48,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.material3.Icon
 import app.gamanga.desktop.ui.SmoothLoadingArc
 import app.gamanga.desktop.ui.theme.badgeCircleShadow
+import app.gamanga.desktop.ui.theme.crispCapsuleSurface
 import app.gamanga.desktop.ui.theme.rememberPacedFloatState
 import app.gamanga.desktop.ui.theme.softAnimatedDropShadow
 import app.gamanga.desktop.ui.theme.softDropShadow
@@ -1509,17 +1510,16 @@ fun SearchTopBar(
                 .onGloballyPositioned { bounds?.recordBar(it.boundsInWindow()) },
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            val searchBg = Tokens.Color.BgElevatedSolid
+            val searchBorder = if (focused) focusIndicator.copy(alpha = 0.55f) else Tokens.Color.BorderHairline
             Row(
                 Modifier
                     .weight(1f)
                     .height(42.dp)
                     .softDropShadow(elevation = 4.dp, cornerRadius = Tokens.Radius.Capsule, offsetY = 1.dp, color = Color(0x14000000))
-                    .clip(RoundedCornerShape(Tokens.Radius.Capsule))
-                    .background(Tokens.Color.BgElevatedSolid)
-                    .border(
-                        width = 1.dp,
-                        color = if (focused) focusIndicator.copy(alpha = 0.55f) else Tokens.Color.BorderHairline,
-                        shape = RoundedCornerShape(Tokens.Radius.Capsule),
+                    .crispCapsuleSurface(
+                        bgProvider = { searchBg },
+                        borderProvider = { searchBorder },
                     )
                     .padding(horizontal = 16.dp),
                 verticalAlignment = Alignment.CenterVertically,

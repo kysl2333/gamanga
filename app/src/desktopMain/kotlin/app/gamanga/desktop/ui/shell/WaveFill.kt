@@ -2,7 +2,6 @@ package app.gamanga.desktop.ui.shell
 
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -32,6 +31,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.skiaCanvas
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -428,10 +428,26 @@ internal fun WaveIconButton(
         reduced = reduced,
     )
 
+    val circleBorderColor = Tokens.Color.BorderHairline
     Box(
         modifier
             .size(size)
             .softCircleShadow(elevation = 3.dp)
+            .drawWithCache {
+                val strokePx = 1.5.dp.toPx()
+                val stroke = Stroke(width = strokePx)
+                val radius = (this.size.minDimension - strokePx) / 2f
+                onDrawWithContent {
+                    drawContent()
+                    if (radius > 0f) {
+                        drawCircle(
+                            color = circleBorderColor,
+                            radius = radius,
+                            style = stroke,
+                        )
+                    }
+                }
+            }
             .clip(CircleShape)
             .background(
                 when {
@@ -440,7 +456,6 @@ internal fun WaveIconButton(
                     else -> Tokens.Color.BgElevatedSolid
                 },
             )
-            .border(1.dp, Tokens.Color.BorderHairline, CircleShape)
             .hoverable(interaction)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick),
         contentAlignment = Alignment.Center,

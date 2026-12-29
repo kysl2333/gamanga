@@ -513,6 +513,9 @@ INSERT INTO category (id, name, sortOrder, createdAt) VALUES (?, ?, ?, ?);
 renameCategory:
 UPDATE category SET name = ? WHERE id = ?;
 
+updateCategorySortOrder:
+UPDATE category SET sortOrder = ? WHERE id = ?;
+
 deleteCategory:
 DELETE FROM category WHERE id = ?;
 

@@ -100,6 +100,7 @@ internal fun SourcePluginsCard(
     val plugins by PluginManager.plugins.collectAsState()
     val savedRepositories by PluginManager.savedRepositories.collectAsState()
     val availableUpdates by PluginManager.availableUpdates.collectAsState()
+    val updatingPluginIds by PluginManager.updatingPluginIds.collectAsState()
     val scope = rememberCoroutineScope()
     val fileDialogState = LocalFileDialogState.current
     var busyKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
@@ -130,7 +131,7 @@ internal fun SourcePluginsCard(
 
     SourcePluginsCardContent(
         plugins = plugins,
-        busyKeys = busyKeys,
+        busyKeys = busyKeys + updatingPluginIds,
         importing = importing,
         checkingUpdates = checkingUpdates,
         autoCheckUpdates = autoCheckUpdates,
@@ -168,20 +169,20 @@ internal fun SourcePluginsCard(
             }
         },
         onUpdatePlugin = { plugin, remote ->
-            if (importing || checkingUpdates || plugin.key in busyKeys) return@SourcePluginsCardContent
-            busyKeys = busyKeys + plugin.key
-            scope.launch {
-                try {
-                    val updated = PluginManager.installFromRepository(remote)
-                    say("已更新插件「${updated.name}」（v${updated.version}）", false)
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (t: Throwable) {
-                    say("更新插件「${plugin.name}」失败：${t.message ?: "未知错误"}", true)
-                } finally {
-                    busyKeys = busyKeys - plugin.key
-                }
-            }
+            if (importing || checkingUpdates || plugin.key in busyKeys || plugin.key in updatingPluginIds) return@SourcePluginsCardContent
+            PluginManager.startUpdatePlugin(
+                key = plugin.key,
+                action = { PluginManager.installFromRepository(remote) },
+                onFinished = { res ->
+                    res.onSuccess { updated ->
+                        say("已更新插件「${updated.name}」（v${updated.version}）", false)
+                    }.onFailure { t ->
+                        if (t !is CancellationException) {
+                            say("更新插件「${plugin.name}」失败：${t.message ?: "未知错误"}", true)
+                        }
+                    }
+                },
+            )
         },
         onImportLocal = {
             if (importing || checkingUpdates) return@SourcePluginsCardContent
@@ -342,7 +343,7 @@ internal fun SourcePluginsCardContent(
     val enabledCount = plugins.count { it.enabled && it.loaded }
     val errorCount = plugins.count { !it.loadError.isNullOrBlank() }
     val summary = when {
-        plugins.isEmpty() -> "未安装插件（支持导入本地 .js 或从仓库安装）"
+        plugins.isEmpty() -> "未安装插件 · 支持导入本地 .js 或从仓库安装"
         errorCount > 0 -> "已安装 ${plugins.size} 个 · $enabledCount 个运行中 · $errorCount 个加载异常"
         else -> "已安装 ${plugins.size} 个 · $enabledCount 个运行中"
     }
@@ -353,7 +354,7 @@ internal fun SourcePluginsCardContent(
     }
 
     SettingsCollapsibleCard(
-        title = "漫画源插件（JS）",
+        title = "漫画源插件",
         cardKey = "source.plugins",
         summary = summary,
         help = "支持导入 Venera 规范 JS 插件或从仓库安装，所有脚本均在独立沙箱内运行。",
@@ -362,27 +363,25 @@ internal fun SourcePluginsCardContent(
     ) {
         SettingsRow(
             title = "获取与管理插件",
-            desc = "脚本会校验后存入纯英文插件目录（plugins/sources/，可在「扩展 → AI 与扩展 → 统一插件存放目录」调整），启用后立即挂载到全局搜索。",
+            desc = "脚本会校验后存入纯英文插件目录 plugins/sources/，可在扩展组件与存储中调整，启用后立即挂载到全局搜索。",
         ) {
             Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (importing || checkingUpdates) {
+                if (importing) {
                     SmoothLoadingArc(
                         Modifier.size(15.dp),
                         strokeWidth = 1.8.dp,
                         color = Tokens.Color.Indicator,
                     )
                 }
-                if (onCheckUpdates != null) {
-                    SettingsButton(
-                        enabled = !globalBusy,
-                        onClick = onCheckUpdates,
-                        modifier = Modifier.testTag("plugin-check-updates"),
-                    ) {
-                        MixText(if (checkingUpdates) "检测中..." else "刷新更新", fontSize = 12.5.sp)
-                    }
+                SettingsButton(
+                    enabled = !globalBusy,
+                    onClick = { showRepoDialog = true },
+                    modifier = Modifier.testTag("plugin-open-repo"),
+                ) {
+                    MixText("从仓库安装", fontSize = 12.5.sp)
                 }
                 SettingsButton(
                     enabled = !globalBusy,
@@ -391,12 +390,16 @@ internal fun SourcePluginsCardContent(
                 ) {
                     MixText("导入本地 .js", fontSize = 12.5.sp)
                 }
-                SettingsButton(
-                    enabled = !globalBusy,
-                    onClick = { showRepoDialog = true },
-                    modifier = Modifier.testTag("plugin-open-repo"),
-                ) {
-                    MixText("从仓库安装", fontSize = 12.5.sp)
+                if (onCheckUpdates != null) {
+                    PluginActionIconButton(
+                        icon = DockIcons.Refresh,
+                        tooltip = if (checkingUpdates) "检测中..." else "刷新更新",
+                        tint = Tokens.Color.TextSecondary,
+                        enabled = !globalBusy,
+                        loading = checkingUpdates,
+                        onClick = onCheckUpdates,
+                        modifier = Modifier.testTag("plugin-check-updates"),
+                    )
                 }
             }
         }
@@ -600,7 +603,19 @@ private fun PluginItemRow(
                     style = Tokens.Type.Body.toTextStyle().copy(fontWeight = FontWeight.Medium),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
                 )
+                if (canManageAccount) {
+                    PluginActionIconButton(
+                        icon = DockIcons.Account,
+                        tooltip = if (plugin.isLogged) "账号（已登录）" else "登录账号",
+                        tint = if (plugin.isLogged) Tokens.Color.Success else Tokens.Color.TextTertiary,
+                        enabled = controlsEnabled,
+                        compact = true,
+                        onClick = onManageAccount,
+                        modifier = Modifier.testTag("plugin-account-${plugin.key}"),
+                    )
+                }
                 PluginPillBadge(
                     label = "v${plugin.version}",
                     bg = Tokens.Color.BgSunken,
@@ -694,16 +709,6 @@ private fun PluginItemRow(
                     color = Tokens.Color.Indicator,
                 )
             }
-            if (canManageAccount) {
-                PluginActionIconButton(
-                    icon = DockIcons.Account,
-                    tooltip = if (plugin.isLogged) "账号（已登录）" else "登录账号",
-                    tint = if (plugin.isLogged) Tokens.Color.Success else Tokens.Color.AccentText,
-                    enabled = controlsEnabled,
-                    onClick = onManageAccount,
-                    modifier = Modifier.testTag("plugin-account-${plugin.key}"),
-                )
-            }
             if (canConfigure) {
                 PluginActionIconButton(
                     icon = DockIcons.Sliders,
@@ -739,6 +744,8 @@ private fun PluginActionIconButton(
     enabled: Boolean,
     onClick: () -> Unit,
     showTooltip: Boolean = true,
+    compact: Boolean = false,
+    loading: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val interaction = remember { MutableInteractionSource() }
@@ -748,6 +755,8 @@ private fun PluginActionIconButton(
     val idleBg = Tokens.Color.BgElevatedSolid
     val hoverBg = Tokens.Color.HoverNeutral.compositeOver(idleBg)
     val buttonShape = RoundedCornerShape(7.dp)
+    val boxSize = if (compact) 24.dp else 28.dp
+    val iconSize = if (compact) 14.dp else 15.dp
 
     Box(contentAlignment = Alignment.Center) {
         if (showTooltip && hovered && enabled) {
@@ -778,7 +787,7 @@ private fun PluginActionIconButton(
         }
         Box(
             modifier = modifier
-                .size(28.dp)
+                .size(boxSize)
                 .clip(buttonShape)
                 .background(if (hovered && enabled) hoverBg else idleBg)
                 .then(
@@ -797,12 +806,20 @@ private fun PluginActionIconButton(
                 ),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = tooltip,
-                tint = tint,
-                modifier = Modifier.size(15.dp),
-            )
+            if (loading) {
+                SmoothLoadingArc(
+                    Modifier.size(iconSize),
+                    strokeWidth = 1.8.dp,
+                    color = Tokens.Color.Indicator,
+                )
+            } else {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = tooltip,
+                    tint = tint,
+                    modifier = Modifier.size(iconSize),
+                )
+            }
         }
     }
 }

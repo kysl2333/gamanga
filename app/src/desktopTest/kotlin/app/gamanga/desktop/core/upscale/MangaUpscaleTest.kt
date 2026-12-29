@@ -5,6 +5,7 @@ import app.gamanga.desktop.core.translate.AiTranslateSettings
 import app.gamanga.desktop.core.translate.GpuCrashSentinel
 import app.gamanga.desktop.core.translate.LocalOcrClient
 import app.gamanga.desktop.core.translate.LocalOcrSettings
+import androidx.compose.ui.graphics.toComposeImageBitmap
 import app.gamanga.desktop.core.translate.PluginDownloadMirror
 import app.gamanga.desktop.core.translate.computeContinuousPrefetchPages
 import app.gamanga.desktop.ui.ImageCache
@@ -981,94 +982,61 @@ class MangaUpscaleTest {
         val mib = 1024L * 1024L
         val gib = 1024L * mib
 
-        // 1. Intel / AMD / NVIDIA 核显与独显精准分类
+        // 1. D3D12 UMA 硬件真值优先（零显卡厂商/型号名单）+ 无 D3D12 时的纯数值兜底
         assertTrue(
             app.gamanga.desktop.core.Win32FfmInterop.classifyIntegratedUma(
-                vendorId = 0x8086,
-                dedicatedBytes = 128L * mib,
-                sharedBytes = 16L * gib,
-                adapterName = "Intel(R) UHD Graphics 770",
+                d3d12Uma = true,
+                dedicatedBytes = 16L * gib,
+                sharedBytes = 24L * gib,
             ),
         )
         assertTrue(
             app.gamanga.desktop.core.Win32FfmInterop.classifyIntegratedUma(
-                vendorId = 0x8086,
+                d3d12Uma = true,
+                dedicatedBytes = 128L * mib,
+                sharedBytes = 8L * gib,
+            ),
+        )
+        assertFalse(
+            app.gamanga.desktop.core.Win32FfmInterop.classifyIntegratedUma(
+                d3d12Uma = false,
+                dedicatedBytes = 2048L * mib,
+                sharedBytes = 16L * gib,
+            ),
+        )
+        assertFalse(
+            app.gamanga.desktop.core.Win32FfmInterop.classifyIntegratedUma(
+                d3d12Uma = false,
+                dedicatedBytes = 512L * mib,
+                sharedBytes = 16L * gib,
+            ),
+        )
+        assertTrue(
+            app.gamanga.desktop.core.Win32FfmInterop.classifyIntegratedUma(
+                d3d12Uma = null,
                 dedicatedBytes = 0L,
                 sharedBytes = 16L * gib,
-                adapterName = "Intel(R) Iris(R) Xe Graphics",
             ),
         )
         assertTrue(
             app.gamanga.desktop.core.Win32FfmInterop.classifyIntegratedUma(
-                vendorId = 0x8086,
-                dedicatedBytes = 1024L * mib,
-                sharedBytes = 16L * gib,
-                adapterName = "Intel(R) Arc(TM) 140V GPU",
+                d3d12Uma = null,
+                dedicatedBytes = 2048L * mib,
+                sharedBytes = 8L * gib,
             ),
         )
         assertFalse(
             app.gamanga.desktop.core.Win32FfmInterop.classifyIntegratedUma(
-                vendorId = 0x8086,
-                dedicatedBytes = 16L * gib,
-                sharedBytes = 16L * gib,
-                adapterName = "Intel(R) Arc(TM) A770 Graphics",
-            ),
-        )
-        // AMD Ryzen APU 2021 MB UMA / 8 GB RAM APU / 4 GB UMA / RX 550 2 GB 独显 / RX 6600 8 GB 独显
-        assertTrue(
-            app.gamanga.desktop.core.Win32FfmInterop.classifyIntegratedUma(
-                vendorId = 0x1002,
-                dedicatedBytes = 2021L * mib,
-                sharedBytes = 16L * gib,
-                adapterName = "AMD Radeon(TM) Graphics",
-            ),
-        )
-        assertTrue(
-            app.gamanga.desktop.core.Win32FfmInterop.classifyIntegratedUma(
-                vendorId = 0x1002,
+                d3d12Uma = null,
                 dedicatedBytes = 2048L * mib,
                 sharedBytes = 3072L * mib,
-                adapterName = "AMD Radeon(TM) Graphics",
-            ),
-        )
-        assertTrue(
-            app.gamanga.desktop.core.Win32FfmInterop.classifyIntegratedUma(
-                vendorId = 0x1002,
-                dedicatedBytes = 4096L * mib,
-                sharedBytes = 16L * gib,
-                adapterName = "AMD Radeon 890M Graphics",
-            ),
-        )
-        assertTrue(
-            app.gamanga.desktop.core.Win32FfmInterop.classifyIntegratedUma(
-                vendorId = 0x1002,
-                dedicatedBytes = 8192L * mib,
-                sharedBytes = 16L * gib,
-                adapterName = "AMD Radeon 890M Graphics",
-            ),
-        )
-        assertTrue(
-            app.gamanga.desktop.core.Win32FfmInterop.classifyIntegratedUma(
-                vendorId = 0x1002,
-                dedicatedBytes = 8192L * mib,
-                sharedBytes = 24L * gib,
-                adapterName = "AMD Radeon(TM) 8060S Graphics",
             ),
         )
         assertFalse(
             app.gamanga.desktop.core.Win32FfmInterop.classifyIntegratedUma(
-                vendorId = 0x1002,
-                dedicatedBytes = 2048L * mib,
-                sharedBytes = 16L * gib,
-                adapterName = "Radeon RX 550 Series",
-            ),
-        )
-        assertFalse(
-            app.gamanga.desktop.core.Win32FfmInterop.classifyIntegratedUma(
-                vendorId = 0x1002,
+                d3d12Uma = null,
                 dedicatedBytes = 8L * gib,
                 sharedBytes = 16L * gib,
-                adapterName = "AMD Radeon RX 6600",
             ),
         )
         // QueryVideoMemoryInfo 失败时 availableBytesOrNull 必须为 null，避免独显误判显存不足
@@ -1086,14 +1054,6 @@ class MangaUpscaleTest {
             hasLocalMemoryInfo = true,
         )
         assertEquals(0L, memZeroInfo.availableBytesOrNull)
-        assertFalse(
-            app.gamanga.desktop.core.Win32FfmInterop.classifyIntegratedUma(
-                vendorId = 0x10DE,
-                dedicatedBytes = 8L * gib,
-                sharedBytes = 16L * gib,
-                adapterName = "NVIDIA GeForce RTX 4060",
-            ),
-        )
 
         // 2. AMD 2GB UMA + 15253MB 共享预算：ArtCNN 保持 512 流畅；Real-CUGAN 严格串行、健康时放行 1 页预取并禁 CPU 死算
         val amdArt = LocalOcrClient.decideUpscaleExecution(
@@ -1169,18 +1129,22 @@ class MangaUpscaleTest {
         assertFalse(mutexNotice.isGpuThrottled)
 
         // 4. 全性能设备自适应内存池与渲染后端三态及软渲染旁路抗摩尔纹
-        assertEquals(112L * mib, MangaUpscaleService.computeAdaptiveUpscaleCacheBytes(8L * gib))
-        assertEquals(192L * mib, MangaUpscaleService.computeAdaptiveUpscaleCacheBytes(16L * gib))
-        assertEquals(256L * mib, MangaUpscaleService.computeAdaptiveUpscaleCacheBytes(32L * gib))
+        assertEquals(96L * mib, MangaUpscaleService.computeAdaptiveUpscaleCacheBytes(8L * gib))
+        assertEquals(144L * mib, MangaUpscaleService.computeAdaptiveUpscaleCacheBytes(16L * gib))
+        assertEquals(192L * mib, MangaUpscaleService.computeAdaptiveUpscaleCacheBytes(32L * gib))
 
         val lowCfg = ImageCache.computeAdaptivePagePoolConfig(8L * gib, 4)
-        assertEquals(84L * mib, lowCfg.pageBudgetBytes)
-        assertEquals(3, lowCfg.foregroundPermits)
+        assertEquals(144L * mib, lowCfg.pageBudgetBytes)
+        assertEquals(2, lowCfg.foregroundPermits)
         assertEquals(1, lowCfg.prefetchPermits)
+        val midCfg = ImageCache.computeAdaptivePagePoolConfig(15800L * mib, 12)
+        assertEquals(224L * mib, midCfg.pageBudgetBytes)
+        assertEquals(4, midCfg.foregroundPermits)
+        assertEquals(1, midCfg.prefetchPermits)
         val highCfg = ImageCache.computeAdaptivePagePoolConfig(32L * gib, 16)
-        assertEquals(180L * mib, highCfg.pageBudgetBytes)
-        assertEquals(4, highCfg.foregroundPermits)
-        assertEquals(2, highCfg.prefetchPermits)
+        assertEquals(320L * mib, highCfg.pageBudgetBytes)
+        assertEquals(5, highCfg.foregroundPermits)
+        assertEquals(3, highCfg.prefetchPermits)
 
         assertNull(app.gamanga.desktop.core.RenderBackend.renderApiPropertyForPref(null))
         assertNull(app.gamanga.desktop.core.RenderBackend.renderApiPropertyForPref("1"))
@@ -1242,24 +1206,23 @@ class MangaUpscaleTest {
             ),
         )
 
-        assertTrue(RealCuganVulkanRunner.isNvidiaBlackwell50Series("NVIDIA GeForce RTX 5090"))
-        assertTrue(RealCuganVulkanRunner.isNvidiaBlackwell50Series("NVIDIA GeForce RTX 5070 Ti"))
-        assertFalse(RealCuganVulkanRunner.isNvidiaBlackwell50Series("NVIDIA RTX 5000 Ada Generation"))
-        assertFalse(RealCuganVulkanRunner.isNvidiaBlackwell50Series("NVIDIA GeForce RTX 4070 Ti"))
-        assertFalse(RealCuganVulkanRunner.isNvidiaBlackwell50Series("AMD Radeon(TM) Graphics"))
-        assertFalse(RealCuganVulkanRunner.isNvidiaBlackwell50Series(null))
+        assertTrue(RealCuganVulkanRunner.isAdapterVulkanEligible(isIntegratedUma = false))
+        assertFalse(RealCuganVulkanRunner.isAdapterVulkanEligible(isIntegratedUma = true))
 
-        assertTrue(RealCuganVulkanRunner.isAmdIntegratedApu("AMD Radeon(TM) Graphics"))
-        assertTrue(RealCuganVulkanRunner.isAmdIntegratedApu("AMD Radeon 780M Graphics"))
-        assertTrue(RealCuganVulkanRunner.isAmdIntegratedApu("AMD Radeon 890M Graphics"))
-        assertTrue(RealCuganVulkanRunner.isAmdIntegratedApu("AMD Radeon(TM) 8060S Graphics"))
-        assertTrue(RealCuganVulkanRunner.isAmdIntegratedApu("AMD Radeon(TM) Vega 8 Graphics"))
-        assertFalse(RealCuganVulkanRunner.isAmdIntegratedApu("AMD Radeon RX 6600"))
-        assertFalse(RealCuganVulkanRunner.isAmdIntegratedApu("AMD Radeon RX 6600 Graphics"))
-        assertFalse(RealCuganVulkanRunner.isAmdIntegratedApu("AMD Radeon RX 7800 XT"))
-        assertFalse(RealCuganVulkanRunner.isAmdIntegratedApu("AMD Radeon RX Vega 56"))
-        assertFalse(RealCuganVulkanRunner.isAmdIntegratedApu("NVIDIA GeForce RTX 4070 Ti"))
-        assertFalse(RealCuganVulkanRunner.isAmdIntegratedApu(null))
+        // 验证 models-pro [0.15, 0.85] 正/反 LUT 映射与 Alpha 通道保留
+        assertEquals(38, RealCuganVulkanRunner.PRO_FORWARD_LUT[0].toInt() and 0xFF)
+        assertEquals(217, RealCuganVulkanRunner.PRO_FORWARD_LUT[255].toInt() and 0xFF)
+        assertEquals(0, RealCuganVulkanRunner.PRO_INVERSE_LUT[38].toInt() and 0xFF)
+        assertEquals(255, RealCuganVulkanRunner.PRO_INVERSE_LUT[217].toInt() and 0xFF)
+        val sample = byteArrayOf(0, 128.toByte(), 255.toByte(), 200.toByte())
+        RealCuganVulkanRunner.remapRgbaBytesInPlace(sample, RealCuganVulkanRunner.PRO_FORWARD_LUT)
+        assertEquals(38, sample[0].toInt() and 0xFF)
+        assertEquals(217, sample[2].toInt() and 0xFF)
+        assertEquals(200, sample[3].toInt() and 0xFF, "Alpha 通道不得被动态范围映射修改")
+        RealCuganVulkanRunner.remapRgbaBytesInPlace(sample, RealCuganVulkanRunner.PRO_INVERSE_LUT)
+        assertEquals(0, sample[0].toInt() and 0xFF)
+        assertEquals(255, sample[2].toInt() and 0xFF)
+        assertEquals(200, sample[3].toInt() and 0xFF)
 
         assertEquals(200, RealCuganVulkanRunner.resolveTileSize(isIntegratedUma = true))
         assertEquals(0, RealCuganVulkanRunner.resolveTileSize(isIntegratedUma = false))
@@ -1268,7 +1231,284 @@ class MangaUpscaleTest {
         assertFalse(RealCuganVulkanRunner.isCircuitBroken())
         RealCuganVulkanRunner.tripCircuitBreaker("test failure")
         assertTrue(RealCuganVulkanRunner.isCircuitBroken())
+        assertFalse(RealCuganVulkanRunner.isAdapterVulkanEligible(isIntegratedUma = false))
+        assertFalse(MangaUpscalePluginManager.shouldDownloadVulkanForHighPrecision(isIntegratedUma = false))
         RealCuganVulkanRunner.resetCircuitBreakerForTest()
         assertFalse(RealCuganVulkanRunner.isCircuitBroken())
+        val expectedWhenNoRuntime = !MangaUpscalePluginManager.isRuntimeReady()
+        assertEquals(
+            expectedWhenNoRuntime,
+            MangaUpscalePluginManager.shouldDownloadVulkanForHighPrecision(isIntegratedUma = false),
+        )
+        assertFalse(MangaUpscalePluginManager.shouldDownloadVulkanForHighPrecision(isIntegratedUma = true))
+        assertTrue(MangaUpscalePluginCatalog.isVulkanBundleAutoDownloadable())
+        assertEquals(5, MangaUpscalePluginCatalog.realCuganVulkanBundle.entryWhitelist.size)
+    }
+
+    @Test
+    fun adaptivePrefetchAndIsolatedWorkerSafeModeTripWorkWithoutModelLists() {
+        val fastGpu = MangaUpscaleService.UpscalePerfTelemetry(emaElapsedMs = 350L, lastUsedGpu = true, sampleCount = 3)
+        val fastIgpu = MangaUpscaleService.UpscalePerfTelemetry(emaElapsedMs = 1900L, lastUsedGpu = true, sampleCount = 2)
+        val slowIgpu = MangaUpscaleService.UpscalePerfTelemetry(emaElapsedMs = 4900L, lastUsedGpu = true, sampleCount = 2)
+        val slowCpu = MangaUpscaleService.UpscalePerfTelemetry(emaElapsedMs = 2400L, lastUsedGpu = false, sampleCount = 2)
+        val coldIgpu = MangaUpscaleService.UpscalePerfTelemetry(emaElapsedMs = 4200L, lastUsedGpu = true, sampleCount = 1)
+
+        // 核显高精度：首帧未测前先 0 预读；首帧 <=8s 放行 1 页；热态 <=4500ms 1 页；弱核显 >4500ms 0 预读；开翻译强制 0 预读
+        assertEquals(
+            0,
+            MangaUpscaleService.resolveAdaptivePrefetchLookahead(
+                UpscaleModelId.REAL_CUGAN_2X, isDoublePage = false, isIntegratedUma = true,
+                translateActive = false, activeOcrWaiters = 0, vramConstrained = false,
+                lowVramPacing = true, gpuSafeMode = false, telemetry = null,
+            ),
+        )
+        assertEquals(
+            1,
+            MangaUpscaleService.resolveAdaptivePrefetchLookahead(
+                UpscaleModelId.REAL_CUGAN_2X, isDoublePage = false, isIntegratedUma = true,
+                translateActive = false, activeOcrWaiters = 0, vramConstrained = false,
+                lowVramPacing = true, gpuSafeMode = false, telemetry = coldIgpu,
+            ),
+        )
+        assertEquals(
+            1,
+            MangaUpscaleService.resolveAdaptivePrefetchLookahead(
+                UpscaleModelId.REAL_CUGAN_2X, isDoublePage = false, isIntegratedUma = true,
+                translateActive = false, activeOcrWaiters = 0, vramConstrained = false,
+                lowVramPacing = true, gpuSafeMode = false, telemetry = fastIgpu,
+            ),
+        )
+        assertEquals(
+            0,
+            MangaUpscaleService.resolveAdaptivePrefetchLookahead(
+                UpscaleModelId.REAL_CUGAN_2X, isDoublePage = false, isIntegratedUma = true,
+                translateActive = false, activeOcrWaiters = 0, vramConstrained = false,
+                lowVramPacing = true, gpuSafeMode = false, telemetry = slowIgpu,
+            ),
+        )
+        assertEquals(
+            0,
+            MangaUpscaleService.resolveAdaptivePrefetchLookahead(
+                UpscaleModelId.REAL_CUGAN_2X, isDoublePage = false, isIntegratedUma = true,
+                translateActive = true, activeOcrWaiters = 0, vramConstrained = false,
+                lowVramPacing = true, gpuSafeMode = false, telemetry = fastIgpu,
+            ),
+        )
+        // 冷启动单样本（sampleCount=1）不应直接把流畅独显/轻量模型永久打成 0 预读
+        val coldSample = MangaUpscaleService.UpscalePerfTelemetry(emaElapsedMs = 3200L, lastUsedGpu = true, sampleCount = 1)
+        assertEquals(
+            2,
+            MangaUpscaleService.resolveAdaptivePrefetchLookahead(
+                UpscaleModelId.REAL_CUGAN_2X, isDoublePage = false, isIntegratedUma = false,
+                translateActive = false, activeOcrWaiters = 0, vramConstrained = false,
+                lowVramPacing = false, gpuSafeMode = false, telemetry = coldSample,
+            ),
+        )
+        // 验证 resetPerfTelemetryForTest + recordUpscalePerformance
+        MangaUpscaleService.resetPerfTelemetryForTest()
+        MangaUpscaleService.recordUpscalePerformance(UpscaleModelId.ARTCNN_C4F32_2X, elapsedMs = 200L, usedGpu = true)
+        MangaUpscaleService.recordUpscalePerformance(UpscaleModelId.ARTCNN_C4F32_2X, elapsedMs = 400L, usedGpu = true)
+        // 连续 2 次独立子进程 GPU 崩溃才触发安全模式
+        val sentinel = app.gamanga.desktop.core.translate.LocalOcrNativeBridge.gpuSentinel
+        val hadSafeMode = sentinel.isCpuSafeMode()
+        try {
+            sentinel.resetSafeMode()
+            assertFalse(LocalOcrClient.recordWorkerGpuCrashForTest())
+            assertEquals(1, LocalOcrClient.consecutiveWorkerGpuCrashesForTest())
+            assertTrue(LocalOcrClient.recordWorkerGpuCrashForTest())
+            assertTrue(sentinel.isCpuSafeMode())
+        } finally {
+            if (!hadSafeMode) sentinel.resetSafeMode()
+            MangaUpscaleService.resetPerfTelemetryForTest()
+        }
+        // 充裕流畅独显：单页 2、双页 4；CPU 慢跑 0；安全模式/限流 0
+        assertEquals(
+            2,
+            MangaUpscaleService.resolveAdaptivePrefetchLookahead(
+                UpscaleModelId.REAL_CUGAN_2X, isDoublePage = false, isIntegratedUma = false,
+                translateActive = false, activeOcrWaiters = 0, vramConstrained = false,
+                lowVramPacing = false, gpuSafeMode = false, telemetry = fastGpu,
+            ),
+        )
+        assertEquals(
+            4,
+            MangaUpscaleService.resolveAdaptivePrefetchLookahead(
+                UpscaleModelId.REAL_CUGAN_2X, isDoublePage = true, isIntegratedUma = false,
+                translateActive = false, activeOcrWaiters = 0, vramConstrained = false,
+                lowVramPacing = false, gpuSafeMode = false, telemetry = fastGpu,
+            ),
+        )
+        assertEquals(
+            0,
+            MangaUpscaleService.resolveAdaptivePrefetchLookahead(
+                UpscaleModelId.ARTCNN_C4F32_2X, isDoublePage = false, isIntegratedUma = true,
+                translateActive = false, activeOcrWaiters = 0, vramConstrained = false,
+                lowVramPacing = false, gpuSafeMode = true, telemetry = slowCpu,
+            ),
+        )
+        assertEquals(
+            1,
+            MangaUpscaleService.resolveAdaptivePrefetchLookahead(
+                UpscaleModelId.ARTCNN_C4F32_2X, isDoublePage = false, isIntegratedUma = true,
+                translateActive = false, activeOcrWaiters = 0, vramConstrained = false,
+                lowVramPacing = false, gpuSafeMode = false, telemetry = fastIgpu,
+            ),
+        )
+
+        // 独立子进程连续 GPU 崩溃 2 次自动触发 CPU 安全模式
+        val sentinelDir = Files.createTempDirectory("gamanga-worker-sentinel").toFile()
+        try {
+            val sentinel = app.gamanga.desktop.core.translate.GpuCrashSentinel(sentinelDir)
+            assertFalse(sentinel.isCpuSafeMode())
+            sentinel.tripSafeMode("test_repeated_crash")
+            assertTrue(sentinel.isCpuSafeMode())
+            assertTrue(File(sentinelDir, "gpu_safe_mode.flag").isFile)
+            sentinel.resetSafeMode()
+            assertFalse(sentinel.isCpuSafeMode())
+            assertFalse(File(sentinelDir, "gpu_safe_mode.flag").exists())
+        } finally {
+            sentinelDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun extractRealCuganVulkanZipEnforcesWhitelistAndRejectsMissingFiles() {
+        val tmpDir = Files.createTempDirectory("gamanga-vulkan-zip-test").toFile()
+        try {
+            val zipFile = File(tmpDir, "bundle.zip")
+            val whitelist = MangaUpscalePluginCatalog.realCuganVulkanBundle.entryWhitelist
+            java.util.zip.ZipOutputStream(java.io.FileOutputStream(zipFile)).use { zos ->
+                whitelist.keys.forEach { entryName ->
+                    zos.putNextEntry(java.util.zip.ZipEntry(entryName))
+                    zos.write("payload-$entryName".toByteArray())
+                    zos.closeEntry()
+                }
+                // 恶意路径与非白名单文件必须被忽略
+                zos.putNextEntry(java.util.zip.ZipEntry("../evil.txt"))
+                zos.write("evil".toByteArray())
+                zos.closeEntry()
+                zos.putNextEntry(java.util.zip.ZipEntry("realcugan-ncnn-vulkan-20220728-windows/README.md"))
+                zos.write("ignored".toByteArray())
+                zos.closeEntry()
+            }
+            val stagingDir = File(tmpDir, "staging")
+            MangaUpscalePluginManager.extractRealCuganVulkanZip(zipFile, stagingDir, whitelist)
+            whitelist.values.forEach { rel ->
+                assertTrue(File(stagingDir, rel).isFile, "missing extracted $rel")
+            }
+            assertFalse(File(tmpDir, "evil.txt").exists())
+            assertFalse(File(stagingDir, "README.md").exists())
+            assertTrue(RealCuganVulkanRunner.isInstalled(tmpDir.apply {
+                val bundle = RealCuganVulkanRunner.bundleDir(this)
+                stagingDir.renameTo(bundle)
+            }))
+
+            // 缺少必需条目时必须抛错
+            val brokenZip = File(tmpDir, "broken.zip")
+            java.util.zip.ZipOutputStream(java.io.FileOutputStream(brokenZip)).use { zos ->
+                zos.putNextEntry(java.util.zip.ZipEntry(whitelist.keys.first()))
+                zos.write("only-one".toByteArray())
+                zos.closeEntry()
+            }
+            assertFailsWith<IllegalStateException> {
+                MangaUpscalePluginManager.extractRealCuganVulkanZip(brokenZip, File(tmpDir, "staging2"), whitelist)
+            }
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun detectUpscaleArtifactCorruptionCatchesMagentaCheckerboardAndAllowsCleanPages() {
+        fun makePayload(pixelAt: (x: Int, y: Int) -> Triple<Int, Int, Int>): app.gamanga.desktop.ui.PageBitmapPayload {
+            val w = 64
+            val h = 64
+            val bmp = org.jetbrains.skia.Bitmap().apply {
+                allocPixels(org.jetbrains.skia.ImageInfo(w, h, org.jetbrains.skia.ColorType.BGRA_8888, org.jetbrains.skia.ColorAlphaType.PREMUL))
+            }
+            val bytes = ByteArray(w * h * 4)
+            for (y in 0 until h) {
+                for (x in 0 until w) {
+                    val (r, g, b) = pixelAt(x, y)
+                    val idx = (y * w + x) * 4
+                    bytes[idx] = b.toByte()
+                    bytes[idx + 1] = g.toByte()
+                    bytes[idx + 2] = r.toByte()
+                    bytes[idx + 3] = 255.toByte()
+                }
+            }
+            bmp.installPixels(bytes)
+            val img = org.jetbrains.skia.Image.makeFromBitmap(bmp).use { it.toComposeImageBitmap() }
+            bmp.close()
+            return app.gamanga.desktop.ui.PageBitmapPayload(tiles = listOf(img))
+        }
+
+        val cleanBw = makePayload { x, _ -> val v = if (x < 32) 20 else 240; Triple(v, v, v) }
+        assertFalse(RealCuganVulkanRunner.detectUpscaleArtifactCorruption(inputMonochrome = true, output = cleanBw))
+        assertFalse(RealCuganVulkanRunner.detectUpscaleArtifactCorruption(inputMonochrome = false, output = cleanBw))
+
+        val corruptedBw = makePayload { x, y ->
+            if ((x + y) % 2 == 0) Triple(255, 0, 255) else Triple(0, 255, 60)
+        }
+        assertTrue(RealCuganVulkanRunner.detectUpscaleArtifactCorruption(inputMonochrome = true, output = corruptedBw))
+        assertTrue(RealCuganVulkanRunner.detectUpscaleArtifactCorruption(inputMonochrome = false, output = corruptedBw))
+        assertTrue(RealCuganVulkanRunner.detectUpscaleArtifactCorruption(inputMonochrome = null, output = corruptedBw))
+
+        // 局部温和彩色的黑白页（如彩色印章/水印）不得误报花屏并熔断 Vulkan
+        val mildColorAccent = makePayload { x, _ ->
+            if (x < 24) Triple(160, 120, 100) else Triple(230, 230, 230)
+        }
+        assertFalse(RealCuganVulkanRunner.detectUpscaleArtifactCorruption(inputMonochrome = true, output = mildColorAccent))
+
+        // 高分原片同样支持预降采样后再 2× AI 锐化重建（不再一刀切跳过）
+        val downscaled = MangaUpscaleService.computeForceDownscaleTarget(3200, 4800)
+        assertNotNull(downscaled)
+        assertTrue(maxOf(downscaled.first, downscaled.second) <= 1920)
+        val winShm = app.gamanga.desktop.core.Win32FfmInterop.createSharedMemory(
+            "Local\\gamanga_ai_test_${ProcessHandle.current().pid()}_1",
+            1024L,
+        )
+        if (app.gamanga.desktop.core.Win32FfmInterop.isWindows()) {
+            assertNotNull(winShm)
+            winShm.use { shm ->
+                val payload = byteArrayOf(1, 2, 3, 4, 5, 6, 7, 8)
+                shm.writeBytes(payload)
+                assertTrue(shm.readBytes(payload.size).contentEquals(payload))
+            }
+            assertNull(app.gamanga.desktop.core.Win32FfmInterop.createSharedMemory("Global\\bad_prefix", 1024L))
+        }
+    }
+
+    @Test
+    fun highPrecisionInstalledStateMatchesVulkanEligibilityOnUmaVsDiscrete() {
+        val tempDir = kotlin.io.path.createTempDirectory("gamanga-upscale-vk-test").toFile()
+        val mDir = RealCuganVulkanRunner.modelDir(tempDir)
+        val exeFile = RealCuganVulkanRunner.executableFile(tempDir)
+        val paramFile = File(mDir, "up2x-conservative.param")
+        val binFile = File(mDir, "up2x-conservative.bin")
+        try {
+            mDir.mkdirs()
+            exeFile.writeBytes(byteArrayOf(1))
+            paramFile.writeBytes(byteArrayOf(1))
+            binFile.writeBytes(byteArrayOf(1))
+            RealCuganVulkanRunner.resetCircuitBreakerForTest()
+
+            assertFalse(
+                MangaUpscalePluginManager.isModelInstalled(UpscaleModelId.REAL_CUGAN_2X, isIntegratedUma = true, upscaleDir = tempDir),
+                "核显仅残留 Vulkan 套件且无 ONNX 时不得显示为已安装",
+            )
+            assertTrue(
+                MangaUpscalePluginManager.isModelInstalled(UpscaleModelId.REAL_CUGAN_2X, isIntegratedUma = false, upscaleDir = tempDir),
+                "独显存在完整 Vulkan 套件时应识别为已安装",
+            )
+            assertFalse(
+                MangaUpscalePluginManager.isModelReady(UpscaleModelId.REAL_CUGAN_2X, isIntegratedUma = true, upscaleDir = tempDir),
+            )
+            assertTrue(
+                MangaUpscalePluginManager.isModelReady(UpscaleModelId.REAL_CUGAN_2X, isIntegratedUma = false, upscaleDir = tempDir),
+            )
+        } finally {
+            runCatching { tempDir.deleteRecursively() }
+        }
     }
 }

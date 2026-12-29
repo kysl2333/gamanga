@@ -1,5 +1,7 @@
 package app.gamanga.desktop.ui.stats
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -46,6 +48,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.layout.ContentScale
@@ -1202,13 +1205,32 @@ private fun InteractiveBarChart(
 ) {
     val reduced = LocalReduceMotion.current
     val maxSeconds = remember(buckets) { buckets.maxOfOrNull { it.seconds }?.coerceAtLeast(1L) ?: 1L }
+    val chartSignature = remember(buckets) {
+        buckets.firstOrNull()?.key to (buckets.lastOrNull()?.key to buckets.size)
+    }
+    // CONSTRAINT: 整组柱状图共用单个 Animatable 在 Canvas 绘制阶段计算级联起升，零组合重组、静置 0% GPU。
+    val revealAnim = remember { Animatable(if (reduced) 1f else 0f) }
+    LaunchedEffect(chartSignature, reduced) {
+        if (reduced) {
+            revealAnim.snapTo(1f)
+        } else {
+            revealAnim.snapTo(0f)
+            revealAnim.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(
+                    durationMillis = 520,
+                    easing = Tokens.Motion.SectionEasing,
+                ),
+            )
+        }
+    }
 
     Row(
         modifier = modifier,
         horizontalArrangement = Arrangement.spacedBy(if (buckets.size > 8) 5.dp else 10.dp),
         verticalAlignment = Alignment.Bottom,
     ) {
-        buckets.forEach { bucket ->
+        buckets.forEachIndexed { idx, bucket ->
             key(bucket.key) {
             val selected = bucket.key == selectedKey
             val interaction = remember { MutableInteractionSource() }
@@ -1217,7 +1239,7 @@ private fun InteractiveBarChart(
             val animatedRatioState = rememberPacedFloatState(
                 targetValue = ratio,
                 durationMs = 280,
-                easing = Tokens.Motion.DrawerEasing,
+                easing = Tokens.Motion.SectionEasing,
                 reduced = reduced,
             )
             val cardBg = Tokens.Color.PanelCard
@@ -1260,8 +1282,14 @@ private fun InteractiveBarChart(
                         .weight(1f)
                         .fillMaxWidth(),
                 ) {
+                    val delayFrac = (idx * 0.025f).coerceAtMost(0.32f)
+                    val barReveal = if (reduced) {
+                        1f
+                    } else {
+                        ((revealAnim.value - delayFrac) / (1f - delayFrac)).coerceIn(0f, 1f)
+                    }
                     val barW = size.width * widthFraction
-                    val barH = (size.height * animatedRatioState.value).coerceAtLeast(0f)
+                    val barH = (size.height * animatedRatioState.value * barReveal).coerceAtLeast(0f)
                     if (barH > 0f) {
                         val left = (size.width - barW) / 2f
                         val r = minOf(8.dp.toPx(), barW / 2f, barH / 2f)
@@ -1306,9 +1334,30 @@ private fun MonthHeatmapGrid(
     val activeDays = remember(buckets) { buckets.count { it.seconds > 0L } }
     val cells: List<StatsChartBucket?> = List(leadingBlanks) { null } + buckets
     val rows = cells.chunked(7)
+    val heatmapReveal = remember { Animatable(if (reduced) 1f else 0f) }
+    LaunchedEffect(anchorDate.year, anchorDate.monthValue, reduced) {
+        if (reduced) {
+            heatmapReveal.snapTo(1f)
+        } else {
+            heatmapReveal.snapTo(0f)
+            heatmapReveal.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(
+                    durationMillis = 360,
+                    easing = Tokens.Motion.SectionEasing,
+                ),
+            )
+        }
+    }
 
     Column(
-        modifier = modifier,
+        modifier = modifier.graphicsLayer {
+            val p = heatmapReveal.value.coerceIn(0f, 1f)
+            alpha = p
+            if (!reduced) {
+                translationY = 6.dp.toPx() * (1f - p)
+            }
+        },
         verticalArrangement = Arrangement.SpaceBetween,
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1657,7 +1706,24 @@ private fun StatsRankingBentoCard(
     onOpenDetail: (MangaReadingDetail) -> Unit,
     onOpenReader: (MangaReadingDetail) -> Unit,
 ) {
+    val reduced = LocalReduceMotion.current
     val maxSeconds = remember(items) { items.maxOfOrNull { it.seconds }?.coerceAtLeast(1L) ?: 1L }
+    // CONSTRAINT: 排行榜进度条共用单个 Animatable 在 Canvas 绘制阶段从左向右生长，零组合重组。
+    val barRevealAnim = remember { Animatable(if (reduced) 1f else 0f) }
+    LaunchedEffect(periodTitle, items.firstOrNull()?.mangaId, items.size, reduced) {
+        if (reduced) {
+            barRevealAnim.snapTo(1f)
+        } else {
+            barRevealAnim.snapTo(0f)
+            barRevealAnim.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(
+                    durationMillis = 480,
+                    easing = Tokens.Motion.SectionEasing,
+                ),
+            )
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -1795,20 +1861,29 @@ private fun StatsRankingBentoCard(
                                     style = Tokens.Type.Micro.toTextStyle().copy(fontFeatureSettings = "tnum"),
                                 )
                             }
-                            Box(
+                            val trackColor = Tokens.Color.BorderHairline
+                            val fillColor = Tokens.Color.Accent.copy(alpha = if (rank <= 3) 0.85f else 0.45f)
+                            Canvas(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(5.dp)
-                                    .clip(RoundedCornerShape(Tokens.Radius.Capsule))
-                                    .background(Tokens.Color.BorderHairline),
+                                    .height(5.dp),
                             ) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth(ratio)
-                                        .fillMaxHeight()
-                                        .clip(RoundedCornerShape(Tokens.Radius.Capsule))
-                                        .background(Tokens.Color.Accent.copy(alpha = if (rank <= 3) 0.85f else 0.45f)),
-                                )
+                                val radius = CornerRadius(size.height / 2f, size.height / 2f)
+                                drawRoundRect(color = trackColor, cornerRadius = radius)
+                                val delayFrac = (idx * 0.04f).coerceAtMost(0.32f)
+                                val rowReveal = if (reduced) {
+                                    1f
+                                } else {
+                                    ((barRevealAnim.value - delayFrac) / (1f - delayFrac)).coerceIn(0f, 1f)
+                                }
+                                val fillW = size.width * ratio * rowReveal
+                                if (fillW > 0f) {
+                                    drawRoundRect(
+                                        color = fillColor,
+                                        size = Size(fillW, size.height),
+                                        cornerRadius = radius,
+                                    )
+                                }
                             }
                         }
 

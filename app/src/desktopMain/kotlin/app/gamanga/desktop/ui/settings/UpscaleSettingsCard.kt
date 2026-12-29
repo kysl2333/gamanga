@@ -1,8 +1,6 @@
 package app.gamanga.desktop.ui.settings
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -16,6 +14,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -50,13 +49,18 @@ import kotlinx.coroutines.withContext
 @Composable
 internal fun UpscaleSettingsCard(
     repository: LibraryRepository,
+    storageVersion: Int = 0,
+    downloadMirror: PluginDownloadMirror = MangaUpscaleStore.settings.value.downloadMirror,
     confirm: (String, () -> Unit) -> Unit,
     say: (String, Boolean) -> Unit,
+    onOpenComponents: () -> Unit = {},
+    onStorageChanged: () -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     val settings by MangaUpscaleStore.settings.collectAsState()
     val downloadStates by MangaUpscalePluginManager.downloads.collectAsState()
     var refreshTick by remember { mutableIntStateOf(0) }
+    var uninstallingModel by remember { mutableStateOf<UpscaleModelId?>(null) }
 
     val downloadStateKey = remember(downloadStates) {
         downloadStates.mapValues { it.value.running to it.value.error }
@@ -64,24 +68,35 @@ internal fun UpscaleSettingsCard(
     data class UpscaleFsState(
         val runtimeReady: Boolean = false,
         val installedByModel: Map<UpscaleModelId, Boolean> = emptyMap(),
+        val readyByModel: Map<UpscaleModelId, Boolean> = emptyMap(),
         val installedBytesByModel: Map<UpscaleModelId, Long> = emptyMap(),
         val anyModelReady: Boolean = false,
+        val canDownloadVulkanStandalone: Boolean = false,
         val cpuSafeMode: Boolean = false,
         val hasHardwareGpu: Boolean = true,
     )
     val fsState by produceState(
         initialValue = UpscaleFsState(),
         refreshTick,
+        storageVersion,
         downloadStateKey,
         settings.gpuAcceleration,
     ) {
         value = withContext(Dispatchers.IO) {
+            val isUma = LocalOcrClient.isIntegratedGpuDetected()
             val bytesMap = UpscaleModelId.entries.associateWith { MangaUpscalePluginManager.installedBytes(it) }
+            val readyMap = UpscaleModelId.entries.associateWith {
+                MangaUpscalePluginManager.isModelReady(it, isIntegratedUma = isUma)
+            }
             UpscaleFsState(
                 runtimeReady = MangaUpscalePluginManager.isRuntimeReady(),
-                installedByModel = UpscaleModelId.entries.associateWith { MangaUpscalePluginManager.isModelInstalled(it) },
+                installedByModel = UpscaleModelId.entries.associateWith {
+                    MangaUpscalePluginManager.isModelInstalled(it, isIntegratedUma = isUma)
+                },
+                readyByModel = readyMap,
                 installedBytesByModel = bytesMap,
-                anyModelReady = UpscaleModelId.entries.any { MangaUpscalePluginManager.isModelReady(it) },
+                anyModelReady = readyMap.values.any { it },
+                canDownloadVulkanStandalone = MangaUpscalePluginManager.shouldDownloadVulkanForHighPrecision(isIntegratedUma = isUma),
                 cpuSafeMode = LocalOcrNativeBridge.gpuSentinel.isCpuSafeMode(),
                 hasHardwareGpu = LocalOcrClient.probeHardwareGpuAvailable(),
             )
@@ -89,6 +104,7 @@ internal fun UpscaleSettingsCard(
     }
     val runtimeReady = fsState.runtimeReady
     val installedByModel = fsState.installedByModel
+    val readyByModel = fsState.readyByModel
     val anyModelInstalled = installedByModel.values.any { it }
     val anyModelReady = fsState.anyModelReady
     val cpuSafeMode = fsState.cpuSafeMode
@@ -109,11 +125,11 @@ internal fun UpscaleSettingsCard(
 
     val summaryText = when {
         settings.pluginEnabled && settings.enabled ->
-            "阅读器已开启 · ${settings.model.shortLabel} · ${if (highPrecisionGpuAvailable) "Vulkan / DirectML GPU" else "CPU 模式"}"
+            "阅读器已开启 · ${settings.model.shortLabel} · ${if (highPrecisionGpuAvailable) "GPU 加速" else "CPU 模式"}"
         settings.pluginEnabled ->
-            "总开关已开启（阅读器默认关闭，按需在 AI 面板启用）"
-        !runtimeReady && !anyModelReady -> "未启用（需先就绪推理底座或 Vulkan 引擎）"
-        !anyModelInstalled -> "未启用（请展开下载超分模型）"
+            "总开关已开启 · 阅读器内按需启用"
+        !runtimeReady && !anyModelReady -> "未启用 · 需先就绪本地 AI 推理底座"
+        !anyModelInstalled -> "未启用 · 请展开下载超分模型"
         else -> "未启用"
     }
 
@@ -133,8 +149,8 @@ internal fun UpscaleSettingsCard(
                 enabled = anyModelReady || settings.pluginEnabled,
                 onCheckedChange = { checked ->
                     val activeModel = when {
-                        installedByModel[settings.model] == true -> settings.model
-                        else -> UpscaleModelId.entries.firstOrNull { installedByModel[it] == true } ?: settings.model
+                        readyByModel[settings.model] == true -> settings.model
+                        else -> UpscaleModelId.entries.firstOrNull { readyByModel[it] == true } ?: settings.model
                     }
                     updateSettings(
                         settings.copy(
@@ -150,7 +166,7 @@ internal fun UpscaleSettingsCard(
     ) {
         SettingsRow(
             title = "当前使用模型",
-            help = "ArtCNN 2× 极轻适合核显与 CPU；Real-CUGAN 2× 自动按显卡路由（独显优先 Vulkan，核显走 FP16 共享异步计算队列、非翻译态温和预读 1 页并与翻译显存互斥防驱动超时），纯 CPU 模式禁用。",
+            help = "轻量（ArtCNN 2×）适合核显与 CPU；高精度（Real-CUGAN 2×）仅在 GPU 加速下启用，应用会自动根据显卡架构与实测速度调度加速通道与预读策略，纯 CPU 模式禁用。",
         ) {
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -158,21 +174,20 @@ internal fun UpscaleSettingsCard(
             ) {
                 UpscaleModelId.entries.forEach { model ->
                     val installed = installedByModel[model] == true
+                    val ready = readyByModel[model] == true
                     val gpuBlocked = model.requiresGpu && !highPrecisionGpuAvailable
                     SettingsSegmented(
-                        label = when {
-                            !installed -> "${model.label}（未下载）"
-                            gpuBlocked -> "${model.label}（需 GPU）"
-                            else -> model.label
-                        },
+                        label = model.shortLabel,
                         selected = settings.model == model && !gpuBlocked,
                         onClick = {
                             if (!installed) {
-                                say("请先在下方下载「${model.label}」模型", true)
+                                say("请先在下方下载「${model.shortLabel}」模型", true)
+                            } else if (!ready) {
+                                say("请先就绪本地 AI 推理底座", true)
                             } else if (gpuBlocked) {
-                                say("高精度超分仅支持 GPU 加速（Vulkan / DirectML），纯 CPU 模式请使用「轻量（ArtCNN）」", true)
+                                say("高精度超分仅支持 GPU 加速，纯 CPU 模式请使用「轻量」", true)
                             } else {
-                                updateSettings(settings.copy(model = model), "已切换超分模型：${model.label}")
+                                updateSettings(settings.copy(model = model), "已切换超分模型：${model.shortLabel}")
                             }
                         },
                     )
@@ -181,16 +196,16 @@ internal fun UpscaleSettingsCard(
         }
         SettingsDivider()
         SettingsRow(
-            title = "硬件加速（Vulkan / DirectML GPU）",
+            title = "硬件加速",
             desc = when {
                 !fsState.hasHardwareGpu -> "未检测到可用硬件显卡，高精度超分已禁用"
-                cpuSafeMode -> "已触发闪退保护，当前处于 CPU 兼容模式（高精度已禁用）"
-                else -> null
+                cpuSafeMode -> "已触发闪退保护，当前处于 CPU 兼容模式，高精度已禁用"
+                else -> "自动匹配最优 GPU 加速通道并启用独立进程防崩溃保护"
             },
             help = if (cpuSafeMode) {
                 "上次 GPU 推理异常中断，已自动回退 CPU 安全模式；更新显卡驱动后重新开关即可恢复。"
             } else {
-                "高精度按显卡自动路由（独显优先 Vulkan，核显走 FP16 共享异步计算队列、非翻译态温和预读 1 页并与翻译显存互斥防驱动重置）；关闭后高精度超分不可用。"
+                "无需手动选择底层引擎：应用会在独立子进程内自动匹配最优 GPU 加速通道，隔离界面渲染防闪退；核显自动启用 FP16、按实测速度动态预读，并与本地翻译错峰调度防驱动重置。"
             },
         ) {
             SettingsSwitch(
@@ -203,7 +218,7 @@ internal fun UpscaleSettingsCard(
                     val (nextSettings, toast) = if (!checked && settings.model.requiresGpu) {
                         if (installedByModel[UpscaleModelId.ARTCNN_C4F32_2X] == true) {
                             settings.copy(gpuAcceleration = false, model = UpscaleModelId.ARTCNN_C4F32_2X) to
-                                "已关闭硬件加速，高精度超分不可用，已自动切换为「轻量（ArtCNN）」"
+                                "已关闭硬件加速，高精度超分不可用，已自动切换为「轻量」"
                         } else {
                             settings.copy(gpuAcceleration = false, enabled = false) to
                                 "已关闭硬件加速，高精度超分不可用，已自动关闭阅读器超分"
@@ -215,28 +230,17 @@ internal fun UpscaleSettingsCard(
                 },
             )
         }
-        SettingsDivider()
-        SettingsRow(
-            title = "模型下载",
-        ) {
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                PluginDownloadMirror.entries.forEach { mirror ->
-                    SettingsSegmented(
-                        label = mirror.label,
-                        selected = settings.downloadMirror == mirror,
-                        onClick = { updateSettings(settings.copy(downloadMirror = mirror)) },
-                    )
-                }
-            }
-        }
-
         MangaUpscalePluginCatalog.specs.forEach { spec ->
             val installed = installedByModel[spec.id] == true
+            val installedBytes = fsState.installedBytesByModel[spec.id] ?: 0L
+            val hasFiles = installed || installedBytes > 0L
             val dl = downloadStates[spec.id]
             val busy = dl?.running == true
+            val installedTag = when {
+                installed -> "已安装 · ${DownloadManager.formatBytes(installedBytes)}"
+                hasFiles -> "当前不可用 · ${DownloadManager.formatBytes(installedBytes)}"
+                else -> null
+            }
             SettingsDivider()
             Column(
                 Modifier
@@ -258,24 +262,12 @@ internal fun UpscaleSettingsCard(
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             MixText(spec.title, color = Tokens.Color.TextPrimary, fontSize = 13.sp)
-                            Box(
-                                Modifier
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .background(Tokens.Color.BgSunken)
-                                    .padding(horizontal = 7.dp, vertical = 2.dp),
-                            ) {
+                            if (installedTag != null) {
                                 MixText(
-                                    "${spec.badge} · ${spec.approxSizeLabel}",
-                                    color = Tokens.Color.TextSecondary,
-                                    fontSize = 10.5.sp,
-                                )
-                            }
-                            if (installed) {
-                                MixText(
-                                    "已安装 (${DownloadManager.formatBytes(fsState.installedBytesByModel[spec.id] ?: 0L)})",
+                                    installedTag,
                                     color = Tokens.Color.AccentText,
                                     fontSize = 11.sp,
                                 )
@@ -287,59 +279,86 @@ internal fun UpscaleSettingsCard(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        if (installed) {
+                        val modelBusy = busy || uninstallingModel == spec.id
+                        if (hasFiles) {
                             SettingsButton(
                                 danger = true,
-                                enabled = !busy,
+                                enabled = !modelBusy,
                                 onClick = {
                                     confirm("卸载「${spec.title}」模型文件？") {
+                                        uninstallingModel = spec.id
                                         scope.launch {
-                                            val res = MangaUpscalePluginManager.uninstallModel(spec.id)
-                                            refreshTick++
-                                            res.onSuccess { freed ->
-                                                if (settings.model == spec.id) {
-                                                    val fallback = UpscaleModelId.entries.firstOrNull {
-                                                        it != spec.id && MangaUpscalePluginManager.isModelInstalled(it)
+                                            try {
+                                                val res = MangaUpscalePluginManager.uninstallModel(spec.id)
+                                                refreshTick++
+                                                onStorageChanged()
+                                                res.onSuccess { freed ->
+                                                    val latest = MangaUpscaleStore.settings.value
+                                                    if (latest.model == spec.id) {
+                                                        val fallback = withContext(Dispatchers.IO) {
+                                                            UpscaleModelId.entries.firstOrNull {
+                                                                it != spec.id && MangaUpscalePluginManager.isModelReady(it)
+                                                            }
+                                                        }
+                                                        updateSettings(
+                                                            if (fallback != null) latest.copy(model = fallback)
+                                                            else latest.copy(enabled = false),
+                                                        )
                                                     }
-                                                    updateSettings(
-                                                        if (fallback != null) settings.copy(model = fallback)
-                                                        else settings.copy(enabled = false),
-                                                    )
+                                                    say("已卸载 ${spec.title}（释放 ${DownloadManager.formatBytes(freed)}）", false)
+                                                }.onFailure { err ->
+                                                    say("卸载失败：${err.message}", true)
                                                 }
-                                                say("已卸载 ${spec.title}（释放 ${DownloadManager.formatBytes(freed)}）", false)
-                                            }.onFailure { err ->
-                                                say("卸载失败：${err.message}", true)
+                                            } finally {
+                                                if (uninstallingModel == spec.id) uninstallingModel = null
                                             }
                                         }
                                     }
                                 },
                             ) {
-                                MixText("卸载", color = Tokens.Color.Danger, fontSize = 12.sp)
-                            }
-                        } else {
-                            SettingsButton(
-                                primary = true,
-                                enabled = !busy,
-                                onClick = {
-                                    scope.launch {
-                                        val res = MangaUpscalePluginManager.downloadModel(
-                                            modelId = spec.id,
-                                            mirror = settings.downloadMirror,
-                                        )
-                                        refreshTick++
-                                        res.onSuccess {
-                                            say("已下载 ${spec.title}", false)
-                                        }.onFailure { err ->
-                                            say("下载失败：${err.message}", true)
-                                        }
-                                    }
-                                },
-                            ) {
                                 MixText(
-                                    if (busy) "下载中…" else "下载",
-                                    color = Tokens.Color.OnAccent,
+                                    if (uninstallingModel == spec.id) "卸载中…" else "卸载",
                                     fontSize = 12.sp,
                                 )
+                            }
+                        } else if (!runtimeReady && !(spec.id == UpscaleModelId.REAL_CUGAN_2X && fsState.canDownloadVulkanStandalone)) {
+                            SettingsButton(
+                                onClick = onOpenComponents,
+                            ) {
+                                MixText("需推理底座", fontSize = 12.sp)
+                            }
+                        } else {
+                            if (busy) {
+                                SettingsButton(
+                                    danger = true,
+                                    onClick = { MangaUpscalePluginManager.cancelDownload(spec.id) },
+                                ) {
+                                    MixText("取消", fontSize = 12.sp)
+                                }
+                            } else {
+                                SettingsButton(
+                                    primary = true,
+                                    enabled = !modelBusy,
+                                    onClick = {
+                                        MangaUpscalePluginManager.startDownloadModel(
+                                            modelId = spec.id,
+                                            mirror = downloadMirror,
+                                            onFinished = { res ->
+                                                refreshTick++
+                                                onStorageChanged()
+                                                res.onSuccess {
+                                                    say("已下载 ${spec.title}", false)
+                                                }.onFailure { err ->
+                                                    if (err !is kotlinx.coroutines.CancellationException) {
+                                                        say("下载失败：${err.message}", true)
+                                                    }
+                                                }
+                                            },
+                                        )
+                                    },
+                                ) {
+                                    MixText("下载", fontSize = 12.sp)
+                                }
                             }
                         }
                     }

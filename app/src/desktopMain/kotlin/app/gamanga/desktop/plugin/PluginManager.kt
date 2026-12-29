@@ -8,13 +8,17 @@ import app.gamanga.desktop.source.SourceAdapter
 import app.gamanga.desktop.source.SourceGuardRegistry
 import app.gamanga.desktop.source.SourceRegistry
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -884,6 +888,37 @@ class PluginManagerEngine(
         }
     }
 
+    private val updateScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val _updatingPluginIds = MutableStateFlow<Set<String>>(emptySet())
+    val updatingPluginIds: StateFlow<Set<String>> = _updatingPluginIds.asStateFlow()
+
+    /** 在管理器级持久作用域内更新已安装脚本插件，避免切设置页或主导航时中断下载。 */
+    fun startUpdatePlugin(
+        key: String,
+        action: suspend () -> InstalledPluginRecord,
+        onFinished: ((Result<InstalledPluginRecord>) -> Unit)? = null,
+    ): Boolean {
+        var acquired = false
+        _updatingPluginIds.update { cur ->
+            if (key in cur) cur else {
+                acquired = true
+                cur + key
+            }
+        }
+        if (!acquired) return false
+        updateScope.launch {
+            val res = runCatching { action() }
+            _updatingPluginIds.update { it - key }
+            if (onFinished != null) {
+                try {
+                    withContext(Dispatchers.Main) { onFinished(res) }
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        return true
+    }
+
     /** 从远程仓库条目下载脚本并校验安装。 */
     suspend fun installFromRepository(entry: PluginRepositoryEntry): InstalledPluginRecord = withContext(Dispatchers.IO) {
         val safeScriptUrl = PluginSandboxPolicy.validateOutboundHttpUrl(
@@ -1665,6 +1700,14 @@ object PluginManager {
     val availableUpdates: StateFlow<Map<String, PluginRepositoryEntry>> get() = engine.availableUpdates
 
     val lifecycleState: StateFlow<PluginLifecycleState> get() = engine.lifecycleState
+
+    val updatingPluginIds: StateFlow<Set<String>> get() = engine.updatingPluginIds
+
+    fun startUpdatePlugin(
+        key: String,
+        action: suspend () -> InstalledPluginRecord,
+        onFinished: ((Result<InstalledPluginRecord>) -> Unit)? = null,
+    ): Boolean = engine.startUpdatePlugin(key, action, onFinished)
 
     fun beginStartupLoad() = engine.beginStartupLoad()
 

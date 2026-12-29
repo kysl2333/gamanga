@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -29,11 +28,12 @@ import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asSkiaBitmap
 import androidx.compose.ui.graphics.asSkiaColorFilter
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.skiaCanvas
 import androidx.compose.ui.graphics.toComposeImageBitmap
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -71,14 +71,11 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
-import java.lang.ref.WeakReference
-import java.util.concurrent.ConcurrentHashMap
 
 /**
  * 网络图片（封面 / 漫画页）。
@@ -125,7 +122,7 @@ fun RemoteImage(
     maxDecodeSide: Int = DECODE_MAX_SIDE,
     /** 超长条漫启用纵向分片解码与拼接，保持原图清晰度。 */
     allowVerticalTiling: Boolean = false,
-    /** 解码后允许的最大总像素；传入 [app.gamanga.desktop.model.READER_DISPLAY_MAX_PIXELS] 可抑制超大原图内存膨胀。 */
+    /** 解码后允许的最大总像素；单/双页传 [ImageCache.readerDisplayMaxPixels]，条漫传 [ImageCache.readerVerticalMaxPixels]（或 `readerDisplayMaxPixelsFor(verticalMode)`）。 */
     maxDecodePixels: Long = DECODE_MAX_PIXELS,
     /** 可选画面滤镜（亮度/对比度/护眼/反色）。 */
     colorFilter: androidx.compose.ui.graphics.ColorFilter? = null,
@@ -151,12 +148,16 @@ fun RemoteImage(
     mediaAccess: MediaAccess = MediaAccess.REMOTE_HTTP_ONLY,
     /** 可选外部重试拦截器（如发现页单张封面重试需先重新走 CoverCache.resolve(forceRefresh=true)）。 */
     onRetryRequest: (() -> Unit)? = null,
+    /** 外层 graphicsLayer 施加的稳定缩放倍率（如阅读器单/双页 1.0x 固定布局 + 矩阵缩放），用于按真实物理像素决策烘焙与抗摩尔纹阈值。 */
+    renderScaleMultiplier: Float = 1f,
+    /** 绘制期实时读取外层 graphicsLayer 缩放倍率，缩放首帧即可零重组跳过旧倍率烘焙并直出原图。 */
+    liveRenderScaleProvider: (() -> Float)? = null,
 ) {
-    val applyAntiMoire = antiMoireMode.isEnabled &&
-        !RenderBackend.softwareRenderActive &&
-        (antiMoireMode.forceWithUpscale || upscaleModel == null)
-    val sourcesGeneration by app.gamanga.desktop.source.Sources.generation.collectAsState()
-    val effectiveGen = if (mediaAccess == MediaAccess.TRUSTED_LOCAL) 0L else sourcesGeneration
+    val effectiveGen = if (mediaAccess == MediaAccess.TRUSTED_LOCAL) {
+        0L
+    } else {
+        app.gamanga.desktop.source.Sources.generation.collectAsState().value
+    }
     // CONSTRAINT: state 必须按 (url, headers, mediaAccess, maxDecodeSide, maxDecodePixels, allowVerticalTiling, effectiveGen) 重建，避免换页、切档位或重建源配置后复用旧位图。
     val cached = remember(url, headers, mediaAccess, maxDecodeSide, maxDecodePixels, allowVerticalTiling, effectiveGen) {
         if (allowVerticalTiling) ImageCache.peekTiles(url, headers, maxDecodeSide, maxDecodePixels, allowVerticalTiling = true, mediaAccess = mediaAccess)
@@ -283,6 +284,11 @@ fun RemoteImage(
         }
     }
     val loaded = upscaledPayload ?: payload
+    val upscaledActive = upscaledPayload != null
+    val applyAntiMoire = antiMoireMode.isEnabled &&
+        !RenderBackend.softwareRenderActive &&
+        (antiMoireMode.forceWithUpscale || upscaleModel == null) &&
+        (antiMoireMode == app.gamanga.desktop.model.AntiMoireMode.FORCE || loaded?.isMonochrome != false)
     val effectiveCrop = remember(cropSettings) {
         cropSettings?.let(::resolveEffectiveCrop)
     }
@@ -298,17 +304,18 @@ fun RemoteImage(
     } else {
         croppedRatio
     }
-    // 120ms 静默宽限期：本地 SSD 缩略图 / 已缓存图片通常在 1–30ms 内解码完成，避免每张卡片启动时闪出转圈图标。
+    // 120ms 静默宽限期：仅在真正处于未命中加载态时挂载协程，避免缓存命中图与超分替换白启停协程。
+    val pendingLoad = url != null && loaded == null && !finished
     var showSpinner by remember(url, headers, mediaAccess, maxDecodeSide, maxDecodePixels, allowVerticalTiling, effectiveGen) {
         mutableStateOf(false)
     }
-    LaunchedEffect(url, loaded, finished) {
-        if (url != null && loaded == null && !finished) {
+    if (pendingLoad) {
+        LaunchedEffect(url, effectiveGen) {
             kotlinx.coroutines.delay(120L)
             showSpinner = true
-        } else {
-            showSpinner = false
         }
+    } else if (showSpinner) {
+        showSpinner = false
     }
     Box(
         modifier
@@ -322,8 +329,13 @@ fun RemoteImage(
             )
             .background(Tokens.Color.ImagePlaceholder)
     ) {
+        val useCustomCanvas = applyAntiMoire || effectiveCrop != null || normalizedRotation != 0
+        val useSkiaReaderCanvas = useCustomCanvas ||
+            dynamicRatio ||
+            allowVerticalTiling ||
+            maxDecodeSide > ImageCache.COVER_MAX_SIDE
         when {
-            loaded != null && loaded.tiles.size == 1 && !applyAntiMoire && effectiveCrop == null && normalizedRotation == 0 -> Image(
+            loaded != null && loaded.tiles.size == 1 && !useSkiaReaderCanvas -> Image(
                 loaded.primary,
                 contentDescription,
                 Modifier.fillMaxSize(),
@@ -332,7 +344,7 @@ fun RemoteImage(
                 filterQuality = filterQuality,
                 colorFilter = colorFilter,
             )
-            loaded != null && loaded.tiles.size == 1 && (applyAntiMoire || effectiveCrop != null || normalizedRotation != 0) -> CroppedImageCanvas(
+            loaded != null && loaded.tiles.size == 1 && useSkiaReaderCanvas -> CroppedImageCanvas(
                 image = loaded.primary,
                 crop = effectiveCrop ?: CropRect.FULL,
                 contentScale = contentScale,
@@ -341,6 +353,9 @@ fun RemoteImage(
                 rotationDegrees = normalizedRotation,
                 alignment = alignment,
                 antiMoire = applyAntiMoire,
+                upscaleActive = upscaledActive,
+                renderScaleMultiplier = renderScaleMultiplier,
+                liveRenderScaleProvider = liveRenderScaleProvider,
                 modifier = Modifier.fillMaxSize(),
             )
             loaded != null && loaded.tiles.isNotEmpty() && effectiveCrop == null && quarterTurn -> Row(
@@ -356,6 +371,9 @@ fun RemoteImage(
                         colorFilter = colorFilter,
                         rotationDegrees = normalizedRotation,
                         antiMoire = applyAntiMoire,
+                        upscaleActive = upscaledActive,
+                        renderScaleMultiplier = renderScaleMultiplier,
+                        liveRenderScaleProvider = liveRenderScaleProvider,
                         modifier = Modifier
                             .fillMaxHeight()
                             .weight(tile.height.toFloat().coerceAtLeast(1f)),
@@ -363,10 +381,12 @@ fun RemoteImage(
                 }
             }
             loaded != null && loaded.tiles.isNotEmpty() && effectiveCrop == null -> Column(
-                Modifier.fillMaxSize().graphicsLayer { rotationZ = normalizedRotation.toFloat() },
+                Modifier.fillMaxSize().then(
+                    if (normalizedRotation != 0) Modifier.graphicsLayer { rotationZ = normalizedRotation.toFloat() } else Modifier,
+                ),
             ) {
                 loaded.tiles.forEachIndexed { idx, tile ->
-                    if (!applyAntiMoire) {
+                    if (!useSkiaReaderCanvas) {
                         Image(
                             tile,
                             if (idx == 0) contentDescription else null,
@@ -382,7 +402,10 @@ fun RemoteImage(
                             contentScale = ContentScale.FillBounds,
                             filterQuality = filterQuality,
                             colorFilter = colorFilter,
-                            antiMoire = true,
+                            antiMoire = applyAntiMoire,
+                            upscaleActive = upscaledActive,
+                            renderScaleMultiplier = renderScaleMultiplier,
+                            liveRenderScaleProvider = liveRenderScaleProvider,
                             modifier = Modifier.fillMaxWidth().weight(tile.height.toFloat().coerceAtLeast(1f)),
                         )
                     }
@@ -424,6 +447,9 @@ fun RemoteImage(
                                 colorFilter = colorFilter,
                                 rotationDegrees = normalizedRotation,
                                 antiMoire = applyAntiMoire,
+                                upscaleActive = upscaledActive,
+                                renderScaleMultiplier = renderScaleMultiplier,
+                                liveRenderScaleProvider = liveRenderScaleProvider,
                                 modifier = Modifier
                                     .fillMaxHeight()
                                     .weight(weight),
@@ -432,7 +458,9 @@ fun RemoteImage(
                     }
                 } else {
                     Column(
-                        Modifier.fillMaxSize().graphicsLayer { rotationZ = normalizedRotation.toFloat() },
+                        Modifier.fillMaxSize().then(
+                            if (normalizedRotation != 0) Modifier.graphicsLayer { rotationZ = normalizedRotation.toFloat() } else Modifier,
+                        ),
                     ) {
                         sliceEntries.forEach { (tile, tileCrop, weight) ->
                             CroppedImageCanvas(
@@ -442,6 +470,9 @@ fun RemoteImage(
                                 filterQuality = filterQuality,
                                 colorFilter = colorFilter,
                                 antiMoire = applyAntiMoire,
+                                upscaleActive = upscaledActive,
+                                renderScaleMultiplier = renderScaleMultiplier,
+                                liveRenderScaleProvider = liveRenderScaleProvider,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .weight(weight),
@@ -481,33 +512,68 @@ fun RemoteImage(
     }
 }
 
-private data class CropRenderGeometry(
+private val READER_MIPMAP_LINEAR = org.jetbrains.skia.FilterMipmap(
+    org.jetbrains.skia.FilterMode.LINEAR,
+    org.jetbrains.skia.MipmapMode.LINEAR,
+)
+private val readerDrawPaint = ThreadLocal.withInitial {
+    org.jetbrains.skia.Paint().apply { isAntiAlias = true }
+}
+
+/**
+ * 阅读器自适应 Skia 采样策略（全程保持锐利一致性，不按交互态降画质）：
+ * - 1:1（误差 <0.008）直出 `SamplingMode.DEFAULT` 原像素；
+ * - `< 0.55×` 深度缩小走硬件三线性 Mipmap（遵循 Skia 官方缩小建议）；
+ * - 其余倍率（含所有放大）统一走锐利 `SamplingMode.CATMULL_ROM`。
+ */
+internal fun resolveReaderSamplingMode(
+    renderScale: Float,
+    @Suppress("UNUSED_PARAMETER") isInteracting: Boolean,
+    filterQuality: FilterQuality,
+): org.jetbrains.skia.SamplingMode {
+    if (filterQuality == FilterQuality.None) return org.jetbrains.skia.SamplingMode.DEFAULT
+    if (filterQuality == FilterQuality.Low) return org.jetbrains.skia.SamplingMode.LINEAR
+    if (renderScale.isFinite() && renderScale > 0f) {
+        if (kotlin.math.abs(renderScale - 1f) < 0.008f) return org.jetbrains.skia.SamplingMode.DEFAULT
+        if (renderScale < app.gamanga.desktop.ui.reader.READER_MIPMAP_SCALE_THRESHOLD) return READER_MIPMAP_LINEAR
+    }
+    return org.jetbrains.skia.SamplingMode.CATMULL_ROM
+}
+
+internal data class CropRenderGeometry(
     val sx: Int,
     val sy: Int,
     val sw: Int,
     val sh: Int,
     val dstW: Int,
     val dstH: Int,
+    val physW: Int,
+    val physH: Int,
     val rot: Int,
     val quarterTurn: Boolean,
+    val renderScale: Float,
     val tapRadius: Float,
 )
 
-private fun computeCropRenderGeometry(
-    image: ImageBitmap,
+internal fun computeCropRenderGeometry(
+    imageWidth: Int,
+    imageHeight: Int,
     crop: CropRect,
     contentScale: ContentScale,
     rotationDegrees: Int,
     antiMoire: Boolean,
     cw: Float,
     ch: Float,
+    scaleMultiplier: Float = 1f,
+    upscaleActive: Boolean = false,
 ): CropRenderGeometry? {
-    if (cw <= 0f || ch <= 0f || image.width <= 0 || image.height <= 0) return null
+    if (cw <= 0f || ch <= 0f || imageWidth <= 0 || imageHeight <= 0) return null
+    val safeScale = if (scaleMultiplier.isFinite() && scaleMultiplier > 0f) scaleMultiplier else 1f
     // 向内取整（ceil 起点、floor 终点），防止缩放重采样把裁切框外 1px 白边混入边缘形成细白线
-    val sx = ceil(crop.left * image.width).toInt().coerceIn(0, image.width - 1)
-    val sy = ceil(crop.top * image.height).toInt().coerceIn(0, image.height - 1)
-    val ex = floor(crop.right * image.width).toInt().coerceIn(sx + 1, image.width)
-    val ey = floor(crop.bottom * image.height).toInt().coerceIn(sy + 1, image.height)
+    val sx = ceil(crop.left * imageWidth).toInt().coerceIn(0, imageWidth - 1)
+    val sy = ceil(crop.top * imageHeight).toInt().coerceIn(0, imageHeight - 1)
+    val ex = floor(crop.right * imageWidth).toInt().coerceIn(sx + 1, imageWidth)
+    val ey = floor(crop.bottom * imageHeight).toInt().coerceIn(sy + 1, imageHeight)
     val sw = (ex - sx).coerceAtLeast(1)
     val sh = (ey - sy).coerceAtLeast(1)
     val rot = ((rotationDegrees % 360) + 360) % 360
@@ -525,7 +591,9 @@ private fun computeCropRenderGeometry(
             (sw * scale).roundToInt().coerceAtLeast(1) to (sh * scale).roundToInt().coerceAtLeast(1)
         }
     }
-    val renderScale = minOf(dstW.toFloat() / sw.toFloat(), dstH.toFloat() / sh.toFloat())
+    val physW = (dstW * safeScale).roundToInt().coerceAtLeast(1)
+    val physH = (dstH * safeScale).roundToInt().coerceAtLeast(1)
+    val renderScale = minOf(physW.toFloat() / sw.toFloat(), physH.toFloat() / sh.toFloat())
     val tapRadius = if (
         app.gamanga.desktop.ui.reader.shouldApplyAntiMoire(
             enabled = antiMoire,
@@ -533,152 +601,11 @@ private fun computeCropRenderGeometry(
             renderScale = renderScale,
         )
     ) {
-        app.gamanga.desktop.ui.reader.computeAntiMoireTapRadiusPx(renderScale)
+        app.gamanga.desktop.ui.reader.computeAntiMoireTapRadiusPx(renderScale, upscaleActive = upscaleActive)
     } else {
         0f
     }
-    return CropRenderGeometry(sx, sy, sw, sh, dstW, dstH, rot, quarterTurn, tapRadius)
-}
-
-private data class ViewportBakeKey(
-    val sourceIdentity: Int,
-    val sourceW: Int,
-    val sourceH: Int,
-    val sx: Int,
-    val sy: Int,
-    val sw: Int,
-    val sh: Int,
-    val dstW: Int,
-    val dstH: Int,
-    val filterQuality: FilterQuality,
-    val colorFilter: androidx.compose.ui.graphics.ColorFilter?,
-    val tapRadiusBits: Int,
-)
-
-private class ViewportBakeEntry(
-    val sourceRef: WeakReference<ImageBitmap>,
-    val baked: ImageBitmap,
-    val bytes: Long,
-)
-
-// CONSTRAINT: 阅读器静态阅读或叠加 HUD/AI 翻译胶囊动效时，每帧对整页高清漫画执行 16-tap Mitchell 双三次采样
-// 或 9-tap SkSL 抗摩尔纹着色器会把核显 GPU 长期推高；在窗口/缩放稳定后于后台线程 CPU 一次性烘焙 1:1 物理像素位图，
-// 渲染期退化为 1-tap FilterQuality.None 直拷，实现静态与叠层交互期近 0% 纹理重采样开销。
-private object ViewportPageBakeCache {
-    private const val MAX_ENTRIES = 12
-    private const val MAX_BYTES = 96L * 1024L * 1024L
-    private const val MIN_BAKE_SIDE = 128
-    private const val MAX_BAKE_SIDE = 3840
-    private const val MAX_BAKE_PIXELS = 8_000_000L
-
-    // CONSTRAINT: 限制离屏烘焙并发为 2，避免条漫多页/窗口 resize 稳定瞬间打满共享 Dispatchers.Default 与 RAM 峰值，
-    // 同时防止抢占 MotionPacingClock 帧节拍。
-    val bakeDispatcher = Dispatchers.Default.limitedParallelism(2)
-
-    private val lock = Any()
-    private var totalBytes = 0L
-    private val lru = LinkedHashMap<ViewportBakeKey, ViewportBakeEntry>(16, 0.75f, true)
-
-    fun shouldBake(
-        sw: Int,
-        sh: Int,
-        dstW: Int,
-        dstH: Int,
-        filterQuality: FilterQuality,
-        colorFilter: androidx.compose.ui.graphics.ColorFilter?,
-        tapRadius: Float,
-    ): Boolean {
-        if (dstW < MIN_BAKE_SIDE || dstH < MIN_BAKE_SIDE) return false
-        if (dstW > MAX_BAKE_SIDE || dstH > MAX_BAKE_SIDE) return false
-        if (dstW.toLong() * dstH.toLong() > MAX_BAKE_PIXELS) return false
-        return tapRadius > 0f ||
-            colorFilter != null ||
-            ((filterQuality == FilterQuality.High || filterQuality == FilterQuality.Medium) && (dstW != sw || dstH != sh))
-    }
-
-    fun get(key: ViewportBakeKey, source: ImageBitmap): ImageBitmap? = synchronized(lock) {
-        val entry = lru[key] ?: return null
-        if (entry.sourceRef.get() === source) {
-            entry.baked
-        } else {
-            lru.remove(key)?.let { totalBytes -= it.bytes }
-            null
-        }
-    }
-
-    fun bakeAndPut(
-        key: ViewportBakeKey,
-        source: ImageBitmap,
-        tapRadius: Float,
-    ): ImageBitmap? {
-        get(key, source)?.let { return it }
-        val baked = runCatching {
-            org.jetbrains.skia.Surface.makeRasterN32Premul(key.dstW, key.dstH).use { surface ->
-                val canvas = surface.canvas
-                canvas.clear(0)
-                val drewShader = tapRadius > 0f && app.gamanga.desktop.ui.reader.AntiMoireShader.renderToSkiaCanvas(
-                    canvas = canvas,
-                    image = source,
-                    sx = key.sx,
-                    sy = key.sy,
-                    sw = key.sw,
-                    sh = key.sh,
-                    dstX = 0,
-                    dstY = 0,
-                    dstW = key.dstW,
-                    dstH = key.dstH,
-                    tapRadius = tapRadius,
-                    colorFilter = key.colorFilter,
-                )
-                if (!drewShader) {
-                    val sampling = when (key.filterQuality) {
-                        FilterQuality.High -> org.jetbrains.skia.SamplingMode.MITCHELL
-                        FilterQuality.Medium, FilterQuality.Low -> org.jetbrains.skia.SamplingMode.LINEAR
-                        else -> org.jetbrains.skia.SamplingMode.DEFAULT
-                    }
-                    org.jetbrains.skia.Image.makeFromBitmap(source.asSkiaBitmap()).use { skiaImg ->
-                        org.jetbrains.skia.Paint().use { paint ->
-                            paint.isAntiAlias = true
-                            key.colorFilter?.asSkiaColorFilter()?.let { paint.colorFilter = it }
-                            canvas.drawImageRect(
-                                image = skiaImg,
-                                src = org.jetbrains.skia.Rect.makeXYWH(
-                                    key.sx.toFloat(),
-                                    key.sy.toFloat(),
-                                    key.sw.toFloat(),
-                                    key.sh.toFloat(),
-                                ),
-                                dst = org.jetbrains.skia.Rect.makeXYWH(
-                                    0f,
-                                    0f,
-                                    key.dstW.toFloat(),
-                                    key.dstH.toFloat(),
-                                ),
-                                samplingMode = sampling,
-                                paint = paint,
-                                strict = true,
-                            )
-                        }
-                    }
-                }
-                surface.makeImageSnapshot().use { it.toComposeImageBitmap() }
-            }
-        }.getOrNull() ?: return null
-
-        val bytes = key.dstW.toLong() * key.dstH.toLong() * 4L
-        synchronized(lock) {
-            lru.remove(key)?.let { totalBytes -= it.bytes }
-            lru[key] = ViewportBakeEntry(WeakReference(source), baked, bytes)
-            totalBytes += bytes
-            val iter = lru.entries.iterator()
-            while (iter.hasNext() && (lru.size > MAX_ENTRIES || totalBytes > MAX_BYTES)) {
-                val eldest = iter.next()
-                totalBytes -= eldest.value.bytes
-                iter.remove()
-            }
-        }
-        return baked
-    }
+    return CropRenderGeometry(sx, sy, sw, sh, dstW, dstH, physW, physH, rot, quarterTurn, renderScale, tapRadius)
 }
 
 @Composable
@@ -691,6 +618,9 @@ private fun CroppedImageCanvas(
     rotationDegrees: Int = 0,
     alignment: Alignment = Alignment.Center,
     antiMoire: Boolean = false,
+    upscaleActive: Boolean = false,
+    renderScaleMultiplier: Float = 1f,
+    liveRenderScaleProvider: (() -> Float)? = null,
     modifier: Modifier = Modifier,
 ) {
     val cachedAntiMoireTexture = remember(image, antiMoire) {
@@ -699,71 +629,46 @@ private fun CroppedImageCanvas(
     androidx.compose.runtime.DisposableEffect(cachedAntiMoireTexture) {
         onDispose { cachedAntiMoireTexture?.close() }
     }
-
-    var canvasSize by remember { mutableStateOf(IntSize.Zero) }
-    val bakeSpec = remember(image, crop, contentScale, filterQuality, colorFilter, rotationDegrees, antiMoire, canvasSize) {
-        val geom = computeCropRenderGeometry(
-            image = image,
-            crop = crop,
-            contentScale = contentScale,
-            rotationDegrees = rotationDegrees,
-            antiMoire = antiMoire,
-            cw = canvasSize.width.toFloat(),
-            ch = canvasSize.height.toFloat(),
-        ) ?: return@remember null
-        if (ViewportPageBakeCache.shouldBake(geom.sw, geom.sh, geom.dstW, geom.dstH, filterQuality, colorFilter, geom.tapRadius)) {
-            ViewportBakeKey(
-                sourceIdentity = System.identityHashCode(image),
-                sourceW = image.width,
-                sourceH = image.height,
-                sx = geom.sx,
-                sy = geom.sy,
-                sw = geom.sw,
-                sh = geom.sh,
-                dstW = geom.dstW,
-                dstH = geom.dstH,
-                filterQuality = filterQuality,
-                colorFilter = colorFilter,
-                tapRadiusBits = geom.tapRadius.toRawBits(),
-            ) to geom.tapRadius
+    // CONSTRAINT: 未启用抗摩尔纹时独立缓存一份 Skia Image；启用时直接复用 AntiMoireTexture.skiaImage，避免双重分配与重复 close。
+    val ownedSkiaImage = remember(image, cachedAntiMoireTexture) {
+        if (cachedAntiMoireTexture == null) {
+            runCatching {
+                val bmp = image.asSkiaBitmap()
+                if (!bmp.isImmutable) bmp.setImmutable()
+                org.jetbrains.skia.Image.makeFromBitmap(bmp)
+            }.getOrNull()
         } else {
             null
         }
     }
-
-    var bakedPair by remember(image) { mutableStateOf<Pair<ViewportBakeKey, ImageBitmap>?>(null) }
-    LaunchedEffect(bakeSpec) {
-        val spec = bakeSpec ?: run {
-            bakedPair = null
-            return@LaunchedEffect
-        }
-        val (key, tapRadius) = spec
-        ViewportPageBakeCache.get(key, image)?.let { hit ->
-            bakedPair = key to hit
-            return@LaunchedEffect
-        }
-        // 缩放或窗口拖拽过程中跳过中间尺寸烘焙，稳定 120ms 后再在限流后台 CPU 线程一次性烘焙 1:1 位图
-        delay(120L)
-        val baked = withContext(ViewportPageBakeCache.bakeDispatcher) {
-            currentCoroutineContext().ensureActive()
-            ViewportPageBakeCache.bakeAndPut(key, image, tapRadius)
-        }
-        if (baked != null) {
-            bakedPair = key to baked
-        }
+    androidx.compose.runtime.DisposableEffect(ownedSkiaImage) {
+        onDispose { ownedSkiaImage?.let { runCatching { it.close() } } }
     }
 
-    Canvas(modifier.onSizeChanged { if (canvasSize != it) canvasSize = it }) {
+    val safeSettledZoom = if (renderScaleMultiplier.isFinite() && renderScaleMultiplier > 0f) {
+        renderScaleMultiplier
+    } else {
+        1f
+    }
+
+    // CONSTRAINT: 单一零重组 Draw-phase Skia 直绘管线：仅在 Canvas 绘制回调读取 liveZoom，
+    // 全程保持锐利 Catmull-Rom / 1:1 原像素 / <0.55× 三线性 Mipmap 与 9-tap 抗摩尔纹不降级。
+    Canvas(modifier) {
         val cw = size.width
         val ch = size.height
+        val rawLiveZoom = liveRenderScaleProvider?.invoke() ?: safeSettledZoom
+        val liveZoom = if (rawLiveZoom.isFinite() && rawLiveZoom > 0f) rawLiveZoom else safeSettledZoom
         val geom = computeCropRenderGeometry(
-            image = image,
+            imageWidth = image.width,
+            imageHeight = image.height,
             crop = crop,
             contentScale = contentScale,
             rotationDegrees = rotationDegrees,
             antiMoire = antiMoire,
             cw = cw,
             ch = ch,
+            scaleMultiplier = liveZoom,
+            upscaleActive = upscaleActive,
         ) ?: return@Canvas
         val dstX = ((cw - geom.dstW) / 2f).roundToInt()
         val dstY = ((ch - geom.dstH) / 2f).roundToInt()
@@ -777,34 +682,69 @@ private fun CroppedImageCanvas(
             if (shiftX != 0f) translate(left = shiftX)
             if (geom.rot != 0) rotate(geom.rot.toFloat(), pivot = Offset(cw / 2f, ch / 2f))
         }) {
-            val activeBaked = bakedPair?.let { (k, bmp) ->
-                if (k == bakeSpec?.first && bmp.width == geom.dstW && bmp.height == geom.dstH) bmp else null
-            }
-            if (activeBaked != null) {
-                drawImage(
-                    image = activeBaked,
-                    dstOffset = IntOffset(dstX, dstY),
-                    dstSize = IntSize(geom.dstW, geom.dstH),
-                    filterQuality = FilterQuality.None,
-                    colorFilter = null,
-                )
+            val antiMoireStrength = if (geom.tapRadius > 0f) {
+                app.gamanga.desktop.ui.reader.computeAntiMoireBlendStrength(geom.renderScale)
             } else {
-                val drewShader = geom.tapRadius > 0f && app.gamanga.desktop.ui.reader.AntiMoireShader.drawFiltered(
-                    scope = this,
-                    image = image,
-                    sx = geom.sx,
-                    sy = geom.sy,
-                    sw = geom.sw,
-                    sh = geom.sh,
-                    dstX = dstX,
-                    dstY = dstY,
-                    dstW = geom.dstW,
-                    dstH = geom.dstH,
-                    tapRadius = geom.tapRadius,
-                    colorFilter = colorFilter,
-                    cachedTexture = cachedAntiMoireTexture,
+                0f
+            }
+            val drewShader = antiMoireStrength > 0f && app.gamanga.desktop.ui.reader.AntiMoireShader.drawFiltered(
+                scope = this,
+                image = image,
+                sx = geom.sx,
+                sy = geom.sy,
+                sw = geom.sw,
+                sh = geom.sh,
+                dstX = dstX,
+                dstY = dstY,
+                dstW = geom.dstW,
+                dstH = geom.dstH,
+                tapRadius = geom.tapRadius,
+                strength = antiMoireStrength,
+                colorFilter = colorFilter,
+                cachedTexture = cachedAntiMoireTexture,
+                renderScale = geom.renderScale,
+            )
+            if (!drewShader) {
+                val activeSkiaImg = cachedAntiMoireTexture?.takeIf { !it.isClosed }?.skiaImage
+                    ?: ownedSkiaImage?.takeIf { !it.isClosed }
+                val samplingMode = resolveReaderSamplingMode(
+                    renderScale = geom.renderScale,
+                    isInteracting = false,
+                    filterQuality = filterQuality,
                 )
-                if (!drewShader) {
+                var drewDirect = false
+                if (activeSkiaImg != null) {
+                    drawIntoCanvas { canvas ->
+                        val paint = readerDrawPaint.get()
+                        if (!paint.isClosed) {
+                            paint.colorFilter = colorFilter?.asSkiaColorFilter()
+                            try {
+                                canvas.skiaCanvas.drawImageRect(
+                                    activeSkiaImg,
+                                    org.jetbrains.skia.Rect.makeXYWH(
+                                        geom.sx.toFloat(),
+                                        geom.sy.toFloat(),
+                                        geom.sw.toFloat(),
+                                        geom.sh.toFloat(),
+                                    ),
+                                    org.jetbrains.skia.Rect.makeXYWH(
+                                        dstX.toFloat(),
+                                        dstY.toFloat(),
+                                        geom.dstW.toFloat(),
+                                        geom.dstH.toFloat(),
+                                    ),
+                                    samplingMode,
+                                    paint,
+                                    true,
+                                )
+                                drewDirect = true
+                            } finally {
+                                paint.colorFilter = null
+                            }
+                        }
+                    }
+                }
+                if (!drewDirect) {
                     drawImage(
                         image = image,
                         srcOffset = IntOffset(geom.sx, geom.sy),
@@ -882,7 +822,19 @@ internal data class PageBitmapPayload(
     val cappedByBudget: Boolean = false,
     /** 为 true 表示此单图未经过条漫切片检查（如在单/双页模式下按降采样预算解码），切到条漫模式时可能需要重解切片。 */
     val needsVerticalTileRecheck: Boolean = false,
+    /** 是否为黑白/灰阶页（解码期一次性检测）；彩色条漫/彩页在 AUTO 抗摩尔纹模式下跳过 SKSL 着色器。 */
+    val isMonochrome: Boolean = true,
 ) {
+    init {
+        // CONSTRAINT: 解码期统一锁定不可变标记，使 Skia 共享像素零拷贝命中 GrResourceCache GPU 纹理缓存。
+        tiles.forEach { bmp ->
+            runCatching {
+                val skiaBmp = bmp.asSkiaBitmap()
+                if (!skiaBmp.isImmutable) skiaBmp.setImmutable()
+            }
+        }
+    }
+
     val primary: ImageBitmap get() = tiles.first()
     val totalWidth: Int get() = tiles.firstOrNull()?.width ?: 0
     val totalHeight: Int get() = tiles.sumOf { it.height }
@@ -926,33 +878,55 @@ object ImageCache {
         val gib = 1024L * 1024L * 1024L
         val mib = 1024L * 1024L
         return when {
-            (totalSystemRamBytes in 1L..(8L * gib)) || cpuCores <= 4 ->
+            (totalSystemRamBytes in 1L..(9L * gib)) || cpuCores <= 4 ->
                 AdaptivePagePoolConfig(
-                    pageBudgetBytes = 84L * mib,
-                    foregroundPermits = 3,
+                    pageBudgetBytes = 144L * mib,
+                    foregroundPermits = 2,
                     prefetchPermits = 1,
                 )
-            totalSystemRamBytes > 16L * gib ->
+            totalSystemRamBytes <= 24L * gib ->
                 AdaptivePagePoolConfig(
-                    pageBudgetBytes = 180L * mib,
-                    foregroundPermits = 4,
-                    prefetchPermits = 2,
+                    pageBudgetBytes = 224L * mib,
+                    foregroundPermits = if (cpuCores >= 8) 4 else 3,
+                    // CONSTRAINT: 16GB 统一内存核显机单页 16MP ARGB 约 64MB，保守维持 1 路后台预取避免 4+2 峰值突破 224MiB 池预算。
+                    prefetchPermits = 1,
                 )
             else ->
                 AdaptivePagePoolConfig(
-                    pageBudgetBytes = 120L * mib,
-                    foregroundPermits = 4,
-                    prefetchPermits = 2,
+                    pageBudgetBytes = 320L * mib,
+                    foregroundPermits = if (cpuCores >= 12) 5 else 4,
+                    prefetchPermits = if (cpuCores >= 12) 3 else 2,
                 )
         }
     }
 
+    private val systemRamBytes = queryTotalSystemRamBytes()
+    private val systemCpuCores = Runtime.getRuntime().availableProcessors()
     private val adaptivePoolConfig = computeAdaptivePagePoolConfig(
-        totalSystemRamBytes = queryTotalSystemRamBytes(),
-        cpuCores = Runtime.getRuntime().availableProcessors(),
+        totalSystemRamBytes = systemRamBytes,
+        cpuCores = systemCpuCores,
+    )
+    private val adaptiveDisplayBudget = app.gamanga.desktop.model.computeAdaptiveReaderDisplayBudget(
+        totalSystemRamBytes = systemRamBytes,
+        cpuCores = systemCpuCores,
+    )
+    private val adaptiveVerticalBudget = app.gamanga.desktop.model.computeAdaptiveVerticalDisplayBudget(
+        totalSystemRamBytes = systemRamBytes,
+        cpuCores = systemCpuCores,
     )
 
-    /** 阅读器原图池预算（按本机物理内存与核心数自适应，8 GB/4 核收紧至 84 MB，16 GB+ 放宽至 180 MB）。 */
+    internal val readerDisplayMaxSide: Int = adaptiveDisplayBudget.first
+    internal val readerDisplayMaxPixels: Long = adaptiveDisplayBudget.second
+    internal val readerVerticalMaxSide: Int = adaptiveVerticalBudget.first
+    internal val readerVerticalMaxPixels: Long = adaptiveVerticalBudget.second
+
+    internal fun readerDisplayMaxSideFor(verticalMode: Boolean): Int =
+        if (verticalMode) readerVerticalMaxSide else readerDisplayMaxSide
+
+    internal fun readerDisplayMaxPixelsFor(verticalMode: Boolean): Long =
+        if (verticalMode) readerVerticalMaxPixels else readerDisplayMaxPixels
+
+    /** 阅读器原图池预算（兼顾 CPU SkBitmap 与 GPU 纹理实际约占账面 2.3 倍：<=9 GiB/<=4 核 144 MiB、<=24 GiB 224 MiB、>24 GiB 320 MiB）。 */
     private val PAGE_BUDGET_BYTES = adaptivePoolConfig.pageBudgetBytes
 
     /** 封面缩略图池预算（独立分账，避免被阅读器原图挤出，可装 40+ 张常用封面）。 */
@@ -961,35 +935,56 @@ object ImageCache {
     /** 进度条实时缩略图独立内存池预算（8 MB 封顶，与原图/封面池完全隔离）。 */
     private const val SEEK_THUMB_BUDGET_BYTES = 8L * 1024 * 1024
 
-    private class Pool(val budgetBytes: Long, private val notifyGcOnEvict: Boolean = false) {
+    internal class Pool(
+        val budgetBytes: Long,
+        private val notifyGcOnEvict: Boolean = false,
+        private val gcEvictThresholdBytes: Long = 96L * 1024 * 1024,
+    ) {
         val entries = object : LinkedHashMap<String, PageBitmapPayload>(64, 0.75f, true) {}
         var cachedBytes = 0L
         var evictedSinceGc = 0L
         var clearEpoch = 0L
 
-        fun trimToLocked(target: Long, keep: String? = null) {
+        fun entryUrlOf(key: String): String = key.substringBefore('|')
+
+        fun trimToLocked(target: Long, keep: String? = null, pinnedUrls: Set<String> = emptySet()) {
             val safeTarget = target.coerceAtLeast(0L)
-            val it = entries.entries.iterator()
-            while (cachedBytes > safeTarget && it.hasNext()) {
-                val e = it.next()
-                if (e.key == keep) continue
-                val bytes = e.value.totalBytes
-                cachedBytes -= bytes
-                if (notifyGcOnEvict) evictedSinceGc += bytes
-                it.remove()
+            if (cachedBytes <= safeTarget) return
+            // CONSTRAINT: 两轮淘汰优先驱逐未钉住的冷页，避免条漫缩小时预取把当前屏可见页踢出缓存引发颠簸。
+            if (pinnedUrls.isNotEmpty()) {
+                val it = entries.entries.iterator()
+                while (cachedBytes > safeTarget && it.hasNext()) {
+                    val e = it.next()
+                    if (e.key == keep || entryUrlOf(e.key) in pinnedUrls) continue
+                    val bytes = e.value.totalBytes
+                    cachedBytes -= bytes
+                    if (notifyGcOnEvict) evictedSinceGc += bytes
+                    it.remove()
+                }
+            }
+            if (cachedBytes > safeTarget) {
+                val it = entries.entries.iterator()
+                while (cachedBytes > safeTarget && it.hasNext()) {
+                    val e = it.next()
+                    if (e.key == keep) continue
+                    val bytes = e.value.totalBytes
+                    cachedBytes -= bytes
+                    if (notifyGcOnEvict) evictedSinceGc += bytes
+                    it.remove()
+                }
             }
         }
 
-        fun putLocked(key: String, payload: PageBitmapPayload): Boolean {
+        fun putLocked(key: String, payload: PageBitmapPayload, pinnedUrls: Set<String> = emptySet()): Boolean {
             val incoming = payload.totalBytes
             // CONSTRAINT: 先腾空间再写入，避免峰值达到「预算 + 新图」。
-            trimToLocked(budgetBytes - incoming, keep = key)
+            trimToLocked(budgetBytes - incoming, keep = key, pinnedUrls = pinnedUrls)
             entries.put(key, payload)?.let {
                 cachedBytes -= it.totalBytes
                 if (notifyGcOnEvict) evictedSinceGc += it.totalBytes
             }
             cachedBytes += incoming
-            if (notifyGcOnEvict && evictedSinceGc >= 48L * 1024 * 1024) {
+            if (notifyGcOnEvict && evictedSinceGc >= gcEvictThresholdBytes) {
                 evictedSinceGc = 0L
                 return true
             }
@@ -1004,10 +999,30 @@ object ImageCache {
         }
     }
 
-    // CONSTRAINT: 禁止每次 pagePool 淘汰触发 System.gc()，避免翻页时 STW 卡顿；仅在空闲收池与 OOM 恢复时节流回收原生内存。
-    private val pagePool = Pool(PAGE_BUDGET_BYTES, notifyGcOnEvict = false)
+    // CONSTRAINT: 依赖 JVM 参数 -XX:+ExplicitGCInvokesConcurrent，淘汰累计 96 MiB 后节流触发 G1 后台并发回收堆外 SkBitmap 原生像素。
+    private val pagePool = Pool(PAGE_BUDGET_BYTES, notifyGcOnEvict = true, gcEvictThresholdBytes = 96L * 1024 * 1024)
     private val coverPool = Pool(COVER_BUDGET_BYTES, notifyGcOnEvict = false)
     private val seekThumbPool = Pool(SEEK_THUMB_BUDGET_BYTES, notifyGcOnEvict = false)
+    @Volatile private var pinnedPageUrls: Set<String> = emptySet()
+
+    internal fun updatePinnedPageUrls(urls: Set<String>) {
+        pinnedPageUrls = if (urls.isEmpty()) emptySet() else HashSet(urls)
+    }
+
+    /** 当前可见页占用超过原图池 85% 时暂停远端预取，防止预取把屏幕上的可见页踢出缓存引发循环重解码。 */
+    internal fun hasPrefetchHeadroom(): Boolean {
+        val pinned = pinnedPageUrls
+        if (pinned.isEmpty()) return true
+        return synchronized(pagePool) {
+            var pinnedBytes = 0L
+            for ((k, v) in pagePool.entries) {
+                if (pagePool.entryUrlOf(k) in pinned) {
+                    pinnedBytes += v.totalBytes
+                }
+            }
+            pinnedBytes * 100L < pagePool.budgetBytes * 85L
+        }
+    }
     private val lastGcAt = java.util.concurrent.atomic.AtomicLong(0L)
     private val idleReclaimLock = Any()
     private var idleReclaimJob: Job? = null
@@ -1016,7 +1031,7 @@ object ImageCache {
     private fun maybeScheduleNativeReclaim() {
         val now = System.currentTimeMillis()
         val prev = lastGcAt.get()
-        if (now - prev >= 6000L && lastGcAt.compareAndSet(prev, now)) {
+        if (now - prev >= 3000L && lastGcAt.compareAndSet(prev, now)) {
             decodeScope.launch { System.gc() }
         }
     }
@@ -1129,11 +1144,11 @@ object ImageCache {
 
     private val decodeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    /** 解码并发分通道：前景可见页独享 3~4 路确保秒出图，后台预加载限 1~2 路且不抢占前景，封面小图独立 4 路，进度条缩略图独立 1 路。 */
+    /** 解码并发分通道：前景与预取按核数与内存自适应放宽（本地/高核不饿死），封面与进度条缩略图独立分池。 */
     private val foregroundDecodePermits = Semaphore(adaptivePoolConfig.foregroundPermits)
     private val prefetchDecodePermits = Semaphore(adaptivePoolConfig.prefetchPermits)
-    private val coverDecodePermits = Semaphore(4)
-    private val seekThumbPermits = Semaphore(1)
+    private val coverDecodePermits = Semaphore((systemCpuCores / 2).coerceIn(4, 6))
+    private val seekThumbPermits = Semaphore(if (systemCpuCores >= 8 && systemRamBytes > 9L * 1024L * 1024L * 1024L) 2 else 1)
 
     /** 阅读器原图新解码入池版本号，供 AI 超分预调度在原图就绪瞬间自动唤醒。 */
     private val decodeVersionCounter = java.util.concurrent.atomic.AtomicLong(0L)
@@ -1332,6 +1347,7 @@ object ImageCache {
             tiles = bitmaps,
             cappedByBudget = result.cappedByBudget,
             needsVerticalTileRecheck = result.needsVerticalTileRecheck,
+            isMonochrome = app.gamanga.desktop.ui.reader.detectMonochromeTiles(bitmaps),
         )
     }
 
@@ -1396,6 +1412,20 @@ object ImageCache {
         return synchronized(pool) { pool.entries[key] }
     }
 
+    private fun peekTilesByKey(
+        pool: Pool,
+        baseKey: String,
+        allowVerticalTiling: Boolean,
+        isCover: Boolean,
+    ): PageBitmapPayload? = synchronized(pool) {
+        if (allowVerticalTiling && !isCover) {
+            pool.entries[tileKeyOf(baseKey)]
+                ?: pool.entries[baseKey]?.takeUnless { it.cappedByBudget && it.needsVerticalTileRecheck }
+        } else {
+            pool.entries[baseKey]
+        }
+    }
+
     internal fun peekTiles(
         url: String?,
         headers: Map<String, String> = emptyMap(),
@@ -1408,14 +1438,7 @@ object ImageCache {
         if (url == null) return null
         val pool = poolFor(maxSide)
         val baseKey = baseKeyOf(url, headers, maxSide, maxPixels, mediaAccess, generation)
-        return synchronized(pool) {
-            if (allowVerticalTiling && !isCoverRequest(maxSide)) {
-                pool.entries[tileKeyOf(baseKey)]
-                    ?: pool.entries[baseKey]?.takeUnless { it.cappedByBudget && it.needsVerticalTileRecheck }
-            } else {
-                pool.entries[baseKey]
-            }
-        }
+        return peekTilesByKey(pool, baseKey, allowVerticalTiling, isCoverRequest(maxSide))
     }
 
     fun has(
@@ -1457,6 +1480,7 @@ object ImageCache {
 
     /** 所有阅读器窗口关闭后释放阅读器原图池并触发堆外 Skia 像素回收，保留书架/详情封面缓存避免返回主界面重新加载。 */
     fun trimPagesForIdle() {
+        pinnedPageUrls = emptySet()
         synchronized(recentRawLock) {
             recentRawBytes.clear()
             recentRawTotalBytes = 0L
@@ -1556,6 +1580,7 @@ object ImageCache {
     }
 
     internal fun clearAllForTest() {
+        pinnedPageUrls = emptySet()
         synchronized(pagePool) { pagePool.clearLocked() }
         synchronized(coverPool) { coverPool.clearLocked() }
         synchronized(seekThumbPool) { seekThumbPool.clearLocked() }
@@ -1770,10 +1795,12 @@ object ImageCache {
         targetW: Int,
         targetH: Int,
     ): ImageBitmap {
-        val downscaleSampling = org.jetbrains.skia.FilterMipmap(
-            org.jetbrains.skia.FilterMode.LINEAR,
-            org.jetbrains.skia.MipmapMode.LINEAR,
-        )
+        val scale = minOf(targetW.toFloat() / img.width.coerceAtLeast(1), targetH.toFloat() / img.height.coerceAtLeast(1))
+        val downscaleSampling = if (scale >= 0.5f) {
+            org.jetbrains.skia.SamplingMode.CATMULL_ROM
+        } else {
+            READER_MIPMAP_LINEAR
+        }
         return org.jetbrains.skia.Surface.makeRasterN32Premul(targetW, targetH).use { surface ->
             surface.canvas.drawImageRect(
                 img,
@@ -2073,7 +2100,7 @@ object ImageCache {
         }
     }
 
-    private fun decodeSkiaImageToPayload(
+    internal fun decodeSkiaImageToPayload(
         img: org.jetbrains.skia.Image,
         maxSide: Int,
         maxPixels: Long,
@@ -2091,19 +2118,23 @@ object ImageCache {
             // 否则后续 peekTiles/hasTiles 会因 cappedByBudget=true 产生 100% 缓存穿透。
             val needsRecheck = !allowVerticalTiling && !isCoverRequest(maxSide) &&
                 shouldTileVertically(img.width, img.height, DECODE_MAX_SIDE)
+            val bmp = decodeSkiaImageDownscaled(img, maxSide, maxPixels)
             return PageBitmapPayload(
-                tiles = listOf(decodeSkiaImageDownscaled(img, maxSide, maxPixels)),
+                tiles = listOf(bmp),
                 cappedByBudget = capped,
                 needsVerticalTileRecheck = needsRecheck,
+                isMonochrome = app.gamanga.desktop.ui.reader.detectMonochromeImage(bmp),
             )
         }
         val tileMaxWidth = minOf(maxSide, READER_TILE_MAX_WIDTH)
-        val scale = verticalTileScale(img.width, img.height, tileMaxWidth, READER_TILE_MAX_TOTAL_PIXELS)
+        val tileMaxPixels = minOf(maxPixels, READER_TILE_MAX_TOTAL_PIXELS)
+        val scale = verticalTileScale(img.width, img.height, tileMaxWidth, tileMaxPixels)
         val dstWidth = maxOf(1, (img.width * scale).toInt())
-        val downscaleSampling = org.jetbrains.skia.FilterMipmap(
-            org.jetbrains.skia.FilterMode.LINEAR,
-            org.jetbrains.skia.MipmapMode.LINEAR,
-        )
+        val downscaleSampling = if (scale >= 0.5f) {
+            org.jetbrains.skia.SamplingMode.CATMULL_ROM
+        } else {
+            READER_MIPMAP_LINEAR
+        }
         val tiles = slices.map { slice ->
             val dstHeight = maxOf(1, (slice.height * scale).toInt())
             org.jetbrains.skia.Surface.makeRasterN32Premul(dstWidth, dstHeight).use { surface ->
@@ -2123,7 +2154,11 @@ object ImageCache {
                 surface.makeImageSnapshot().use { it.toComposeImageBitmap() }
             }
         }
-        return PageBitmapPayload(tiles, cappedByBudget = false)
+        return PageBitmapPayload(
+            tiles = tiles,
+            cappedByBudget = false,
+            isMonochrome = app.gamanga.desktop.ui.reader.detectMonochromeTiles(tiles),
+        )
     }
 
     suspend fun load(
@@ -2165,10 +2200,11 @@ object ImageCache {
         if (url == null) return null
         if (routeMediaRef(url, mediaAccess) is MediaRoute.Rejected) return null
         val gen = app.gamanga.desktop.source.Sources.currentGeneration()
-        peekTiles(url, headers, maxSide, maxPixels, allowVerticalTiling, mediaAccess, gen)?.let { return it }
-        val baseKey = baseKeyOf(url, headers, maxSide, maxPixels, mediaAccess, gen)
-        val flightKey = if (allowVerticalTiling && !isCoverRequest(maxSide)) tileKeyOf(baseKey) else baseKey
+        val isCover = isCoverRequest(maxSide)
         val pool = poolFor(maxSide)
+        val baseKey = baseKeyOf(url, headers, maxSide, maxPixels, mediaAccess, gen)
+        peekTilesByKey(pool, baseKey, allowVerticalTiling, isCover)?.let { return it }
+        val flightKey = if (allowVerticalTiling && !isCover) tileKeyOf(baseKey) else baseKey
         val localRoute = isLocalRoute(url, mediaAccess)
 
         if (!retryFailed) {
@@ -2190,7 +2226,7 @@ object ImageCache {
                 Flight(
                     pool = pool,
                     job = decodeScope.async(start = CoroutineStart.LAZY) {
-                        peekTiles(url, headers, maxSide, maxPixels, allowVerticalTiling, mediaAccess, gen)
+                        peekTilesByKey(pool, baseKey, allowVerticalTiling, isCover)
                             ?: downloadAndDecode(
                                 url = url,
                                 headers = headers,
@@ -2334,12 +2370,13 @@ object ImageCache {
             val storageKey = if (payload.tiles.size > 1) tileKeyOf(baseKey) else baseKey
             var cached = false
             // CONSTRAINT: 租约释放、无等待者放弃或期间发生清池/源重建时，严禁迟到结果回填内存池或推进 decodeVersion。
+            val pinnedNow = if (pool === pagePool) pinnedPageUrls else emptySet()
             val shouldReclaim = synchronized(pool) {
                 if (isAbandoned() || pool.clearEpoch != startPoolEpoch) {
                     false
                 } else {
                     cached = true
-                    pool.putLocked(storageKey, payload)
+                    pool.putLocked(storageKey, payload, pinnedUrls = pinnedNow)
                 }
             }
             if (cached && pool === pagePool) _decodeVersion.value = decodeVersionCounter.incrementAndGet()

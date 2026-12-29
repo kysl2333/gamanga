@@ -853,7 +853,16 @@ private fun <T> CollapsibleDetailSection(
                 Chip("收起", neutral = true, compact = true) { expanded = false }
             }
         }
-        Column(verticalArrangement = Arrangement.spacedBy(RecommendTokens.Gap)) {
+        val reduced = LocalReduceMotion.current
+        Column(
+            Modifier.animateContentSize(
+                animationSpec = tween(
+                    durationMillis = if (reduced) 0 else if (expanded) Tokens.Motion.ExpandEnterMs else Tokens.Motion.ExpandExitMs,
+                    easing = Tokens.Motion.SectionEasing,
+                ),
+            ),
+            verticalArrangement = Arrangement.spacedBy(RecommendTokens.Gap),
+        ) {
             var index = 0
             while (index < folded.visible.size) {
                 val rowCount = minOf(columns, folded.visible.size - index)

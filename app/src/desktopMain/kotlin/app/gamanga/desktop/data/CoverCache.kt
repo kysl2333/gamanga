@@ -116,9 +116,9 @@ object CoverCache {
         }
 
     private val cacheScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    // CONSTRAINT: 限制在线封面并发 HTTP 拉取与 CPU 缩放重编码数，避免首屏大量封面冲击远端 CDN 或占满 CPU 拖卡 UI。
+    // CONSTRAINT: 限制在线封面并发 HTTP 拉取，本地/缓存压缩按可用逻辑核半数自适应（4~8 路）避免占满前台 UI 核。
     private val httpCoverPermits = Semaphore(8)
-    private val coverCompactPermits = Semaphore(Runtime.getRuntime().availableProcessors().coerceIn(4, 6))
+    private val coverCompactPermits = Semaphore((Runtime.getRuntime().availableProcessors() / 2).coerceIn(4, 8))
     private val inFlight = ConcurrentHashMap<String, Deferred<String?>>()
     private val verifiedUriLock = Any()
     private val verifiedLocalUriCache = object : LinkedHashMap<String, String>(256, 0.75f, true) {

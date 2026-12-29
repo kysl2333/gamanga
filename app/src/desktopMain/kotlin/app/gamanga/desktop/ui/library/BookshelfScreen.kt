@@ -2,6 +2,8 @@ package app.gamanga.desktop.ui.library
 
 import app.gamanga.desktop.ui.theme.LocalReduceMotion
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -49,7 +51,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
@@ -57,8 +58,10 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.isPrimaryPressed
 import androidx.compose.ui.input.pointer.onPointerEvent
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.gamanga.desktop.data.AppGraph
@@ -112,6 +115,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 
 /**
  * 书架页（正常模式）。
@@ -487,15 +491,37 @@ fun BookshelfScreen(
                 val targetDrawerWidth = (maxWidth * 0.25f).coerceIn(228.dp, 284.dp)
                 val drawerShadowBleed = 26.dp
                 val drawerWidthPx = with(density) { targetDrawerWidth.toPx() }
-                // 仅动画 GPU 层 progress，避免逐帧修改 Dp 宽度导致右侧 LazyVerticalGrid 重新计算列数与缩放图片
-                val drawerProgressState = rememberPacedFloatState(
-                    targetValue = if (filterDrawerOpen) 1f else 0f,
-                    durationMs = Tokens.Motion.DrawerMs,
-                    easing = Tokens.Motion.DrawerEasing,
-                    reduced = reduced,
-                )
+                // CONSTRAINT: 展开抽屉时先按满宽锁定封面卡片基准宽度，再仅减少列数、保持单张封面尺寸不变；
+                // 动画期仅在 layout placement 阶段读取 drawerAnim.value 平推内容，零逐帧重组/重测。
+                val fullAvailable = (maxWidth - Tokens.Grid.ContentPaddingH * 2).coerceAtLeast(0.dp)
+                val baseCols = Tokens.Grid.columnsFor(fullAvailable)
+                val baseCardWidth = ((fullAvailable - Tokens.Grid.CoverGapH * (baseCols - 1)) / baseCols)
+                    .coerceAtLeast(Tokens.Grid.CoverMinWidth)
+                val openViewportWidth = (maxWidth - targetDrawerWidth).coerceAtLeast(0.dp)
+                val openAvailable = (openViewportWidth - Tokens.Grid.ContentPaddingH * 2).coerceAtLeast(0.dp)
+                val openCols = ((openAvailable + Tokens.Grid.CoverGapH) / (baseCardWidth + Tokens.Grid.CoverGapH))
+                    .toInt()
+                    .coerceIn(1, baseCols)
+                val openOccupiedWidth = baseCardWidth * openCols + Tokens.Grid.CoverGapH * (openCols - 1)
+                val openEndPadding = (openViewportWidth - Tokens.Grid.ContentPaddingH - openOccupiedWidth)
+                    .coerceAtLeast(Tokens.Grid.ContentPaddingH)
+                val drawerAnim = remember { Animatable(if (filterDrawerOpen) 1f else 0f) }
+                LaunchedEffect(filterDrawerOpen, reduced) {
+                    val target = if (filterDrawerOpen) 1f else 0f
+                    if (reduced) {
+                        drawerAnim.snapTo(target)
+                    } else {
+                        drawerAnim.animateTo(
+                            targetValue = target,
+                            animationSpec = tween(
+                                durationMillis = if (filterDrawerOpen) Tokens.Motion.ExpandEnterMs else Tokens.Motion.ExpandExitMs,
+                                easing = Tokens.Motion.SectionEasing,
+                            ),
+                        )
+                    }
+                }
                 val showFilterDrawer by remember(filterDrawerOpen) {
-                    derivedStateOf { filterDrawerOpen || drawerProgressState.value > 0.001f }
+                    derivedStateOf { filterDrawerOpen || drawerAnim.value > 0.001f }
                 }
                 val gridState = rememberLazyGridState()
                 val inlineCategoryBarVisible by remember(gridState) {
@@ -538,18 +564,23 @@ fun BookshelfScreen(
                     },
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(start = if (filterDrawerOpen) targetDrawerWidth else 0.dp)
-                        .graphicsLayer {
-                            val p = drawerProgressState.value
-                            if (filterDrawerOpen && p < 0.999f) {
-                                translationX = (p - 1f) * drawerWidthPx
-                            } else if (!filterDrawerOpen && p > 0.001f) {
-                                translationX = p * drawerWidthPx
+                        .layout { measurable, constraints ->
+                            val targetW = if (showFilterDrawer) {
+                                (constraints.maxWidth - drawerWidthPx.roundToInt()).coerceAtLeast(0)
                             } else {
-                                translationX = 0f
+                                constraints.maxWidth
+                            }
+                            val placeable = measurable.measure(
+                                constraints.copy(minWidth = targetW, maxWidth = targetW),
+                            )
+                            layout(constraints.maxWidth, placeable.height) {
+                                val slidePx = (drawerWidthPx * drawerAnim.value.coerceIn(0f, 1f)).roundToInt()
+                                placeable.place(slidePx, 0)
                             }
                         }
                         .nestedScroll(topBarNestedScroll),
+                    fixedColumns = if (showFilterDrawer) openCols else baseCols,
+                    fixedEndPadding = if (showFilterDrawer) openEndPadding else Tokens.Grid.ContentPaddingH,
                     topBarContent = {
                         Row(
                             Modifier.fillMaxWidth(),
@@ -571,6 +602,7 @@ fun BookshelfScreen(
                                         hasUnreadUpdates = chapterUpdates.isNotEmpty(),
                                         onSelect = { selectedCategoryFilter = it },
                                         onManageCategories = { categoryManagerOpen = true },
+                                        onReorderCategories = { ids -> repository.reorderCategories(ids) },
                                         onOpenUpdateFeed = { setUpdateFeedVisible(true) },
                                         showUpdateFeedButton = false,
                                         registerDropTargets = !showFloatingCategoryDropBar,
@@ -668,6 +700,21 @@ fun BookshelfScreen(
                                         )
                                     }
                                 }
+                                is ShelfDropTarget.RemoveFromCategory -> {
+                                    val prev = mangaCategoryMap[payload.mangaId].orEmpty()
+                                    if (target.categoryId !in prev) {
+                                        undo.dismiss()
+                                        coverHint = "《${payload.title}》不在「${target.label}」中"
+                                    } else {
+                                        repository.setMangaCategories(payload.mangaId, prev - target.categoryId)
+                                        coverHint = null
+                                        undo.show(
+                                            UndoRequest("已将《${payload.title}》移出「${target.label}」") {
+                                                repository.setMangaCategories(payload.mangaId, prev)
+                                            },
+                                        )
+                                    }
+                                }
                                 ShelfDropTarget.FavoriteDock -> {
                                     val alreadyFavorite = all.firstOrNull { it.entry.id == payload.mangaId }?.isFavorite
                                         ?: payload.isFavorite
@@ -700,6 +747,9 @@ fun BookshelfScreen(
                         selected = selectedCategoryFilter,
                         modifier = Modifier
                             .align(Alignment.TopCenter)
+                            .graphicsLayer {
+                                translationX = drawerWidthPx * drawerAnim.value.coerceIn(0f, 1f) * 0.5f
+                            }
                             .padding(
                                 top = floatingDropTopPad,
                                 start = Tokens.Grid.ContentPaddingH,
@@ -743,12 +793,9 @@ fun BookshelfScreen(
                             modifier = Modifier
                                 .width(targetDrawerWidth + drawerShadowBleed)
                                 .graphicsLayer {
-                                    val p = drawerProgressState.value.coerceIn(0f, 1f)
-                                    val totalSlidePx = drawerWidthPx + with(density) { drawerShadowBleed.toPx() }
-                                    translationX = (p - 1f) * totalSlidePx
-                                    alpha = ((p - 0.12f) / 0.88f).coerceIn(0f, 1f)
-                                    scaleX = 0.96f + 0.04f * p
-                                    transformOrigin = TransformOrigin(0f, 0.5f)
+                                    val p = drawerAnim.value.coerceIn(0f, 1f)
+                                    translationX = (p - 1f) * drawerWidthPx
+                                    alpha = ((p - 0.04f) / 0.96f).coerceIn(0f, 1f)
                                 },
                         )
                     }
@@ -1030,14 +1077,15 @@ fun BookshelfScreen(
             } else {
                 emptySet()
             }
-            val dialogTitle = if (singleId != null) {
-                val title = all.firstOrNull { it.entry.id == singleId }?.entry?.title ?: "漫画"
-                "设置分类 · $title"
+            val dialogTitle = if (singleId != null) "设置分类" else "批量归类"
+            val dialogSubtitle = if (singleId != null) {
+                all.firstOrNull { it.entry.id == singleId }?.entry?.title ?: "当前漫画"
             } else {
-                "批量归类 ${targetIds.size} 部漫画"
+                "已选 ${targetIds.size} 部漫画 · 勾选要加入的分类"
             }
             AssignCategoryDialog(
                 title = dialogTitle,
+                subtitle = dialogSubtitle,
                 categories = categories,
                 initialSelectedIds = initialCats,
                 onCreateCategory = { repository.createCategory(it) },
@@ -1231,6 +1279,8 @@ private fun ShelfGrid(
     refreshing: Boolean,
     onRefreshChapters: () -> Unit,
     modifier: Modifier = Modifier,
+    fixedColumns: Int? = null,
+    fixedEndPadding: Dp? = null,
     topBarContent: (@Composable () -> Unit)? = null,
     emptyContent: (@Composable () -> Unit)? = null,
     onCardClick: (LibraryRepository.ShelfItem) -> Unit,
@@ -1244,14 +1294,14 @@ private fun ShelfGrid(
 ) {
     BoxWithConstraints(modifier.fillMaxSize()) {
         val available = maxWidth - Tokens.Grid.ContentPaddingH * 2
-        val columns = Tokens.Grid.columnsFor(available)
+        val columns = fixedColumns ?: Tokens.Grid.columnsFor(available)
         LazyVerticalGrid(
             columns = GridCells.Fixed(columns),
             state = gridState,
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(
                 start = Tokens.Grid.ContentPaddingH,
-                end = Tokens.Grid.ContentPaddingH,
+                end = fixedEndPadding ?: Tokens.Grid.ContentPaddingH,
                 // 顶部留出「拖拽带 + 浮动搜索栏」完整高度（与浏览/发现页对齐），防止搜索框底部遮挡行内分类胶囊。
                 top = SearchBarTopInset + 64.dp,
                 // 底部留 dock 的高度：**这是滚动内容的一部分，不是固定白带**——

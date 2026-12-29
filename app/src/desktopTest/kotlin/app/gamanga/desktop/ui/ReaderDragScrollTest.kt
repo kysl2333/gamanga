@@ -79,7 +79,6 @@ class ReaderDragScrollTest {
         onAutoScrollReachEnd: () -> Boolean = { false },
     ) {
         val listState = remember { LazyListState() }
-        val hScroll = rememberScrollState()
         listStateRef = listState
         val controller = remember(listState) {
             ReaderScrollController(
@@ -101,14 +100,11 @@ class ReaderDragScrollTest {
                 .readerWheelInput(
                     controller = controller,
                     mode = ReaderMode.VERTICAL,
-                    pagesCount = if (emptyFlag) 0 else itemCount,
                     onZoomStep = {},
                     onPageWheel = {},
                 )
                 .readerVerticalDragAndTap(
                     controller = controller,
-                    hScroll = hScroll,
-                    needsHScroll = false,
                     onTapPrev = {},
                     onTapNext = {},
                     onTapCenter = {},
@@ -629,5 +625,55 @@ class ReaderDragScrollTest {
         assertTrue(rawProgressNow() > parkedProgress + 100, "追加新页并唤醒后应继续向下自动滚动")
         assertEquals(callbacksWhileParked, endCallbacks, "停驻期间不应空转重复触发触底回调")
         rule.runOnUiThread { controllerRef!!.stopAutoScroll() }
+    }
+
+    @Test
+    fun `drag session batches vertical and cross pan in one frame and releases cleanly for fling`() {
+        emptyFlag = false
+        jumps.clear()
+        val crossDeltas = mutableListOf<Float>()
+        rule.setContent { StripBed(smoothWheel = true, itemCount = 30) }
+        rule.waitForIdle()
+
+        rule.mainClock.autoAdvance = false
+        try {
+            val initial = rawProgressNow()
+            rule.runOnUiThread {
+                val ctrl = controllerRef!!
+                ctrl.onDragGestureStart()
+                // 同一帧连续入队 3 次高回报率拖拽位移，应在同一 VSync 事务内合批生效
+                ctrl.enqueueDrag(dx = 12f, dy = -40f, onCrossPan = { crossDeltas += it })
+                ctrl.enqueueDrag(dx = 8f, dy = -60f, onCrossPan = { crossDeltas += it })
+                ctrl.enqueueDrag(dx = 5f, dy = -20f, onCrossPan = { crossDeltas += it })
+            }
+            repeat(3) { rule.mainClock.advanceTimeByFrame() }
+            val afterDrag = rawProgressNow()
+            assertEquals(1, crossDeltas.size, "同帧多次 enqueueDrag 应合批为一次跨轴回调，实际=${crossDeltas.size}")
+            assertEquals(25f, crossDeltas.first(), 0.01f)
+            assertTrue(afterDrag - initial >= 100, "纵轴合批拖拽应准确推进：delta=${afterDrag - initial}")
+
+            // 松手结束会话并启动惯性，应立刻释放拖拽会话进入 fling
+            rule.runOnUiThread {
+                val ctrl = controllerRef!!
+                ctrl.onDragGestureEnd()
+                ctrl.startFling(rawVelocityY = -2400f, lastDragDeltaY = -20f)
+            }
+            repeat(12) { rule.mainClock.advanceTimeByFrame() }
+            val afterFling = rawProgressNow()
+            assertTrue(afterFling > afterDrag + 40, "松手后惯性应无缝接管继续滚动：afterDrag=$afterDrag afterFling=$afterFling")
+            // 惯性滑行中模拟右键按下立即打断：速度与运动态即刻归零，后续帧不再推进
+            rule.runOnUiThread {
+                val ctrl = controllerRef!!
+                ctrl.interruptMotion()
+                assertFalse(ctrl.isMotionActive, "interruptMotion 后应立刻解除运动态")
+                assertFalse(ctrl.isFastScrolling, "interruptMotion 后应立刻解除快滑节流态")
+            }
+            val frozenAtInterrupt = rawProgressNow()
+            repeat(8) { rule.mainClock.advanceTimeByFrame() }
+            assertEquals(frozenAtInterrupt, rawProgressNow(), "打断惯性后后续帧不得继续滑行推进")
+            rule.runOnUiThread { controllerRef!!.stopAll() }
+        } finally {
+            rule.mainClock.autoAdvance = true
+        }
     }
 }

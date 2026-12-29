@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -20,7 +21,6 @@ import app.gamanga.desktop.core.webview.CefRuntime
 import app.gamanga.desktop.data.DownloadManager
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -38,8 +38,8 @@ internal fun CefBrowserSettingsCard(
     var cefLinked by remember { mutableStateOf(false) }
     var cefBytes by remember { mutableStateOf(0L) }
     var cefCacheBytes by remember { mutableStateOf(0L) }
+    val cefInstallState by CefRuntime.installState.collectAsState()
     var cefBusy by remember { mutableStateOf(false) }
-    var cefDownloadStage by remember { mutableStateOf<String?>(null) }
 
     suspend fun loadCef() {
         val (path, installed, linked, rt, cache) = withContext(Dispatchers.IO) {
@@ -58,21 +58,23 @@ internal fun CefBrowserSettingsCard(
         cefLoaded = true
     }
 
-    LaunchedEffect(pluginRootPath) { loadCef() }
+    LaunchedEffect(pluginRootPath, cefInstallState.running) { loadCef() }
 
+    val cefDownloadStage = cefInstallState.stage.takeIf { cefInstallState.running }
+    val effectiveBusy = cefBusy || cefInstallState.running
     val cefSummary = when {
         !cefLoaded -> "检测中…"
-        cefDownloadStage != null -> "正在下载/初始化内核（$cefDownloadStage）…"
-        cefInstalled && cefLinked -> "已安装（共享联结）· ${DownloadManager.formatBytes(cefBytes)} 内核 / ${DownloadManager.formatBytes(cefCacheBytes)} 缓存"
+        cefDownloadStage != null -> "正在下载/初始化内核 · $cefDownloadStage…"
+        cefInstalled && cefLinked -> "已安装 · 共享联结 · ${DownloadManager.formatBytes(cefBytes)} 内核 / ${DownloadManager.formatBytes(cefCacheBytes)} 缓存"
         cefInstalled -> "已安装 · ${DownloadManager.formatBytes(cefBytes)} 内核 / ${DownloadManager.formatBytes(cefCacheBytes)} 缓存"
-        else -> "未安装（点击「下载内核」安装，用于需要浏览器的漫画源）"
+        else -> "未安装 · 点击下载内核按需安装"
     }
 
     SettingsCollapsibleCard(
-        title = "内嵌浏览器内核（JCEF）",
+        title = "内嵌浏览器内核",
         cardKey = "plugin.browser",
         summary = cefSummary,
-        help = "供需要登录或过安全校验的漫画源使用。",
+        help = "JCEF Chromium 内核，供需要登录或过安全校验的漫画源使用。",
         statusColor = if (cefInstalled) Tokens.Color.Success else Tokens.Color.TextTertiary,
         defaultExpanded = false,
     ) {
@@ -81,7 +83,7 @@ internal fun CefBrowserSettingsCard(
             desc = when {
                 cefDownloadStage != null -> "下载/初始化进度：$cefDownloadStage"
                 cefInstalled -> cefPath
-                else -> "未安装（将下载到 ${cefPath.ifBlank { PluginPaths.browserDir().absolutePath }}）"
+                else -> "未安装 · 将下载到 ${cefPath.ifBlank { PluginPaths.browserDir().absolutePath }}"
             },
         ) {
             Row(
@@ -91,34 +93,21 @@ internal fun CefBrowserSettingsCard(
                 if (!cefInstalled) {
                     SettingsButton(
                         primary = true,
-                        enabled = !cefBusy && cefLoaded,
+                        enabled = !effectiveBusy && cefLoaded,
                         modifier = Modifier.testTag("plugin-cef-download-btn"),
                         onClick = {
-                            cefBusy = true
-                            cefDownloadStage = "准备下载"
-                            scope.launch {
-                                try {
-                                    withContext(Dispatchers.IO) {
-                                        CefRuntime.ensureStarted { stage ->
-                                            scope.launch { cefDownloadStage = stage }
-                                        }
-                                    }
-                                    loadCef()
+                            CefRuntime.startInstallAsync { res ->
+                                res.onSuccess {
                                     say("内嵌浏览器内核已下载并就绪", false)
-                                } catch (e: Throwable) {
-                                    if (e is CancellationException) throw e
+                                }.onFailure { e ->
                                     AppLog.w("Cef", "手动下载 JCEF 内核失败", e)
-                                    loadCef()
                                     say("浏览器内核下载失败：${e.message ?: e::class.simpleName}", true)
-                                } finally {
-                                    cefDownloadStage = null
-                                    cefBusy = false
                                 }
                             }
                         },
                     ) {
                         MixText(
-                            if (cefDownloadStage != null) "下载中…" else "下载内核",
+                            if (cefInstallState.running) "下载中…" else "下载内核",
                             fontSize = 12.5.sp,
                         )
                     }
@@ -133,7 +122,7 @@ internal fun CefBrowserSettingsCard(
                     ) { MixText("打开目录", color = Tokens.Color.TextSecondary, fontSize = 12.5.sp) }
                 }
                 SettingsTextButton(
-                    enabled = !cefBusy,
+                    enabled = !effectiveBusy,
                     onClick = {
                         cefBusy = true
                         scope.launch {
@@ -141,7 +130,7 @@ internal fun CefBrowserSettingsCard(
                         }
                     },
                 ) { MixText("刷新", color = Tokens.Color.TextSecondary, fontSize = 12.5.sp) }
-                val canRemove = !cefBusy && cefLoaded && if (cefLinked) cefCacheBytes > 0 else (cefBytes > 0 || cefCacheBytes > 0)
+                val canRemove = !effectiveBusy && cefLoaded && if (cefLinked) cefCacheBytes > 0 else (cefBytes > 0 || cefCacheBytes > 0)
                 SettingsButton(
                     danger = true,
                     enabled = canRemove,

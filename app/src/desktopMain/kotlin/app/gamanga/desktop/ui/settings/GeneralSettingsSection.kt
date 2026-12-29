@@ -30,7 +30,10 @@ import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.gamanga.desktop.core.AppModeStore
@@ -42,12 +45,13 @@ import app.gamanga.desktop.data.LibraryRepository
 import app.gamanga.desktop.data.backup.SettingsSectionDefaults
 import app.gamanga.desktop.model.ReaderHudStore
 import app.gamanga.desktop.ui.reader.ReaderToolbarCustomizer
-import app.gamanga.desktop.ui.recommend.primaryPress
 import app.gamanga.desktop.ui.theme.AppAccentPalette
 import app.gamanga.desktop.ui.theme.AppThemeMode
 import app.gamanga.desktop.ui.theme.AppThemeStore
+import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
+import app.gamanga.desktop.ui.theme.rememberPacedColorState
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -109,7 +113,8 @@ internal fun GeneralSettingsSection(
         }
         SettingsDivider()
         SettingsRow(
-            title = if (themeColors.isDark) "亮色主题色（亮色下生效）" else "亮色主题色",
+            title = "亮色主题色",
+            help = if (themeColors.isDark) "当前为深色模式，预选后切回亮色模式生效。" else null,
         ) {
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -329,8 +334,8 @@ internal fun GeneralSettingsSection(
             ) {
                 MixText(
                     text = when {
-                        fileAssocRegistered -> "取消关联 (.cbz/.cbr/.cb7)"
-                        fileAssocSupported -> "设为默认打开 (.cbz/.cbr/.cb7)"
+                        fileAssocRegistered -> "取消关联"
+                        fileAssocSupported -> "设为默认打开"
                         else -> "仅打包桌面版可用"
                     },
                     color = if (!fileAssocRegistered && fileAssocSupported) Tokens.Color.OnAccent else Tokens.Color.TextPrimary,
@@ -349,25 +354,36 @@ private fun AppearancePaletteChip(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
+    var pressed by remember { mutableStateOf(false) }
+    val reduced = LocalReduceMotion.current
     val shape = RoundedCornerShape(8.dp)
     val swatchColor = if (palette == AppAccentPalette.PURE_WHITE) Color(0xFFFFFFFF) else palette.previewColor
+    val bgState = rememberPacedColorState(
+        targetValue = when {
+            selected && (hovered || pressed) -> Tokens.Color.AccentHover
+            selected -> Tokens.Color.Accent
+            pressed -> Tokens.Color.BgSunken
+            hovered -> Tokens.Color.HoverNeutral.compositeOver(Tokens.Color.BgElevatedSolid)
+            else -> Tokens.Color.BgElevatedSolid
+        },
+        durationMs = Tokens.Motion.HoverMs,
+        reduced = reduced,
+    )
     Row(
         Modifier.height(28.dp)
+            .graphicsLayer {
+                scaleX = if (pressed && !reduced) .97f else 1f
+                scaleY = if (pressed && !reduced) .97f else 1f
+            }
             .clip(shape)
-            .background(
-                when {
-                    selected -> Tokens.Color.Accent
-                    hovered -> Tokens.Color.HoverNeutral
-                    else -> Tokens.Color.BgBase
-                },
-            )
+            .drawBehind { drawRect(bgState.value) }
             .border(
                 1.dp,
                 if (selected) Color.Transparent else Tokens.Color.BorderHairline,
                 shape,
             )
             .hoverable(interaction)
-            .primaryPress(onClick = onClick)
+            .primaryPress(onPressedChange = { pressed = it }, onClick = onClick)
             .padding(horizontal = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),

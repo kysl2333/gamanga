@@ -26,6 +26,7 @@ import app.gamanga.desktop.ui.settings.SettingsCollapsibleCard
 import app.gamanga.desktop.ui.settings.SettingsContentFrame
 import app.gamanga.desktop.ui.settings.SettingsFocusTarget
 import app.gamanga.desktop.ui.settings.SettingsRow
+import app.gamanga.desktop.ui.settings.SettingsSearchIndex
 import app.gamanga.desktop.ui.settings.SettingsSearchItem
 import org.junit.Rule
 import org.junit.Test
@@ -257,5 +258,16 @@ class SettingsUiTest {
             BossKeyTray.closeToTray = prevCloseToTray
             dir.toFile().deleteRecursively()
         }
+    }
+
+    @Test
+    fun searchIndexMatchesDecoupledPanelDetectorAndExtensionStorageCard() {
+        val panelHits = SettingsSearchIndex.search("分镜")
+        val panelHit = assertNotNull(panelHits.firstOrNull { it.cardKey == "plugin.panel_detector" })
+        assertEquals(SettingsCategory.AI_PLUGINS, panelHit.category)
+
+        val storageHits = SettingsSearchIndex.search("下载线路")
+        val storageHit = assertNotNull(storageHits.firstOrNull { it.cardKey == "plugin.root" })
+        assertEquals(SettingsCategory.AI_PLUGINS, storageHit.category)
     }
 }

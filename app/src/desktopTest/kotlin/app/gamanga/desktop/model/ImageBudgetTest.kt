@@ -72,6 +72,21 @@ class ImageBudgetTest {
         assertEquals(1200, normal.width)
         assertEquals(1800, normal.height)
 
+        val hdManga = readerDecodeTargetSize(1600, 2400)
+        assertEquals(1600, hdManga.width)
+        assertEquals(2400, hdManga.height)
+
+        // 3200×4800 超清扫描原片在 16GB+ 默认预算下必须 100% 零缩放保留
+        val ultraHd = readerDecodeTargetSize(3200, 4800)
+        assertEquals(3200, ultraHd.width)
+        assertEquals(4800, ultraHd.height)
+
+        val gib = 1024L * 1024L * 1024L
+        assertEquals(2880 to 8_000_000L, computeAdaptiveReaderDisplayBudget(8L * gib, 4))
+        assertEquals(READER_DISPLAY_MAX_SIDE to READER_DISPLAY_MAX_PIXELS, computeAdaptiveReaderDisplayBudget(16L * gib, 12))
+        assertEquals(2560 to 6_400_000L, computeAdaptiveVerticalDisplayBudget(8L * gib, 4))
+        assertEquals(READER_VERTICAL_MAX_SIDE to READER_VERTICAL_MAX_PIXELS, computeAdaptiveVerticalDisplayBudget(16L * gib, 12))
+
         val hugePhoto = readerDecodeTargetSize(6000, 4000)
         assertTrue(hugePhoto.pixels <= READER_DISPLAY_MAX_PIXELS, "实际 ${hugePhoto.pixels}")
         assertTrue(maxOf(hugePhoto.width, hugePhoto.height) <= READER_DISPLAY_MAX_SIDE)
@@ -83,6 +98,8 @@ class ImageBudgetTest {
     @Test
     fun `verticalTileScale caps ultra-tall and wide strips within width and total pixel budgets`() {
         assertEquals(1f, verticalTileScale(800, 10_000))
+        assertEquals(2048, READER_TILE_MAX_WIDTH)
+        assertEquals(10_000_000L, READER_TILE_MAX_TOTAL_PIXELS)
 
         val s1 = verticalTileScale(2048, 32_768)
         assertTrue(s1 < 1f)

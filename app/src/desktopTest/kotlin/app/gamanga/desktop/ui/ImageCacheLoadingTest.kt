@@ -548,4 +548,24 @@ class ImageCacheLoadingTest {
             assertEquals(h, img.height)
         }
     }
+
+    @Test
+    fun adaptivePagePoolScalesConcurrencyOnHighCoreMachinesWithoutRaisingRamBudget() {
+        val gib = 1024L * 1024L * 1024L
+        val mib = 1024L * 1024L
+        val cfgMidRamHighCore = ImageCache.computeAdaptivePagePoolConfig(totalSystemRamBytes = 16L * gib, cpuCores = 16)
+        assertEquals(224L * mib, cfgMidRamHighCore.pageBudgetBytes)
+        assertEquals(4, cfgMidRamHighCore.foregroundPermits)
+        assertEquals(1, cfgMidRamHighCore.prefetchPermits)
+
+        val cfgLow = ImageCache.computeAdaptivePagePoolConfig(totalSystemRamBytes = 8L * gib, cpuCores = 8)
+        assertEquals(144L * mib, cfgLow.pageBudgetBytes)
+        assertEquals(2, cfgLow.foregroundPermits)
+        assertEquals(1, cfgLow.prefetchPermits)
+
+        val cfgHigh = ImageCache.computeAdaptivePagePoolConfig(totalSystemRamBytes = 32L * gib, cpuCores = 16)
+        assertEquals(320L * mib, cfgHigh.pageBudgetBytes)
+        assertEquals(5, cfgHigh.foregroundPermits)
+        assertEquals(3, cfgHigh.prefetchPermits)
+    }
 }

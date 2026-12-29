@@ -100,9 +100,10 @@ internal fun SelfHostedSourcesCard(onNotice: (String, Boolean) -> Unit) {
     }
 
     SettingsCollapsibleCard(
-        title = "自建书库（Komga / Kavita / OPDS）",
+        title = "自建书库",
         cardKey = "source.self_hosted",
         summary = if (selfHostedActive > 0) "$selfHostedActive 个已启用" else "未配置",
+        help = "支持 Komga、Kavita 与 OPDS 自建书库接入。",
         statusColor = if (selfHostedActive > 0) Tokens.Color.Success else Tokens.Color.TextTertiary,
         defaultExpanded = selfHostedActive > 0,
     ) {

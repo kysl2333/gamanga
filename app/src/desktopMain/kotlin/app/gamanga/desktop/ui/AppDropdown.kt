@@ -6,6 +6,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -32,6 +33,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.drawscope.Stroke
 import app.gamanga.desktop.ui.theme.popoverEnterMotion
 import androidx.compose.ui.platform.LocalDensity
@@ -80,6 +82,7 @@ internal fun AppCompactDropdown(
     var expanded by remember { mutableStateOf(false) }
     val triggerInteraction = remember { MutableInteractionSource() }
     val triggerHovered by triggerInteraction.collectIsHoveredAsState()
+    val triggerPressed by triggerInteraction.collectIsPressedAsState()
     val triggerShape = RoundedCornerShape(8.dp)
     val menuShape = RoundedCornerShape(12.dp)
     val density = LocalDensity.current
@@ -88,21 +91,21 @@ internal fun AppCompactDropdown(
 
     val triggerBgState = rememberPacedColorState(
         targetValue = when {
-            !enabled -> baseTriggerBg.copy(alpha = 0.7f)
+            !enabled -> Tokens.Color.BgSunken
+            triggerPressed -> Tokens.Color.BgSunken
             expanded -> baseTriggerBg
-            triggerHovered -> Tokens.Color.HoverNeutral
+            triggerHovered -> Tokens.Color.HoverNeutral.compositeOver(baseTriggerBg)
             else -> baseTriggerBg
         },
-        durationMs = 120,
+        durationMs = Tokens.Motion.HoverMs,
         reduced = reduceMotion,
     )
     val triggerBorderState = rememberPacedColorState(
         targetValue = when {
             expanded -> Tokens.Color.Indicator.copy(alpha = 0.55f)
-            triggerHovered && enabled -> Tokens.Color.TextTertiary.copy(alpha = 0.5f)
             else -> Tokens.Color.BorderHairline
         },
-        durationMs = 120,
+        durationMs = Tokens.Motion.HoverMs,
         reduced = reduceMotion,
     )
 
@@ -129,7 +132,11 @@ internal fun AppCompactDropdown(
                     }
                 }
                 .hoverable(triggerInteraction, enabled = enabled)
-                .clickable(enabled = enabled) { expanded = !expanded }
+                .clickable(
+                    interactionSource = triggerInteraction,
+                    indication = null,
+                    enabled = enabled,
+                ) { expanded = !expanded }
                 .padding(horizontal = triggerHorizontalPadding, vertical = triggerVerticalPadding),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -198,11 +205,13 @@ private fun AppDropdownOptionRow(
 ) {
     val rowInteraction = remember { MutableInteractionSource() }
     val rowHovered by rowInteraction.collectIsHoveredAsState()
+    val rowPressed by rowInteraction.collectIsPressedAsState()
     val reduceMotion = LocalReduceMotion.current
     val itemShape = RoundedCornerShape(8.dp)
     val rowBgState = rememberPacedColorState(
         targetValue = when {
             option.selected -> Tokens.Color.AccentSoft
+            rowPressed -> Tokens.Color.BgSunken
             rowHovered -> Tokens.Color.HoverNeutral
             else -> Tokens.Color.HoverNeutral.copy(alpha = 0f)
         },
@@ -216,7 +225,10 @@ private fun AppDropdownOptionRow(
             .clip(itemShape)
             .drawBehind { drawRect(rowBgState.value) }
             .hoverable(rowInteraction)
-            .clickable {
+            .clickable(
+                interactionSource = rowInteraction,
+                indication = null,
+            ) {
                 onDismiss()
                 option.onSelect()
             }

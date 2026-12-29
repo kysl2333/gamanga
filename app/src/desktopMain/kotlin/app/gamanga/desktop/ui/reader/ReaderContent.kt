@@ -2,7 +2,6 @@ package app.gamanga.desktop.ui.reader
 
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.drag
@@ -12,14 +11,12 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
@@ -28,10 +25,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
@@ -55,8 +52,6 @@ import app.gamanga.desktop.core.translate.TranslateTextDirection
 import app.gamanga.desktop.core.upscale.UpscaleModelId
 import app.gamanga.desktop.model.CropMode
 import app.gamanga.desktop.model.CropRect
-import app.gamanga.desktop.model.READER_DISPLAY_MAX_PIXELS
-import app.gamanga.desktop.model.READER_DISPLAY_MAX_SIDE
 import app.gamanga.desktop.model.ReaderCropSettings
 import app.gamanga.desktop.model.ReaderSettings
 import app.gamanga.desktop.model.inCenterTapBand
@@ -65,6 +60,10 @@ import app.gamanga.desktop.source.PageImage
 import app.gamanga.desktop.source.requestHeaders
 import app.gamanga.desktop.ui.RemoteImage
 import app.gamanga.desktop.ui.theme.LocalReduceMotion
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
 
 private const val SWIPE_TURN_PX = 48f
@@ -132,9 +131,15 @@ internal fun PageSpread(
         zoomPanSync.reset(zoom, zoomAnchorSeq)
     }
 
-    val fallbackRatio = remember(knownRatios) {
-        val portrait = knownRatios.values.filter { it in 0.45f..1.05f }.sorted()
-        if (portrait.isEmpty()) 0.7f else portrait[portrait.size / 2]
+    val currentKnownRatios = orderedIndices.map { knownRatios[it] }
+    val needFallbackRatio = currentKnownRatios.any { it == null }
+    val fallbackRatio = if (needFallbackRatio) {
+        remember(knownRatios.size) {
+            val portrait = knownRatios.values.filter { it in 0.45f..1.05f }.sorted()
+            if (portrait.isEmpty()) 0.7f else portrait[portrait.size / 2]
+        }
+    } else {
+        0.7f
     }
     val manualCropScale = if (cropSettings.mode == CropMode.MANUAL) {
         cropSettings.manualCropRect()?.let { it.width / it.height } ?: 1f
@@ -142,18 +147,19 @@ internal fun PageSpread(
         1f
     }
     val quarterTurn = ((rotationDegrees % 360) + 360) % 360 in setOf(90, 270)
-    val ratios = remember(orderedIndices, pages, knownRatios, manualCropScale, quarterTurn, upscaleModel, fallbackRatio) {
-        orderedIndices.map { idx ->
+    val ratios = remember(orderedIndices, pages, currentKnownRatios, manualCropScale, quarterTurn, upscaleModel, fallbackRatio) {
+        orderedIndices.mapIndexed { pos, idx ->
             val p = pages[idx]
+            val knownRatio = currentKnownRatios[pos]
             // CONSTRAINT: 优先采用实际解码比例 knownRatios，未命中时同步嗅探内存/超分缓存比例，
             // 避免首帧按 fallbackRatio 布局、次帧比例回填触发缩放大跳动或双页中缝短暂分离。
-            val peeked = if (knownRatios[idx] == null) {
+            val peeked = if (knownRatio == null) {
                 val headers = p.requestHeaders()
                 val cachedPayload = app.gamanga.desktop.ui.ImageCache.peekPayload(
                     p.url,
                     headers,
-                    READER_DISPLAY_MAX_SIDE,
-                    READER_DISPLAY_MAX_PIXELS,
+                    app.gamanga.desktop.ui.ImageCache.readerDisplayMaxSide,
+                    app.gamanga.desktop.ui.ImageCache.readerDisplayMaxPixels,
                     mediaAccess = p.mediaAccess,
                 ) ?: upscaleModel?.let { model ->
                     app.gamanga.desktop.core.upscale.MangaUpscaleService.peek(
@@ -168,7 +174,7 @@ internal fun PageSpread(
             } else {
                 null
             }
-            val base = knownRatios[idx]
+            val base = knownRatio
                 ?: peeked
                 ?: if (p.width > 0 && p.height > 0) p.width.toFloat() / p.height else fallbackRatio
             val cropped = (base * manualCropScale).coerceIn(0.15f, 4.0f)
@@ -310,7 +316,7 @@ internal fun PageSpread(
         // （仅读非 Snapshot 的 lastZoom/lastPan，不订阅动画状态），绘制阶段同步计算锚点平移与边界钳制，既零重组又无首帧旧锚点抖动。
         val isGuidedNow = guidedTransform != null
         remember(targetZoom, zoomAnchorSeq, isGuidedNow) {
-            if (liveZoomState?.isDragZooming == true && !isGuidedNow) {
+            if (androidx.compose.runtime.snapshots.Snapshot.withoutReadObservation { liveZoomState?.isLiveZoomActive == true } && !isGuidedNow) {
                 return@remember Unit
             }
             if (isGuidedNow != zoomPanSync.wasGuided) {
@@ -323,24 +329,34 @@ internal fun PageSpread(
             if (isGuidedNow && zoomChanged && zoomAnchor != null) {
                 // CONSTRAINT: 同分镜格内触发带锚点缩放时，从当前渲染位置切入手动锚定模式，
                 // 与普通单页/双页共享同一套零重组像素级光标锚定管线。
-                val currentPan = if (manualPanOverride) zoomPanSync.lastPan else Offset(guidedPanXState.value, guidedPanYState.value)
+                val (currentPan, renderedZoom) = androidx.compose.runtime.snapshots.Snapshot.withoutReadObservation {
+                    val p = if (manualPanOverride) zoomPanSync.lastPan else Offset(guidedPanXState.value, guidedPanYState.value)
+                    p to zoomAnimState.value
+                }
                 manualPanOverride = true
                 pan = currentPan
                 zoomPanSync.beginZoomTarget(
-                    currentRenderedZoom = zoomAnimState.value,
+                    currentRenderedZoom = renderedZoom,
                     currentRenderedPan = currentPan,
                     newTargetZoom = targetZoom,
                     newAnchor = zoomAnchor,
                     newAnchorSeq = zoomAnchorSeq,
                 )
             } else if (!isGuidedNow && zoomChanged) {
-                zoomPanSync.beginZoomTarget(
-                    currentRenderedZoom = zoomPanSync.lastZoom,
-                    currentRenderedPan = zoomPanSync.lastPan,
-                    newTargetZoom = targetZoom,
-                    newAnchor = zoomAnchor,
-                    newAnchorSeq = zoomAnchorSeq,
-                )
+                // CONSTRAINT: liveZoomState 驱动的单/双页缩放结束后回写 settings.zoom 时，
+                // 若 targetZoom 与已渲染 lastZoom 一致则仅同步元数据，绝不重跑 beginZoomTarget 避免停稳瞬间位置错位。
+                if (liveZoomState != null && abs(targetZoom - zoomPanSync.lastZoom) <= 0.001f) {
+                    zoomPanSync.lastTargetZoom = targetZoom
+                    zoomPanSync.lastAnchorSeq = zoomAnchorSeq
+                } else {
+                    zoomPanSync.beginZoomTarget(
+                        currentRenderedZoom = zoomPanSync.lastZoom,
+                        currentRenderedPan = zoomPanSync.lastPan,
+                        newTargetZoom = targetZoom,
+                        newAnchor = zoomAnchor,
+                        newAnchorSeq = zoomAnchorSeq,
+                    )
+                }
             }
             Unit
         }
@@ -362,15 +378,21 @@ internal fun PageSpread(
         val onTapPrevState by rememberUpdatedState(onTapPrev)
         val onTapCenterState by rememberUpdatedState(onTapCenter)
 
-        // CONSTRAINT: 拖拽缩放期间仅在按下/松开时各翻转 1 次 isDragZoomingNow，
-        // 拖拽全程绝不在组合阶段读取 liveZoom，与左键拖拽共享零重组 Draw 阶段矩阵管线。
+        // CONSTRAINT: 非分镜单/双页模式下，liveZoomState.liveZoom 是绘制/手势唯一缩放真源，
+        // 缩放起停全程不切换数据源、不翻转 filterQuality，彻底杜绝停稳瞬间的帧间回退与位置错位。
+        var isPanning by remember { mutableStateOf(false) }
         val targetZoomState by rememberUpdatedState(targetZoom)
         val zoomInputKindState by rememberUpdatedState(zoomInputKind)
-        val isDragZoomingNow = liveZoomState?.isDragZooming == true && guidedTransform == null
-        val pageFilterQuality = if (isDragZoomingNow && (upscaleModel != null || orderedIndices.size > 1)) {
-            FilterQuality.Low
-        } else {
-            FilterQuality.High
+        val pageFilterQuality = FilterQuality.High
+        val currentLiveZoomProvider: () -> Float = remember(liveZoomState, zoomAnimState) {
+            {
+                when {
+                    liveZoomState != null && !(guidedActiveState && !manualPanOverride) -> liveZoomState.liveZoom
+                    zoomInputKindState == ReaderZoomInputKind.DRAG &&
+                        !(guidedActiveState && !manualPanOverride) -> targetZoomState
+                    else -> zoomAnimState.value
+                }
+            }
         }
 
         Box(
@@ -393,47 +415,40 @@ internal fun PageSpread(
                         var totalDx = 0f
                         var totalDy = 0f
                         var swipeX = 0f
-                        drag(down.id) { change ->
-                            val delta = change.position - last
-                            last = change.position
-                            change.consume()
-                            totalDx += delta.x
-                            totalDy += delta.y
-                            if (!moved && (abs(totalDx) > touchSlop || abs(totalDy) > touchSlop)) {
-                                moved = true
-                            }
-                            val liveZoom = if (zoomInputKindState == ReaderZoomInputKind.DRAG &&
-                                !(guidedActiveState && !manualPanOverride)
-                            ) {
-                                targetZoomState
-                            } else {
-                                zoomAnimState.value
-                            }
-                            val lx = panLimit(1f, baseContentWpxState * liveZoom, viewportWpxState)
-                            val ly = panLimit(1f, baseContentHpxState * liveZoom, viewportHpxState)
-                            if (lx > 0f || ly > 0f) {
-                                if (guidedActiveState && !manualPanOverride) {
-                                    pan = Offset(guidedPanXState.value, guidedPanYState.value)
+                        try {
+                            drag(down.id) { change ->
+                                val delta = change.position - last
+                                last = change.position
+                                change.consume()
+                                totalDx += delta.x
+                                totalDy += delta.y
+                                if (!moved && (abs(totalDx) > touchSlop || abs(totalDy) > touchSlop)) {
+                                    moved = true
                                 }
-                                manualPanOverride = true
-                                val basePan = if (guidedActiveState) pan else zoomPanSync.lastPan
-                                val nextPan = Offset(
-                                    (basePan.x + delta.x).coerceIn(-lx, lx),
-                                    (basePan.y + delta.y).coerceIn(-ly, ly),
-                                )
-                                pan = nextPan
-                                zoomPanSync.recordDragPan(nextPan, liveZoom)
-                            } else {
-                                swipeX += delta.x
+                                val liveZoom = currentLiveZoomProvider()
+                                val lx = panLimit(1f, baseContentWpxState * liveZoom, viewportWpxState)
+                                val ly = panLimit(1f, baseContentHpxState * liveZoom, viewportHpxState)
+                                if (lx > 0f || ly > 0f) {
+                                    if (moved && !isPanning) isPanning = true
+                                    if (guidedActiveState && !manualPanOverride) {
+                                        pan = Offset(guidedPanXState.value, guidedPanYState.value)
+                                    }
+                                    manualPanOverride = true
+                                    val basePan = if (guidedActiveState) pan else zoomPanSync.lastPan
+                                    val nextPan = Offset(
+                                        (basePan.x + delta.x).coerceIn(-lx, lx),
+                                        (basePan.y + delta.y).coerceIn(-ly, ly),
+                                    )
+                                    pan = nextPan
+                                    zoomPanSync.recordDragPan(nextPan, liveZoom)
+                                } else {
+                                    swipeX += delta.x
+                                }
                             }
+                        } finally {
+                            if (isPanning) isPanning = false
                         }
-                        val liveZoom = if (zoomInputKindState == ReaderZoomInputKind.DRAG &&
-                            !(guidedActiveState && !manualPanOverride)
-                        ) {
-                            targetZoomState
-                        } else {
-                            zoomAnimState.value
-                        }
+                        val liveZoom = currentLiveZoomProvider()
                         val lx = panLimit(1f, baseContentWpxState * liveZoom, viewportWpxState)
                         val ly = panLimit(1f, baseContentHpxState * liveZoom, viewportHpxState)
                         when {
@@ -462,11 +477,10 @@ internal fun PageSpread(
                     .graphicsLayer {
                         compositingStrategy = CompositingStrategy.Auto
                         clip = false
-                        val useLiveDragZoom = liveZoomState != null &&
-                            liveZoomState.isDragZooming &&
+                        val useLiveZoomSource = liveZoomState != null &&
                             !(guidedActiveState && !manualPanOverride)
                         val z = when {
-                            useLiveDragZoom -> {
+                            useLiveZoomSource -> {
                                 val seq = liveZoomState.dragSessionSeq
                                 if (seq != zoomPanSync.lastDragSessionSeq) {
                                     zoomPanSync.lastDragSessionSeq = seq
@@ -477,13 +491,14 @@ internal fun PageSpread(
                                         newAnchor = liveZoomState.dragAnchor,
                                         newAnchorSeq = zoomPanSync.lastAnchorSeq,
                                     )
-                                } else if (zoomPanSync.anchorCursor == null && liveZoomState.dragAnchor != null) {
+                                } else if (liveZoomState.isLiveZoomActive &&
+                                    zoomPanSync.anchorCursor == null &&
+                                    liveZoomState.dragAnchor != null
+                                ) {
                                     zoomPanSync.anchorCursor = liveZoomState.dragAnchor
                                 }
                                 liveZoomState.liveZoom
                             }
-                            // CONSTRAINT: rememberPacedFloatState 的 targetValue 变更在异步节拍器协程中才生效，
-                            // 松手同帧若读 zoomAnimState.value 会闪回旧倍率并引发反向锚点跳动。
                             zoomInputKindState == ReaderZoomInputKind.DRAG && !(guidedActiveState && !manualPanOverride) ->
                                 targetZoomState
                             else -> zoomAnimState.value
@@ -539,7 +554,7 @@ internal fun PageSpread(
                     val latestOnPageBoundsChanged by rememberUpdatedState(onPageBoundsChanged)
                     LaunchedEffect(actualIdx) {
                         snapshotFlow {
-                            val dragging = liveZoomState?.isDragZooming == true
+                            val dragging = liveZoomState?.isLiveZoomActive == true || isPanning
                             if (dragging) {
                                 null
                             } else {
@@ -581,6 +596,7 @@ internal fun PageSpread(
                                 )
                             }
                     ) {
+                        val pageHeaders = remember(page) { page.requestHeaders() }
                         RemoteImage(
                             url = page.url,
                             contentDescription = "第 ${actualIdx + 1} 页",
@@ -588,10 +604,10 @@ internal fun PageSpread(
                             contentScale = ContentScale.Fit,
                             alignment = pageAlignment,
                             filterQuality = pageFilterQuality,
-                            headers = page.requestHeaders(),
+                            headers = pageHeaders,
                             loadDelayMillis = loadDelayMillis,
-                            maxDecodeSide = READER_DISPLAY_MAX_SIDE,
-                            maxDecodePixels = READER_DISPLAY_MAX_PIXELS,
+                            maxDecodeSide = app.gamanga.desktop.ui.ImageCache.readerDisplayMaxSide,
+                            maxDecodePixels = app.gamanga.desktop.ui.ImageCache.readerDisplayMaxPixels,
                             colorFilter = colorFilter,
                             cropSettings = cropSettings,
                             rotationDegrees = rotationDegrees,
@@ -600,6 +616,8 @@ internal fun PageSpread(
                             upscaleRevision = upscaleRevision,
                             antiMoireMode = antiMoireMode,
                             mediaAccess = page.mediaAccess,
+                            renderScaleMultiplier = if (liveZoomState != null && guidedTransform == null) 1f else targetZoom,
+                            liveRenderScaleProvider = currentLiveZoomProvider,
                             onRatioKnown = { r -> onPageRatioKnown(actualIdx, r) },
                         )
                         if (ordered.size == 1) {
@@ -721,34 +739,6 @@ internal object ReaderZoomMath {
         }
         return Offset(nextX.coerceIn(-safeLimX, safeLimX), nextY.coerceIn(-safeLimY, safeLimY))
     }
-
-    fun anchoredCrossScroll(
-        oldZoom: Float,
-        newZoom: Float,
-        oldContentSize: Float,
-        newContentSize: Float,
-        viewportSize: Float,
-        oldScroll: Float,
-        cursorPos: Float,
-    ): Float? {
-        if (!oldZoom.isFinite() || !newZoom.isFinite() || !oldContentSize.isFinite() ||
-            !newContentSize.isFinite() || !viewportSize.isFinite() || !oldScroll.isFinite() ||
-            !cursorPos.isFinite() || newContentSize <= viewportSize || oldZoom <= 0f
-        ) return null
-        val k = newZoom / oldZoom
-        val contentPos: Float
-        val effectiveCursor: Float
-        if (oldContentSize <= viewportSize) {
-            val margin = (viewportSize - oldContentSize) / 2f
-            effectiveCursor = cursorPos.coerceIn(margin, margin + oldContentSize)
-            contentPos = (effectiveCursor - margin).coerceIn(0f, oldContentSize)
-        } else {
-            effectiveCursor = cursorPos.coerceIn(0f, viewportSize)
-            contentPos = (oldScroll + effectiveCursor).coerceIn(0f, oldContentSize)
-        }
-        val maxCross = (newContentSize - viewportSize).coerceAtLeast(0f)
-        return (contentPos * k - effectiveCursor).coerceIn(0f, maxCross)
-    }
 }
 
 /**
@@ -760,34 +750,228 @@ internal class ReaderLiveZoomState(initialZoom: Float) {
         private set
     var isDragZooming by mutableStateOf(false)
         private set
+    var isWheelZooming by mutableStateOf(false)
+        private set
     var dragSessionSeq: Long = 0L
         private set
     var dragAnchor: Offset? = null
         private set
+    var wheelTargetZoom: Float = liveZoom
+        private set
+    private var logVelocity: Float = 0f
+    private var chaseOmega: Float = 40f
+    private val wakeup = Channel<Unit>(Channel.CONFLATED)
+
+    val isLiveZoomActive: Boolean
+        get() = isDragZooming || isWheelZooming
 
     fun syncFromSettings(zoom: Float) {
-        if (!isDragZooming) {
-            liveZoom = zoom.coerceIn(ReaderSettings.ZOOM_MIN, ReaderSettings.ZOOM_MAX)
+        if (!isLiveZoomActive) {
+            val clamped = zoom.coerceIn(ReaderSettings.ZOOM_MIN, ReaderSettings.ZOOM_MAX)
+            liveZoom = clamped
+            wheelTargetZoom = clamped
+            logVelocity = 0f
         }
     }
 
     fun beginDragZoom(currentZoom: Float) {
-        liveZoom = currentZoom.coerceIn(ReaderSettings.ZOOM_MIN, ReaderSettings.ZOOM_MAX)
+        val base = if (isWheelZooming) liveZoom else currentZoom.coerceIn(ReaderSettings.ZOOM_MIN, ReaderSettings.ZOOM_MAX)
+        isWheelZooming = false
+        liveZoom = base
+        wheelTargetZoom = base
+        logVelocity = 0f
+        chaseOmega = 56f
         dragAnchor = null
         dragSessionSeq++
         isDragZooming = true
+        wakeup.trySend(Unit)
+    }
+
+    fun resetTo(zoom: Float) {
+        val clamped = zoom.coerceIn(ReaderSettings.ZOOM_MIN, ReaderSettings.ZOOM_MAX)
+        isDragZooming = false
+        isWheelZooming = false
+        dragAnchor = null
+        liveZoom = clamped
+        wheelTargetZoom = clamped
+        logVelocity = 0f
+        wakeup.trySend(Unit)
+    }
+
+    fun setLiveZoom(targetZoom: Float): Float {
+        isWheelZooming = false
+        val next = targetZoom.coerceIn(ReaderSettings.ZOOM_MIN, ReaderSettings.ZOOM_MAX)
+        wheelTargetZoom = next
+        chaseOmega = 56f
+        if (!isDragZooming) {
+            dragSessionSeq++
+            isDragZooming = true
+        }
+        wakeup.trySend(Unit)
+        return next
     }
 
     fun applyDragZoomDelta(delta: Float, anchor: Offset): Float {
+        isWheelZooming = false
         if (dragAnchor == null) dragAnchor = anchor
-        val next = (liveZoom + delta).coerceIn(ReaderSettings.ZOOM_MIN, ReaderSettings.ZOOM_MAX)
-        liveZoom = next
+        // CONSTRAINT: 右键拖拽缩放必须与滚轮共用等比乘法曲线并经临界阻尼平滑缓冲，消除高频 1px 阶跃抖动。
+        val steps = delta / ReaderSettings.ZOOM_STEP
+        val base = if (isDragZooming) wheelTargetZoom else liveZoom
+        val next = ReaderSettings.scaleZoom(base, steps)
+        wheelTargetZoom = next
+        chaseOmega = 56f
+        if (!isDragZooming) {
+            dragSessionSeq++
+            isDragZooming = true
+        }
+        wakeup.trySend(Unit)
         return next
     }
 
     fun endDragZoom(): Float {
         isDragZooming = false
+        liveZoom = wheelTargetZoom.coerceIn(ReaderSettings.ZOOM_MIN, ReaderSettings.ZOOM_MAX)
+        wheelTargetZoom = liveZoom
+        logVelocity = 0f
+        wakeup.trySend(Unit)
         return liveZoom
+    }
+
+    /** 滚轮缩放沿用与右键拖拽一致的零重组 Draw 阶段管线，同时保留等比乘法缩放跨度与 16px 光标防微抖。 */
+    fun applyWheelZoomDelta(delta: Float, anchor: Offset?): Float {
+        if (isDragZooming) isDragZooming = false
+        val steps = delta / ReaderSettings.ZOOM_STEP
+        val base = if (isWheelZooming) wheelTargetZoom else liveZoom
+        val nextTarget = ReaderSettings.scaleZoom(base, steps)
+        wheelTargetZoom = nextTarget
+        chaseOmega = 40f
+        val safeAnchor = anchor?.takeIf { it.x.isFinite() && it.y.isFinite() }
+        val curAnchor = dragAnchor
+        val anchorMoved = safeAnchor == null ||
+            curAnchor == null ||
+            !curAnchor.x.isFinite() ||
+            !curAnchor.y.isFinite() ||
+            (safeAnchor - curAnchor).getDistanceSquared() > 256f
+        if (!isWheelZooming || anchorMoved) {
+            dragAnchor = safeAnchor
+            dragSessionSeq++
+        }
+        isWheelZooming = true
+        wakeup.trySend(Unit)
+        return nextTarget
+    }
+
+    /** 常驻缩放缓冲追赶循环：拖拽与滚轮统一平滑收敛，避免停顿抖动或同帧竞态丢信号。 */
+    suspend fun runWheelZoomLoop(
+        reducedMotion: Boolean,
+        onCommitZoom: (finalZoom: Float) -> Unit,
+    ) {
+        try {
+            while (currentCoroutineContext().isActive) {
+                if (!isWheelZooming && !isDragZooming) {
+                    wakeup.receive()
+                    continue
+                }
+                var lastNanos = 0L
+                while (currentCoroutineContext().isActive && (isWheelZooming || isDragZooming)) {
+                    if (reducedMotion) {
+                        if (isDragZooming) {
+                            liveZoom = wheelTargetZoom.coerceIn(ReaderSettings.ZOOM_MIN, ReaderSettings.ZOOM_MAX)
+                            logVelocity = 0f
+                            wakeup.receive()
+                            continue
+                        }
+                        val settled = finishWheelZoom()
+                        onCommitZoom(settled)
+                        break
+                    }
+                    val converged = withFrameNanos { now ->
+                        val dt = if (lastNanos == 0L) 0.016f else (now - lastNanos) / 1_000_000_000f
+                        lastNanos = now
+                        stepWheelChase(dt, omega = chaseOmega)
+                    }
+                    if (!converged) continue
+                    // 排空追赶期残留 token；拖拽/滑块按住期间绝不提前 commit。
+                    while (wakeup.tryReceive().isSuccess) { /* drain stale wakeup */ }
+                    if (isDragZooming) {
+                        wakeup.receive()
+                        lastNanos = 0L
+                        continue
+                    }
+                    if (!isWheelZooming) break
+                    val woke = withTimeoutOrNull(140L) { wakeup.receive() } != null
+                    if (!isWheelZooming && !isDragZooming) break
+                    if (woke) {
+                        lastNanos = 0L
+                        continue
+                    }
+                    val target = if (wheelTargetZoom.isFinite()) {
+                        wheelTargetZoom.coerceIn(ReaderSettings.ZOOM_MIN, ReaderSettings.ZOOM_MAX)
+                    } else {
+                        1f
+                    }
+                    if (abs(liveZoom - target) <= 0.0005f) {
+                        val settled = finishWheelZoom()
+                        onCommitZoom(settled)
+                        break
+                    }
+                    lastNanos = 0L
+                }
+            }
+        } finally {
+            if (isWheelZooming || isDragZooming) {
+                isWheelZooming = false
+                isDragZooming = false
+                wheelTargetZoom = liveZoom
+                logVelocity = 0f
+            }
+        }
+    }
+
+    /** 按帧间隔在对数倍率空间以临界阻尼解析解追赶目标倍率，确保位置与速度连续、零过冲且全倍率速率恒定。 */
+    fun stepWheelChase(dtSec: Float, omega: Float = chaseOmega): Boolean {
+        val target = if (wheelTargetZoom.isFinite()) {
+            wheelTargetZoom.coerceIn(ReaderSettings.ZOOM_MIN, ReaderSettings.ZOOM_MAX)
+        } else {
+            1f
+        }
+        val (nextZoom, nextVel) = stepCriticallyDampedLogZoom(liveZoom, logVelocity, target, dtSec, omega)
+        liveZoom = nextZoom
+        logVelocity = nextVel
+        return nextZoom == target && nextVel == 0f
+    }
+
+    fun finishWheelZoom(): Float {
+        isWheelZooming = false
+        liveZoom = wheelTargetZoom.coerceIn(ReaderSettings.ZOOM_MIN, ReaderSettings.ZOOM_MAX)
+        logVelocity = 0f
+        return liveZoom
+    }
+}
+
+/** 对数倍率空间临界阻尼二阶解析闭合解，确保连续缩放 C1 丝滑无顿跳、绝对零过冲且防御 NaN/Infinity。 */
+internal fun stepCriticallyDampedLogZoom(
+    current: Float,
+    velocity: Float,
+    target: Float,
+    dtSec: Float,
+    omega: Float = 40f,
+): Pair<Float, Float> {
+    val safeTarget = if (target.isFinite()) target.coerceIn(ReaderSettings.ZOOM_MIN, ReaderSettings.ZOOM_MAX) else 1f
+    val safeCur = if (current.isFinite()) current.coerceIn(ReaderSettings.ZOOM_MIN, ReaderSettings.ZOOM_MAX) else safeTarget
+    val safeVel = if (velocity.isFinite()) velocity.toDouble() else 0.0
+    val safeDt = (if (dtSec.isFinite()) dtSec.coerceIn(0.004f, 0.064f) else 0.016f).toDouble()
+    val safeOmega = (if (omega.isFinite() && omega > 1f) omega else 40f).toDouble()
+    val logTarget = kotlin.math.ln(safeTarget.toDouble())
+    val x = kotlin.math.ln(safeCur.toDouble()) - logTarget
+    val e = kotlin.math.exp(-safeOmega * safeDt)
+    val c2 = safeVel + safeOmega * x
+    val nextX = (x + c2 * safeDt) * e
+    val nextV = (c2 - safeOmega * (x + c2 * safeDt)) * e
+    return if (abs(nextX) <= 0.0006 && abs(nextV) <= 0.05) {
+        safeTarget to 0f
+    } else {
+        kotlin.math.exp(logTarget + nextX).toFloat().coerceIn(ReaderSettings.ZOOM_MIN, ReaderSettings.ZOOM_MAX) to nextV.toFloat()
     }
 }
 
@@ -872,75 +1056,5 @@ internal class ZoomPanSyncState(
         lastZoom = z
         lastPan = resolved
         return resolved
-    }
-}
-
-/**
- * 条漫模式（竖排 0°/180° 与横排 90°/270°）平滑缩放同步状态：
- * 维护主轴滚动浮点余数与副轴精确浮点位置，消除流畅弹簧动画多帧整型取整导致的累积漂移。
- */
-internal class VerticalZoomSyncState(initialZoom: Float) {
-    var prevZoom: Float = initialZoom
-    var mainCarryPx: Float = 0f
-    var exactCrossScroll: Float? = null
-    var lastObservedCrossScroll: Int = 0
-
-    fun reset(zoom: Float, crossScrollPx: Int = 0) {
-        prevZoom = zoom
-        mainCarryPx = 0f
-        exactCrossScroll = null
-        lastObservedCrossScroll = crossScrollPx
-    }
-
-    fun computeMainDelta(firstVisibleOffset: Int, mainCursor: Float, newZoom: Float): Float {
-        val oldZoom = prevZoom
-        if (oldZoom <= 0f || !oldZoom.isFinite() || !newZoom.isFinite() || abs(newZoom - oldZoom) <= 0.0005f) {
-            return 0f
-        }
-        val raw = (firstVisibleOffset + mainCursor) * ((newZoom / oldZoom) - 1f) + mainCarryPx
-        return if (raw.isFinite()) raw else 0f
-    }
-
-    fun recordMainConsumed(desired: Float, consumed: Float) {
-        if (!desired.isFinite() || !consumed.isFinite()) {
-            mainCarryPx = 0f
-            return
-        }
-        mainCarryPx = if (abs(consumed) == 0f) {
-            0f
-        } else {
-            (desired - consumed).coerceIn(-2f, 2f)
-        }
-    }
-
-    fun computeCrossTarget(
-        newZoom: Float,
-        oldZoom: Float,
-        crossBase: Float,
-        crossViewport: Float,
-        currentCrossScroll: Int,
-        pendingCrossTarget: Int?,
-        crossCursor: Float,
-    ): Float? {
-        if (currentCrossScroll != lastObservedCrossScroll && pendingCrossTarget == null) {
-            exactCrossScroll = currentCrossScroll.toFloat()
-        }
-        lastObservedCrossScroll = currentCrossScroll
-        val effectiveOld = exactCrossScroll ?: pendingCrossTarget?.toFloat() ?: currentCrossScroll.toFloat()
-        val desired = ReaderZoomMath.anchoredCrossScroll(
-            oldZoom = oldZoom,
-            newZoom = newZoom,
-            oldContentSize = crossBase * oldZoom,
-            newContentSize = crossBase * newZoom,
-            viewportSize = crossViewport,
-            oldScroll = effectiveOld,
-            cursorPos = crossCursor,
-        )
-        exactCrossScroll = desired
-        return desired
-    }
-
-    fun recordCrossScrollObserved(currentCrossScroll: Int) {
-        lastObservedCrossScroll = currentCrossScroll
     }
 }

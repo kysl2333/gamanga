@@ -493,6 +493,7 @@ fun main(args: Array<String>) {
         // 窗口自身背景刷透明（AWT 默认浅灰会在圆角外露出一圈）
         LaunchedEffect(window) {
             mainWindowRef = window
+            app.gamanga.desktop.ui.local.LocalLibraryWindows.bindMainWindow(window)
             window.background = java.awt.Color(0, 0, 0, 0)
             window.minimumSize = Chrome.MinSize
             // CONSTRAINT: Windows 下从命令行或后台启动器拉起应用时，Foreground Lock 常将首窗口压在后台，

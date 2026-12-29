@@ -27,8 +27,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -411,11 +416,24 @@ object Tokens {
         /** 抽屉推入/推出。 */
         const val DrawerMs = 280
 
+        /** 侧栏筛选抽屉入/退场时长（非对称柔缓）。 */
+        const val DrawerEnterMs = 380
+        const val DrawerExitMs = 290
+
+        /** 面板弹出曲线 `cubic-bezier(.22,0,.12,1)`：起手柔和、落点绵密（阅读器设置/弹窗/抽屉/浮层统一）。 */
+        val PanelEnterEasing: Easing = CubicBezierEasing(0.22f, 0f, 0.12f, 1f)
+
+        /** 面板退场曲线 `cubic-bezier(.32,0,.20,1)`：收起顺滑不急促。 */
+        val PanelExitEasing: Easing = CubicBezierEasing(0.32f, 0f, 0.20f, 1f)
+
+        /** 折叠分区展开/收起曲线 `cubic-bezier(.32,0,.15,1)`：起手缓冲柔和、收尾轻盈。 */
+        val SectionEasing: Easing = CubicBezierEasing(0.32f, 0f, 0.15f, 1f)
+
         /** 卡片 hover 抬升。 */
         const val HoverMs = 160
 
         /** 页面/内容切换。 */
-        const val PageSwitchMs = 200
+        const val PageSwitchMs = 260
 
         /** 进度条变化。 */
         const val ProgressMs = 200
@@ -424,21 +442,21 @@ object Tokens {
         const val SkeletonMs = 1200
 
         /** 折叠区块展开/收起与箭头旋转时长（非对称：展开舒展、收起利落）。 */
-        const val ExpandEnterMs = 280
-        const val ExpandExitMs = 210
-        const val ChevronMs = 260
+        const val ExpandEnterMs = 380
+        const val ExpandExitMs = 300
+        const val ChevronMs = 360
 
         /** 悬浮面板（阅读器设置/目录等）弹出与退场时长。 */
-        const val PanelEnterMs = 300
-        const val PanelExitMs = 200
+        const val PanelEnterMs = 420
+        const val PanelExitMs = 300
 
         /** 浮层/下拉/右键菜单入场时长与减弱动效回退时长。 */
-        const val PopoverEnterMs = 200
+        const val PopoverEnterMs = 280
         const val PopoverEnterReducedMs = 70
-        const val PopoverInitialScale = 0.95f
+        const val PopoverInitialScale = 0.94f
 
         /** 浮层/下拉/右键菜单退场时长。 */
-        const val PopoverExitMs = 140
+        const val PopoverExitMs = 200
 
         /** 按压轻缩微反馈时长与比例。 */
         const val PressMs = 100
@@ -470,23 +488,23 @@ object Tokens {
 
         fun fadeOrExpandEnter(reduced: Boolean, durationMs: Int = ExpandEnterMs): EnterTransition =
             if (reduced) fadeIn(tween(80))
-            else expandVertically(tween(durationMs, easing = FluidEasing)) +
-                fadeIn(tween((durationMs * 0.75f).toInt().coerceAtLeast(120), easing = EmphasizedDecelerate))
+            else expandVertically(tween(durationMs, easing = SectionEasing)) +
+                fadeIn(tween((durationMs * 0.85f).toInt().coerceAtLeast(160), delayMillis = 40, easing = SectionEasing))
 
         fun fadeOrShrinkExit(reduced: Boolean, durationMs: Int = ExpandExitMs): ExitTransition =
             if (reduced) fadeOut(tween(60))
-            else shrinkVertically(tween(durationMs, easing = FluidEasing)) +
-                fadeOut(tween((durationMs * 0.70f).toInt().coerceAtLeast(100), easing = EmphasizedAccelerate))
+            else shrinkVertically(tween(durationMs, easing = SectionEasing)) +
+                fadeOut(tween((durationMs * 0.60f).toInt().coerceAtLeast(120), easing = FluidEasing))
 
         fun popoverEnter(
             reduced: Boolean,
             transformOrigin: TransformOrigin = TransformOrigin.Center,
         ): EnterTransition =
             if (reduced) fadeIn(tween(PopoverEnterReducedMs))
-            else fadeIn(tween((PopoverEnterMs * 0.85f).toInt(), easing = EmphasizedDecelerate)) + scaleIn(
+            else fadeIn(tween((PopoverEnterMs * 0.85f).toInt(), easing = PanelEnterEasing)) + scaleIn(
                 initialScale = PopoverInitialScale,
                 transformOrigin = transformOrigin,
-                animationSpec = tween(PopoverEnterMs, easing = EmphasizedDecelerate),
+                animationSpec = tween(PopoverEnterMs, easing = PanelEnterEasing),
             )
 
         fun popoverExit(
@@ -494,10 +512,10 @@ object Tokens {
             transformOrigin: TransformOrigin = TransformOrigin.Center,
         ): ExitTransition =
             if (reduced) fadeOut(tween(50))
-            else fadeOut(tween((PopoverExitMs * 0.85f).toInt(), easing = EmphasizedAccelerate)) + scaleOut(
-                targetScale = 0.97f,
+            else fadeOut(tween((PopoverExitMs * 0.85f).toInt(), easing = PanelExitEasing)) + scaleOut(
+                targetScale = 0.96f,
                 transformOrigin = transformOrigin,
-                animationSpec = tween(PopoverExitMs, easing = EmphasizedAccelerate),
+                animationSpec = tween(PopoverExitMs, easing = PanelExitEasing),
             )
     }
 
@@ -580,10 +598,12 @@ fun Modifier.popoverEnterMotion(
     val progress = rememberPacedFloatState(
         targetValue = if (entered) 1f else 0f,
         durationMs = if (reduced) Tokens.Motion.PopoverEnterReducedMs else Tokens.Motion.PopoverEnterMs,
-        easing = Tokens.Motion.EmphasizedDecelerate,
+        easing = Tokens.Motion.PanelEnterEasing,
         reduced = false,
     )
     graphicsLayer {
+        // CONSTRAINT: 淡入浮层带外部 softDropShadow，使用 ModulateAlpha 避免 Auto 离屏缓冲按布局矩形硬裁切阴影。
+        compositingStrategy = androidx.compose.ui.graphics.CompositingStrategy.ModulateAlpha
         val p = progress.value
         alpha = p
         if (!reduced) {
@@ -596,5 +616,34 @@ fun Modifier.popoverEnterMotion(
                 translationY = offsetYDp.dp.toPx() * (1f - p)
             }
         }
+    }
+}
+
+/**
+ * 抗锯齿内缩胶囊背景与描边：单次 drawBehind 绘制填充与 1.5dp 内缩圆角描边，
+ * 避免 clip(Capsule) + border(1.dp) 在 Windows 100%/125% DPI 下裁切外缘抗锯齿导致锯齿。
+ */
+fun Modifier.crispCapsuleSurface(
+    bgProvider: () -> Color,
+    borderProvider: () -> Color,
+    strokeWidth: Dp = 1.5.dp,
+): Modifier = drawBehind {
+    val radius = size.height / 2f
+    drawRoundRect(
+        color = bgProvider(),
+        cornerRadius = CornerRadius(radius, radius),
+    )
+    val borderColor = borderProvider()
+    if (borderColor.alpha > 0.001f) {
+        val strokePx = strokeWidth.toPx()
+        val half = strokePx / 2f
+        val insetRadius = (radius - half).coerceAtLeast(0f)
+        drawRoundRect(
+            color = borderColor,
+            topLeft = Offset(half, half),
+            size = Size((size.width - strokePx).coerceAtLeast(0f), (size.height - strokePx).coerceAtLeast(0f)),
+            cornerRadius = CornerRadius(insetRadius, insetRadius),
+            style = Stroke(width = strokePx),
+        )
     }
 }

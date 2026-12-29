@@ -363,7 +363,7 @@ class RateLimiterAndProxyTest {
     @Test
     fun `resolvePrefetchCounts narrows window for quota-limited sources without shrinking self-hosted`() {
         assertEquals(
-            Triple(5, 2, 3),
+            Triple(4, 1, 2),
             app.gamanga.desktop.ui.reader.resolvePrefetchCounts(
                 mode = app.gamanga.desktop.model.ReaderMode.VERTICAL,
                 pageCount = 50,
@@ -383,7 +383,7 @@ class RateLimiterAndProxyTest {
             ),
         )
         assertEquals(
-            Triple(20, 4, 5),
+            Triple(8, 2, 4),
             app.gamanga.desktop.ui.reader.resolvePrefetchCounts(
                 mode = app.gamanga.desktop.model.ReaderMode.VERTICAL,
                 pageCount = 80,

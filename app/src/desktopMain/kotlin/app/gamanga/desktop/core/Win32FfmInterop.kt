@@ -101,12 +101,31 @@ internal object Win32FfmInterop {
         runCatching { loadSystem32Library("dxgi.dll") }.getOrNull()
     }
 
+    private val d3d12Lookup: SymbolLookup? by lazy {
+        runCatching { loadSystem32Library("d3d12.dll") }.getOrNull()
+    }
+
     private val createDxgiFactory1Handle: MethodHandle? by lazy {
         val lookup = dxgiLookup ?: return@lazy null
         bindOptional(
             lookup,
             "CreateDXGIFactory1",
             FunctionDescriptor.of(
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+            ),
+        )
+    }
+
+    private val d3d12CreateDeviceHandle: MethodHandle? by lazy {
+        val lookup = d3d12Lookup ?: return@lazy null
+        bindOptional(
+            lookup,
+            "D3D12CreateDevice",
+            FunctionDescriptor.of(
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
                 ValueLayout.JAVA_INT,
                 ValueLayout.ADDRESS,
                 ValueLayout.ADDRESS,
@@ -138,92 +157,54 @@ internal object Win32FfmInterop {
         0xa7.toByte(), 0x98.toByte(), 0x80.toByte(), 0x53, 0xce.toByte(), 0x3e, 0x93.toByte(), 0xfd.toByte(),
     )
 
+    // IID_ID3D12Device = {189819f1-1db6-4b57-be54-1821339b85f7}
+    private val IID_ID3D12DEVICE = byteArrayOf(
+        0xf1.toByte(), 0x19, 0x98.toByte(), 0x18,
+        0xb6.toByte(), 0x1d,
+        0x57, 0x4b,
+        0xbe.toByte(), 0x54, 0x18, 0x21, 0x33, 0x9b.toByte(), 0x85.toByte(), 0xf7.toByte(),
+    )
+
     private const val DXGI_ADAPTER_FLAG_SOFTWARE = 0x2
     private const val DXGI_MEMORY_SEGMENT_GROUP_LOCAL = 0
     private const val DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE = 2
+    private const val D3D_FEATURE_LEVEL_11_0 = 0xB000
+    private const val ID3D12DEVICE_CHECK_FEATURE_SUPPORT_SLOT = 13
+    private const val D3D12_FEATURE_ARCHITECTURE = 0
+    private const val D3D12_FEATURE_ARCHITECTURE1 = 16
+    private const val D3D12_ARCH0_SIZE = 16L
+    private const val D3D12_ARCH1_SIZE = 20L
+    private const val D3D12_ARCH_UMA_OFFSET = 8L
     private const val DXGI_ADAPTER_DESC1_SIZE = 312L
     private const val DXGI_ADAPTER_DESC1_DESC_BYTES = 256L
     private const val DXGI_ADAPTER_DESC1_VENDOR_OFFSET = 256L
     private const val DXGI_ADAPTER_DESC1_DEDICATED_OFFSET = 272L
     private const val DXGI_ADAPTER_DESC1_SHARED_OFFSET = 288L
+    private const val DXGI_ADAPTER_DESC1_LUID_OFFSET = 296L
     private const val DXGI_ADAPTER_DESC1_FLAGS_OFFSET = 304L
     private const val DXGI_QUERY_VIDEO_MEMORY_INFO_SIZE = 32L
-    private const val VENDOR_AMD = 0x1002
-    private const val VENDOR_INTEL = 0x8086
     private const val MIB_BYTES = 1024L * 1024L
     private const val LOW_DEDICATED_UMA_MAX_BYTES = 512L * MIB_BYTES
     private const val MID_DEDICATED_UMA_MAX_BYTES = 2560L * MIB_BYTES
-    private const val HIGH_DEDICATED_APU_UMA_MAX_BYTES = 16L * 1024L * MIB_BYTES
-
-    private val AMD_APU_TOKENS = setOf(
-        "610m", "660m", "680m", "740m", "760m", "780m",
-        "820m", "840m", "860m", "880m", "890m", "vega",
-    )
-
-    private fun isAmdDiscreteRx(lower: String): Boolean {
-        val tokens = lower.split(Regex("[^a-z0-9]+")).filter { it.isNotEmpty() }
-        for (i in 0 until tokens.size - 1) {
-            if (tokens[i] == "rx" && tokens[i + 1].length >= 3 && tokens[i + 1].take(3).all { it.isDigit() }) {
-                return true
-            }
-        }
-        return false
-    }
-
-    private fun isAmdApuName(lower: String): Boolean {
-        if (lower.contains("radeon(tm) graphics") ||
-            lower.contains("radeon graphics") ||
-            lower.contains("vega ") ||
-            lower.contains("8040s") ||
-            lower.contains("8050s") ||
-            lower.contains("8060s")
-        ) {
-            return true
-        }
-        return lower.split(Regex("[^a-z0-9]+")).any { it in AMD_APU_TOKENS }
-    }
-
-    private fun isIntelDiscreteArc(lower: String): Boolean {
-        if (!lower.contains("arc")) return false
-        for (i in lower.indices) {
-            val ch = lower[i]
-            if ((ch == 'a' || ch == 'b') && (i == 0 || !lower[i - 1].isLetterOrDigit())) {
-                var digits = 0
-                var j = i + 1
-                while (j < lower.length && lower[j].isDigit()) {
-                    digits++
-                    j++
-                }
-                if (digits >= 3) return true
-            }
-        }
-        return false
-    }
+    // 三态缓存：1 = UMA，0 = 非 UMA，-1 = D3D12 不可用/探测失败（避免每页重复创建设备）。
+    private val d3d12UmaByLuid = java.util.concurrent.ConcurrentHashMap<Long, Int>()
 
     /**
-     * 判断 DXGI 硬件适配器是否为统一内存架构核显（AMD APU / Intel UHD / Iris Xe / Arc iGPU）。
-     * CONSTRAINT: 判定常量与启发式规则须与 `sidecar/ocr-worker/src/dxgi.rs::classify_integrated_uma` 保持严格同步。
+     * 判断 DXGI 硬件适配器是否为统一内存架构核显（iGPU/APU）。
+     * CONSTRAINT: 优先采用 `D3D12_FEATURE_ARCHITECTURE1.UMA` 硬件真值；仅当 D3D12 不可用时退回纯内存比例兜底，
+     * 严禁维护显卡厂商或型号字符串名单；逻辑须与 `sidecar/ocr-worker/src/dxgi.rs::classify_integrated_uma` 保持一致。
      */
     internal fun classifyIntegratedUma(
-        vendorId: Int,
+        d3d12Uma: Boolean?,
         dedicatedBytes: Long,
         sharedBytes: Long,
-        adapterName: String,
     ): Boolean {
+        if (d3d12Uma != null) return d3d12Uma
         if (dedicatedBytes <= LOW_DEDICATED_UMA_MAX_BYTES) return true
-        val lower = adapterName.lowercase()
-        if (vendorId == VENDOR_INTEL) {
-            return dedicatedBytes <= MID_DEDICATED_UMA_MAX_BYTES && !isIntelDiscreteArc(lower)
+        val twiceDedicated = dedicatedBytes.coerceAtLeast(0L).let { d ->
+            if (d > Long.MAX_VALUE / 2L) Long.MAX_VALUE else d * 2L
         }
-        if (vendorId == VENDOR_AMD) {
-            if (isAmdDiscreteRx(lower)) return false
-            if (isAmdApuName(lower) && dedicatedBytes <= HIGH_DEDICATED_APU_UMA_MAX_BYTES) return true
-            val twiceDedicated = dedicatedBytes.coerceAtLeast(0L).let { d ->
-                if (d > Long.MAX_VALUE / 2L) Long.MAX_VALUE else d * 2L
-            }
-            return dedicatedBytes <= MID_DEDICATED_UMA_MAX_BYTES && sharedBytes >= twiceDedicated
-        }
-        return false
+        return dedicatedBytes <= MID_DEDICATED_UMA_MAX_BYTES && sharedBytes >= twiceDedicated
     }
 
     @Volatile
@@ -630,6 +611,7 @@ internal object Win32FfmInterop {
                 val iidFactory1 = allocBytes(arena, IID_IDXGIFACTORY1)
                 val iidFactory6 = allocBytes(arena, IID_IDXGIFACTORY6)
                 val iidAdapter3 = allocBytes(arena, IID_IDXGIADAPTER3)
+                val iidD3d12Device = allocBytes(arena, IID_ID3D12DEVICE)
                 val factoryOut = arena.allocate(ValueLayout.ADDRESS)
                 factoryOut.set(ValueLayout.ADDRESS, 0L, MemorySegment.NULL)
                 val hrFactory = createFactory.invokeExact(iidFactory1, factoryOut) as Int
@@ -640,6 +622,63 @@ internal object Win32FfmInterop {
                 val adapter3Out = arena.allocate(ValueLayout.ADDRESS)
                 val desc1 = arena.allocate(DXGI_ADAPTER_DESC1_SIZE, 8L)
                 val memInfo = arena.allocate(DXGI_QUERY_VIDEO_MEMORY_INFO_SIZE, 8L)
+
+                fun queryD3d12AdapterUma(adapter3: MemorySegment, adapterLuid: Long): Boolean? {
+                    d3d12UmaByLuid[adapterLuid]?.let { return if (it < 0) null else it != 0 }
+                    val createDev = d3d12CreateDeviceHandle ?: run {
+                        d3d12UmaByLuid[adapterLuid] = -1
+                        return null
+                    }
+                    val devOut = arena.allocate(ValueLayout.ADDRESS)
+                    devOut.set(ValueLayout.ADDRESS, 0L, MemorySegment.NULL)
+                    val hrDev = createDev.invokeExact(
+                        adapter3,
+                        D3D_FEATURE_LEVEL_11_0,
+                        iidD3d12Device,
+                        devOut,
+                    ) as Int
+                    if (hrDev < 0) {
+                        d3d12UmaByLuid[adapterLuid] = -1
+                        return null
+                    }
+                    val dev = devOut.get(ValueLayout.ADDRESS, 0L)
+                    if (dev == MemorySegment.NULL) {
+                        d3d12UmaByLuid[adapterLuid] = -1
+                        return null
+                    }
+                    val uma = try {
+                        val checkFn = comVtableFnPtr(dev, ID3D12DEVICE_CHECK_FEATURE_SUPPORT_SLOT)
+                        val arch1 = arena.allocate(D3D12_ARCH1_SIZE, 4L).apply { fill(0) }
+                        val hr1 = comCheckFeatureSupportHandle.invokeExact(
+                            checkFn,
+                            dev,
+                            D3D12_FEATURE_ARCHITECTURE1,
+                            arch1,
+                            D3D12_ARCH1_SIZE.toInt(),
+                        ) as Int
+                        if (hr1 >= 0) {
+                            arch1.get(ValueLayout.JAVA_INT, D3D12_ARCH_UMA_OFFSET) != 0
+                        } else {
+                            val arch0 = arena.allocate(D3D12_ARCH0_SIZE, 4L).apply { fill(0) }
+                            val hr0 = comCheckFeatureSupportHandle.invokeExact(
+                                checkFn,
+                                dev,
+                                D3D12_FEATURE_ARCHITECTURE,
+                                arch0,
+                                D3D12_ARCH0_SIZE.toInt(),
+                            ) as Int
+                            if (hr0 >= 0) arch0.get(ValueLayout.JAVA_INT, D3D12_ARCH_UMA_OFFSET) != 0 else null
+                        }
+                    } finally {
+                        comRelease(dev)
+                    }
+                    d3d12UmaByLuid[adapterLuid] = when (uma) {
+                        true -> 1
+                        false -> 0
+                        null -> -1
+                    }
+                    return uma
+                }
 
                 fun inspectAdapter3(adapter3: MemorySegment): GpuVramInfo? {
                     desc1.fill(0)
@@ -652,8 +691,10 @@ internal object Win32FfmInterop {
                     val shared = desc1.get(ValueLayout.JAVA_LONG, DXGI_ADAPTER_DESC1_SHARED_OFFSET).coerceAtLeast(0L)
                     if (dedicated == 0L && shared == 0L) return null
                     val vendorId = desc1.get(ValueLayout.JAVA_INT, DXGI_ADAPTER_DESC1_VENDOR_OFFSET)
+                    val luid = desc1.get(ValueLayout.JAVA_LONG, DXGI_ADAPTER_DESC1_LUID_OFFSET)
                     val name = decodeDxgiDescription(desc1)
-                    val isUma = classifyIntegratedUma(vendorId, dedicated, shared, name)
+                    val d3d12Uma = runCatching { queryD3d12AdapterUma(adapter3, luid) }.getOrNull()
+                    val isUma = classifyIntegratedUma(d3d12Uma, dedicated, shared)
                     memInfo.fill(0)
                     val queryMemFn = comVtableFnPtr(adapter3, 14)
                     val hrMem = comQueryVideoMemoryInfoHandle.invokeExact(
@@ -801,6 +842,18 @@ internal object Win32FfmInterop {
                 ValueLayout.JAVA_INT,
                 ValueLayout.JAVA_INT,
                 ValueLayout.ADDRESS,
+            ),
+        )
+    }
+
+    private val comCheckFeatureSupportHandle: MethodHandle by lazy {
+        linker.downcallHandle(
+            FunctionDescriptor.of(
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+                ValueLayout.JAVA_INT,
             ),
         )
     }
@@ -1308,6 +1361,151 @@ internal object Win32FfmInterop {
         } catch (t: Throwable) {
             AppLog.w("Win32Ffm", "SHChangeNotify failed: ${t.javaClass.simpleName}: ${t.message}")
         }
+    }
+
+    private const val PAGE_READWRITE = 0x04
+    private const val FILE_MAP_ALL_ACCESS = 0x000F_001F
+    private const val MAX_SHM_SIZE_BYTES = 192L * 1024L * 1024L
+    private val INVALID_HANDLE_VALUE: MemorySegment = MemorySegment.ofAddress(-1L)
+
+    private val createFileMappingWHandle: MethodHandle? by lazy {
+        bindOptional(
+            kernel32Lookup,
+            "CreateFileMappingW",
+            FunctionDescriptor.of(
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                ValueLayout.JAVA_INT,
+                ValueLayout.JAVA_INT,
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+            ),
+        )
+    }
+
+    private val mapViewOfFileHandle: MethodHandle? by lazy {
+        bindOptional(
+            kernel32Lookup,
+            "MapViewOfFile",
+            FunctionDescriptor.of(
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                ValueLayout.JAVA_INT,
+                ValueLayout.JAVA_INT,
+                ValueLayout.JAVA_INT,
+                ValueLayout.JAVA_LONG,
+            ),
+        )
+    }
+
+    private val unmapViewOfFileHandle: MethodHandle? by lazy {
+        bindOptional(
+            kernel32Lookup,
+            "UnmapViewOfFile",
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS),
+        )
+    }
+
+    private val closeHandleHandle: MethodHandle? by lazy {
+        bindOptional(
+            kernel32Lookup,
+            "CloseHandle",
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS),
+        )
+    }
+
+    internal class Win32SharedMemory private constructor(
+        val name: String,
+        val capacityBytes: Long,
+        private val mappingHandle: MemorySegment,
+        private val mappedView: MemorySegment,
+        private val unmapHandle: MethodHandle,
+        private val closeHandle: MethodHandle,
+    ) : AutoCloseable {
+        private val closed = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        fun writeBytes(src: ByteArray) {
+            check(!closed.get()) { "Shared memory already closed: $name" }
+            require(src.size.toLong() <= capacityBytes) {
+                "Shared memory write overflow: len=${src.size} cap=$capacityBytes"
+            }
+            if (src.isNotEmpty()) {
+                MemorySegment.copy(src, 0, mappedView, ValueLayout.JAVA_BYTE, 0L, src.size)
+            }
+        }
+
+        fun readBytes(length: Int): ByteArray {
+            check(!closed.get()) { "Shared memory already closed: $name" }
+            require(length >= 0 && length.toLong() <= capacityBytes) {
+                "Shared memory read out of bounds: len=$length cap=$capacityBytes"
+            }
+            val out = ByteArray(length)
+            if (length > 0) {
+                MemorySegment.copy(mappedView, ValueLayout.JAVA_BYTE, 0L, out, 0, length)
+            }
+            return out
+        }
+
+        override fun close() {
+            if (!closed.compareAndSet(false, true)) return
+            runCatching { unmapHandle.invokeExact(mappedView) as Int }
+            runCatching { closeHandle.invokeExact(mappingHandle) as Int }
+        }
+
+        companion object {
+            internal fun wrap(
+                name: String,
+                capacityBytes: Long,
+                mappingHandle: MemorySegment,
+                mappedView: MemorySegment,
+                unmapHandle: MethodHandle,
+                closeHandle: MethodHandle,
+            ): Win32SharedMemory = Win32SharedMemory(
+                name = name,
+                capacityBytes = capacityBytes,
+                mappingHandle = mappingHandle,
+                mappedView = mappedView.reinterpret(capacityBytes),
+                unmapHandle = unmapHandle,
+                closeHandle = closeHandle,
+            )
+        }
+    }
+
+    /** Create a pagefile-backed named shared memory segment for zero-disk IPC with the AI worker. */
+    internal fun createSharedMemory(name: String, sizeBytes: Long): Win32SharedMemory? {
+        if (!isWindows()) return null
+        if (!name.startsWith("Local\\gamanga_ai_") || name.length > 128 || name.contains('\u0000')) {
+            return null
+        }
+        if (sizeBytes !in 1L..MAX_SHM_SIZE_BYTES) return null
+        val createFn = createFileMappingWHandle ?: return null
+        val mapFn = mapViewOfFileHandle ?: return null
+        val unmapFn = unmapViewOfFileHandle ?: return null
+        val closeFn = closeHandleHandle ?: return null
+        val handle = Arena.ofConfined().use { arena ->
+            val wideName = allocUtf16CString(arena, name)
+            createFn.invokeExact(
+                INVALID_HANDLE_VALUE,
+                MemorySegment.NULL,
+                PAGE_READWRITE,
+                (sizeBytes ushr 32).toInt(),
+                (sizeBytes and 0xFFFF_FFFFL).toInt(),
+                wideName,
+            ) as MemorySegment
+        }
+        if (handle == MemorySegment.NULL || handle == INVALID_HANDLE_VALUE) return null
+        val view = try {
+            mapFn.invokeExact(handle, FILE_MAP_ALL_ACCESS, 0, 0, sizeBytes) as MemorySegment
+        } catch (t: Throwable) {
+            runCatching { closeFn.invokeExact(handle) as Int }
+            throw t
+        }
+        if (view == MemorySegment.NULL) {
+            runCatching { closeFn.invokeExact(handle) as Int }
+            return null
+        }
+        return Win32SharedMemory.wrap(name, sizeBytes, handle, view, unmapFn, closeFn)
     }
 
     private fun allocUtf16CString(arena: Arena, value: String): MemorySegment {

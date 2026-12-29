@@ -276,6 +276,24 @@ class GpuCrashSentinel(private val baseDir: File) {
 
     fun isScopeVerified(scope: String): Boolean = synchronized(lock) { scope in verifiedScopes }
 
+    fun tripSafeMode(reason: String) {
+        synchronized(lock) {
+            if (safeModeCpuOnly) return
+            runCatching { inflightFile.delete() }
+            runCatching {
+                baseDir.mkdirs()
+                safeModeFile.writeText(
+                    "triggered_at=${System.currentTimeMillis()}\nreason=$reason\n",
+                    StandardCharsets.UTF_8,
+                )
+            }
+            safeModeCpuOnly = true
+            trippedOnThisStartup = true
+            initialized = true
+            AppLog.w("LocalOcr", "AI 子进程连续 GPU 异常（$reason），已自动切换至 CPU 安全模式防死循环崩溃")
+        }
+    }
+
     fun resetSafeMode() {
         synchronized(lock) {
             runCatching { inflightFile.delete() }

@@ -9,6 +9,8 @@ import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -19,12 +21,15 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.rememberScrollbarAdapter
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -53,18 +58,24 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import app.gamanga.desktop.core.translate.AiGlossaryEntry
+import app.gamanga.desktop.core.translate.AiSuggestedName
 import app.gamanga.desktop.core.translate.AiTranslateRules
 import app.gamanga.desktop.ui.shell.DockIcons
 import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
+import app.gamanga.desktop.ui.theme.popoverEnterMotion
+import kotlinx.coroutines.delay
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun ReaderGlossaryDialog(
     initialRules: String,
     initialGlossaryInVision: Boolean,
     onDismiss: () -> Unit,
     onSave: (encodedRules: String, glossaryInVision: Boolean) -> Unit,
+    suggestedNames: List<AiSuggestedName> = emptyList(),
+    onClearSuggestedNames: () -> Unit = {},
 ) {
     var entries by remember(initialRules) { mutableStateOf(AiTranslateRules.parseGlossaryEntries(initialRules)) }
     var glossaryInVision by remember(initialGlossaryInVision) { mutableStateOf(initialGlossaryInVision) }
@@ -74,6 +85,13 @@ internal fun ReaderGlossaryDialog(
     var targetInput by remember { mutableStateOf(TextFieldValue("")) }
     var batchInput by remember { mutableStateOf(TextFieldValue("")) }
     var limitNotice by remember { mutableStateOf<String?>(null) }
+    var copiedNotice by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(copiedNotice) {
+        if (copiedNotice != null) {
+            delay(2000L)
+            copiedNotice = null
+        }
+    }
     val reduced = LocalReduceMotion.current
     val isComposing = sourceInput.composition != null || targetInput.composition != null || batchInput.composition != null
 
@@ -163,7 +181,8 @@ internal fun ReaderGlossaryDialog(
                 .padding(16.dp)
                 .widthIn(max = 480.dp)
                 .fillMaxWidth()
-                .heightIn(max = 560.dp)
+                .heightIn(max = 600.dp)
+                .popoverEnterMotion(reduced = reduced, offsetYDp = 8f)
                 .softDropShadow(Tokens.Elevation.Overlay, Tokens.Radius.Dialog)
                 .clip(dialogShape)
                 .background(Tokens.Color.PanelCanvas)
@@ -361,6 +380,160 @@ internal fun ReaderGlossaryDialog(
                         style = Tokens.Type.Caption.toTextStyle().copy(fontSize = 11.sp),
                         color = Tokens.Color.Warning,
                     )
+                }
+            }
+
+            if (suggestedNames.isNotEmpty()) {
+                val entrySourceKeys = remember(entries) {
+                    entries.mapNotNull { e ->
+                        e.source.takeIf { it.isNotBlank() }?.let(AiTranslateRules::normalizeGlossaryText)
+                    }.toSet()
+                }
+                val keyedCandidates = remember(suggestedNames) {
+                    suggestedNames.map { it to AiTranslateRules.normalizeGlossaryText(it.original) }
+                }
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(cardShape)
+                        .background(Tokens.Color.PanelCard)
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        MixText(
+                            text = copiedNotice ?: "本次阅读疑似人名（关闭阅读器清空）",
+                            style = Tokens.Type.Caption.toTextStyle().copy(fontWeight = FontWeight.Medium),
+                            color = if (copiedNotice != null) Tokens.Color.Success else Tokens.Color.TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        val clearInteraction = remember { MutableInteractionSource() }
+                        val clearHover by clearInteraction.collectIsHoveredAsState()
+                        val clearBgState = rememberPacedColorState(
+                            targetValue = if (clearHover) {
+                                Tokens.Color.HoverNeutral.compositeOver(Tokens.Color.PanelCard)
+                            } else {
+                                Tokens.Color.PanelCard
+                            },
+                            durationMs = Tokens.Motion.HoverMs,
+                            reduced = reduced,
+                        )
+                        MixText(
+                            text = "清空",
+                            style = Tokens.Type.Caption.toTextStyle(),
+                            color = Tokens.Color.TextSecondary,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .drawBehind { drawRect(clearBgState.value) }
+                                .hoverable(clearInteraction)
+                                .clickable(
+                                    interactionSource = clearInteraction,
+                                    indication = null,
+                                    onClick = onClearSuggestedNames,
+                                )
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                        )
+                    }
+                    FlowRow(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 104.dp)
+                            .verticalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        keyedCandidates.forEach { (candidate, normKey) ->
+                            val alreadyInEntries = normKey in entrySourceKeys
+                            val canQuickAdd = !alreadyInEntries && candidate.translated.isNotBlank()
+                            val chipInteraction = remember(normKey) { MutableInteractionSource() }
+                            val chipHover by chipInteraction.collectIsHoveredAsState()
+                            val chipBgState = rememberPacedColorState(
+                                targetValue = if (chipHover) {
+                                    Tokens.Color.HoverNeutral.compositeOver(Tokens.Color.PanelCanvas)
+                                } else {
+                                    Tokens.Color.PanelCanvas
+                                },
+                                durationMs = Tokens.Motion.HoverMs,
+                                reduced = reduced,
+                            )
+                            Row(
+                                Modifier
+                                    .clip(RoundedCornerShape(Tokens.Radius.Capsule))
+                                    .drawBehind { drawRect(chipBgState.value) }
+                                    .hoverable(chipInteraction)
+                                    .clickable(
+                                        interactionSource = chipInteraction,
+                                        indication = null,
+                                        onClick = {
+                                            runCatching {
+                                                val sel = java.awt.datatransfer.StringSelection(candidate.original)
+                                                java.awt.Toolkit.getDefaultToolkit().systemClipboard.setContents(sel, null)
+                                            }
+                                            batchMode = false
+                                            editingKey = null
+                                            sourceInput = TextFieldValue(candidate.original)
+                                            if (candidate.translated.isNotBlank() && targetInput.text.isBlank()) {
+                                                targetInput = TextFieldValue(candidate.translated)
+                                            }
+                                            copiedNotice = "已复制「${candidate.original}」"
+                                        },
+                                    )
+                                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                                    .alpha(if (alreadyInEntries) 0.55f else 1f),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                MixText(
+                                    text = if (candidate.translated.isNotBlank()) {
+                                        "${candidate.original} · ${candidate.translated}"
+                                    } else {
+                                        candidate.original
+                                    },
+                                    style = Tokens.Type.Caption.toTextStyle().copy(fontSize = 11.5.sp),
+                                    color = Tokens.Color.TextPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                if (alreadyInEntries) {
+                                    MixText(
+                                        text = "✓",
+                                        style = Tokens.Type.Caption.toTextStyle().copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
+                                        color = Tokens.Color.Success,
+                                    )
+                                } else if (canQuickAdd) {
+                                    MixText(
+                                        text = "+",
+                                        style = Tokens.Type.Caption.toTextStyle().copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
+                                        color = Tokens.Color.AccentText,
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .clickable(
+                                                interactionSource = remember { MutableInteractionSource() },
+                                                indication = null,
+                                                onClick = {
+                                                    upsertEntries(
+                                                        listOf(
+                                                            AiGlossaryEntry(
+                                                                source = candidate.original,
+                                                                target = candidate.translated,
+                                                                enabled = true,
+                                                            ),
+                                                        ),
+                                                    )
+                                                },
+                                            )
+                                            .padding(horizontal = 3.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
 

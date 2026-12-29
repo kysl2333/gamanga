@@ -1,9 +1,15 @@
 package app.gamanga.desktop.core.translate
 
 import app.gamanga.desktop.core.PluginPaths
+import app.gamanga.desktop.core.SafeFileOps
 import app.gamanga.desktop.source.AuthHeaderPolicy
 import app.gamanga.desktop.source.Http
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -12,6 +18,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
@@ -19,6 +28,7 @@ import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.net.URI
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.coroutineContext
 
@@ -40,6 +50,119 @@ object LocalOcrPluginManager {
 
     private val _downloads = MutableStateFlow<Map<LocalOcrPackId, PackDownloadState>>(emptyMap())
     val downloads: StateFlow<Map<LocalOcrPackId, PackDownloadState>> = _downloads.asStateFlow()
+    private val _baseBundleRunning = MutableStateFlow(false)
+    val baseBundleRunning: StateFlow<Boolean> = _baseBundleRunning.asStateFlow()
+    private val activeDownloads = ConcurrentHashMap.newKeySet<LocalOcrPackId>()
+    private val downloadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val activeJobs = ConcurrentHashMap<LocalOcrPackId, Job>()
+    private val orphanCleanupMutex = Mutex()
+    private val bundleLock = Any()
+    private var baseBundleJob: Job? = null
+
+    private suspend fun dispatchFinishedOnMain(
+        onFinished: ((Result<Unit>) -> Unit)?,
+        res: Result<Unit>,
+    ) {
+        if (onFinished == null) return
+        try {
+            withContext(Dispatchers.Main) { onFinished(res) }
+        } catch (_: Throwable) {
+            // 无 UI 主线程调度器（如纯单测环境）时静默跳过 UI 回调
+        }
+    }
+
+    fun startDownloadPack(
+        packId: LocalOcrPackId,
+        mirror: PluginDownloadMirror,
+        onFinished: ((Result<Unit>) -> Unit)? = null,
+    ): Boolean {
+        if (packId in activeDownloads) return false
+        lateinit var jobRef: Job
+        jobRef = downloadScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val res = downloadPack(packId, mirror)
+                dispatchFinishedOnMain(onFinished, res)
+            } finally {
+                activeJobs.remove(packId, jobRef)
+            }
+        }
+        var acquired = false
+        activeJobs.compute(packId) { _, prev ->
+            if (prev != null && prev.isActive) {
+                prev
+            } else {
+                acquired = true
+                jobRef
+            }
+        }
+        if (!acquired) {
+            jobRef.cancel()
+            return false
+        }
+        jobRef.start()
+        return true
+    }
+
+    fun cancelDownloadPack(packId: LocalOcrPackId) {
+        activeJobs.remove(packId)?.cancel()
+    }
+
+    fun startDownloadBaseBundle(
+        mirror: PluginDownloadMirror,
+        onFinished: ((Result<Unit>) -> Unit)? = null,
+    ): Boolean {
+        synchronized(bundleLock) {
+            if (baseBundleJob?.isActive == true) return false
+            _baseBundleRunning.value = true
+            lateinit var jobRef: Job
+            jobRef = downloadScope.launch {
+                try {
+                    val res = downloadBaseBundle(mirror)
+                    dispatchFinishedOnMain(onFinished, res)
+                } finally {
+                    synchronized(bundleLock) {
+                        if (baseBundleJob === jobRef) {
+                            baseBundleJob = null
+                            _baseBundleRunning.value = false
+                        }
+                    }
+                }
+            }
+            baseBundleJob = jobRef
+            return true
+        }
+    }
+
+    fun cancelBaseBundleDownload() {
+        val job = synchronized(bundleLock) { baseBundleJob }
+        job?.cancel()
+        missingDownloadableBasePacks().forEach { cancelDownloadPack(it) }
+    }
+
+    /** 清理非活跃下载残留的 `*.part` 与 `*.old` 孤儿临时文件（持互斥锁并跳过在途白名单）。 */
+    suspend fun cleanupOrphanTempFiles() = withContext(Dispatchers.IO) {
+        orphanCleanupMutex.withLock {
+            val activePaths = activeDownloads.flatMapTo(HashSet()) { id ->
+                LocalOcrPluginCatalog.specOf(id).files.flatMap { artifact ->
+                    val target = resolveArtifactFile(artifact)
+                    listOf(
+                        File(target.parentFile, "${target.name}.part").toPath().toAbsolutePath().normalize(),
+                        File(target.parentFile, "${target.name}.old").toPath().toAbsolutePath().normalize(),
+                    )
+                }
+            }
+            val roots = listOf(File(translateDir(), "models"), File(translateDir(), "bin"))
+            roots.filter { it.isDirectory }.forEach { root ->
+                val rootPath = root.toPath().toAbsolutePath().normalize()
+                SafeFileOps.listRegularRelativePathsNoFollow(rootPath).forEach { rel ->
+                    if (!rel.endsWith(".part") && !rel.endsWith(".old")) return@forEach
+                    val full = rootPath.resolve(rel).toAbsolutePath().normalize()
+                    if (full in activePaths) return@forEach
+                    SafeFileOps.deleteQuietlyWithRetry(full.toFile(), attempts = 2, delayMs = 30L)
+                }
+            }
+        }
+    }
 
     fun translateDir(): File = PluginPaths.translateDir()
 
@@ -68,9 +191,38 @@ object LocalOcrPluginManager {
 
     /** 基础运行底座（Rust 引擎 + 气泡检测 + PP-OCRv6 小型包）是否全部就绪。 */
     fun isBaseReady(): Boolean =
-        isPackInstalled(LocalOcrPackId.BASE_RUNTIME) &&
-            (isPackInstalled(LocalOcrPackId.DETECTOR_BALANCED) || isPackInstalled(LocalOcrPackId.DETECTOR_FAST)) &&
+        isPackInstalled(LocalOcrPackId.BASE_RUNTIME) && isBaseModelsInstalled()
+
+    /** 基础模型（任一气泡检测 + PP-OCRv6 识别）是否已安装。 */
+    fun isBaseModelsInstalled(): Boolean =
+        (isPackInstalled(LocalOcrPackId.DETECTOR_BALANCED) || isPackInstalled(LocalOcrPackId.DETECTOR_FAST)) &&
             isPackInstalled(LocalOcrPackId.PPOCR_V6_SMALL)
+
+    /** 缺失的可在线下载基础模型列表（按顺序下载）。 */
+    fun missingDownloadableBasePacks(): List<LocalOcrPackId> = buildList {
+        if (!isPackInstalled(LocalOcrPackId.DETECTOR_BALANCED) && !isPackInstalled(LocalOcrPackId.DETECTOR_FAST)) {
+            add(LocalOcrPackId.DETECTOR_BALANCED)
+        }
+        if (!isPackInstalled(LocalOcrPackId.PPOCR_V6_SMALL)) {
+            add(LocalOcrPackId.PPOCR_V6_SMALL)
+        }
+    }
+
+    /** 一键按序安装缺失的本地 OCR 基础模型包（气泡检测 + 文字识别）。 */
+    suspend fun downloadBaseBundle(mirror: PluginDownloadMirror): Result<Unit> = withContext(Dispatchers.IO) {
+        if (!isPackInstalled(LocalOcrPackId.BASE_RUNTIME)) {
+            return@withContext Result.failure(
+                IllegalStateException("缺少本地 AI 推理底座（请使用完整安装包，或在顶部「管理已装组件」中投放引擎核心库）"),
+            )
+        }
+        val missing = missingDownloadableBasePacks()
+        for (packId in missing) {
+            coroutineContext.ensureActive()
+            val res = downloadPack(packId, mirror)
+            if (res.isFailure) return@withContext res
+        }
+        Result.success(Unit)
+    }
 
     fun installedBytes(packId: LocalOcrPackId): Long {
         if (packId == LocalOcrPackId.BASE_RUNTIME) {
@@ -108,6 +260,9 @@ object LocalOcrPluginManager {
 
     /** 卸载指定插件包并清理空目录。 */
     suspend fun uninstallPack(packId: LocalOcrPackId): Result<Long> = withContext(Dispatchers.IO) {
+        if (packId in activeDownloads) {
+            return@withContext Result.failure(IllegalStateException("该扩展包正在下载中，请等待完成后再卸载"))
+        }
         // CONSTRAINT: Windows 下 ONNX Runtime 会内存映射已加载的模型文件，卸载前必须在维护门禁内等待原生会话释放完成。
         val unloadTarget = unloadTargetForPack(packId)
         LocalOcrClient.withMaintenanceGate(target = unloadTarget) { unloaded ->
@@ -138,7 +293,9 @@ object LocalOcrPluginManager {
                     }
                 }
                 val part = File(file.parentFile, "${file.name}.part")
-                if (part.exists()) runCatching { part.delete() }
+                SafeFileOps.deleteQuietlyWithRetry(part, attempts = 3, delayMs = 40L)
+                val oldFile = File(file.parentFile, "${file.name}.old")
+                SafeFileOps.deleteQuietlyWithRetry(oldFile, attempts = 3, delayMs = 40L)
             }
             _downloads.update { it - packId }
             if (failedFiles.isNotEmpty()) {
@@ -167,22 +324,27 @@ object LocalOcrPluginManager {
                 IllegalStateException("该模型包缺少已验证的 SHA-256 完整性摘要，禁止自动下载；请手动投放本地文件至 ${translateDir().absolutePath}"),
             )
         }
-        if (_downloads.value[packId]?.running == true) {
+        if (!activeDownloads.add(packId)) {
             return@withContext Result.failure(IllegalStateException("该扩展包正在下载中"))
         }
+        cleanupOrphanTempFiles()
 
         val totalApprox = spec.files.sumOf { it.approxBytes.coerceAtLeast(1L) }
         var completedPrefixBytes = 0L
+        val stagedPairs = mutableListOf<Pair<PluginFileArtifact, File>>()
 
         _downloads.update {
             it + (packId to PackDownloadState(running = true, downloadedBytes = 0L, totalBytes = totalApprox, statusText = "准备下载…"))
         }
 
         try {
+            // CONSTRAINT: 多文件包须全部下载并校验到各自 .part 后再统一提交，
+            // 避免第 2 个文件取消/失败时前序已落盘文件成为无入口孤立残留。
             spec.files.forEachIndexed { idx, artifact ->
                 coroutineContext.ensureActive()
                 val target = resolveArtifactFile(artifact)
                 target.parentFile?.mkdirs()
+                val part = File(target.parentFile, "${target.name}.part")
                 val urls = LocalOcrPluginCatalog.resolveDownloadUrls(artifact, mirror)
                 if (urls.isEmpty()) {
                     throw IllegalStateException("未配置可用下载地址：${artifact.relativePath}")
@@ -201,9 +363,9 @@ object LocalOcrPluginManager {
                         ))
                     }
                     val attempt = runCatching {
-                        downloadSingleFile(
+                        downloadSingleFileToPart(
                             url = url,
-                            target = target,
+                            part = part,
                             expectedSha256 = artifact.sha256,
                             expectedApproxBytes = artifact.approxBytes,
                             onBytes = { fileRead, fileTotal ->
@@ -220,7 +382,8 @@ object LocalOcrPluginManager {
                         )
                     }
                     if (attempt.isSuccess) {
-                        completedPrefixBytes += target.length()
+                        stagedPairs += artifact to part
+                        completedPrefixBytes += part.length()
                         downloadedOk = true
                         break
                     } else {
@@ -243,18 +406,78 @@ object LocalOcrPluginManager {
                 }
             }
 
+            // CONSTRAINT: 多文件包提交采用两阶段备份，确保任意一步取消或文件占用失败时全部回滚，杜绝半新半旧损坏包。
+            val newlyCreatedTargets = mutableListOf<File>()
+            val backedUpPairs = mutableListOf<Pair<File, File>>()
+            val replacedTargets = mutableListOf<File>()
+            try {
+                for ((artifact, part) in stagedPairs) {
+                    coroutineContext.ensureActive()
+                    val target = resolveArtifactFile(artifact)
+                    verifyDownloadedArtifact(part, artifact.sha256, artifact.approxBytes)
+                    if (target.exists()) {
+                        val backup = File(target.parentFile, "${target.name}.old")
+                        SafeFileOps.deleteQuietlyWithRetry(backup, attempts = 2, delayMs = 30L)
+                        val unloadTarget = unloadTargetForArtifactFile(target)
+                        LocalOcrClient.withMaintenanceGate(target = unloadTarget) { unloaded ->
+                            if (!unloaded) throw IllegalStateException("无法释放正在使用的旧模型会话：${target.name}")
+                            if (!target.renameTo(backup)) {
+                                throw IllegalStateException("无法备份旧文件：${target.name}")
+                            }
+                            backedUpPairs += target to backup
+                        }
+                    }
+                }
+                for ((artifact, part) in stagedPairs) {
+                    coroutineContext.ensureActive()
+                    val target = resolveArtifactFile(artifact)
+                    val hadBackup = backedUpPairs.any { it.first == target }
+                    if (!part.renameTo(target)) {
+                        part.copyTo(target, overwrite = true)
+                        SafeFileOps.deleteQuietlyWithRetry(part)
+                    }
+                    if (hadBackup) replacedTargets += target else newlyCreatedTargets += target
+                }
+                withContext(NonCancellable + Dispatchers.IO) {
+                    backedUpPairs.forEach { (_, backup) -> SafeFileOps.deleteQuietlyWithRetry(backup) }
+                }
+            } catch (commitErr: Throwable) {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    newlyCreatedTargets.forEach { SafeFileOps.deleteQuietlyWithRetry(it) }
+                    replacedTargets.forEach { SafeFileOps.deleteQuietlyWithRetry(it) }
+                    backedUpPairs.forEach { (dst, backup) ->
+                        if (backup.exists() && !dst.exists()) runCatching { backup.renameTo(dst) }
+                    }
+                }
+                throw commitErr
+            }
+
             _downloads.update {
                 it + (packId to PackDownloadState(running = false, downloadedBytes = completedPrefixBytes, totalBytes = completedPrefixBytes, statusText = "已完成"))
             }
             Result.success(Unit)
         } catch (e: kotlinx.coroutines.CancellationException) {
+            withContext(NonCancellable + Dispatchers.IO) {
+                spec.files.forEach { artifact ->
+                    val target = resolveArtifactFile(artifact)
+                    SafeFileOps.deleteQuietlyWithRetry(File(target.parentFile, "${target.name}.part"))
+                }
+            }
             _downloads.update { it - packId }
             throw e
         } catch (e: Throwable) {
+            withContext(NonCancellable + Dispatchers.IO) {
+                spec.files.forEach { artifact ->
+                    val target = resolveArtifactFile(artifact)
+                    SafeFileOps.deleteQuietlyWithRetry(File(target.parentFile, "${target.name}.part"))
+                }
+            }
             _downloads.update {
                 it + (packId to PackDownloadState(running = false, error = e.message ?: "下载失败"))
             }
             Result.failure(e)
+        } finally {
+            activeDownloads.remove(packId)
         }
     }
 
@@ -323,15 +546,27 @@ object LocalOcrPluginManager {
                 if (!unloaded) {
                     throw IllegalStateException("无法释放正在使用的旧模型会话：${dst.name}")
                 }
-                if (!dst.delete() && dst.exists()) {
-                    kotlinx.coroutines.delay(50L)
+                val backup = File(dst.parentFile, "${dst.name}.old")
+                if (backup.exists()) runCatching { backup.delete() }
+                val backedUp = dst.renameTo(backup)
+                if (!backedUp) {
                     if (!dst.delete() && dst.exists()) {
-                        throw IllegalStateException("无法覆盖旧文件：${dst.name}")
+                        kotlinx.coroutines.delay(50L)
+                        if (!dst.delete() && dst.exists()) {
+                            throw IllegalStateException("无法覆盖旧文件：${dst.name}")
+                        }
                     }
                 }
-                if (!staged.renameTo(dst)) {
-                    staged.copyTo(dst, overwrite = true)
-                    staged.delete()
+                try {
+                    if (!staged.renameTo(dst)) {
+                        staged.copyTo(dst, overwrite = true)
+                        staged.delete()
+                    }
+                    if (backup.exists()) SafeFileOps.deleteQuietlyWithRetry(backup)
+                } catch (replaceErr: Throwable) {
+                    runCatching { if (dst.exists()) dst.delete() }
+                    if (backedUp && backup.exists()) runCatching { backup.renameTo(dst) }
+                    throw replaceErr
                 }
             }
         },
@@ -343,24 +578,26 @@ object LocalOcrPluginManager {
             } else {
                 if (!part.renameTo(target)) {
                     part.copyTo(target, overwrite = true)
-                    part.delete()
+                    SafeFileOps.deleteQuietlyWithRetry(part)
                 }
             }
         } catch (t: Throwable) {
-            runCatching { if (part.exists()) part.delete() }
+            withContext(NonCancellable + Dispatchers.IO) {
+                SafeFileOps.deleteQuietlyWithRetry(part)
+            }
             throw t
         }
     }
 
-    private suspend fun downloadSingleFile(
+    private suspend fun downloadSingleFileToPart(
         url: String,
-        target: File,
+        part: File,
         expectedSha256: String,
         expectedApproxBytes: Long = 0L,
         onBytes: (read: Long, total: Long) -> Unit,
     ) {
         requireValidExpectedSha256(expectedSha256)
-        val part = File(target.parentFile, "${target.name}.part")
+        SafeFileOps.deleteQuietlyWithRetry(part, attempts = 2, delayMs = 30L)
         try {
             val rangedOk = try {
                 tryMultiThreadRangeDownload(url, part, expectedApproxBytes, onBytes)
@@ -373,14 +610,11 @@ object LocalOcrPluginManager {
             if (!rangedOk) {
                 downloadSingleStream(url, part, expectedApproxBytes, onBytes)
             }
-            commitVerifiedPartFile(
-                part = part,
-                target = target,
-                expectedSha256 = expectedSha256,
-                expectedApproxBytes = expectedApproxBytes,
-            )
+            verifyDownloadedArtifact(part, expectedSha256, expectedApproxBytes)
         } catch (t: Throwable) {
-            runCatching { if (part.exists()) part.delete() }
+            withContext(NonCancellable + Dispatchers.IO) {
+                SafeFileOps.deleteQuietlyWithRetry(part)
+            }
             throw t
         }
     }

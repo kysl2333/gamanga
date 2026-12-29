@@ -234,6 +234,16 @@ class ReaderGesturesTest {
         val d60 = simulate(60)
         val d240 = simulate(240)
         assertTrue(abs(d60 - d240) < 0.5f, "60Hz($d60) 与 240Hz($d240) 滑行总距离应一致")
+
+        // 满速甩手应在 FLING_MAX_MS 内自然衰减到 FLING_STOP_VELOCITY 以下，不再空中急刹
+        var v = FLING_MAX_VELOCITY
+        var elapsedMs = 0f
+        val dt = 1f / 60f
+        while (abs(v) > FLING_STOP_VELOCITY && elapsedMs <= FLING_MAX_MS) {
+            v = stepFlingFrame(v, dt).nextVelocity
+            elapsedMs += dt * 1000f
+        }
+        assertTrue(abs(v) <= FLING_STOP_VELOCITY, "满速惯性应在 FLING_MAX_MS 内自然减速停稳，elapsedMs=$elapsedMs v=$v")
     }
 
     @Test
@@ -250,6 +260,32 @@ class ReaderGesturesTest {
         assertEquals(0f, remaining)
         assertEquals(WHEEL_SCROLL_PX_PER_LINE, moved, 0.01f)
         assertTrue(frames in 10..45, "平滑滚轮应在合理帧数内收尾：frames=$frames")
+    }
+
+    @Test
+    fun `stepSmoothWheelSpring eases gently with zero overshoot and speeds up on bursts`() {
+        var pending = WHEEL_SCROLL_PX_PER_LINE
+        var vel = 0f
+        var moved = 0f
+        var firstStep = 0f
+        var frames = 0
+        while (pending != 0f && frames < 120) {
+            val s = stepSmoothWheelSpring(pending, vel, 1f / 60f)
+            if (frames == 0) firstStep = s.scrollPx
+            assertTrue(s.scrollPx >= 0f, "不应出现反向过冲")
+            moved += s.scrollPx
+            pending = s.remainingPendingPx
+            vel = s.nextVelocityPxPerSec
+            frames++
+        }
+        assertEquals(0f, pending)
+        assertEquals(WHEEL_SCROLL_PX_PER_LINE, moved, 0.01f)
+        assertTrue(firstStep / WHEEL_SCROLL_PX_PER_LINE < 0.16f, "单格起手首帧应柔和不突跳：${firstStep / WHEEL_SCROLL_PX_PER_LINE}")
+        assertTrue(frames in 10..45, "单格临界阻尼滑行帧数应舒适：frames=$frames")
+
+        val gentleFirst = stepSmoothWheelSpring(240f, 0f, 1f / 60f).scrollPx / 240f
+        val burstFirst = stepSmoothWheelSpring(1800f, 0f, 1f / 60f).scrollPx / 1800f
+        assertTrue(burstFirst > gentleFirst, "连续猛滚收敛比例应高于单格轻滚")
     }
 
     @Test
@@ -361,16 +397,17 @@ class AutoScrollDtSmoothingTest {
 
     @Test
     fun `isPageWheelTurnDebounced blocks same-direction bursts and passes opposite immediately`() {
+        assertEquals(18L, PAGE_WHEEL_MIN_INTERVAL_MS)
         assertFalse(isPageWheelTurnDebounced(lastStepAtMs = 0L, lastForward = true, nowMs = 50L, forward = true))
-        assertTrue(isPageWheelTurnDebounced(lastStepAtMs = 1000L, lastForward = true, nowMs = 1050L, forward = true))
-        assertTrue(isPageWheelTurnDebounced(lastStepAtMs = 1000L, lastForward = true, nowMs = 1109L, forward = true))
-        assertFalse(isPageWheelTurnDebounced(lastStepAtMs = 1000L, lastForward = true, nowMs = 1110L, forward = true))
-        assertFalse(isPageWheelTurnDebounced(lastStepAtMs = 1000L, lastForward = true, nowMs = 1010L, forward = false))
+        assertTrue(isPageWheelTurnDebounced(lastStepAtMs = 1000L, lastForward = true, nowMs = 1010L, forward = true))
+        assertTrue(isPageWheelTurnDebounced(lastStepAtMs = 1000L, lastForward = true, nowMs = 1017L, forward = true))
+        assertFalse(isPageWheelTurnDebounced(lastStepAtMs = 1000L, lastForward = true, nowMs = 1018L, forward = true))
+        assertFalse(isPageWheelTurnDebounced(lastStepAtMs = 1000L, lastForward = true, nowMs = 1005L, forward = false))
         assertTrue(
             isPageWheelTurnDebounced(
                 lastStepAtMs = 1000L,
                 lastForward = true,
-                nowMs = 1150L,
+                nowMs = 1110L,
                 forward = true,
                 minIntervalMs = GUIDED_WHEEL_MIN_INTERVAL_MS,
             ),
@@ -379,7 +416,7 @@ class AutoScrollDtSmoothingTest {
             isPageWheelTurnDebounced(
                 lastStepAtMs = 1000L,
                 lastForward = true,
-                nowMs = 1160L,
+                nowMs = 1120L,
                 forward = true,
                 minIntervalMs = GUIDED_WHEEL_MIN_INTERVAL_MS,
             ),

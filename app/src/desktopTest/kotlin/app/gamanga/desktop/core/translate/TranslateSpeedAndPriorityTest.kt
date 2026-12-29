@@ -599,4 +599,37 @@ class TranslateSpeedAndPriorityTest {
             server.stop(0)
         }
     }
+
+    @Test
+    fun suggestedNamesParserAndHeuristicWorkWithoutBreakingMainTranslation() {
+        val raw = """{"items":[{"index":1,"translated":"你好，五条！"}],"names":[{"original":"五条悟","translated":"五条悟"},{"s":"夏油傑","t":"夏油杰"},"伏黒恵"]}"""
+        val parsed = AiTranslateClient.parseSuggestedNames(raw)
+        assertEquals(3, parsed.size)
+        assertEquals("五条悟", parsed[0].original)
+        assertEquals("五条悟", parsed[0].translated)
+        assertEquals("夏油傑", parsed[1].original)
+        assertEquals("夏油杰", parsed[1].translated)
+        assertEquals("伏黒恵", parsed[2].original)
+        assertEquals("", parsed[2].translated)
+
+        assertTrue(AiTranslateClient.parseSuggestedNames("""{"names": "broken"}""").isEmpty())
+        assertTrue(AiTranslateClient.parseSuggestedNames("""{"1":"你好"}""").isEmpty())
+        val mixedMalformed = AiTranslateClient.parseSuggestedNames("""{"names":[{"original":["bad"],"translated":"坏"},{"original":"虎杖悠仁","translated":"虎杖悠仁"}]}""")
+        assertEquals(listOf(AiSuggestedName("虎杖悠仁", "虎杖悠仁")), mixedMalformed)
+
+        val heuristic = AiTranslateClient.extractHeuristicSuggestedNames(
+            listOf(
+                AiTranslateItem(1, "dialogue", "五条さん、スマホ見てよ！", "五条先生，看手机啊！"),
+                AiTranslateItem(2, "dialogue", "ヤバ、ルフィ来た", "糟了，路飞来了"),
+                AiTranslateItem(3, "dialogue", "Hey, meet John Wick tonight!", "嘿，今晚见约翰·威克！"),
+            ),
+        )
+        val originals = heuristic.map { it.original }
+        assertTrue("五条" in originals)
+        assertTrue("ルフィ" in originals)
+        assertTrue("John Wick" in originals)
+        assertFalse("スマホ" in originals)
+        assertFalse("ヤバ" in originals)
+        assertFalse("Hey" in originals)
+    }
 }

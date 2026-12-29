@@ -12,12 +12,41 @@ internal const val DECODE_MAX_SIDE = 6144
 /** 解码后的最大总像素（宽 × 高）。2400 万 ≈ 96MB（ARGB）。 */
 internal const val DECODE_MAX_PIXELS = 24_000_000L
 
-/** 阅读器展示解码预算：常规漫画页面（≤ 2560 边且 ≤ 640 万像素）零缩放，高分大图收敛至约 25MB ARGB。 */
-internal const val READER_DISPLAY_MAX_SIDE = 2560
-internal const val READER_DISPLAY_MAX_PIXELS = 6_400_000L
+/** 阅读器展示解码预算：常规及 3200×4800 超清扫描原片（≤ 4800 边且 ≤ 1600 万像素 ≈ 64MB ARGB）零缩放直出原图。 */
+internal const val READER_DISPLAY_MAX_SIDE = 4800
+internal const val READER_DISPLAY_MAX_PIXELS = 16_000_000L
+/** 条漫展示解码预算：单页上限 40MB ARGB，多页连续驻留兼顾放大锐度与整体内存水位。 */
+internal const val READER_VERTICAL_MAX_SIDE = 3200
+internal const val READER_VERTICAL_MAX_PIXELS = 10_000_000L
 internal const val READER_TILE_MAX_WIDTH = 2048
-/** 超长条漫分片后的单页总像素上限（2400 万 ≈ 96MB ARGB），防止单页撑爆 120MB pagePool 引发全池雪崩。 */
-internal const val READER_TILE_MAX_TOTAL_PIXELS = DECODE_MAX_PIXELS
+/** 超长条漫分片后的单页总像素上限（1000 万 ≈ 40MB ARGB），防止多张长图同时驻留导致内存飙升。 */
+internal const val READER_TILE_MAX_TOTAL_PIXELS = 10_000_000L
+
+/** 按本机物理内存与核心数自适应选择阅读器展示解码上限，16GB+ 保留完整 16MP 原片，低配机守住内存红线。 */
+internal fun computeAdaptiveReaderDisplayBudget(
+    totalSystemRamBytes: Long,
+    cpuCores: Int,
+): Pair<Int, Long> {
+    val gib = 1024L * 1024L * 1024L
+    return if ((totalSystemRamBytes in 1L..(9L * gib)) || cpuCores <= 4) {
+        2880 to 8_000_000L
+    } else {
+        READER_DISPLAY_MAX_SIDE to READER_DISPLAY_MAX_PIXELS
+    }
+}
+
+/** 按本机物理内存与核心数自适应选择条漫展示解码上限。 */
+internal fun computeAdaptiveVerticalDisplayBudget(
+    totalSystemRamBytes: Long,
+    cpuCores: Int,
+): Pair<Int, Long> {
+    val gib = 1024L * 1024L * 1024L
+    return if ((totalSystemRamBytes in 1L..(9L * gib)) || cpuCores <= 4) {
+        2560 to 6_400_000L
+    } else {
+        READER_VERTICAL_MAX_SIDE to READER_VERTICAL_MAX_PIXELS
+    }
+}
 
 internal const val TILE_HEIGHT_PX = 2048
 

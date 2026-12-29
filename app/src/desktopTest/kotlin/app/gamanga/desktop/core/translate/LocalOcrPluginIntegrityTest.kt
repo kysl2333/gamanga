@@ -211,4 +211,20 @@ class LocalOcrPluginIntegrityTest {
         assertEquals("panel", LocalOcrPluginManager.unloadTargetForArtifactFile(File("panel_detector.onnx")))
         assertEquals("ocr", LocalOcrPluginManager.unloadTargetForArtifactFile(File("translate/models/ppocr-v6/PP-OCRv6_det_small.onnx")))
     }
+
+    @Test
+    fun deleteQuietlyWithRetryAndOrphanCleanupRemoveTempArtifacts() = runBlocking {
+        val tempDir = Files.createTempDirectory("gamanga-safe-del-test").toFile()
+        try {
+            val part = File(tempDir, "model.onnx.part").apply { writeText("partial") }
+            val old = File(tempDir, "model.onnx.old").apply { writeText("old") }
+            assertTrue(app.gamanga.desktop.core.SafeFileOps.deleteQuietlyWithRetry(part))
+            assertFalse(part.exists())
+            assertTrue(app.gamanga.desktop.core.SafeFileOps.deleteDirQuietlyWithRetry(tempDir))
+            assertFalse(old.exists())
+            assertFalse(tempDir.exists())
+        } finally {
+            if (tempDir.exists()) tempDir.deleteRecursively()
+        }
+    }
 }

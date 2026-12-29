@@ -53,7 +53,7 @@ class ReaderChromeTest {
         rule.mainClock.advanceTimeBy(48)
         rule.onNodeWithText("阅读方式").assertDoesNotExist()
         rule.onNodeWithText("目录内容").assertExists()
-        rule.mainClock.advanceTimeBy(240)
+        rule.mainClock.advanceTimeBy(360)
         rule.onNodeWithText("目录内容").assertDoesNotExist()
     }
 
@@ -112,9 +112,10 @@ class ReaderChromeTest {
         rule.onAllNodesWithText("首页单页").assertCountEquals(0)
         rule.onAllNodesWithText("深灰").assertCountEquals(0)
 
-        // 展开「外观」折叠区后验证底色选项（「护眼灰」同时作为摘要与选项出现）
+        // 展开「外观」折叠区后验证手风琴互斥（自动收起「画面」）与底色选项（「护眼灰」同时作为摘要与选项出现）
         rule.onNodeWithTag("reader-section-appearance").performSemanticsAction(SemanticsActions.OnClick) { it() }
         rule.waitForIdle()
+        rule.onAllNodesWithText("条漫衔接").assertCountEquals(0)
         rule.onAllNodesWithText("护眼灰").assertCountEquals(2)
         rule.onNodeWithText("纯黑").assertExists()
         rule.onNodeWithText("暖纸").assertExists()

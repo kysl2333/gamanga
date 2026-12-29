@@ -4,6 +4,7 @@ import app.gamanga.desktop.data.ShelfCategoryFilter
 import app.gamanga.desktop.model.MangaCategory
 import app.gamanga.desktop.ui.library.orderedShelfCategoryPills
 import app.gamanga.desktop.ui.library.reduceShelfPillTap
+import app.gamanga.desktop.ui.library.reorderShelfCategoryIds
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -74,5 +75,15 @@ class ShelfCategoryStackTest {
         )
         assertFalse(collapsed.nextExpanded)
         assertEquals(ShelfCategoryFilter.Category("c1"), collapsed.nextFilter)
+    }
+
+    @Test
+    fun reorderShelfCategoryIdsMovesDraggedItemAndClampsBounds() {
+        val ids = listOf("c1", "c2", "c3", "c4")
+        assertEquals(listOf("c2", "c3", "c1", "c4"), reorderShelfCategoryIds(ids, "c1", 2))
+        assertEquals(listOf("c4", "c1", "c2", "c3"), reorderShelfCategoryIds(ids, "c4", -5))
+        assertEquals(listOf("c2", "c3", "c4", "c1"), reorderShelfCategoryIds(ids, "c1", 99))
+        assertEquals(ids, reorderShelfCategoryIds(ids, "missing", 1))
+        assertEquals(ids, reorderShelfCategoryIds(ids, "c2", 1))
     }
 }

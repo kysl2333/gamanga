@@ -124,12 +124,7 @@ internal fun MenuItemRow(
     val hovered by interaction.collectIsHoveredAsState()
     val reduced = LocalReduceMotion.current
     val bgState = rememberPacedColorState(
-        targetValue = when {
-            hovered && danger -> Tokens.Color.DangerSoft
-            hovered -> Tokens.Color.BgSunken
-            danger -> Tokens.Color.DangerSoft.copy(alpha = 0f)
-            else -> Tokens.Color.BgSunken.copy(alpha = 0f)
-        },
+        targetValue = if (hovered) Tokens.Color.HoverNeutral else Tokens.Color.HoverNeutral.copy(alpha = 0f),
         durationMs = Tokens.Motion.HoverMs,
         reduced = reduced,
     )

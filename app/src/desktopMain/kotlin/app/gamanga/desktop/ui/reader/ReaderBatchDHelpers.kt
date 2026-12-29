@@ -159,19 +159,58 @@ internal suspend fun saveReaderScreenshot(
                 }
             } else {
                 val headers = page.requestHeaders()
-                val payload = ImageCache.peekTiles(page.url, headers, allowVerticalTiling = allowVerticalTiling, mediaAccess = page.mediaAccess)
-                    ?: ImageCache.loadTiles(page.url, headers, foreground = true, allowVerticalTiling = allowVerticalTiling, mediaAccess = page.mediaAccess)
-                    ?: error("无法获取当前页图像")
+                val payload = ImageCache.peekTiles(
+                    page.url,
+                    headers,
+                    maxSide = ImageCache.readerDisplayMaxSideFor(allowVerticalTiling),
+                    maxPixels = ImageCache.readerDisplayMaxPixelsFor(allowVerticalTiling),
+                    allowVerticalTiling = allowVerticalTiling,
+                    mediaAccess = page.mediaAccess,
+                ) ?: ImageCache.loadTiles(
+                    page.url,
+                    headers,
+                    foreground = true,
+                    maxSide = ImageCache.readerDisplayMaxSideFor(allowVerticalTiling),
+                    maxPixels = ImageCache.readerDisplayMaxPixelsFor(allowVerticalTiling),
+                    allowVerticalTiling = allowVerticalTiling,
+                    mediaAccess = page.mediaAccess,
+                ) ?: error("无法获取当前页图像")
                 composeTilesVertically(payload.tiles) to "png"
             }
         } else {
             val visualOrder = if (rtl) listOf(pages[1], pages[0]) else listOf(pages[0], pages[1])
-            val leftTiles = ImageCache.peekTiles(visualOrder[0].url, visualOrder[0].requestHeaders(), allowVerticalTiling = false, mediaAccess = visualOrder[0].mediaAccess)
-                ?: ImageCache.loadTiles(visualOrder[0].url, visualOrder[0].requestHeaders(), foreground = true, allowVerticalTiling = false, mediaAccess = visualOrder[0].mediaAccess)
-                ?: error("无法获取左页图像")
-            val rightTiles = ImageCache.peekTiles(visualOrder[1].url, visualOrder[1].requestHeaders(), allowVerticalTiling = false, mediaAccess = visualOrder[1].mediaAccess)
-                ?: ImageCache.loadTiles(visualOrder[1].url, visualOrder[1].requestHeaders(), foreground = true, allowVerticalTiling = false, mediaAccess = visualOrder[1].mediaAccess)
-                ?: error("无法获取右页图像")
+            val leftTiles = ImageCache.peekTiles(
+                visualOrder[0].url,
+                visualOrder[0].requestHeaders(),
+                maxSide = ImageCache.readerDisplayMaxSide,
+                maxPixels = ImageCache.readerDisplayMaxPixels,
+                allowVerticalTiling = false,
+                mediaAccess = visualOrder[0].mediaAccess,
+            ) ?: ImageCache.loadTiles(
+                visualOrder[0].url,
+                visualOrder[0].requestHeaders(),
+                foreground = true,
+                maxSide = ImageCache.readerDisplayMaxSide,
+                maxPixels = ImageCache.readerDisplayMaxPixels,
+                allowVerticalTiling = false,
+                mediaAccess = visualOrder[0].mediaAccess,
+            ) ?: error("无法获取左页图像")
+            val rightTiles = ImageCache.peekTiles(
+                visualOrder[1].url,
+                visualOrder[1].requestHeaders(),
+                maxSide = ImageCache.readerDisplayMaxSide,
+                maxPixels = ImageCache.readerDisplayMaxPixels,
+                allowVerticalTiling = false,
+                mediaAccess = visualOrder[1].mediaAccess,
+            ) ?: ImageCache.loadTiles(
+                visualOrder[1].url,
+                visualOrder[1].requestHeaders(),
+                foreground = true,
+                maxSide = ImageCache.readerDisplayMaxSide,
+                maxPixels = ImageCache.readerDisplayMaxPixels,
+                allowVerticalTiling = false,
+                mediaAccess = visualOrder[1].mediaAccess,
+            ) ?: error("无法获取右页图像")
             composeSpreadHorizontally(leftTiles.primary, rightTiles.primary) to "png"
         }
     }

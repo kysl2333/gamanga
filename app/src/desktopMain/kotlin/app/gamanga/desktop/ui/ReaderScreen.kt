@@ -10,38 +10,30 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
+import app.gamanga.desktop.ui.theme.shadowBleedHost
 import app.gamanga.desktop.ui.theme.softDropShadow
 import androidx.compose.material3.Text
-import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -52,6 +44,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.rememberCoroutineScope
 import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.selects.select
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -70,7 +63,6 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
-import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -81,11 +73,9 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInRoot
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -98,6 +88,7 @@ import app.gamanga.desktop.core.AppKeyDispatcher
 import app.gamanga.desktop.core.BossKeyTray
 import app.gamanga.desktop.ui.theme.GamangaPalettes
 import app.gamanga.desktop.core.translate.AiReasoningEffort
+import app.gamanga.desktop.core.translate.AiSuggestedName
 import app.gamanga.desktop.core.translate.TranslateTargetLang
 import app.gamanga.desktop.core.translate.TranslateTextDirection
 import app.gamanga.desktop.core.translate.AiTranslateCache
@@ -151,10 +142,7 @@ import app.gamanga.desktop.model.StripChapterChunk
 import app.gamanga.desktop.model.StripFeedRow
 import app.gamanga.desktop.model.WHEEL_SCROLL_PX_PER_LINE
 import app.gamanga.desktop.model.buildColorMatrixValues
-import app.gamanga.desktop.model.fitHeightColumnWidth
 import app.gamanga.desktop.model.flattenStripFeed
-import app.gamanga.desktop.model.READER_DISPLAY_MAX_PIXELS
-import app.gamanga.desktop.model.READER_DISPLAY_MAX_SIDE
 import app.gamanga.desktop.model.locateStripRow
 import app.gamanga.desktop.model.planSpreads
 import app.gamanga.desktop.model.spreadChapterEdge
@@ -180,12 +168,12 @@ import app.gamanga.desktop.source.resolveChapterKinds
 import app.gamanga.desktop.ui.detail.DetailHost
 import app.gamanga.desktop.ui.detail.rememberDetailHostState
 import app.gamanga.desktop.ui.reader.AiIslandPopover
-import app.gamanga.desktop.ui.reader.PageBubbleOverlay
 import app.gamanga.desktop.ui.reader.PageCoordinateBounds
 import app.gamanga.desktop.ui.reader.PageTranslateSlot
 import app.gamanga.desktop.ui.reader.ReaderRegionSelectOverlay
-import app.gamanga.desktop.ui.reader.pageCoordinateBoundsOf
 import app.gamanga.desktop.ui.reader.ReaderTranslateHost
+import app.gamanga.desktop.ui.reader.ReaderVerticalStrip
+import app.gamanga.desktop.ui.reader.VerticalStripZoomController
 import app.gamanga.desktop.ui.reader.PageSpread
 import app.gamanga.desktop.ui.reader.ReaderAutoScrollBar
 import app.gamanga.desktop.ui.reader.ReaderBar
@@ -206,6 +194,8 @@ import app.gamanga.desktop.ui.reader.ReaderCornerInset
 import app.gamanga.desktop.ui.reader.ReaderFullscreen
 import app.gamanga.desktop.ui.reader.ReaderFullscreenButton
 import app.gamanga.desktop.ui.reader.ReaderMagnifierHost
+import app.gamanga.desktop.ui.reader.ReaderPanelEnterEasing
+import app.gamanga.desktop.ui.reader.ReaderPanelExitEasing
 import app.gamanga.desktop.ui.reader.ReaderPanelMotion
 import app.gamanga.desktop.ui.reader.ReaderPrefetch
 import app.gamanga.desktop.ui.reader.READER_CURSOR_IDLE_MS
@@ -216,19 +206,15 @@ import app.gamanga.desktop.ui.reader.ReaderSeekBar
 import app.gamanga.desktop.ui.reader.ReaderSettingsPanel
 import app.gamanga.desktop.ui.reader.ReaderViewportMotion
 import app.gamanga.desktop.ui.reader.ReaderWindows
-import app.gamanga.desktop.ui.reader.ReaderZoomMath
 import app.gamanga.desktop.ui.reader.VISIBLE_IMAGE_SETTLE_MILLIS
 import app.gamanga.desktop.ui.reader.ReaderChapterLoadState
 import app.gamanga.desktop.ui.reader.loadChapterPages
-import app.gamanga.desktop.ui.reader.readerPageVisible
-import app.gamanga.desktop.ui.reader.readerVerticalDragAndTap
 import app.gamanga.desktop.ui.reader.readerWheelInput
 import app.gamanga.desktop.ui.reader.resolveScreenshotDir
 import app.gamanga.desktop.ui.reader.saveReaderScreenshot
 import app.gamanga.desktop.ui.reader.zoomBy
 import app.gamanga.desktop.ui.shell.LocalComposeWindow
 import app.gamanga.desktop.ui.theme.LocalReduceMotion
-import app.gamanga.desktop.ui.theme.PACED_ANIMATION_FRAME_MS
 import app.gamanga.desktop.ui.theme.Tokens
 import app.gamanga.desktop.ui.theme.rememberPacedFloatState
 import kotlinx.coroutines.CancellationException
@@ -350,7 +336,15 @@ fun ReaderScreen(
 
     // CONSTRAINT: LazyListState 必须在阅读器整个生命周期保持唯一实例，绝不能以 index 为 remember key；
     // 长生命周期滚动协程与手势只捕获首帧实例，重建 state 会导致换话后滚动完全失效并误触跳话。
-    val listState = remember { LazyListState() }
+    @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+    val listState = remember {
+        LazyListState(
+            cacheWindow = androidx.compose.foundation.lazy.layout.LazyLayoutCacheWindow(
+                aheadFraction = 0.50f,
+                behindFraction = 0.25f,
+            ),
+        )
+    }
     val focus = remember { FocusRequester() }
     val scope = rememberCoroutineScope()
     val chapter = resolvedChapters.getOrNull(index)
@@ -548,7 +542,8 @@ fun ReaderScreen(
     var upscaleVramNoticeBanner by remember { mutableStateOf<String?>(null) }
     var upscaleDownscaleNotifiedKey by remember(mangaPrefKey) { mutableStateOf<String?>(null) }
     var upscaleVramNotifiedKey by remember(mangaPrefKey) { mutableStateOf<String?>(null) }
-    var igpuProtectionNotifiedKey by remember(mangaPrefKey) { mutableStateOf<String?>(null) }
+    var igpuHighPrecisionNotified by remember(mangaPrefKey) { mutableStateOf(false) }
+    var igpuTranslateMutexNotified by remember(mangaPrefKey) { mutableStateOf(false) }
     var gpuSafeModeNotified by remember { mutableStateOf(false) }
     val activeUpscaleModel = if (
         upscaleSettings.pluginEnabled &&
@@ -567,6 +562,31 @@ fun ReaderScreen(
     var translateRegionSelecting by remember { mutableStateOf(false) }
     var translateOverlayOnPage by remember { mutableStateOf(true) }
     var continuousSessionActive by remember { mutableStateOf(false) }
+    // 本书会话级疑似人名候选（跨话累计、多窗口物理隔离、关闭阅读器自动清空）
+    val sessionSuggestedNames = remember(mangaPrefKey) { mutableStateListOf<AiSuggestedName>() }
+    val suggestedNamesSnapshot by remember(mangaPrefKey) { derivedStateOf { sessionSuggestedNames.toList() } }
+    fun mergeSuggestedNames(incoming: List<AiSuggestedName>) {
+        if (incoming.isEmpty()) return
+        val indexByKey = HashMap<String, Int>(sessionSuggestedNames.size)
+        sessionSuggestedNames.forEachIndexed { i, existing ->
+            indexByKey[app.gamanga.desktop.core.translate.AiTranslateRules.normalizeGlossaryText(existing.original)] = i
+        }
+        for (item in incoming) {
+            val orig = item.original.trim()
+            if (orig.isEmpty()) continue
+            val normKey = app.gamanga.desktop.core.translate.AiTranslateRules.normalizeGlossaryText(orig)
+            val idx = indexByKey[normKey]
+            if (idx != null) {
+                val prev = sessionSuggestedNames[idx]
+                if (prev.translated.isEmpty() && item.translated.isNotEmpty()) {
+                    sessionSuggestedNames[idx] = prev.copy(translated = item.translated)
+                }
+            } else if (sessionSuggestedNames.size < 80) {
+                indexByKey[normKey] = sessionSuggestedNames.size
+                sessionSuggestedNames.add(AiSuggestedName(original = orig, translated = item.translated.trim()))
+            }
+        }
+    }
     // 本话级翻译持久化与按页独立并发状态（支持双页与提前预译独立并发，同话翻页保留，换话/关阅读器清空）
     val chapterTranslations = remember(index) { mutableStateMapOf<Int, AiTranslateResult>() }
     // CONSTRAINT: translateJobs 不可绑定 remember(index)，否则换话重组瞬间即丢弃旧 Map，导致旧话翻译协程全量逃逸泄漏。
@@ -736,6 +756,7 @@ fun ReaderScreen(
             AiTranslateCache.get(cacheKey)?.let { cached ->
                 pageTranslateErrors[pageIdx] = null
                 chapterTranslations[pageIdx] = cached
+                mergeSuggestedNames(cached.suggestedNames)
                 translateOverlayOnPage = true
                 signalEnteredLlm?.complete(Unit)
                 return
@@ -760,13 +781,14 @@ fun ReaderScreen(
                 }
             }
             try {
+                val isVertical = settings.mode == ReaderMode.VERTICAL
                 val pageHeaders = targetPage.requestHeaders()
                 val reuseDisplayed = ImageCache.peekTiles(
                     url = targetPage.url,
                     headers = pageHeaders,
-                    maxSide = READER_DISPLAY_MAX_SIDE,
-                    maxPixels = READER_DISPLAY_MAX_PIXELS,
-                    allowVerticalTiling = settings.mode == ReaderMode.VERTICAL,
+                    maxSide = ImageCache.readerDisplayMaxSideFor(isVertical),
+                    maxPixels = ImageCache.readerDisplayMaxPixelsFor(isVertical),
+                    allowVerticalTiling = isVertical,
                     mediaAccess = targetPage.mediaAccess,
                 )?.takeIf { it.tiles.size == 1 }
                 val payload = reuseDisplayed ?: withContext(Dispatchers.IO) {
@@ -774,8 +796,8 @@ fun ReaderScreen(
                         url = targetPage.url,
                         headers = pageHeaders,
                         foreground = !isPrefetch,
-                        maxSide = READER_DISPLAY_MAX_SIDE,
-                        maxPixels = READER_DISPLAY_MAX_PIXELS,
+                        maxSide = ImageCache.readerDisplayMaxSideFor(isVertical),
+                        maxPixels = ImageCache.readerDisplayMaxPixelsFor(isVertical),
                         allowVerticalTiling = false,
                         mediaAccess = targetPage.mediaAccess,
                     )
@@ -938,6 +960,7 @@ fun ReaderScreen(
                                             AiTranslateCache.put(cacheKey, finalResult)
                                         }
                                         chapterTranslations[pageIdx] = finalResult
+                                        mergeSuggestedNames(finalResult.suggestedNames)
                                         translateOverlayOnPage = true
                                         pageTranslateErrors[pageIdx] = null
                                     }
@@ -1044,6 +1067,7 @@ fun ReaderScreen(
                             if (isCurrentJob()) {
                                 AiTranslateCache.put(cacheKey, finalResult)
                                 chapterTranslations[pageIdx] = finalResult
+                                mergeSuggestedNames(finalResult.suggestedNames)
                                 translateOverlayOnPage = true
                                 pageTranslateErrors[pageIdx] = null
                             }
@@ -1273,11 +1297,11 @@ fun ReaderScreen(
         val minMb = LocalOcrClient.requiredMinVramMb(notice.model.range255, notice.model.isUltraLight)
         upscaleVramNoticeBanner = when (notice.kind) {
             UpscaleNoticeKind.GPU_THROTTLED ->
-                "当前显卡运行高精度超分负载过高，已暂停以防驱动超时；建议切换「轻量（ArtCNN）」"
+                "显卡负载过高，已暂停高精度超分防闪退，建议换「轻量」"
             UpscaleNoticeKind.IGPU_TRANSLATE_MUTEX ->
-                "核显同时开启高精度超分与翻译，已暂停超分预读并错峰调度防驱动重置；建议切「轻量」更流畅"
+                "核显保护：同时开翻译和高精度会暂缓预加载防卡顿，推荐换「轻量」"
             UpscaleNoticeKind.IGPU_ON_DEMAND ->
-                "核显模式：高精度已启用 FP16 与单页温和预读，降低显存与驱动超时风险"
+                "核显保护：高精度会自动控速防闪退，想更快可换「轻量」"
             UpscaleNoticeKind.GPU_SAFE_MODE ->
                 "检测到上次显卡推理异常，已自动启用 CPU 安全模式（高精度超分已停用，可在设置中恢复）"
             UpscaleNoticeKind.VRAM_FALLBACK -> when {
@@ -1288,26 +1312,27 @@ fun ReaderScreen(
             }
         }
     }
+    val translateActiveForUpscale = localOcrSettings.enabled && aiSettings.enabled &&
+        (continuousSessionActive || translatingPages.isNotEmpty())
+    val latestTranslateActiveForUpscale by rememberUpdatedState(translateActiveForUpscale)
+    val heavyUpscaleSelected = activeUpscaleModel?.let { !it.isUltraLight && it.range255 } == true
+    val translateEffectKey = if (heavyUpscaleSelected) translateActiveForUpscale else false
     LaunchedEffect(
         activeUpscaleModel,
-        upscaleSwitchSeq,
-        translateOpen,
-        aiSettings.enabled,
-        localOcrSettings.enabled,
+        translateActiveForUpscale,
     ) {
         if (activeUpscaleModel != UpscaleModelId.REAL_CUGAN_2X) return@LaunchedEffect
         val isIgpu = withContext(Dispatchers.IO) { LocalOcrClient.isIntegratedGpuDetected() }
         if (!isIgpu) return@LaunchedEffect
-        val mixedTranslate = translateOpen && aiSettings.enabled && localOcrSettings.enabled
-        val targetKind = if (mixedTranslate) {
-            UpscaleNoticeKind.IGPU_TRANSLATE_MUTEX
+        if (translateActiveForUpscale) {
+            if (igpuTranslateMutexNotified) return@LaunchedEffect
+            igpuTranslateMutexNotified = true
+            MangaUpscaleService.reportProtectionNotice(UpscaleModelId.REAL_CUGAN_2X, UpscaleNoticeKind.IGPU_TRANSLATE_MUTEX)
         } else {
-            UpscaleNoticeKind.IGPU_ON_DEMAND
+            if (igpuHighPrecisionNotified) return@LaunchedEffect
+            igpuHighPrecisionNotified = true
+            MangaUpscaleService.reportProtectionNotice(UpscaleModelId.REAL_CUGAN_2X, UpscaleNoticeKind.IGPU_ON_DEMAND)
         }
-        val key = "${targetKind.name}|$upscaleSwitchSeq"
-        if (igpuProtectionNotifiedKey == key) return@LaunchedEffect
-        igpuProtectionNotifiedKey = key
-        MangaUpscaleService.reportProtectionNotice(UpscaleModelId.REAL_CUGAN_2X, targetKind)
     }
     LaunchedEffect(upscaleSettings.pluginEnabled, upscaleSettings.enabled, upscaleSettings.model) {
         if (gpuSafeModeNotified) return@LaunchedEffect
@@ -1391,14 +1416,13 @@ fun ReaderScreen(
         }
         scheduleTranslatePages(readyCurrent, needPrefetch, bypassCache = false, cfg = aiSettings)
     }
-    val translateActiveForUpscale = translateOpen && aiSettings.enabled && localOcrSettings.enabled
     LaunchedEffect(
         visibleTranslatePages,
         activeUpscaleModel,
         upscaleSettings.gpuAcceleration,
         upscaleRevision,
         upscaleVramNotice,
-        translateActiveForUpscale,
+        translateEffectKey,
         settings.mode,
         chapter?.id,
         pages,
@@ -1407,7 +1431,7 @@ fun ReaderScreen(
             MangaUpscaleService.cancelPrefetchJobs()
             return@LaunchedEffect
         }
-        if (MangaUpscaleService.isPrefetchBlocked(model, translateActive = translateActiveForUpscale)) {
+        if (MangaUpscaleService.isPrefetchBlocked(model, translateActive = latestTranslateActiveForUpscale)) {
             MangaUpscaleService.cancelPrefetchJobs()
             return@LaunchedEffect
         }
@@ -1423,14 +1447,18 @@ fun ReaderScreen(
             ImageCache.decodeVersion,
             MangaUpscaleService.pageStatus,
         ) { decodeVer, _ -> decodeVer }.conflate().collect {
-            if (MangaUpscaleService.isPrefetchBlocked(model, translateActive = translateActiveForUpscale)) {
+            val activeTranslate = latestTranslateActiveForUpscale
+            if (MangaUpscaleService.isPrefetchBlocked(model, translateActive = activeTranslate)) {
                 MangaUpscaleService.cancelPrefetchJobs()
                 return@collect
             }
             val integratedHeavy = !model.isUltraLight && model.range255 && LocalOcrClient.cachedIntegratedGpuDetected()
-            val vramConstrained = LocalOcrClient.isUpscaleVramConstrained() ||
-                MangaUpscaleService.vramFallbackNotice.value?.model == model
-            if (integratedHeavy && vramConstrained) {
+            val lookahead = MangaUpscaleService.resolvePrefetchLookahead(
+                model = model,
+                isDoublePage = settings.mode == ReaderMode.DOUBLE,
+                translateActive = activeTranslate,
+            )
+            if (lookahead <= 0) {
                 MangaUpscaleService.cancelPrefetchJobs()
                 return@collect
             }
@@ -1438,26 +1466,6 @@ fun ReaderScreen(
                 val visibleTargets = visibleTranslatePages.mapNotNull { idx ->
                     pageSnapshots.getOrNull(idx)
                 }.toSet()
-                if (integratedHeavy) {
-                    val allVisibleSettled = visibleTranslatePages.all { idx ->
-                        val snap = pageSnapshots.getOrNull(idx) ?: return@all true
-                        MangaUpscaleService.peek(snap.first, model, allowTiling, snap.second) != null ||
-                            MangaUpscaleService.isTerminalSkippedOrFailed(snap.first, model, snap.second)
-                    }
-                    if (!allVisibleSettled) {
-                        MangaUpscaleService.updatePrefetchWindow(
-                            keepTargets = visibleTargets,
-                            targets = emptyList(),
-                            model = model,
-                            gpuAcceleration = upscaleSettings.gpuAcceleration,
-                            allowVerticalTiling = allowTiling,
-                            maxSide = READER_DISPLAY_MAX_SIDE,
-                            maxPixels = READER_DISPLAY_MAX_PIXELS,
-                        )
-                        return@withContext
-                    }
-                }
-                val lookahead = if (vramConstrained || integratedHeavy) 1 else if (settings.mode == ReaderMode.DOUBLE) 4 else 2
                 val cachedAhead = buildSet {
                     val anchor = visibleTranslatePages.max()
                     for (p in (anchor + 1) until (anchor + 1 + lookahead).coerceAtMost(pageSnapshots.size)) {
@@ -1480,14 +1488,34 @@ fun ReaderScreen(
                 val candidateTargets = toPrefetch.mapNotNull { idx ->
                     pageSnapshots.getOrNull(idx)
                 }.toSet()
+                if (integratedHeavy) {
+                    val allVisibleSettled = visibleTranslatePages.all { idx ->
+                        val snap = pageSnapshots.getOrNull(idx) ?: return@all true
+                        MangaUpscaleService.peek(snap.first, model, allowTiling, snap.second) != null ||
+                            MangaUpscaleService.isTerminalSkippedOrFailed(snap.first, model, snap.second)
+                    }
+                    if (!allVisibleSettled) {
+                        // CONSTRAINT: 核显可见页未全部就绪时不新排预读，但保留仍在窗口内的在途预读任务防刚露头页误杀重算。
+                        MangaUpscaleService.updatePrefetchWindow(
+                            keepTargets = visibleTargets + candidateTargets,
+                            targets = emptyList(),
+                            model = model,
+                            gpuAcceleration = upscaleSettings.gpuAcceleration,
+                            allowVerticalTiling = allowTiling,
+                            maxSide = ImageCache.readerDisplayMaxSideFor(allowTiling),
+                            maxPixels = ImageCache.readerDisplayMaxPixelsFor(allowTiling),
+                        )
+                        return@withContext
+                    }
+                }
                 val readyTargets = toPrefetch.mapNotNull { nextIdx ->
                     val snap = pageSnapshots.getOrNull(nextIdx) ?: return@mapNotNull null
                     val mediaAccess = pageMediaAccess.getOrNull(nextIdx) ?: return@mapNotNull null
                     if (!ImageCache.hasTiles(
                             snap.first,
                             snap.second,
-                            maxSide = READER_DISPLAY_MAX_SIDE,
-                            maxPixels = READER_DISPLAY_MAX_PIXELS,
+                            maxSide = ImageCache.readerDisplayMaxSideFor(allowTiling),
+                            maxPixels = ImageCache.readerDisplayMaxPixelsFor(allowTiling),
                             allowVerticalTiling = allowTiling,
                             mediaAccess = mediaAccess,
                         )
@@ -1502,8 +1530,8 @@ fun ReaderScreen(
                     model = model,
                     gpuAcceleration = upscaleSettings.gpuAcceleration,
                     allowVerticalTiling = allowTiling,
-                    maxSide = READER_DISPLAY_MAX_SIDE,
-                    maxPixels = READER_DISPLAY_MAX_PIXELS,
+                    maxSide = ImageCache.readerDisplayMaxSideFor(allowTiling),
+                    maxPixels = ImageCache.readerDisplayMaxPixelsFor(allowTiling),
                 )
             }
         }
@@ -1598,9 +1626,20 @@ fun ReaderScreen(
         mutableStateOf(app.gamanga.desktop.ui.reader.ReaderZoomInputKind.STEP)
     }
     val liveZoomState = remember { app.gamanga.desktop.ui.reader.ReaderLiveZoomState(settings.zoom) }
-    fun commitLiveDragZoomIfActive() {
-        if (!liveZoomState.isDragZooming) return
-        val finalZoom = liveZoomState.endDragZoom()
+    val verticalZoomController = remember { VerticalStripZoomController(settings.zoom) }
+    val verticalRatiosByUrl = remember {
+        object : LinkedHashMap<String, Float>(64, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Float>?): Boolean = size > 512
+        }
+    }
+    fun recordVerticalRatio(url: String, realRatio: Float) {
+        if (realRatio !in 0.1f..6.0f) return
+        val prev = verticalRatiosByUrl[url]
+        if (prev == null || abs(prev - realRatio) > 0.005f) {
+            verticalRatiosByUrl[url] = realRatio
+        }
+    }
+    fun commitLiveZoom(finalZoom: Float) {
         if (abs(finalZoom - latestSettings.zoom) > 0.0001f) {
             lastZoomAnchor = liveZoomState.dragAnchor
             lastZoomInputKind = app.gamanga.desktop.ui.reader.ReaderZoomInputKind.DRAG
@@ -1608,15 +1647,29 @@ fun ReaderScreen(
             updateSettings(latestSettings.copy(zoom = finalZoom))
         }
     }
+    fun commitLiveDragZoomIfActive() {
+        if (!liveZoomState.isDragZooming) return
+        commitLiveZoom(liveZoomState.endDragZoom())
+    }
+    fun commitLiveWheelZoomIfActive() {
+        if (!liveZoomState.isWheelZooming) return
+        commitLiveZoom(liveZoomState.finishWheelZoom())
+    }
     LaunchedEffect(settings.mode, settings.guidedView) {
-        if (settings.mode == ReaderMode.VERTICAL || settings.guidedView) {
-            commitLiveDragZoomIfActive()
-        }
+        commitLiveDragZoomIfActive()
+        commitLiveWheelZoomIfActive()
     }
     LaunchedEffect(settings.zoom, index, settings.mode) {
-        if (!liveZoomState.isDragZooming) {
+        if (!liveZoomState.isLiveZoomActive) {
             liveZoomState.syncFromSettings(settings.zoom)
         }
+    }
+    val reduceMotionForWheelZoom = LocalReduceMotion.current
+    LaunchedEffect(liveZoomState, reduceMotionForWheelZoom) {
+        liveZoomState.runWheelZoomLoop(
+            reducedMotion = reduceMotionForWheelZoom,
+            onCommitZoom = { commitLiveZoom(it) },
+        )
     }
     data class ZoomDeltaEvent(
         val delta: Float,
@@ -1632,12 +1685,6 @@ fun ReaderScreen(
             var acc = first.delta
             var anchor = first.anchor
             val kind = first.kind
-            // CONSTRAINT: 条漫模式右键拖拽缩放需重排 LazyColumn 列宽，按单帧合批高回报率鼠标事件，避免同帧重复重组。
-            if (kind == app.gamanga.desktop.ui.reader.ReaderZoomInputKind.DRAG &&
-                latestSettings.mode == ReaderMode.VERTICAL
-            ) {
-                withFrameNanos { }
-            }
             while (true) {
                 val r = zoomDeltas.tryReceive()
                 if (r.isSuccess) {
@@ -1830,6 +1877,7 @@ fun ReaderScreen(
             },
             instantNextEdge = { nextReadyState },
             suppressNextEdge = { streamActiveState },
+            logEnabled = SCROLL_LOG,
             log = ::sLog,
         ).apply { setAutoScrollSpeed(savedAutoScrollSpeed) }
     }
@@ -2038,6 +2086,7 @@ fun ReaderScreen(
             // 探测超时时以可取消租约保留同章短期单飞接管，离开该章/切会话/关窗立即释放并禁止迟到写入缓存。
             val probe = restoreTo.coerceIn(0, readyList.lastIndex)
             val probePage = readyList[probe]
+            val isVerticalProbe = settings.mode == ReaderMode.VERTICAL
             val retainLease = ImageCache.acquireRetainLease()
             try {
                 val payload = withTimeoutOrNull(1500) {
@@ -2045,9 +2094,9 @@ fun ReaderScreen(
                         probePage.url,
                         probePage.requestHeaders(),
                         foreground = true,
-                        maxSide = READER_DISPLAY_MAX_SIDE,
-                        maxPixels = READER_DISPLAY_MAX_PIXELS,
-                        allowVerticalTiling = settings.mode == ReaderMode.VERTICAL,
+                        maxSide = ImageCache.readerDisplayMaxSideFor(isVerticalProbe),
+                        maxPixels = ImageCache.readerDisplayMaxPixelsFor(isVerticalProbe),
+                        allowVerticalTiling = isVerticalProbe,
                         cancelOnNoWaiters = false,
                         mediaAccess = probePage.mediaAccess,
                         retainLease = retainLease,
@@ -2382,9 +2431,8 @@ fun ReaderScreen(
     }
     val visibleOnly = readerPolicy.compactPrefetchOnly
     val imageLoadDelay = if (visibleOnly) VISIBLE_IMAGE_SETTLE_MILLIS else 0L
-    var lastPageTurnAtMs by remember { mutableStateOf(0L) }
-    var rapidPageTurn by remember { mutableStateOf(false) }
     val isLocalSource = target.type.isLocal
+    val isVerticalPrefetch = settings.mode == ReaderMode.VERTICAL
     ReaderPrefetch(
         pages = if (streamActive && streamPages.isNotEmpty()) streamPages else pages,
         mode = settings.mode,
@@ -2393,20 +2441,20 @@ fun ReaderScreen(
         isLocal = isLocalSource,
         isSelfHosted = target.type.isSelfHosted,
         isQuotaLimited = readerPolicy.quotaLimitedPrefetch,
-        maxDecodeSide = READER_DISPLAY_MAX_SIDE,
-        maxDecodePixels = READER_DISPLAY_MAX_PIXELS,
+        maxDecodeSide = ImageCache.readerDisplayMaxSideFor(isVerticalPrefetch),
+        maxDecodePixels = ImageCache.readerDisplayMaxPixelsFor(isVerticalPrefetch),
         pageKeys = if (streamActive && streamPageKeys.isNotEmpty()) streamPageKeys else null,
-        onPageRatioKnown = if (!streamActive && settings.mode != ReaderMode.VERTICAL) {
-            { pIdx, realRatio ->
-                if (pages.getOrNull(pIdx) != null && realRatio in 0.1f..6.0f) {
+        onPageRatioKnown = { pIdx, realRatio ->
+            val p = (if (streamActive && streamPages.isNotEmpty()) streamPages else pages).getOrNull(pIdx)
+            if (p != null && realRatio in 0.1f..6.0f) {
+                recordVerticalRatio(p.url, realRatio)
+                if (!streamActive && settings.mode != ReaderMode.VERTICAL && pages.getOrNull(pIdx) != null) {
                     val prev = pageRatios[pIdx]
                     if (prev == null || abs(prev - realRatio) > 0.005f) {
                         pageRatios[pIdx] = realRatio
                     }
                 }
             }
-        } else {
-            null
         },
     ) { pageIndex }
 
@@ -2484,8 +2532,8 @@ fun ReaderScreen(
                                 url = p.url,
                                 headers = p.requestHeaders(),
                                 foreground = false,
-                                maxSide = READER_DISPLAY_MAX_SIDE,
-                                maxPixels = READER_DISPLAY_MAX_PIXELS,
+                                maxSide = ImageCache.readerVerticalMaxSide,
+                                maxPixels = ImageCache.readerVerticalMaxPixels,
                                 allowVerticalTiling = true,
                                 mediaAccess = p.mediaAccess,
                             )
@@ -2764,8 +2812,6 @@ fun ReaderScreen(
             lastPageWheelStepMs = now
             lastPageWheelForward = forward
         }
-        rapidPageTurn = now - lastPageTurnAtMs in 1L..130L
-        lastPageTurnAtMs = now
         if (guidedWheelActive && guidedPanelsPageIndex == pageIndex && guidedPanels.size > 1) {
             val step = stepGuidedPanel(guidedPanelIndex, guidedPanels.size, forward = forward)
             if (step is GuidedStepResult.StayOnPage) {
@@ -2939,25 +2985,40 @@ fun ReaderScreen(
             rawComposeKey == Key.Equals ||
             rawComposeKey == Key.Plus
         if (isZoomIn) {
+            scrollController.interruptAndPauseAutoScroll()
             lastZoomAnchor = null
             lastZoomInputKind = app.gamanga.desktop.ui.reader.ReaderZoomInputKind.STEP
-            updateSettings(zoomBy(settings, +ReaderSettings.ZOOM_STEP))
+            if (latestSettings.mode == ReaderMode.VERTICAL) {
+                verticalZoomController.stepBy(+ReaderSettings.ZOOM_STEP)
+            } else {
+                updateSettings(zoomBy(settings, +ReaderSettings.ZOOM_STEP))
+            }
             return true
         }
         val isZoomOut = rawAwtCode == java.awt.event.KeyEvent.VK_MINUS ||
             rawAwtCode == java.awt.event.KeyEvent.VK_SUBTRACT ||
             rawComposeKey == Key.Minus
         if (isZoomOut) {
+            scrollController.interruptAndPauseAutoScroll()
             lastZoomAnchor = null
             lastZoomInputKind = app.gamanga.desktop.ui.reader.ReaderZoomInputKind.STEP
-            updateSettings(zoomBy(settings, -ReaderSettings.ZOOM_STEP))
+            if (latestSettings.mode == ReaderMode.VERTICAL) {
+                verticalZoomController.stepBy(-ReaderSettings.ZOOM_STEP)
+            } else {
+                updateSettings(zoomBy(settings, -ReaderSettings.ZOOM_STEP))
+            }
             return true
         }
         val isZoomReset = rawAwtCode == java.awt.event.KeyEvent.VK_0 ||
             rawAwtCode == java.awt.event.KeyEvent.VK_NUMPAD0 ||
             rawComposeKey == Key.Zero
         if (isZoomReset) {
-            updateSettings(settings.copy(zoom = 1f))
+            scrollController.interruptAndPauseAutoScroll()
+            if (latestSettings.mode == ReaderMode.VERTICAL) {
+                verticalZoomController.resetTo(1f)
+            } else {
+                updateSettings(settings.copy(zoom = 1f))
+            }
             return true
         }
         return false
@@ -3198,18 +3259,29 @@ fun ReaderScreen(
                     .readerWheelInput(
                         controller = scrollController,
                         mode = currentSettings.mode,
-                        pagesCount = if (streamActive && stripRows.isNotEmpty()) stripRows.size else pages.size,
                         horizontalAxis = rotation.degrees == 90 || rotation.degrees == 270,
                         reverseHorizontal = rotation.degrees == 90,
-                        onZoomStep = {
-                            zoomDeltas.trySend(
-                                ZoomDeltaEvent(it, null, app.gamanga.desktop.ui.reader.ReaderZoomInputKind.WHEEL),
-                            )
+                        onZoomStep = { delta ->
+                            when {
+                                latestSettings.mode == ReaderMode.VERTICAL ->
+                                    verticalZoomController.applyWheelDelta(delta)
+                                !latestSettings.guidedView ->
+                                    liveZoomState.applyWheelZoomDelta(delta, null)
+                                else -> zoomDeltas.trySend(
+                                    ZoomDeltaEvent(delta, null, app.gamanga.desktop.ui.reader.ReaderZoomInputKind.WHEEL),
+                                )
+                            }
                         },
                         onZoomStepAt = { delta, anchor ->
-                            zoomDeltas.trySend(
-                                ZoomDeltaEvent(delta, anchor, app.gamanga.desktop.ui.reader.ReaderZoomInputKind.WHEEL),
-                            )
+                            when {
+                                latestSettings.mode == ReaderMode.VERTICAL ->
+                                    verticalZoomController.applyWheelDelta(delta)
+                                !latestSettings.guidedView ->
+                                    liveZoomState.applyWheelZoomDelta(delta, anchor)
+                                else -> zoomDeltas.trySend(
+                                    ZoomDeltaEvent(delta, anchor, app.gamanga.desktop.ui.reader.ReaderZoomInputKind.WHEEL),
+                                )
+                            }
                         },
                         onPageWheel = { forward -> wheelPageTurn(forward, fromWheel = true) },
                     )
@@ -3217,26 +3289,37 @@ fun ReaderScreen(
                 ReaderMagnifierHost(
                     enabled = pages.isNotEmpty() && error == null && detail.selected == null && !settingsOpen && !chaptersOpen,
                     action = rightClickAction,
+                    onSecondaryPress = { scrollController.interruptAndPauseAutoScroll() },
                     onDragZoomStart = {
-                        if (latestSettings.mode != ReaderMode.VERTICAL && !latestSettings.guidedView) {
-                            liveZoomState.beginDragZoom(latestSettings.zoom)
+                        scrollController.interruptAndPauseAutoScroll()
+                        when {
+                            latestSettings.mode == ReaderMode.VERTICAL ->
+                                verticalZoomController.beginHeldInteraction()
+                            !latestSettings.guidedView ->
+                                liveZoomState.beginDragZoom(latestSettings.zoom)
                         }
                     },
                     onDragZoomStepAt = { delta, anchor ->
-                        if (latestSettings.mode == ReaderMode.VERTICAL || latestSettings.guidedView) {
-                            commitLiveDragZoomIfActive()
-                            zoomDeltas.trySend(
-                                ZoomDeltaEvent(delta, anchor, app.gamanga.desktop.ui.reader.ReaderZoomInputKind.DRAG),
-                            )
-                        } else if (liveZoomState.isDragZooming) {
-                            liveZoomState.applyDragZoomDelta(delta, anchor)
-                        } else {
-                            zoomDeltas.trySend(
+                        when {
+                            latestSettings.mode == ReaderMode.VERTICAL ->
+                                verticalZoomController.applyDragDelta(delta)
+                            latestSettings.guidedView -> {
+                                commitLiveDragZoomIfActive()
+                                zoomDeltas.trySend(
+                                    ZoomDeltaEvent(delta, anchor, app.gamanga.desktop.ui.reader.ReaderZoomInputKind.DRAG),
+                                )
+                            }
+                            liveZoomState.isDragZooming ->
+                                liveZoomState.applyDragZoomDelta(delta, anchor)
+                            else -> zoomDeltas.trySend(
                                 ZoomDeltaEvent(delta, anchor, app.gamanga.desktop.ui.reader.ReaderZoomInputKind.DRAG),
                             )
                         }
                     },
                     onDragZoomEnd = {
+                        if (verticalZoomController.isZooming) {
+                            verticalZoomController.endInteraction()
+                        }
                         commitLiveDragZoomIfActive()
                     },
                     backdropColor = Color(visual.bgPreset.argb),
@@ -3316,473 +3399,65 @@ fun ReaderScreen(
                         modifier = Modifier.align(Alignment.Center),
                     )
 
-                    settings.mode == ReaderMode.VERTICAL -> BoxWithConstraints(Modifier.fillMaxSize()) {
-                        val quarterTurn = rotation.degrees == 90 || rotation.degrees == 270
-                        val reverseHorizontal = rotation.degrees == 90
-                        val viewportExtentPx = with(LocalDensity.current) {
-                            (if (quarterTurn) maxWidth else maxHeight).toPx()
-                        }
-                        val tapScrollStepPx = (viewportExtentPx * 0.85f).coerceAtLeast(WHEEL_SCROLL_PX_PER_LINE * 1.5f)
-                        verticalStepPx = tapScrollStepPx
-                        // CONSTRAINT: 列宽与 item 占位高度必须共用同一比例（含 learnedRatio）；
-                        // 旋转 90°/270° 时改为横向 LazyRow 铺满视口高度（如同显示器物理横转 90°），鼠标可左右拖拽/滚轮滑览。
-                        val ratio = pages.firstOrNull()
-                            ?.takeIf { it.width > 0 && it.height > 0 }
-                            ?.let { it.width.toFloat() / it.height }
-                            ?: learnedRatio.takeIf { it > 0f }
-                            ?: 0.7f
-                        // CONSTRAINT: 条漫缩放以 20ms (~50 FPS) 节流指数插值驱动，并在协程步进内补偿主/副轴滚动；
-                        // 避免高刷屏 144~240Hz Animatable 逐帧触发布局重排与 Mitchell 双三次大图重绘，同时严禁在 SideEffect 中调用
-                        // LazyListState.dispatchRawDelta，防止 applyChanges 期间 SubcomposeLayout 重入组合崩溃。
-                        val reduceMotionVertical = LocalReduceMotion.current
-                        val verticalZoomState = remember { mutableFloatStateOf(settings.zoom) }
-                        val displayVerticalZoom = verticalZoomState.floatValue
-                        val fitWidth = fitHeightColumnWidth(maxWidth.value, maxHeight.value, ratio)
-                        val targetWidth = (fitWidth * displayVerticalZoom).dp
-                        val targetHeight = (maxHeight.value * displayVerticalZoom).dp
-                        val crossScroll = rememberScrollState()
-                        val density = LocalDensity.current
-                        val viewportWpx = with(density) { maxWidth.toPx() }
-                        val viewportHpx = with(density) { maxHeight.toPx() }
-                        val fitWidthPx = with(density) { fitWidth.dp.toPx() }
-                        val needsCrossScroll = if (quarterTurn) targetHeight > maxHeight else targetWidth > maxWidth
-                        var crossScrollCentered by remember { mutableStateOf(false) }
-                        var pendingCrossTarget by remember { mutableStateOf<Int?>(null) }
-                        val verticalZoomSync = remember {
-                            app.gamanga.desktop.ui.reader.VerticalZoomSyncState(displayVerticalZoom)
-                        }
-                        val latestQuarterTurn by rememberUpdatedState(quarterTurn)
-                        val latestReverseHorizontal by rememberUpdatedState(reverseHorizontal)
-                        val latestViewportWpx by rememberUpdatedState(viewportWpx)
-                        val latestViewportHpx by rememberUpdatedState(viewportHpx)
-                        val latestFitWidthPx by rememberUpdatedState(fitWidthPx)
-                        val latestZoomAnchor by rememberUpdatedState(lastZoomAnchor)
-                        val latestZoomInputKind by rememberUpdatedState(lastZoomInputKind)
-                        fun applyVerticalZoomScroll(newZoom: Float) {
-                            val oldZoom = verticalZoomSync.prevZoom
-                            if (oldZoom > 0f && abs(newZoom - oldZoom) > 0.0005f) {
-                                val qt = latestQuarterTurn
-                                val anchor = latestZoomAnchor
-                                val mainCursor = if (anchor != null) {
-                                    if (qt) {
-                                        if (latestReverseHorizontal) latestViewportWpx - anchor.x else anchor.x
-                                    } else {
-                                        anchor.y
-                                    }
-                                } else {
-                                    (if (qt) latestViewportWpx else latestViewportHpx) / 2f
-                                }
-                                val mainDelta = verticalZoomSync.computeMainDelta(
-                                    firstVisibleOffset = listState.firstVisibleItemScrollOffset,
-                                    mainCursor = mainCursor,
-                                    newZoom = newZoom,
-                                )
-                                verticalZoomSync.prevZoom = newZoom
-                                if (abs(mainDelta) > 0.05f) {
-                                    val consumed = listState.dispatchRawDelta(mainDelta)
-                                    verticalZoomSync.recordMainConsumed(mainDelta, consumed)
-                                }
-                                val crossViewport = if (qt) latestViewportHpx else latestViewportWpx
-                                val crossBase = if (qt) latestViewportHpx else latestFitWidthPx
-                                val crossCursor = anchor?.let { if (qt) it.y else it.x } ?: (crossViewport / 2f)
-                                val desiredCross = verticalZoomSync.computeCrossTarget(
-                                    newZoom = newZoom,
-                                    oldZoom = oldZoom,
-                                    crossBase = crossBase,
-                                    crossViewport = crossViewport,
-                                    currentCrossScroll = crossScroll.value,
-                                    pendingCrossTarget = pendingCrossTarget,
-                                    crossCursor = crossCursor,
-                                )
-                                if (desiredCross != null) {
-                                    crossScrollCentered = true
-                                    val crossDelta = desiredCross - crossScroll.value
-                                    if (crossScroll.maxValue > 0) {
-                                        pendingCrossTarget = null
-                                        if (abs(crossDelta) > 0.05f) {
-                                            crossScroll.dispatchRawDelta(crossDelta)
-                                        }
-                                        verticalZoomSync.recordCrossScrollObserved(crossScroll.value)
-                                    } else {
-                                        pendingCrossTarget = kotlin.math.round(desiredCross).toInt()
-                                    }
-                                } else {
-                                    pendingCrossTarget = null
-                                }
-                            } else {
-                                verticalZoomSync.prevZoom = newZoom
-                                verticalZoomSync.recordCrossScrollObserved(crossScroll.value)
-                            }
-                        }
-                        val lastQuarterTurn = remember { booleanArrayOf(quarterTurn) }
-                        LaunchedEffect(quarterTurn, settings.zoom, reduceMotionVertical) {
-                            val target = settings.zoom
-                            if (lastQuarterTurn[0] != quarterTurn) {
-                                scrollController.interruptMotion()
-                                crossScroll.scrollTo(0)
-                                crossScrollCentered = false
-                                pendingCrossTarget = null
-                                verticalZoomState.floatValue = target
-                                verticalZoomSync.reset(target, 0)
-                                lastQuarterTurn[0] = quarterTurn
-                                return@LaunchedEffect
-                            }
-                            if (reduceMotionVertical || latestZoomInputKind == app.gamanga.desktop.ui.reader.ReaderZoomInputKind.DRAG) {
-                                verticalZoomState.floatValue = target
-                                applyVerticalZoomScroll(target)
-                            } else if (abs(verticalZoomState.floatValue - target) > 0.001f) {
-                                val tau = when (latestZoomInputKind) {
-                                    app.gamanga.desktop.ui.reader.ReaderZoomInputKind.WHEEL -> 0.048f
-                                    else -> 0.036f
-                                }
-                                var lastNanos = System.nanoTime()
-                                while (abs(verticalZoomState.floatValue - target) > 0.001f) {
-                                    delay(PACED_ANIMATION_FRAME_MS)
-                                    val now = System.nanoTime()
-                                    val dt = ((now - lastNanos) / 1_000_000_000f).coerceIn(0.004f, 0.064f)
-                                    lastNanos = now
-                                    val cur = verticalZoomState.floatValue
-                                    val alpha = 1f - kotlin.math.exp(-dt / tau)
-                                    val next = cur + (target - cur) * alpha
-                                    val snapped = if (abs(target - next) <= 0.001f) target else next
-                                    verticalZoomState.floatValue = snapped
-                                    applyVerticalZoomScroll(snapped)
-                                    if (snapped == target) break
-                                }
-                            } else {
-                                verticalZoomSync.prevZoom = verticalZoomState.floatValue
-                                verticalZoomSync.recordCrossScrollObserved(crossScroll.value)
-                            }
-                        }
-                        LaunchedEffect(needsCrossScroll, crossScroll.maxValue, pendingCrossTarget) {
-                            if (!needsCrossScroll) {
-                                crossScrollCentered = false
-                                pendingCrossTarget = null
-                                if (crossScroll.value != 0) crossScroll.scrollTo(0)
-                            } else if (crossScroll.maxValue > 0) {
-                                val target = pendingCrossTarget
-                                if (target != null) {
-                                    crossScroll.scrollTo(target.coerceIn(0, crossScroll.maxValue))
-                                    pendingCrossTarget = null
-                                    crossScrollCentered = true
-                                } else if (!crossScrollCentered) {
-                                    crossScroll.scrollTo(crossScroll.maxValue / 2)
-                                    crossScrollCentered = true
-                                }
-                            }
-                        }
-                        val stripContent: LazyListScope.() -> Unit = {
-                            val pageModifier = if (quarterTurn) Modifier.fillMaxHeight() else Modifier.fillMaxWidth()
-                            if (streamActive && stripRows.isNotEmpty()) {
-                                itemsIndexed(stripRows, key = { _, row -> row.key }) { _, row ->
-                                    when (row) {
-                                        is StripFeedRow.Divider -> if (quarterTurn) {
-                                            Row(
-                                                Modifier
-                                                    .fillMaxHeight()
-                                                    .width(180.dp)
-                                                    .padding(horizontal = 20.dp, vertical = 24.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                            ) {
-                                                VerticalDivider(color = dividerColor)
-                                                Text(
-                                                    text = "${row.prevChapterName ?: "上一话"} 已读完\n接下来：${row.chapterName}",
-                                                    color = primaryInk,
-                                                    fontSize = 13.sp,
-                                                    fontWeight = FontWeight.Medium,
-                                                    textAlign = TextAlign.Center,
-                                                    modifier = Modifier.weight(1f),
-                                                )
-                                                VerticalDivider(color = dividerColor)
-                                            }
-                                        } else {
-                                            Column(
-                                                Modifier
-                                                    .fillMaxWidth()
-                                                    .padding(horizontal = 24.dp, vertical = 22.dp),
-                                                horizontalAlignment = Alignment.CenterHorizontally,
-                                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                                            ) {
-                                                HorizontalDivider(color = dividerColor)
-                                                Text(
-                                                    text = "${row.prevChapterName ?: "上一话"} 已读完 · 接下来：${row.chapterName}",
-                                                    color = primaryInk,
-                                                    fontSize = 13.sp,
-                                                    fontWeight = FontWeight.Medium,
-                                                    textAlign = TextAlign.Center,
-                                                )
-                                                HorizontalDivider(color = dividerColor)
-                                            }
-                                        }
-                                        is StripFeedRow.Page -> {
-                                            val itemRatio = when {
-                                                row.page.width > 0 && row.page.height > 0 -> row.page.width.toFloat() / row.page.height
-                                                learnedRatio > 0f -> learnedRatio
-                                                else -> 0.7f
-                                            }
-                                            // CONSTRAINT: Windows Skiko Direct3D 下 mipmap (Medium) 在连续平移时易闪烁彩色块，而 2×2 双线性 (Low)
-                                            // 在非整数缩放漫画网点与细线滚动时易出现空间混叠闪烁；采用 FilterQuality.High (Mitchell 双三次) 兼顾无闪烁与平滑清晰。
-                                            Box(pageModifier) {
-                                                RemoteImage(
-                                                    url = row.page.url,
-                                                    contentDescription = "第 ${row.pageIndex + 1} 页",
-                                                    modifier = pageModifier
-                                                        .onGloballyPositioned { coords ->
-                                                            if (row.chapterIndex == index) {
-                                                                pageBoundsInRoot[row.pageIndex] = pageCoordinateBoundsOf(coords)
-                                                            }
-                                                        },
-                                                    contentScale = ContentScale.FillWidth,
-                                                    filterQuality = FilterQuality.High,
-                                                    headers = row.page.requestHeaders(),
-                                                    dynamicRatio = true,
-                                                    fallbackRatio = itemRatio,
-                                                    allowVerticalTiling = true,
-                                                    maxDecodeSide = READER_DISPLAY_MAX_SIDE,
-                                                    maxDecodePixels = READER_DISPLAY_MAX_PIXELS,
-                                                    loadEnabled = readerPageVisible(listState, row.key),
-                                                    loadDelayMillis = imageLoadDelay,
-                                                    deferWhileFastScrolling = if (visibleOnly || isLocalSource) null else { { scrollController.isFastScrolling } },
-                                                    isFastScrolling = { scrollController.isFastScrolling },
-                                                    colorFilter = activeColorFilter,
-                                                    cropSettings = crop,
-                                                    rotationDegrees = rotation.degrees,
-                                                    upscaleModel = activeUpscaleModel,
-                                                    upscaleGpu = upscaleSettings.gpuAcceleration,
-                                                    upscaleRevision = upscaleRevision,
-                                                    antiMoireMode = currentSettings.antiMoireMode,
-                                                    mediaAccess = row.page.mediaAccess,
-                                                    onRatioKnown = { real ->
-                                                        if (row.chapterIndex == index &&
-                                                            learnedRatio <= 0f &&
-                                                            row.pageIndex <= 2 &&
-                                                            real in 0.2f..3.0f
-                                                        ) {
-                                                            learnedRatio = real
-                                                            ratioPrefKey?.let { repository.setPrefAsync(it, real.toString()) }
-                                                        }
-                                                    },
-                                                )
-                                                val stripItems = if (row.chapterIndex == index) chapterTranslations[row.pageIndex]?.items else null
-                                                if (translateOverlayOnPage && !stripItems.isNullOrEmpty()) {
-                                                    val effectiveCrop = if (crop.mode == CropMode.MANUAL) {
-                                                        crop.manualCropRect() ?: CropRect.FULL
-                                                    } else {
-                                                        CropRect.FULL
-                                                    }
-                                                    PageBubbleOverlay(
-                                                        items = stripItems,
-                                                        textDirection = aiSettings.textDirection,
-                                                        targetLang = aiSettings.targetLang,
-                                                        crop = effectiveCrop,
-                                                        rotationDegrees = rotation.degrees,
-                                                        pageKey = row.chapterIndex to row.pageIndex,
-                                                        modifier = Modifier.matchParentSize(),
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            } else {
-                                itemsIndexed(pages, key = { i, page -> "$i:${page.url}" }) { i, page ->
-                                    val itemRatio = when {
-                                        page.width > 0 && page.height > 0 -> page.width.toFloat() / page.height
-                                        learnedRatio > 0f -> learnedRatio
-                                        else -> 0.7f
-                                    }
-                                    // CONSTRAINT: 同上，使用 FilterQuality.High (Mitchell 双三次) 消除 Direct3D mipmap 伪影与双线性网点闪烁。
-                                    Box(pageModifier) {
-                                        RemoteImage(
-                                            url = page.url,
-                                            contentDescription = "第 ${i + 1} 页",
-                                            modifier = pageModifier
-                                                .onGloballyPositioned { coords ->
-                                                    pageBoundsInRoot[i] = pageCoordinateBoundsOf(coords)
-                                                },
-                                            contentScale = ContentScale.FillWidth,
-                                            filterQuality = FilterQuality.High,
-                                            headers = page.requestHeaders(),
-                                            dynamicRatio = true,
-                                            fallbackRatio = itemRatio,
-                                            allowVerticalTiling = true,
-                                            maxDecodeSide = READER_DISPLAY_MAX_SIDE,
-                                            maxDecodePixels = READER_DISPLAY_MAX_PIXELS,
-                                            loadEnabled = readerPageVisible(listState, i, page.url),
-                                            loadDelayMillis = imageLoadDelay,
-                                            deferWhileFastScrolling = if (visibleOnly || isLocalSource) null else { { scrollController.isFastScrolling } },
-                                            isFastScrolling = { scrollController.isFastScrolling },
-                                            colorFilter = activeColorFilter,
-                                            cropSettings = crop,
-                                            rotationDegrees = rotation.degrees,
-                                            upscaleModel = activeUpscaleModel,
-                                            upscaleGpu = upscaleSettings.gpuAcceleration,
-                                            upscaleRevision = upscaleRevision,
-                                            antiMoireMode = currentSettings.antiMoireMode,
-                                            mediaAccess = page.mediaAccess,
-                                            onRatioKnown = { real ->
-                                                // CONSTRAINT: 仅在顶部区域学习占位比例，滑到中后段再改会导致整列高度变化引发跳页。
-                                                if (learnedRatio <= 0f &&
-                                                    listState.firstVisibleItemIndex <= 2 &&
-                                                    real in 0.2f..3.0f
-                                                ) {
-                                                    learnedRatio = real
-                                                    ratioPrefKey?.let { repository.setPrefAsync(it, real.toString()) }
-                                                }
-                                            },
-                                        )
-                                        val vertItems = chapterTranslations[i]?.items
-                                        if (translateOverlayOnPage && !vertItems.isNullOrEmpty()) {
-                                            val effectiveCrop = if (crop.mode == CropMode.MANUAL) {
-                                                crop.manualCropRect() ?: CropRect.FULL
-                                            } else {
-                                                CropRect.FULL
-                                            }
-                                            PageBubbleOverlay(
-                                                items = vertItems,
-                                                textDirection = aiSettings.textDirection,
-                                                targetLang = aiSettings.targetLang,
-                                                crop = effectiveCrop,
-                                                rotationDegrees = rotation.degrees,
-                                                pageKey = i,
-                                                modifier = Modifier.matchParentSize(),
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                            val tailChapterIdx = stripChunks.lastOrNull()?.chapterIndex ?: index
-                            val tailNextIdx = adjacentChapterIndex(resolvedChapters, tailChapterIdx, +1)
-                            val tailNextCh = if (tailNextIdx >= 0) resolvedChapters.getOrNull(tailNextIdx) else null
-                            val tailUnit = if (resolvedChapters.getOrNull(tailChapterIdx)?.kind == ChapterKind.VOLUME) "卷" else "话"
-                            if (pages.isNotEmpty() && (!streamActive || appendingNext || tailNextCh == null || appendBlockedChId == tailNextCh.id)) {
-                                item(key = "chapter-footer") {
-                                    Column(
-                                        (if (quarterTurn) Modifier.fillMaxHeight().width(240.dp) else Modifier.fillMaxWidth())
-                                            .padding(horizontal = 24.dp, vertical = 28.dp),
-                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                        verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterVertically),
-                                    ) {
-                                        if (!quarterTurn) {
-                                            HorizontalDivider(color = dividerColor)
-                                            Spacer(Modifier.height(6.dp))
-                                        }
-                                        when {
-                                            tailNextCh != null && streamActive && appendingNext -> {
-                                                Text(
-                                                    text = "正在加载下一$tailUnit：${tailNextCh.name}…",
-                                                    color = secondaryInk,
-                                                    fontSize = 13.sp,
-                                                    textAlign = TextAlign.Center,
-                                                )
-                                            }
-                                            tailNextCh != null -> {
-                                                Text(
-                                                    text = "本${tailUnit}已读完 · 下一$tailUnit：${tailNextCh.name}",
-                                                    color = primaryInk,
-                                                    fontSize = 14.sp,
-                                                    fontWeight = FontWeight.Medium,
-                                                    textAlign = TextAlign.Center,
-                                                )
-                                                val statusText = if (streamActive) {
-                                                    "下一${tailUnit}加载未完成，可点击下方按钮手动切换"
-                                                } else {
-                                                    "已关闭自动衔接，点击按钮或继续滚动进入"
-                                                }
-                                                Text(
-                                                    text = statusText,
-                                                    color = secondaryInk,
-                                                    fontSize = 12.sp,
-                                                    textAlign = TextAlign.Center,
-                                                )
-                                                Spacer(Modifier.height(2.dp))
-                                                Button(onClick = { jumpChapter(+1, ChapterEdge.NEXT, ChapterJumpReason.EDGE_REACHED) }) {
-                                                    Text("进入下一$tailUnit")
-                                                }
-                                            }
-                                            else -> {
-                                                Text(
-                                                    text = "已读完 · 已是最后一$tailUnit",
-                                                    color = primaryInk,
-                                                    fontSize = 14.sp,
-                                                    fontWeight = FontWeight.Medium,
-                                                    textAlign = TextAlign.Center,
-                                                )
-                                                Spacer(Modifier.height(2.dp))
-                                                Button(onClick = onReturnToShelf) {
-                                                    Text("返回书架")
-                                                }
-                                            }
-                                        }
+                    settings.mode == ReaderMode.VERTICAL -> {
+                        val verticalTranslations by remember(index) {
+                            derivedStateOf {
+                                buildMap {
+                                    chapterTranslations.forEach { (k, v) ->
+                                        if (v.items.isNotEmpty()) put(k, v.items)
                                     }
                                 }
                             }
                         }
-                        // CONSTRAINT: 手势监听必须挂在 crossScroll 外层的静止视口坐标系上，且禁用内置滚动识别器；
-                        // 否则 crossScroll 滚动会反向偏移手势节点局部坐标，造成放大后拖动闪烁与回弹。
-                        Box(
-                            Modifier
-                                .fillMaxSize()
-                                .then(if (needsCrossScroll || quarterTurn) Modifier.pointerHoverIcon(PointerIcon.Hand) else Modifier)
-                                .readerVerticalDragAndTap(
-                                    controller = scrollController,
-                                    hScroll = crossScroll,
-                                    needsHScroll = needsCrossScroll,
-                                    horizontalAxis = quarterTurn,
-                                    reverseHorizontal = reverseHorizontal,
-                                    onTapPrev = {
-                                        scrollController.enqueueWheel(if (quarterTurn && reverseHorizontal) tapScrollStepPx else -tapScrollStepPx)
-                                    },
-                                    onTapNext = {
-                                        scrollController.enqueueWheel(if (quarterTurn && reverseHorizontal) -tapScrollStepPx else tapScrollStepPx)
-                                    },
-                                    onTapCenter = ::handleCenterTap,
-                                    onDragStartLog = { downPos ->
-                                        sLog(
-                                            "drag START pos0=%.0f horiz=%b rev=%b idx=%d/%d off=%d canBack=%b canFwd=%b ratio=%.3f".format(
-                                                downPos,
-                                                quarterTurn,
-                                                reverseHorizontal,
-                                                listState.firstVisibleItemIndex,
-                                                pages.size,
-                                                listState.firstVisibleItemScrollOffset,
-                                                listState.canScrollBackward,
-                                                listState.canScrollForward,
-                                                learnedRatio,
-                                            )
-                                        )
-                                    },
-                                )
-                                // CONSTRAINT: 始终保持副轴 Scroll 修饰符挂载（未超出视口时 maxValue == 0 自动居中无开销），
-                                // 避免跨满屏临界点动态增删修饰符导致首帧重置到左侧 scroll=0 产生抽离跳变。
-                                .then(
-                                    if (quarterTurn) Modifier.verticalScroll(crossScroll, enabled = false)
-                                    else Modifier.horizontalScroll(crossScroll, enabled = false)
-                                ),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            if (quarterTurn) {
-                                LazyRow(
-                                    state = listState,
-                                    reverseLayout = reverseHorizontal,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(targetHeight),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    content = stripContent,
-                                )
-                            } else {
-                                LazyColumn(
-                                    state = listState,
-                                    modifier = Modifier
-                                        .width(targetWidth)
-                                        .fillMaxHeight(),
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    content = stripContent,
-                                )
-                            }
-                        }
+                        ReaderVerticalStrip(
+                            listState = listState,
+                            pages = pages,
+                            resolvedChapters = resolvedChapters,
+                            chapterIndex = index,
+                            stripChunks = stripChunks,
+                            stripRows = stripRows,
+                            streamActive = streamActive,
+                            appendingNext = appendingNext,
+                            appendBlockedChId = appendBlockedChId,
+                            rotationDegrees = rotation.degrees,
+                            learnedRatio = learnedRatio,
+                            ratioLookup = { url -> verticalRatiosByUrl[url] },
+                            onLearnRatio = { real ->
+                                learnedRatio = real
+                                ratioPrefKey?.let { repository.setPrefAsync(it, real.toString()) }
+                            },
+                            onPageRatioKnown = ::recordVerticalRatio,
+                            zoomController = verticalZoomController,
+                            settingsZoom = settings.zoom,
+                            onCommitZoom = { finalZoom ->
+                                if (abs(finalZoom - latestSettings.zoom) > 0.0005f) {
+                                    updateSettings(latestSettings.copy(zoom = finalZoom))
+                                }
+                            },
+                            scrollController = scrollController,
+                            visibleOnly = visibleOnly,
+                            isLocalSource = isLocalSource,
+                            imageLoadDelay = imageLoadDelay,
+                            activeColorFilter = activeColorFilter,
+                            crop = crop,
+                            activeUpscaleModel = activeUpscaleModel,
+                            upscaleGpu = upscaleSettings.gpuAcceleration,
+                            upscaleRevision = upscaleRevision,
+                            antiMoireMode = settings.antiMoireMode,
+                            translateOverlayOnPage = translateOverlayOnPage,
+                            chapterTranslations = verticalTranslations,
+                            translateTextDirection = aiSettings.textDirection,
+                            translateTargetLang = aiSettings.targetLang,
+                            primaryInk = primaryInk,
+                            secondaryInk = secondaryInk,
+                            dividerColor = dividerColor,
+                            onTapStepPxChanged = { verticalStepPx = it },
+                            onTapCenter = ::handleCenterTap,
+                            onPageBoundsChanged = { pIdx, bounds -> pageBoundsInRoot[pIdx] = bounds },
+                            onJumpNextChapter = { jumpChapter(+1, ChapterEdge.NEXT, ChapterJumpReason.EDGE_REACHED) },
+                            onReturnToShelf = onReturnToShelf,
+                            onDragStartLog = ::sLog,
+                        )
                     }
 
                     else -> {
@@ -3807,7 +3482,7 @@ fun ReaderScreen(
                             zoomInputKind = lastZoomInputKind,
                             liveZoomState = liveZoomState,
                             doublePageGapDp = settings.doublePageGapDp,
-                            loadDelayMillis = if (visibleOnly) imageLoadDelay else if (rapidPageTurn) 45L else 0L,
+                            loadDelayMillis = if (visibleOnly) imageLoadDelay else 0L,
                             knownRatios = pageRatios,
                             colorFilter = activeColorFilter,
                             cropSettings = crop,
@@ -3956,7 +3631,16 @@ fun ReaderScreen(
             enter = fadeIn(tween(chromeExitMs)),
             exit = fadeOut(tween(chromeExitMs)),
         ) {
-            Box(Modifier.fillMaxSize()) {
+            var hudViewportHeightPx by remember { mutableIntStateOf(0) }
+            val densityForPanel = androidx.compose.ui.platform.LocalDensity.current
+            // CONSTRAINT: 用 onSizeChanged 代替外层 BoxWithConstraints（避免包裹整个底部 HUD 扩大 SubcomposeLayout 重组范围），
+            // 下限 240dp 以适配阅读器最小窗口高度 480dp 防顶部裁切。
+            val settingsMaxHeight = if (hudViewportHeightPx > 0) {
+                (with(densityForPanel) { hudViewportHeightPx.toDp() } - 136.dp).coerceIn(240.dp, 880.dp)
+            } else {
+                760.dp
+            }
+            Box(Modifier.fillMaxSize().onSizeChanged { hudViewportHeightPx = it.height }) {
                 if (settingsOpen || chaptersOpen) {
                     Box(
                         Modifier
@@ -3970,6 +3654,7 @@ fun ReaderScreen(
                             }
                     )
                 }
+                val bottomHudBleed = 44.dp
                 AnimatedVisibility(
                     visible = chromeVisible,
                     enter = slideInVertically(
@@ -3980,10 +3665,10 @@ fun ReaderScreen(
                         animationSpec = tween(chromeExitMs, easing = ReaderChromeEasing),
                         targetOffsetY = { it },
                     ) + fadeOut(tween(chromeExitMs)),
-                    modifier = Modifier.align(Alignment.BottomCenter),
+                    modifier = Modifier.align(Alignment.BottomCenter).shadowBleedHost(bottomHudBleed),
                 ) {
                     Column(
-                        Modifier.padding(bottom = ReaderBottomInset),
+                        Modifier.padding(bottomHudBleed).padding(bottom = ReaderBottomInset),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         val reduceMotion = LocalReduceMotion.current
@@ -4089,41 +3774,97 @@ fun ReaderScreen(
                                             rightClickAction = next
                                             repository.setPrefAsync(ReaderSettings.KEY_RIGHT_CLICK_ACTION, next.name)
                                         },
+                                        liveZoomState = liveZoomState,
+                                        displayZoomProvider = if (settings.mode == ReaderMode.VERTICAL) {
+                                            { verticalZoomController.currentZoom }
+                                        } else {
+                                            null
+                                        },
+                                        isLiveZoomActiveProvider = if (settings.mode == ReaderMode.VERTICAL) {
+                                            { verticalZoomController.isZooming }
+                                        } else {
+                                            null
+                                        },
+                                        onLiveZoomStart = {
+                                            scrollController.interruptAndPauseAutoScroll()
+                                            when {
+                                                latestSettings.mode == ReaderMode.VERTICAL ->
+                                                    verticalZoomController.beginHeldInteraction()
+                                                !latestSettings.guidedView ->
+                                                    liveZoomState.beginDragZoom(latestSettings.zoom)
+                                            }
+                                        },
+                                        onLiveZoomChange = { snapped ->
+                                            scrollController.interruptAndPauseAutoScroll()
+                                            when {
+                                                latestSettings.mode == ReaderMode.VERTICAL ->
+                                                    verticalZoomController.setSliderZoom(snapped)
+                                                !latestSettings.guidedView -> {
+                                                    if (!liveZoomState.isDragZooming) {
+                                                        liveZoomState.beginDragZoom(latestSettings.zoom)
+                                                    }
+                                                    liveZoomState.setLiveZoom(snapped)
+                                                }
+                                                else -> {
+                                                    lastZoomInputKind = app.gamanga.desktop.ui.reader.ReaderZoomInputKind.DRAG
+                                                    updateSettings(latestSettings.copy(zoom = snapped))
+                                                }
+                                            }
+                                        },
+                                        onLiveZoomEnd = {
+                                            if (verticalZoomController.isZooming) {
+                                                verticalZoomController.endInteraction()
+                                            }
+                                            commitLiveDragZoomIfActive()
+                                        },
+                                        maxPanelHeight = settingsMaxHeight,
                                     )
                                 },
                             )
                             val seekOrigin = androidx.compose.ui.graphics.TransformOrigin(0.5f, 1f)
+                            val seekBleed = 28.dp
                             androidx.compose.animation.AnimatedVisibility(
                                 visible = showSeekBarNow,
+                                modifier = Modifier.shadowBleedHost(seekBleed),
                                 enter = if (reduceMotion) {
                                     fadeIn(tween(Tokens.Motion.PopoverEnterReducedMs))
                                 } else {
-                                    fadeIn(tween(180, delayMillis = 55, easing = Tokens.Motion.EmphasizedDecelerate)) +
+                                    fadeIn(tween(300, delayMillis = 180, easing = ReaderPanelEnterEasing)) +
                                         androidx.compose.animation.scaleIn(
-                                            initialScale = 0.96f,
+                                            initialScale = 0.95f,
                                             transformOrigin = seekOrigin,
-                                            animationSpec = tween(200, delayMillis = 55, easing = Tokens.Motion.EmphasizedDecelerate),
+                                            animationSpec = tween(320, delayMillis = 180, easing = ReaderPanelEnterEasing),
+                                        ) +
+                                        slideInVertically(
+                                            animationSpec = tween(320, delayMillis = 180, easing = ReaderPanelEnterEasing),
+                                            initialOffsetY = { it / 3 },
                                         )
                                 },
                                 exit = if (reduceMotion) {
                                     fadeOut(tween(50))
                                 } else {
-                                    fadeOut(tween(120, easing = Tokens.Motion.EmphasizedAccelerate)) +
+                                    fadeOut(tween(210, easing = ReaderPanelExitEasing)) +
                                         androidx.compose.animation.scaleOut(
-                                            targetScale = 0.96f,
+                                            targetScale = 0.95f,
                                             transformOrigin = seekOrigin,
-                                            animationSpec = tween(130, easing = Tokens.Motion.EmphasizedAccelerate),
+                                            animationSpec = tween(220, easing = ReaderPanelExitEasing),
+                                        ) +
+                                        slideOutVertically(
+                                            animationSpec = tween(220, easing = ReaderPanelExitEasing),
+                                            targetOffsetY = { it / 3 },
                                         )
                                 },
                             ) {
-                                ReaderSeekBar(
-                                    currentPage = currentPage,
-                                    pages = pages,
-                                    mode = settings.mode,
-                                    onSeekPage = ::jumpToPage,
-                                    showThumbnail = hudSettings.showSeekThumbnail,
-                                    modifier = Modifier.padding(bottom = 8.dp),
-                                )
+                                Box(Modifier.padding(seekBleed)) {
+                                    ReaderSeekBar(
+                                        currentPage = currentPage,
+                                        pages = pages,
+                                        mode = settings.mode,
+                                        onSeekPage = ::jumpToPage,
+                                        showThumbnail = hudSettings.showSeekThumbnail,
+                                        modifier = Modifier.padding(bottom = 8.dp),
+                                    )
+                                }
                             }
                         }
                         ReaderBottomGroup(
@@ -4461,6 +4202,8 @@ fun ReaderScreen(
                         )
                     }
                 },
+                suggestedNames = suggestedNamesSnapshot,
+                onClearSuggestedNames = { sessionSuggestedNames.clear() },
                 viewportSize = readerViewportSize,
                 onTranslateFullPage = { bypass ->
                     runAiTranslate(mode = AiTranslateMode.FULL_PAGE, cropRect = null, bypassCache = bypass)
@@ -4819,6 +4562,8 @@ private fun ReaderTranslateOverlayHost(
     onToggleContinuous: () -> Unit,
     onTogglePrefetchNext: () -> Unit,
     onSaveGlossary: (customRules: String, glossaryInVision: Boolean) -> Unit,
+    suggestedNames: List<AiSuggestedName>,
+    onClearSuggestedNames: () -> Unit,
     viewportSize: IntSize,
     onTranslateFullPage: (bypassCache: Boolean) -> Unit,
     onPauseContinuous: () -> Unit,
@@ -4898,6 +4643,8 @@ private fun ReaderTranslateOverlayHost(
         onToggleContinuous = onToggleContinuous,
         onTogglePrefetchNext = onTogglePrefetchNext,
         onSaveGlossary = onSaveGlossary,
+        suggestedNames = suggestedNames,
+        onClearSuggestedNames = onClearSuggestedNames,
         viewportSize = viewportSize,
         onTranslateFullPage = onTranslateFullPage,
         onPauseContinuous = onPauseContinuous,

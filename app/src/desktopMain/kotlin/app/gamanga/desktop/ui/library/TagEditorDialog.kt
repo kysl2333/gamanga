@@ -59,6 +59,7 @@ import app.gamanga.desktop.model.MangaTag
 import app.gamanga.desktop.source.BangumiClient
 import app.gamanga.desktop.ui.shell.DockIcons
 import app.gamanga.desktop.ui.theme.LocalReduceMotion
+import app.gamanga.desktop.ui.theme.popoverEnterMotion
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
 import app.gamanga.desktop.ui.theme.pressScale
@@ -236,6 +237,7 @@ internal fun TagEditorDialog(
             Modifier
                 .width(560.dp)
                 .heightIn(max = 640.dp)
+                .popoverEnterMotion(reduced = LocalReduceMotion.current, offsetYDp = 8f)
                 .softDropShadow(elevation = Tokens.Elevation.Overlay, cornerRadius = Tokens.Radius.Card)
                 .clip(shape)
                 .background(Tokens.Color.BgElevatedSolid)
@@ -272,6 +274,8 @@ internal fun TagEditorDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
+                val insetBg = dialogInsetSurfaceColor()
+                val inputShape = RoundedCornerShape(Tokens.Radius.Control)
                 Row(
                     Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -280,8 +284,9 @@ internal fun TagEditorDialog(
                     Box(
                         Modifier
                             .weight(1f)
-                            .clip(RoundedCornerShape(Tokens.Radius.Control))
-                            .background(Tokens.Color.PanelCard)
+                            .clip(inputShape)
+                            .background(insetBg)
+                            .border(1.dp, Tokens.Color.BorderHairline, inputShape)
                             .padding(horizontal = 12.dp, vertical = 9.dp),
                     ) {
                         if (newTagInput.isEmpty()) {
@@ -361,13 +366,14 @@ internal fun TagEditorDialog(
                     }
                 }
 
-                Spacer(Modifier.height(2.dp))
-                Column(
+                Box(
                     Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(Tokens.Radius.Control))
-                        .background(Tokens.Color.PanelCanvas)
-                        .padding(12.dp),
+                        .height(1.dp)
+                        .background(Tokens.Color.BorderHairline),
+                )
+                Column(
+                    Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -398,8 +404,9 @@ internal fun TagEditorDialog(
                         Box(
                             Modifier
                                 .weight(1f)
-                                .clip(RoundedCornerShape(Tokens.Radius.Control))
-                                .background(Tokens.Color.PanelCard)
+                                .clip(inputShape)
+                                .background(insetBg)
+                                .border(1.dp, Tokens.Color.BorderHairline, inputShape)
                                 .padding(horizontal = 10.dp, vertical = 7.dp),
                         ) {
                             BasicTextField(
@@ -454,8 +461,8 @@ internal fun TagEditorDialog(
                                 Row(
                                     Modifier
                                         .fillMaxWidth()
-                                        .clip(RoundedCornerShape(Tokens.Radius.Control))
-                                        .background(Tokens.Color.PanelCard)
+                                        .clip(inputShape)
+                                        .background(insetBg)
                                         .clickable(
                                             interactionSource = remember { MutableInteractionSource() },
                                             indication = null,

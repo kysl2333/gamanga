@@ -2,6 +2,7 @@ package app.gamanga.desktop.ui.reader
 
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.snapshotFlow
@@ -10,7 +11,6 @@ import androidx.compose.runtime.getValue
 import app.gamanga.desktop.model.DECODE_MAX_PIXELS
 import app.gamanga.desktop.model.DECODE_MAX_SIDE
 import app.gamanga.desktop.model.ReaderMode
-import app.gamanga.desktop.model.prefetchWindowAfter
 import app.gamanga.desktop.source.PageImage
 import app.gamanga.desktop.source.requestHeaders
 import app.gamanga.desktop.ui.ImageCache
@@ -124,12 +124,7 @@ internal data class ReaderChapterLoadState(
  * **已经属于新章节**的状态上：错误页盖住刚出图的页面，表现就是
  * 「切换到（有缓存的）章节也取图失败，点重试就好」。
  *
- * 这正是 复发的真因：探针改可取消的 `delay` 之后（并发风暴修复），
- * 快速切话必然取消在飞的探针，race 窗口从「偶尔」变成「每次切话」。
- * 浏览器探针一轮 3~5 秒、全是取消点，所以在该类源上最明显；普通 HTTP 取图是秒回的
- * HTTP 调用，窗口极窄，很少撞上。
- *
- * 约定：取消 → 原样重新抛出（协程正常死亡，一个状态字节都不碰）；
+ * 约定：取消 → 原样重新抛出（协程正常死亡，不修改任何状态）；
  * 真失败 → [onError]（文案见 [loadErrorMessage]）；成功 → [onSuccess]。
  */
 internal suspend fun loadChapterPages(
@@ -256,16 +251,8 @@ private fun CompactReaderPrefetch(
 }
 
 /**
- * 预加载窗口；紧凑窗口源用当前屏补足三页的小窗口。
- *
- * 旧实现是 `pages.drop(start).take(8).forEach { scope.launch { ImageCache.load() } }`——
- * **每页一个 fire-and-forget 协程，且从不取消**。快速跳页（2 秒 1→60 页）时
- * `snapshotFlow` 每一帧都发射，瞬间压进上百个请求：可视页排在队尾、
- * 限额源的票据配额被沿途几十页吃光 → 一直转圈、点了重试才好。
- *
- * 其它源保持一个常驻 worker：每轮按当前窗口挑未缓存页，批次结束重算窗口；
- * 已发批次不随页码移动反复取消。紧凑窗口源另用小窗口与可见RemoteImage共享等待，
- * 窗口重叠页不中断，退出窗口且没有可见等待者的页立即取消。
+ * 预加载窗口：非紧凑源维持常驻 worker，按当前视口挑未缓存页，快速翻页自动防抖并取消离场协程；
+ * 紧凑窗口源用当前屏补足三页的小窗口，退出窗口且无可见等待者的页立即取消。
  *
  * @param currentPage 当前起始页。**必须传 lambda 而不是值**：它被 `snapshotFlow` 观察，
  *   传值会让 effect 每次翻页重启。
@@ -285,9 +272,10 @@ internal fun shouldDebouncePrefetch(
 }
 
 private const val PREFETCH_FAST_SCROLL_SETTLE_MS = 140L
-private const val PREFETCH_LOCAL_JUMP_SETTLE_MS = 60L
+private const val PREFETCH_PAGE_FAST_SETTLE_MS = 80L
+private const val PREFETCH_LOCAL_JUMP_SETTLE_MS = 30L
 
-/** 按源类型与阅读模式计算预加载窗口（前瞻页数、回看页数、后台并发度），供配额受限源克制窗口。 */
+/** 按源类型与阅读模式计算预加载窗口（前瞻页数、回看页数、后台并发度），兼顾缩小条漫多页同屏预取与配额控制。 */
 internal fun resolvePrefetchCounts(
     mode: ReaderMode,
     pageCount: Int,
@@ -297,30 +285,73 @@ internal fun resolvePrefetchCounts(
 ): Triple<Int, Int, Int> {
     val isDenseStrip = mode == ReaderMode.VERTICAL && pageCount >= 40
     val aheadCount = when {
-        isSelfHosted && isDenseStrip -> 20
-        isSelfHosted && mode == ReaderMode.DOUBLE -> 14
-        isSelfHosted -> 12
-        isLocal && isDenseStrip -> 10
+        isSelfHosted && isDenseStrip -> 8
+        isSelfHosted && mode == ReaderMode.VERTICAL -> 7
+        isSelfHosted && mode == ReaderMode.DOUBLE -> 12
+        isSelfHosted -> 10
+        isLocal && isDenseStrip -> 8
+        isLocal && mode == ReaderMode.VERTICAL -> 6
         isLocal && mode == ReaderMode.DOUBLE -> 6
         isLocal -> 6
+        isQuotaLimited && mode == ReaderMode.VERTICAL -> 4
         isQuotaLimited && mode == ReaderMode.DOUBLE -> 6
         isQuotaLimited -> 5
+        mode == ReaderMode.VERTICAL -> 6
         mode == ReaderMode.DOUBLE -> PREFETCH_AHEAD + 4
         else -> PREFETCH_AHEAD
     }
     val backCount = when {
-        isSelfHosted && isDenseStrip -> 4
+        isQuotaLimited && mode == ReaderMode.VERTICAL -> 1
+        mode == ReaderMode.VERTICAL -> 2
         isLocal || isQuotaLimited -> 2
         else -> PREFETCH_BACK
     }
     val parallel = when {
-        isSelfHosted && isDenseStrip -> 5
+        isSelfHosted && isDenseStrip -> 4
         isSelfHosted -> 4
         isLocal && isDenseStrip -> 4
+        mode == ReaderMode.VERTICAL && isQuotaLimited -> 2
+        mode == ReaderMode.VERTICAL -> 3
         isLocal -> 3
         else -> PREFETCH_PARALLEL
     }
     return Triple(aheadCount, backCount, parallel)
+}
+
+/**
+ * 计算双向交错近邻优先的预加载顺序：先紧邻下页与紧邻上页交替向外扩展，
+ * 确保条漫缩小时屏幕上下两圈邻页都第一时间就绪。
+ */
+internal fun buildBidirectionalPrefetchOrder(
+    firstVisible: Int,
+    lastVisible: Int,
+    totalPages: Int,
+    aheadCount: Int,
+    backCount: Int,
+): List<Int> {
+    if (totalPages <= 0 || firstVisible > lastVisible || lastVisible < 0 || firstVisible >= totalPages) {
+        return emptyList()
+    }
+    val clampedFirst = firstVisible.coerceIn(0, totalPages - 1)
+    val clampedLast = lastVisible.coerceIn(clampedFirst, totalPages - 1)
+    val aheadEnd = minOf(totalPages - 1, clampedLast + aheadCount.coerceAtLeast(0))
+    val backEnd = maxOf(0, clampedFirst - backCount.coerceAtLeast(0))
+    val ahead = if (clampedLast < aheadEnd) ((clampedLast + 1)..aheadEnd).toList() else emptyList()
+    val back = if (clampedFirst > backEnd) ((clampedFirst - 1) downTo backEnd).toList() else emptyList()
+    val out = ArrayList<Int>(ahead.size + back.size)
+    val maxLen = maxOf(ahead.size, back.size)
+    for (k in 0 until maxLen) {
+        if (k < ahead.size) out += ahead[k]
+        if (k < back.size) out += back[k]
+    }
+    return out
+}
+
+internal data class PrefetchViewport(
+    val firstVisible: Int,
+    val lastVisible: Int,
+) {
+    val visibleCount: Int get() = (lastVisible - firstVisible + 1).coerceAtLeast(1)
 }
 
 @Composable
@@ -338,20 +369,26 @@ internal fun ReaderPrefetch(
     onPageRatioKnown: ((pageIndex: Int, ratio: Float) -> Unit)? = null,
     currentPage: () -> Int,
 ) {
+    DisposableEffect(Unit) {
+        onDispose { ImageCache.updatePinnedPageUrls(emptySet()) }
+    }
     // 只补足三页，不恢复前3后8/12的大窗口；退出窗口取消本等待者。
     if (visibleOnly) {
         CompactReaderPrefetch(pages, mode, listState, pageKeys, maxDecodeSide, maxDecodePixels, currentPage)
         return
     }
-    val prefetchStart = remember(pages, mode) { MutableStateFlow(-1) }
+    val prefetchViewport = remember(pages, mode) { MutableStateFlow<PrefetchViewport?>(null) }
 
     LaunchedEffect(pages, mode, isLocal, isSelfHosted, isQuotaLimited, maxDecodeSide, maxDecodePixels) {
         // CONSTRAINT: 必须先将 Compose state pages 快照为本地 val，防止换话清空时 coerceIn 遇到空区间抛异常。
         val list = pages
-        if (list.isEmpty()) return@LaunchedEffect
+        if (list.isEmpty()) {
+            ImageCache.updatePinnedPageUrls(emptySet())
+            return@LaunchedEffect
+        }
         // 大页数条漫（如 PDF 横切条漫 100~250 切片/话）一屏同时展示 2~4 页，
         // 自建局域网（Komga）与本地源扩大预加载窗口并提高并发；配额受限源适度收紧避免白烧日限额。
-        val (aheadCount, backCount, parallel) = resolvePrefetchCounts(
+        val (baseAheadCount, baseBackCount, parallel) = resolvePrefetchCounts(
             mode = mode,
             pageCount = list.size,
             isLocal = isLocal,
@@ -363,22 +400,53 @@ internal fun ReaderPrefetch(
         coroutineScope {
             val jobs = mutableMapOf<Int, kotlinx.coroutines.Job>()
             var settleJob: kotlinx.coroutines.Job? = null
-            var prevStart = -1
+            var prevAnchor = -1
             var lastEmitMs = 0L
 
-            fun scheduleWindow(start: Int) {
-                val window = prefetchWindowAfter(start, list.size, aheadCount)
-                val backCandidates = ((start - 1) downTo (start - backCount))
-                    .filter { it in list.indices }
-                val ordered = window.toList() + backCandidates
-                // CONSTRAINT: 翻入刚预加载的页（尤其双页模式的右页 start）时，不得在前景 RemoteImage 挂载前取消
+            fun buildWindowCandidates(vp: PrefetchViewport): List<Int> {
+                val (aheadCount, backCount) = if (mode != ReaderMode.VERTICAL || isQuotaLimited) {
+                    baseAheadCount to baseBackCount
+                } else {
+                    maxOf(baseAheadCount, vp.visibleCount + 2).coerceAtMost(10) to
+                        maxOf(baseBackCount, (vp.visibleCount + 1) / 2 + 1).coerceAtMost(5)
+                }
+                return buildBidirectionalPrefetchOrder(
+                    firstVisible = vp.firstVisible,
+                    lastVisible = vp.lastVisible,
+                    totalPages = list.size,
+                    aheadCount = aheadCount,
+                    backCount = backCount,
+                )
+            }
+
+            fun updatePinned(vp: PrefetchViewport) {
+                val lo = (vp.firstVisible - 1).coerceIn(0, list.lastIndex)
+                val hi = (vp.lastVisible + 1).coerceIn(lo, list.lastIndex)
+                val urls = HashSet<String>((hi - lo + 1) * 2)
+                for (idx in lo..hi) urls += list[idx].url
+                ImageCache.updatePinnedPageUrls(urls)
+            }
+
+            fun pruneJobs(vp: PrefetchViewport, ordered: List<Int>) {
+                // CONSTRAINT: 翻入刚预加载的页（尤其双页模式的右页）时，不得在前景 RemoteImage 挂载前取消
                 // 该页的在途预加载协程，否则 ImageCache 无等待者会中断已下载一半的 HTTP 流并迫使前景从头重下。
-                val keepSet = buildSet(ordered.size + 1) {
+                val keepSet = buildSet(ordered.size + vp.visibleCount) {
                     addAll(ordered)
-                    if (start in list.indices) add(start)
+                    for (idx in vp.firstVisible.coerceIn(0, list.lastIndex)..vp.lastVisible.coerceIn(0, list.lastIndex)) {
+                        add(idx)
+                    }
                 }
                 (jobs.keys - keepSet).forEach { idx ->
                     jobs.remove(idx)?.cancel()
+                }
+            }
+
+            fun scheduleWindow(vp: PrefetchViewport) {
+                val ordered = buildWindowCandidates(vp)
+                pruneJobs(vp, ordered)
+                val immediateNeighborSet = buildSet(2) {
+                    if (vp.lastVisible + 1 in list.indices) add(vp.lastVisible + 1)
+                    if (vp.firstVisible - 1 in list.indices) add(vp.firstVisible - 1)
                 }
                 ordered.forEach { i ->
                     if (i in jobs) return@forEach
@@ -398,6 +466,10 @@ internal fun ReaderPrefetch(
                         }
                         return@forEach
                     }
+                    // 可见页占满原图池 85%+ 时自动刹车远端预取，防止把当前可见页踢出缓存引发颠簸。
+                    if (i !in immediateNeighborSet && !ImageCache.hasPrefetchHeadroom()) {
+                        return@forEach
+                    }
                     if (!ImageCache.canPrefetch(
                             page.url,
                             headers,
@@ -409,13 +481,20 @@ internal fun ReaderPrefetch(
                         return@forEach
                     }
                     val job = launch {
-                        // 只要有任意前台可见页正在加载，后台预加载在占许可前立刻让路，不空占并发槽位。
-                        while (isActive && ImageCache.isForegroundBusy()) {
-                            delay(if (isSelfHosted || isLocal) 20L else 40L)
+                        // CONSTRAINT: ImageCache 已物理隔离前景/预取解码信号量；本地/自建源直接利用多核并发预读，仅在线源让行前台防抢带宽。
+                        if (!isSelfHosted && !isLocal) {
+                            while (isActive && ImageCache.isForegroundBusy()) {
+                                delay(40L)
+                            }
                         }
                         permits.withPermit {
-                            while (isActive && ImageCache.isForegroundBusy()) {
-                                delay(if (isSelfHosted || isLocal) 20L else 40L)
+                            if (!isSelfHosted && !isLocal) {
+                                while (isActive && ImageCache.isForegroundBusy()) {
+                                    delay(40L)
+                                }
+                            }
+                            if (i !in immediateNeighborSet && !ImageCache.hasPrefetchHeadroom()) {
+                                return@withPermit
                             }
                             val existing = ImageCache.peekTiles(
                                 page.url,
@@ -445,43 +524,33 @@ internal fun ReaderPrefetch(
                 }
             }
 
-            prefetchStart.collect { start ->
-                if (start < 0) return@collect
+            prefetchViewport.collect { vp ->
+                if (vp == null) return@collect
+                updatePinned(vp)
                 val now = System.currentTimeMillis()
-                val fastMoving = shouldDebouncePrefetch(prevStart, start, now - lastEmitMs, isLocal = isLocal)
-                prevStart = start
+                val fastMoving = shouldDebouncePrefetch(prevAnchor, vp.lastVisible, now - lastEmitMs, isLocal = isLocal)
+                prevAnchor = vp.lastVisible
                 lastEmitMs = now
                 settleJob?.cancel()
                 if (fastMoving) {
                     // 快速滑动过程中立即取消已滑离视野的旧预加载，但保留当前已翻入页的在途任务供前景无缝接管。
-                    val window = prefetchWindowAfter(start, list.size, aheadCount)
-                    val backCandidates = ((start - 1) downTo (start - backCount))
-                        .filter { it in list.indices }
-                    val keepSet = buildSet {
-                        addAll(window)
-                        addAll(backCandidates)
-                        if (start in list.indices) add(start)
-                    }
-                    (jobs.keys - keepSet).forEach { idx ->
-                        jobs.remove(idx)?.cancel()
-                    }
+                    pruneJobs(vp, buildWindowCandidates(vp))
                     settleJob = launch {
-                        delay(if (isLocal) PREFETCH_LOCAL_JUMP_SETTLE_MS else PREFETCH_FAST_SCROLL_SETTLE_MS)
-                        scheduleWindow(start)
+                        val settleMs = when {
+                            isLocal -> PREFETCH_LOCAL_JUMP_SETTLE_MS
+                            mode != ReaderMode.VERTICAL -> PREFETCH_PAGE_FAST_SETTLE_MS
+                            else -> PREFETCH_FAST_SCROLL_SETTLE_MS
+                        }
+                        delay(settleMs)
+                        scheduleWindow(vp)
                     }
                 } else {
-                    scheduleWindow(start)
+                    scheduleWindow(vp)
                 }
             }
         }
     }
 
-    // ---- 窗口跟随阅读位置（"能预加载 5-10 页"）----
-    // 没有它，翻页时新页从 0 开始下载，spinner 转半天很难受。当前页往后
-    // PREFETCH_AHEAD 页提前烘进 ImageCache（已缓存的瞬间返回；LRU 256 张，
-    // 翻远了自然淘汰）。窗口跟着阅读位置滑：页模式看 pageIndex，竖向看首个可见项。
-    // 代价：预加载了不看的页会白烧源站配额（部分站点图片按账号日限额）——
-    // 8 页是读流畅与配额间的折中，需要过这个功能。
     LaunchedEffect(pages, mode, pageKeys) {
         val list = pages
         if (list.isEmpty()) return@LaunchedEffect
@@ -491,19 +560,28 @@ internal fun ReaderPrefetch(
         if (mode == ReaderMode.VERTICAL) {
             snapshotFlow {
                 val visible = listState.layoutInfo.visibleItemsInfo
-                if (keyToPage != null) {
-                    visible.mapNotNull { keyToPage[it.key] }.maxOrNull()
-                        ?: listState.firstVisibleItemIndex.coerceIn(0, list.lastIndex)
+                val indices = if (keyToPage != null) {
+                    visible.mapNotNull { keyToPage[it.key] }
                 } else {
-                    visible.lastOrNull()?.index?.coerceIn(0, list.lastIndex)
-                        ?: listState.firstVisibleItemIndex.coerceIn(0, list.lastIndex)
+                    visible.map { it.index }.filter { it in list.indices }
                 }
-            }.distinctUntilChanged().collect { prefetchStart.value = it }
+                if (indices.isEmpty()) {
+                    val fallback = listState.firstVisibleItemIndex.coerceIn(0, list.lastIndex)
+                    PrefetchViewport(fallback, fallback)
+                } else {
+                    PrefetchViewport(
+                        firstVisible = indices.min().coerceIn(0, list.lastIndex),
+                        lastVisible = indices.max().coerceIn(0, list.lastIndex),
+                    )
+                }
+            }.distinctUntilChanged().collect { prefetchViewport.value = it }
         } else {
-            // 双页一次翻 2 页：下一屏从 pageIndex+2 开始，预加载窗口也跟着挪 2，
-            // 否则会先去烘「当前屏的第二页」（已经显示出来了），白白占用带宽（双页卡顿的成因之一）。
             val step = if (mode == ReaderMode.DOUBLE) 2 else 1
-            snapshotFlow { currentPage() }.distinctUntilChanged().collect { prefetchStart.value = it + step - 1 }
+            snapshotFlow {
+                val first = currentPage().coerceIn(0, list.lastIndex)
+                val last = (first + step - 1).coerceIn(first, list.lastIndex)
+                PrefetchViewport(firstVisible = first, lastVisible = last)
+            }.distinctUntilChanged().collect { prefetchViewport.value = it }
         }
     }
 }

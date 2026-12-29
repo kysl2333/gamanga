@@ -124,6 +124,31 @@ class ShelfDragDropTest {
     }
 
     @Test
+    fun ownerScopedRegistrationPreventsFloatingExitFromClearingInlineTargets() {
+        val controller = ShelfDragDropController()
+        val catA = ShelfDropTarget.Category("c1", "追更")
+        val removeCatA = ShelfDropTarget.RemoveFromCategory("c1", "追更")
+        val payload = samplePayload()
+
+        // 模拟悬浮分类栏与顶部内联分类栏同时存在，随后悬浮栏退场销毁
+        controller.registerTarget(catA, Rect(10f, 10f, 110f, 40f), owner = "inline")
+        controller.registerTarget(removeCatA, Rect(120f, 10f, 190f, 40f), owner = "inline")
+        controller.registerTarget(catA, Rect(10f, 80f, 110f, 110f), owner = "floating")
+        controller.registerTarget(removeCatA, Rect(120f, 80f, 190f, 110f), owner = "floating")
+
+        // 悬浮栏退场清理 floating owner，不得误删 inline owner 注册的热区
+        controller.unregisterOwner("floating")
+
+        controller.beginDrag(payload, Offset(0f, 0f))
+        controller.updateDrag(Offset(60f, 25f), expandPx = 10f)
+        assertEquals(catA, controller.hoveredTarget)
+        controller.updateDrag(Offset(155f, 25f), expandPx = 10f)
+        assertEquals(removeCatA, controller.hoveredTarget)
+        val result = controller.finishDrag()
+        assertEquals(payload to removeCatA, result)
+    }
+
+    @Test
     fun shouldShowFloatingCategoryDropBarOnlyWhenDraggingAndInlineBarHidden() {
         assertTrue(
             shouldShowFloatingCategoryDropBar(

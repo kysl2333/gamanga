@@ -97,7 +97,7 @@ internal fun TextAction(
         idleColor == Tokens.Color.AccentText || idleColor == Tokens.Color.Accent -> idleColor
         else -> Tokens.Color.TextPrimary
     }
-    val soft = if (danger) Tokens.Color.DangerSoft else Tokens.Color.HoverNeutral
+    val soft = Tokens.Color.HoverNeutral
     val colorState = rememberPacedColorState(
         targetValue = when {
             !enabled -> Tokens.Color.TextTertiary

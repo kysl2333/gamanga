@@ -8,7 +8,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
-/** 漫画超分辨率内置模型选项（轻量 ArtCNN 2× + 高精度 Real-CUGAN 2× Vulkan/DirectML）。 */
+/** 漫画超分辨率内置模型选项（轻量 ArtCNN 2× + 高精度 Real-CUGAN 2× DirectML）。 */
 enum class UpscaleModelId(
     val id: String,
     val label: String,
@@ -19,7 +19,7 @@ enum class UpscaleModelId(
 ) {
     ARTCNN_C4F32_2X(
         id = "artcnn_c4f32_2x",
-        label = "轻量（ArtCNN 2×）",
+        label = "轻量",
         shortLabel = "轻量",
         range255 = false,
         isUltraLight = true,
@@ -27,7 +27,7 @@ enum class UpscaleModelId(
     ),
     REAL_CUGAN_2X(
         id = "real_cugan_2x",
-        label = "高精度（Real-CUGAN 2×）",
+        label = "高精度",
         shortLabel = "高精度",
         range255 = true,
         isUltraLight = false,
@@ -49,6 +49,14 @@ data class UpscaleModelSpec(
     val artifact: PluginFileArtifact,
 )
 
+data class RealCuganVulkanBundleSpec(
+    val title: String,
+    val approxSizeLabel: String,
+    val artifact: PluginFileArtifact,
+    /** zip 条目路径到 `plugins/upscale/ncnn-vulkan/` 相对路径的精确白名单映射（结构性防 Zip Slip）。 */
+    val entryWhitelist: Map<String, String>,
+)
+
 /**
  * 漫画超分辨率插件模型清单（2 档 2× AI ONNX 模型）。
  *
@@ -60,9 +68,9 @@ object MangaUpscalePluginCatalog {
     val specs: List<UpscaleModelSpec> = listOf(
         UpscaleModelSpec(
             id = UpscaleModelId.ARTCNN_C4F32_2X,
-            title = "轻量（ArtCNN 2×）",
+            title = "轻量",
             badge = "核显推荐",
-            description = "实时动漫亮度卷积网络（ArtCNN C4F32 DS，48k 参数，MIT 协议），线条干净无油画感，黑白漫原生单通道 3× 提速、彩漫 YCbCr 核显零压力。",
+            description = "ArtCNN 2× · 约 189 KB · 核显与 CPU 流畅运行，线条干净无油画感",
             approxSizeLabel = "189 KB",
             artifact = PluginFileArtifact(
                 relativePath = "models/ArtCNN_C4F32_DS.onnx",
@@ -77,10 +85,10 @@ object MangaUpscalePluginCatalog {
         ),
         UpscaleModelSpec(
             id = UpscaleModelId.REAL_CUGAN_2X,
-            title = "高精度（Real-CUGAN 2×）",
+            title = "高精度",
             badge = "GPU 加速",
-            description = "百万级动漫数据训练的经典 U-Net 超分（Real-CUGAN 2×），独显与兼容显卡优先走 NCNN + Vulkan；核显自动走 FP16 共享 DirectML 异步计算队列、非翻译态温和预读 1 页并与本地 OCR 翻译显存互斥防驱动超时（纯 CPU 模式禁用）。",
-            approxSizeLabel = "5.2–9.2 MB",
+            description = "Real-CUGAN 2× · 约 5.2 MB · 细节锐利，全平台独显与核显自动适配 GPU 加速",
+            approxSizeLabel = "5.2 MB",
             artifact = PluginFileArtifact(
                 relativePath = "models/Real-CUGAN_v3_2x_fp32.onnx",
                 hfRepo = "lingxin07/QualityScaler-Go_models",
@@ -91,10 +99,35 @@ object MangaUpscalePluginCatalog {
         ),
     )
 
+    val realCuganVulkanBundle: RealCuganVulkanBundleSpec = RealCuganVulkanBundleSpec(
+        title = "Real-CUGAN 2× Vulkan 加速套件",
+        approxSizeLabel = "约 44 MB（解压后 9.2 MB）",
+        artifact = PluginFileArtifact(
+            relativePath = "ncnn-vulkan-20220728-windows.zip",
+            domesticMirrorUrls = listOf(
+                "https://gh-proxy.com/https://github.com/nihui/realcugan-ncnn-vulkan/releases/download/20220728/realcugan-ncnn-vulkan-20220728-windows.zip",
+                "https://ghproxy.net/https://github.com/nihui/realcugan-ncnn-vulkan/releases/download/20220728/realcugan-ncnn-vulkan-20220728-windows.zip",
+            ),
+            officialDirectUrl = "https://github.com/nihui/realcugan-ncnn-vulkan/releases/download/20220728/realcugan-ncnn-vulkan-20220728-windows.zip",
+            approxBytes = 45_977_449L,
+            sha256 = "c6e08d46c11704b1e3a1ada9ddd591cb5005f52f132136c8633ba25def400e01",
+        ),
+        entryWhitelist = linkedMapOf(
+            "realcugan-ncnn-vulkan-20220728-windows/realcugan-ncnn-vulkan.exe" to "realcugan-ncnn-vulkan.exe",
+            "realcugan-ncnn-vulkan-20220728-windows/vcomp140.dll" to "vcomp140.dll",
+            "realcugan-ncnn-vulkan-20220728-windows/LICENSE" to "LICENSE",
+            "realcugan-ncnn-vulkan-20220728-windows/models-pro/up2x-conservative.param" to "models-pro/up2x-conservative.param",
+            "realcugan-ncnn-vulkan-20220728-windows/models-pro/up2x-conservative.bin" to "models-pro/up2x-conservative.bin",
+        ),
+    )
+
     fun specOf(id: UpscaleModelId): UpscaleModelSpec = specs.first { it.id == id }
 
     fun isSpecAutoDownloadable(spec: UpscaleModelSpec): Boolean =
         spec.artifact.isAutoDownloadEligible()
+
+    fun isVulkanBundleAutoDownloadable(): Boolean =
+        realCuganVulkanBundle.artifact.isAutoDownloadEligible()
 
     fun resolveDownloadUrls(
         artifact: PluginFileArtifact,

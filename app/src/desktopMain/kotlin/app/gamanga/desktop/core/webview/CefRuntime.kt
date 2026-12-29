@@ -3,6 +3,14 @@ package app.gamanga.desktop.core.webview
 import app.gamanga.desktop.core.AppLog
 import app.gamanga.desktop.core.PluginPaths
 import app.gamanga.desktop.core.SafeFileOps
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import me.friwi.jcefmaven.CefAppBuilder
 import org.cef.CefApp
 import java.io.File
@@ -35,6 +43,73 @@ object CefRuntime {
     internal const val RUNTIME_MARKER_NAME = ".gamanga-cef-runtime"
     internal const val RUNTIME_MANIFEST_NAME = ".gamanga-cef-manifest"
     internal const val CACHE_MARKER_NAME = ".gamanga-cef-cache"
+
+    data class CefInstallState(
+        val running: Boolean = false,
+        val stage: String = "",
+        val error: String? = null,
+    )
+
+    private val _installState = MutableStateFlow(CefInstallState())
+    val installState: StateFlow<CefInstallState> = _installState.asStateFlow()
+    private val installScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val installStarting = AtomicBoolean(false)
+
+    fun startInstallAsync(onFinished: ((Result<Unit>) -> Unit)? = null): Boolean {
+        if (started.get() || !installStarting.compareAndSet(false, true)) return false
+        _installState.value = CefInstallState(running = true, stage = "准备下载内核…")
+        installScope.launch {
+            try {
+                val res = runCatching {
+                    ensureStarted { stage ->
+                        val label = stage.ifBlank { "准备中" }
+                        _installState.value = CefInstallState(running = true, stage = "内核阶段：$label")
+                    }
+                }
+                res.fold(
+                    onSuccess = {
+                        _installState.value = if (started.get()) {
+                            CefInstallState(running = false, stage = "就绪")
+                        } else {
+                            CefInstallState(running = false, stage = "已取消")
+                        }
+                    },
+                    onFailure = { err ->
+                        _installState.value = CefInstallState(running = false, error = err.message ?: "下载或启动失败")
+                    },
+                )
+                if (onFinished != null) {
+                    try {
+                        withContext(Dispatchers.Main) { onFinished(res) }
+                    } catch (_: Throwable) {
+                    }
+                }
+            } finally {
+                installStarting.set(false)
+            }
+        }
+        return true
+    }
+
+    private fun cleanupIncompleteInstall(cefDir: File) {
+        if (!cefDir.isDirectory || hasNativeLib(cefDir)) return
+        // CONSTRAINT: 仅清理受控空目录下载失败残留的压缩包、锁文件与半解压内容，避免误删用户手动投放的目录。
+        val isTempArchive = { name: String ->
+            val lower = name.lowercase()
+            lower == "install.lock" || lower.endsWith(".tar.gz") || lower.endsWith(".zip") || lower.endsWith(".part")
+        }
+        runCatching {
+            cefDir.listFiles()?.forEach { child ->
+                if (isTempArchive(child.name)) {
+                    child.delete()
+                }
+            }
+            if (cefDir.listFiles()?.isEmpty() == true) {
+                cefDir.delete()
+            }
+        }
+        invalidateSizeCache()
+    }
 
     private val started = AtomicBoolean(false)
     private val shutdownRequested = AtomicBoolean(false)
@@ -140,13 +215,17 @@ object CefRuntime {
             return
         }
         checkNotNull(attemptLatch)
+        val cefDir = cefRootDir()
+        val cefDirWasEmptyOrMissing = !cefDir.exists() || cefDir.listFiles()?.isEmpty() == true
         try {
             startupStage = "启动中"
             val builder = CefAppBuilder()
-            builder.setProgressHandler { stage, _ -> progress(stage.name) }
+            builder.setProgressHandler { stage, _ ->
+                val name = stage.name
+                _installState.value = CefInstallState(running = true, stage = "内核阶段：$name")
+                progress(name)
+            }
             // CONSTRAINT: setInstallDir 遇到部分已存在目录/联结形态时可能抛 IOException，保留 runCatching 回退原生默认行为。
-            val cefDir = cefRootDir()
-            val cefDirWasEmptyOrMissing = !cefDir.exists() || cefDir.listFiles()?.isEmpty() == true
             AppLog.i("Cef", "CEF 目录=${cefDir.absolutePath}（存在=${cefDir.isDirectory}，非ASCII=${containsNonAscii(cefDir.absolutePath)}）")
             runCatching { builder.setInstallDir(cefDir) }
                 .onFailure { AppLog.w("Cef", "setInstallDir 失败，回退 jcefmaven 默认（cwd/jcef-bundle）", it) }
@@ -206,6 +285,7 @@ object CefRuntime {
             }
             if (shutdownRequested.get()) {
                 startupStage = "已取消"
+                _installState.value = CefInstallState(running = false, stage = "已取消")
                 return
             }
             startupStage = "启动中"
@@ -214,18 +294,26 @@ object CefRuntime {
             if (shutdownRequested.get()) {
                 runCatching { CefApp.getInstance().dispose() }
                 startupStage = "已取消"
+                _installState.value = CefInstallState(running = false, stage = "已取消")
                 return
             }
             val managedDefaults = defaultAsciiCandidates() + File(appHomeDir(), "jcef-bundle")
             if (cefDirWasEmptyOrMissing || isManagedDefaultDir(cefDir, managedDefaults)) {
                 writeRuntimeOwnership(cefDir, overwriteManifest = true)
             }
+            invalidateSizeCache()
             startupStage = "就绪"
+            _installState.value = CefInstallState(running = false, stage = "就绪")
             started.set(true)
             AppLog.i("Cef", "就绪（${System.currentTimeMillis() - startedAt}ms）内核=${bundleDir().absolutePath}")
             startMessagePump()
         } catch (t: Throwable) {
+            val managedDefaults = defaultAsciiCandidates() + File(appHomeDir(), "jcef-bundle")
+            if (cefDirWasEmptyOrMissing && isManagedDefaultDir(cefDir, managedDefaults)) {
+                cleanupIncompleteInstall(cefDir)
+            }
             startupStage = "失败：${t.message ?: t::class.simpleName}"
+            _installState.value = CefInstallState(running = false, error = t.message ?: t::class.simpleName)
             AppLog.w("Cef", "CEF 启动失败：stage=$startupStage", t)
             throw t
         } finally {
@@ -517,6 +605,7 @@ object CefRuntime {
             }
 
             writeRuntimeOwnership(target, overwriteManifest = true)
+            invalidateSizeCache()
             AppLog.i("Cef", "内核搬迁完成：${target.absolutePath}")
             true
         }.onFailure {
@@ -573,16 +662,41 @@ object CefRuntime {
         return (total - metaBytes).coerceAtLeast(0L)
     }
 
-    fun runtimeBytes(): Long {
-        val dir = cefRootDir()
-        if (isLinkOrJunction(dir)) {
-            val real = runCatching { dir.toPath().toRealPath().toFile() }.getOrNull() ?: return 0L
-            return directoryBytes(real)
-        }
-        return directoryBytes(dir)
+    private val sizeCacheEpoch = java.util.concurrent.atomic.AtomicLong(0L)
+    @Volatile private var cachedRuntimeBytes: Long = -1L
+    @Volatile private var cachedCacheBytes: Long = -1L
+
+    fun cachedTotalBytesOrNull(): Long? {
+        val rt = cachedRuntimeBytes
+        val cache = cachedCacheBytes
+        return if (rt >= 0L && cache >= 0L) rt + cache else null
     }
 
-    fun cacheBytes(): Long = directoryBytes(cacheDir())
+    fun invalidateSizeCache() {
+        sizeCacheEpoch.incrementAndGet()
+        cachedRuntimeBytes = -1L
+        cachedCacheBytes = -1L
+    }
+
+    fun runtimeBytes(): Long {
+        val epoch = sizeCacheEpoch.get()
+        val dir = cefRootDir()
+        val bytes = if (isLinkOrJunction(dir)) {
+            val real = runCatching { dir.toPath().toRealPath().toFile() }.getOrNull()
+            if (real != null) directoryBytes(real) else 0L
+        } else {
+            directoryBytes(dir)
+        }
+        if (sizeCacheEpoch.get() == epoch) cachedRuntimeBytes = bytes
+        return bytes
+    }
+
+    fun cacheBytes(): Long {
+        val epoch = sizeCacheEpoch.get()
+        val bytes = directoryBytes(cacheDir())
+        if (sizeCacheEpoch.get() == epoch) cachedCacheBytes = bytes
+        return bytes
+    }
 
     private fun isManagedDefaultDir(dir: File, managedDefaultRoots: List<File>): Boolean {
         val norm = dir.absoluteFile.toPath().normalize().toString()
@@ -699,7 +813,7 @@ object CefRuntime {
         cache = cacheDir(),
         managedDefaultRoots = defaultAsciiCandidates() + File(appHomeDir(), "jcef-bundle"),
         managedCacheRoots = defaultCacheRoots(),
-    )
+    ).also { invalidateSizeCache() }
 
     internal fun removeRuntimeFor(
         runtimeDir: File,

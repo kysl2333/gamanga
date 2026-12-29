@@ -129,16 +129,18 @@ object PageDiskCache {
         val hasAuth = normalized.any { isAuthHeaderName(it.first) } || hasAuthQueryParam(url)
         val effectiveGen = if (isCacheableUrl(url)) generation else 0L
         val effectiveConfigFp = if (isCacheableUrl(url)) configFingerprint else ""
-        val scopeInput = buildString {
-            append("g=").append(effectiveGen)
-            if (effectiveConfigFp.isNotEmpty()) {
-                append('\n').append("c=").append(effectiveConfigFp)
+        val scopeDigest = if (normalized.isEmpty()) {
+            val cached = emptyHeaderScopeCache
+            if (cached != null && cached.gen == effectiveGen && cached.configFp == effectiveConfigFp) {
+                cached.digest
+            } else {
+                val computed = computeScopeDigest(effectiveGen, effectiveConfigFp, normalized)
+                emptyHeaderScopeCache = EmptyHeaderScopeEntry(effectiveGen, effectiveConfigFp, computed)
+                computed
             }
-            normalized.forEach { (k, v) ->
-                append('\n').append(k).append('=').append(v)
-            }
+        } else {
+            computeScopeDigest(effectiveGen, effectiveConfigFp, normalized)
         }
-        val scopeDigest = sha256Hex(scopeInput).take(24)
         val diskCacheable = !hasAuth && isCacheableUrl(url)
         val diskKey = "v3|c=$effectiveConfigFp|g=$effectiveGen|s=$scopeDigest|$url"
         return MediaCacheIdentity(
@@ -149,9 +151,45 @@ object PageDiskCache {
         )
     }
 
+    private class EmptyHeaderScopeEntry(
+        val gen: Long,
+        val configFp: String,
+        val digest: String,
+    )
+
+    @Volatile
+    private var emptyHeaderScopeCache: EmptyHeaderScopeEntry? = null
+
+    private fun computeScopeDigest(
+        effectiveGen: Long,
+        effectiveConfigFp: String,
+        normalized: List<Pair<String, String>>,
+    ): String {
+        val scopeInput = buildString {
+            append("g=").append(effectiveGen)
+            if (effectiveConfigFp.isNotEmpty()) {
+                append('\n').append("c=").append(effectiveConfigFp)
+            }
+            normalized.forEach { (k, v) ->
+                append('\n').append(k).append('=').append(v)
+            }
+        }
+        return sha256Hex(scopeInput).take(24)
+    }
+
+    private val HEX_CHARS = charArrayOf(
+        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+    )
+
     private fun sha256Hex(text: String): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
-        return digest.joinToString("") { "%02x".format(it) }
+        val out = CharArray(digest.size * 2)
+        for (i in digest.indices) {
+            val v = digest[i].toInt() and 0xFF
+            out[i * 2] = HEX_CHARS[v ushr 4]
+            out[i * 2 + 1] = HEX_CHARS[v and 0x0F]
+        }
+        return String(out)
     }
 
     private val lock = ReentrantLock()

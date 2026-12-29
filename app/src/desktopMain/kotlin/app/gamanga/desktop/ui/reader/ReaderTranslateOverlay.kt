@@ -69,6 +69,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import app.gamanga.desktop.ui.theme.rememberPacedColorState
 import app.gamanga.desktop.ui.theme.rememberPacedFloatState
+import app.gamanga.desktop.ui.theme.shadowBleedHost
 import app.gamanga.desktop.ui.theme.softDropShadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -117,6 +118,7 @@ import app.gamanga.desktop.core.translate.AiReasoningEffort
 import app.gamanga.desktop.core.translate.AiTranslateItem
 import app.gamanga.desktop.core.translate.AiTranslateMode
 import app.gamanga.desktop.core.translate.AiTranslateResult
+import app.gamanga.desktop.core.translate.AiSuggestedName
 import app.gamanga.desktop.core.translate.AiTranslateRules
 import app.gamanga.desktop.core.translate.AiTranslateSettings
 import app.gamanga.desktop.core.translate.TranslateTargetLang
@@ -262,6 +264,8 @@ internal fun ReaderTranslateHost(
     onToggleContinuous: () -> Unit,
     onTogglePrefetchNext: () -> Unit,
     onSaveGlossary: (customRules: String, glossaryInVision: Boolean) -> Unit = { _, _ -> },
+    suggestedNames: List<AiSuggestedName> = emptyList(),
+    onClearSuggestedNames: () -> Unit = {},
     viewportSize: IntSize,
     onTranslateFullPage: (bypassCache: Boolean) -> Unit,
     onPauseContinuous: () -> Unit,
@@ -489,6 +493,8 @@ internal fun ReaderTranslateHost(
             onToggleContinuous = onToggleContinuous,
             onTogglePrefetchNext = onTogglePrefetchNext,
             onSaveGlossary = onSaveGlossary,
+            suggestedNames = suggestedNames,
+            onClearSuggestedNames = onClearSuggestedNames,
             onDrag = { delta ->
                 val w = if (capsuleWidthPx > 0) capsuleWidthPx.toFloat() else with(density) { 540.dp.toPx() }
                 val next = clampDragOffset(expandedHolder.value + delta, w, capsuleHeightPx)
@@ -567,6 +573,8 @@ internal fun ReaderTranslatePanel(
     onToggleContinuous: () -> Unit,
     onTogglePrefetchNext: () -> Unit,
     onSaveGlossary: (customRules: String, glossaryInVision: Boolean) -> Unit = { _, _ -> },
+    suggestedNames: List<AiSuggestedName> = emptyList(),
+    onClearSuggestedNames: () -> Unit = {},
     onDrag: (Offset) -> Unit,
     onTranslateFullPage: (bypassCache: Boolean) -> Unit,
     onPauseContinuous: () -> Unit,
@@ -1097,6 +1105,8 @@ internal fun ReaderTranslatePanel(
         ReaderGlossaryDialog(
             initialRules = settings.customRules,
             initialGlossaryInVision = settings.glossaryInVision,
+            suggestedNames = suggestedNames,
+            onClearSuggestedNames = onClearSuggestedNames,
             onDismiss = { glossaryDialogOpen = false },
             onSave = { encodedRules, inVision ->
                 glossaryDialogOpen = false
@@ -1107,9 +1117,11 @@ internal fun ReaderTranslatePanel(
 
     val renderPopover: @Composable () -> Unit = {
         val popoverAnchor = androidx.compose.ui.graphics.TransformOrigin(0.5f, if (openPopoverAbove) 1f else 0f)
-        // CONSTRAINT: AI 子卡外侧带 18dp 软阴影，必须使用无裁剪的缩放+淡入转场，避免 expandVertically(clip=true) 在展开期间裁掉阴影、结束时闪现。
+        val popoverBleed = 34.dp
+        // CONSTRAINT: AI 子卡外侧带 18dp 软阴影，必须使用无裁剪的缩放+淡入转场并预留阴影溢出区，避免离屏层在淡入期间硬裁切阴影。
         AnimatedVisibility(
             visible = currentPopover != null,
+            modifier = Modifier.shadowBleedHost(popoverBleed),
             enter = Tokens.Motion.popoverEnter(reduceMotion, transformOrigin = popoverAnchor),
             exit = Tokens.Motion.popoverExit(reduceMotion, transformOrigin = popoverAnchor),
         ) {
@@ -1126,6 +1138,7 @@ internal fun ReaderTranslatePanel(
             )
             Column(
                 Modifier
+                    .padding(popoverBleed)
                     .layout { measurable, constraints ->
                         val w = targetWidthDpState.value.dp.roundToPx().coerceIn(constraints.minWidth, constraints.maxWidth)
                         val placeable = measurable.measure(constraints.copy(minWidth = w, maxWidth = w))
@@ -1215,9 +1228,9 @@ internal fun ReaderTranslatePanel(
                                 !highPrecisionGpuOk ->
                                     "当前为纯 CPU / 安全模式：高精度超分已禁用，请使用「轻量（ArtCNN）」。"
                                 isIgpu ->
-                                    "核显保护已启用：高精度已切换 FP16 并温和预读 1 页，开启本地翻译时自动暂停预读并错峰调度；混用推荐「轻量」。"
+                                    "核显保护已开启：高精度会自动控速并温和预加载下一页，开启翻译时自动暂缓预加载防卡顿。"
                                 else ->
-                                    "高精度按显卡自动路由（独显优先 Vulkan，核显走 FP16 共享队列并在翻译时自动暂停预读）；关闭翻译面板不会关闭超分。"
+                                    "自动选择最优 GPU 加速通道并独立进程隔离防闪退；关闭翻译面板不会关闭超分。"
                             },
                             color = Tokens.Color.ReaderInkSecondary,
                             fontSize = 11.sp,
@@ -1757,7 +1770,13 @@ internal fun ReaderTranslatePanel(
                                     ) {
                                         Text("术语词表", color = Tokens.Color.ReaderInkSecondary, fontSize = 11.sp)
                                         Text(
-                                            text = if (glossaryTotal == 0) "未添加 · 管理 →" else "已启用 $glossaryEnabledCount / $glossaryTotal 条 · 管理 →",
+                                            text = buildString {
+                                                append(if (glossaryTotal == 0) "未添加" else "已启用 $glossaryEnabledCount / $glossaryTotal 条")
+                                                if (suggestedNames.isNotEmpty()) {
+                                                    append(" · ${suggestedNames.size} 个疑似人名")
+                                                }
+                                                append(" · 管理 →")
+                                            },
                                             color = Tokens.Color.ReaderInkAccent,
                                             fontSize = 11.sp,
                                             fontWeight = FontWeight.Medium,

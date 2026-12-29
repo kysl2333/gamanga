@@ -193,8 +193,15 @@ object LocalLibraryWindows {
     internal var lastAutoScanAtMs: Long = 0L
 
     private var windowRef: java.awt.Window? = null
+    private var mainWindowRef: java.awt.Window? = null
     private var openReaderCallback: ((ReaderTarget, java.awt.Window?) -> Unit)? = null
     private var openBrowserCallback: ((String, String) -> Unit)? = null
+
+    fun bindMainWindow(window: java.awt.Window?) {
+        mainWindowRef = window
+    }
+
+    internal fun anchorWindow(): java.awt.Window? = mainWindowRef
 
     fun bindCallbacks(
         onOpenReader: (ReaderTarget, java.awt.Window?) -> Unit,
@@ -246,16 +253,67 @@ internal fun shouldRetainSmbShareRoot(
     }
 }
 
+internal fun computeAnchoredWindowPosition(
+    anchorBounds: java.awt.Rectangle?,
+    workArea: java.awt.Rectangle,
+    windowWidth: Int,
+    windowHeight: Int,
+): Pair<Int, Int> {
+    val rawX = if (anchorBounds != null && anchorBounds.width > 0 && anchorBounds.height > 0) {
+        anchorBounds.x + (anchorBounds.width - windowWidth) / 2
+    } else {
+        workArea.x + (workArea.width - windowWidth) / 2
+    }
+    val rawY = if (anchorBounds != null && anchorBounds.width > 0 && anchorBounds.height > 0) {
+        anchorBounds.y + (anchorBounds.height - windowHeight) / 2
+    } else {
+        workArea.y + (workArea.height - windowHeight) / 2
+    }
+    val maxX = (workArea.x + workArea.width - windowWidth).coerceAtLeast(workArea.x)
+    val maxY = (workArea.y + workArea.height - windowHeight).coerceAtLeast(workArea.y)
+    return rawX.coerceIn(workArea.x, maxX) to rawY.coerceIn(workArea.y, maxY)
+}
+
+private fun resolveAnchoredWindowPosition(
+    anchor: java.awt.Window?,
+    windowWidth: Int,
+    windowHeight: Int,
+): WindowPosition = runCatching {
+    val validAnchor = anchor?.takeIf {
+        it.isDisplayable && it.isVisible && it.width > 0 && it.height > 0 &&
+            ((it as? Frame)?.extendedState?.and(Frame.ICONIFIED) ?: 0) == 0
+    }
+    val gc = validAnchor?.graphicsConfiguration
+    val workArea = if (gc != null) {
+        val screenBounds = gc.bounds
+        val insets = java.awt.Toolkit.getDefaultToolkit().getScreenInsets(gc)
+        java.awt.Rectangle(
+            screenBounds.x + insets.left,
+            screenBounds.y + insets.top,
+            (screenBounds.width - insets.left - insets.right).coerceAtLeast(windowWidth),
+            (screenBounds.height - insets.top - insets.bottom).coerceAtLeast(windowHeight),
+        )
+    } else {
+        java.awt.GraphicsEnvironment.getLocalGraphicsEnvironment().maximumWindowBounds
+    }
+    val (x, y) = computeAnchoredWindowPosition(
+        anchorBounds = validAnchor?.bounds,
+        workArea = workArea,
+        windowWidth = windowWidth,
+        windowHeight = windowHeight,
+    )
+    WindowPosition.Absolute(x.dp, y.dp)
+}.getOrElse { WindowPosition(Alignment.Center) }
+
 @Composable
 fun LocalLibraryWindowLayer(repository: LibraryRepository) {
     if (!LocalLibraryWindows.isOpen) return
     val initialPosition = remember {
-        runCatching {
-            val bounds = java.awt.GraphicsEnvironment.getLocalGraphicsEnvironment().maximumWindowBounds
-            val x = bounds.x + ((bounds.width - 1080) / 2).coerceAtLeast(0)
-            val y = bounds.y + ((bounds.height - 740) / 2).coerceAtLeast(0)
-            WindowPosition.Absolute(x.dp, y.dp)
-        }.getOrElse { WindowPosition(Alignment.Center) }
+        resolveAnchoredWindowPosition(
+            anchor = LocalLibraryWindows.anchorWindow(),
+            windowWidth = 1080,
+            windowHeight = 740,
+        )
     }
     val state = rememberWindowState(
         width = 1080.dp,

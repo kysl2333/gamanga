@@ -791,7 +791,7 @@ private fun HistoryCover(entry: HistoryEntry, busy: Boolean, onClick: () -> Unit
     }
 }
 
-/** 垃圾桶：28dp 圆形，hover 才浮出淡红底 + 红图标（常驻红点太吵）。 */
+/** 垃圾桶：28dp 圆形，hover 浮出中性微灰底 + 红图标（常驻红点太吵）。 */
 @Composable
 private fun DeleteIconButton(enabled: Boolean, onClick: () -> Unit) {
     val interaction = remember { MutableInteractionSource() }
@@ -799,7 +799,7 @@ private fun DeleteIconButton(enabled: Boolean, onClick: () -> Unit) {
     val reduced = LocalReduceMotion.current
     val active = hovered && enabled
     val bgState = rememberPacedColorState(
-        targetValue = if (active) Tokens.Color.DangerSoft else Tokens.Color.DangerSoft.copy(alpha = 0f),
+        targetValue = if (active) Tokens.Color.HoverNeutral else Tokens.Color.HoverNeutral.copy(alpha = 0f),
         durationMs = 140,
         reduced = reduced,
     )

@@ -818,9 +818,10 @@ internal fun WebDavMountDialog(
                     .widthIn(min = 380.dp, max = 440.dp)
                     .softDropShadow(elevation = 24.dp, cornerRadius = Tokens.Radius.Dialog)
                     .clip(confirmShape)
-                    .background(Tokens.Color.PanelCanvas)
-                    .padding(20.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
+                    .background(Tokens.Color.BgElevatedSolid)
+                    .border(1.dp, Tokens.Color.BorderHairline, confirmShape)
+                    .padding(22.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Text(
                     text = "确认移除 WebDAV 挂载？",
@@ -828,12 +829,8 @@ internal fun WebDavMountDialog(
                     color = Tokens.Color.TextPrimary,
                 )
                 Column(
-                    Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(Tokens.Radius.PanelCard))
-                        .background(Tokens.Color.PanelCard)
-                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     Text(
                         text = targetMount.name,

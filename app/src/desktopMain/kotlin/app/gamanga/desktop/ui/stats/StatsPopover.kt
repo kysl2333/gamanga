@@ -1,6 +1,7 @@
 package app.gamanga.desktop.ui.stats
 
-import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -24,6 +25,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -31,13 +33,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.contentDescription
@@ -56,7 +59,6 @@ import app.gamanga.desktop.data.ReadingStats
 import app.gamanga.desktop.ui.theme.LocalReduceMotion
 import app.gamanga.desktop.ui.theme.MixText
 import app.gamanga.desktop.ui.theme.Tokens
-import app.gamanga.desktop.ui.theme.popoverEnterMotion
 import app.gamanga.desktop.ui.theme.rememberPacedColorState
 import app.gamanga.desktop.ui.theme.rememberPacedFloatState
 import app.gamanga.desktop.ui.theme.softDropShadow
@@ -154,10 +156,30 @@ fun StatsButton(
                 modifier = Modifier.size(16.dp),
             )
         }
-        if (expanded) {
+        val popoverProgress = remember { Animatable(0f) }
+        val shouldShow = expanded && stats != null
+        LaunchedEffect(shouldShow, reduceMotion) {
+            val target = if (shouldShow) 1f else 0f
+            if (reduceMotion) {
+                popoverProgress.snapTo(target)
+            } else {
+                popoverProgress.animateTo(
+                    targetValue = target,
+                    animationSpec = tween(
+                        durationMillis = if (shouldShow) Tokens.Motion.ExpandEnterMs else Tokens.Motion.ExpandExitMs,
+                        easing = Tokens.Motion.SectionEasing,
+                    ),
+                )
+            }
+        }
+        val showPopover by remember {
+            derivedStateOf { (expanded && stats != null) || popoverProgress.value > 0.001f }
+        }
+        if (showPopover) {
             stats?.let { loaded ->
                 StatsPopover(
                     stats = loaded,
+                    progressProvider = { popoverProgress.value },
                     onOpenStats = onOpenStats?.let { open ->
                         {
                             expanded = false
@@ -219,6 +241,7 @@ private fun StatsGlyph(tintState: androidx.compose.runtime.State<Color>, modifie
 @Composable
 private fun StatsPopover(
     stats: ReadingStats,
+    progressProvider: () -> Float,
     onOpenStats: (() -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
@@ -252,24 +275,41 @@ private fun StatsPopover(
         properties = PopupProperties(focusable = true),
         popupPositionProvider = positionProvider,
     ) {
-        Column(
+        val cardShape = RoundedCornerShape(Tokens.Radius.Drawer)
+        // CONSTRAINT: 保持内部内容按完整高度测量，仅由外层手风琴高度裁切与绘制阶段透明度驱动展开/收起，
+        // 避免展开过程中内部文字与进度条反复重排产生抖动。
+        Box(
             Modifier
-                .popoverEnterMotion(
-                    reduced = reduced,
-                    transformOrigin = TransformOrigin(0.5f, 0f),
-                    offsetYDp = -5f,
-                )
                 .softDropShadow(
                     elevation = Tokens.Elevation.Overlay,
                     cornerRadius = Tokens.Radius.Drawer,
                     color = PopoverShadowSpot,
                 )
-                .clip(RoundedCornerShape(Tokens.Radius.Drawer))
+                .clip(cardShape)
                 .background(Tokens.Color.BgElevatedSolid)
-                .border(1.dp, Tokens.Color.BorderHairline, RoundedCornerShape(Tokens.Radius.Drawer))
-                .width(PopoverWidth)
-                .padding(horizontal = Tokens.Space.Xl, vertical = Tokens.Space.Lg),
+                .border(1.dp, Tokens.Color.BorderHairline, cardShape)
+                .clipToBounds()
+                .layout { measurable, constraints ->
+                    val placeable = measurable.measure(constraints)
+                    val p = progressProvider().coerceIn(0f, 1f)
+                    val h = (placeable.height * p).roundToInt().coerceAtLeast(0)
+                    layout(placeable.width, h) {
+                        placeable.placeRelative(0, 0)
+                    }
+                }
+                .graphicsLayer {
+                    val p = progressProvider().coerceIn(0f, 1f)
+                    alpha = if (reduced) p else (p / 0.65f).coerceIn(0f, 1f)
+                    if (!reduced) {
+                        translationY = -4.dp.toPx() * (1f - p)
+                    }
+                },
         ) {
+            Column(
+                Modifier
+                    .width(PopoverWidth)
+                    .padding(horizontal = Tokens.Space.Xl, vertical = Tokens.Space.Lg),
+            ) {
             // 顶部：小标签 + 一条极细分隔线（统计库的「表头」，不靠大标题压场）
             Row(verticalAlignment = Alignment.CenterVertically) {
                 MixText(
@@ -402,6 +442,7 @@ private fun StatsPopover(
                     )
                 }
             }
+            }
         }
     }
 }
@@ -450,12 +491,22 @@ private fun StatCell(
  */
 @Composable
 private fun ReadingShareBar(todaySeconds: Long, totalSeconds: Long) {
-    val ratioState = rememberPacedFloatState(
-        targetValue = shareRatio(todaySeconds, totalSeconds),
-        durationMs = Tokens.Motion.ProgressMs,
-        easing = LinearEasing,
-        reduced = LocalReduceMotion.current,
-    )
+    val reduced = LocalReduceMotion.current
+    val targetRatio = shareRatio(todaySeconds, totalSeconds)
+    val ratioAnim = remember { Animatable(if (reduced) targetRatio else 0f) }
+    LaunchedEffect(targetRatio, reduced) {
+        if (reduced) {
+            ratioAnim.snapTo(targetRatio)
+        } else {
+            ratioAnim.animateTo(
+                targetValue = targetRatio,
+                animationSpec = tween(
+                    durationMillis = 420,
+                    easing = Tokens.Motion.SectionEasing,
+                ),
+            )
+        }
+    }
     val trackColor = Tokens.Color.BgSunken
     val fillColor = Tokens.Color.Indicator
     Canvas(
@@ -465,7 +516,7 @@ private fun ReadingShareBar(todaySeconds: Long, totalSeconds: Long) {
     ) {
         val radius = CornerRadius(size.height / 2f, size.height / 2f)
         drawRoundRect(color = trackColor, cornerRadius = radius)
-        val r = ratioState.value
+        val r = ratioAnim.value.coerceIn(0f, 1f)
         if (r > 0f) {
             drawRoundRect(
                 color = fillColor,

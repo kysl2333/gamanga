@@ -1,5 +1,6 @@
 package app.gamanga.desktop.ui.discover
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -2394,8 +2395,13 @@ private fun SingleSourceDiscoverContent(
                 }
 
                 // 原生 discover 或 Venera 自定义 filters
+                val reduced = LocalReduceMotion.current
                 val filters = activeTab?.filters.orEmpty()
-                if (filters.isNotEmpty()) {
+                AnimatedVisibility(
+                    visible = filters.isNotEmpty(),
+                    enter = Tokens.Motion.fadeOrExpandEnter(reduced),
+                    exit = Tokens.Motion.fadeOrShrinkExit(reduced),
+                ) {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         filters.forEach { filter ->
                             DiscoverFilterRow(
@@ -2407,12 +2413,20 @@ private fun SingleSourceDiscoverContent(
                     }
                 }
 
-                // 分类标签与附加选项
-                if (activeTabId == CATEGORY_TAB_ID && categorySchema != null) {
+                // 分类标签与附加选项（保留末次非空 schema 供退出动画渲染，避免 300ms 收缩期变空容器）
+                var lastCategorySchema by remember { mutableStateOf(categorySchema) }
+                if (categorySchema != null) lastCategorySchema = categorySchema
+                AnimatedVisibility(
+                    visible = activeTabId == CATEGORY_TAB_ID && categorySchema != null,
+                    enter = Tokens.Motion.fadeOrExpandEnter(reduced),
+                    exit = Tokens.Motion.fadeOrShrinkExit(reduced),
+                ) {
+                    val schema = lastCategorySchema
+                    if (schema != null) {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        categorySchema.parts.forEach { part ->
+                        schema.parts.forEach { part ->
                             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                if (categorySchema.parts.size > 1) {
+                                if (schema.parts.size > 1) {
                                     MixText(
                                         text = part.name,
                                         color = Tokens.Color.TextTertiary,
@@ -2439,10 +2453,14 @@ private fun SingleSourceDiscoverContent(
                                 }
                             }
                         }
-                        categorySchema.optionGroups.forEachIndexed { groupIdx, group ->
+                        schema.optionGroups.forEachIndexed { groupIdx, group ->
                             val visible = (group.showWhen.isEmpty() || selectedCategoryName in group.showWhen) &&
                                 (selectedCategoryName !in group.notShowWhen)
-                            if (visible) {
+                            AnimatedVisibility(
+                                visible = visible,
+                                enter = Tokens.Motion.fadeOrExpandEnter(reduced),
+                                exit = Tokens.Motion.fadeOrShrinkExit(reduced),
+                            ) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -2466,17 +2484,25 @@ private fun SingleSourceDiscoverContent(
                             }
                         }
                     }
+                    }
                 }
 
                 // 榜单维度切换
-                if (activeTabId == RANKING_TAB_ID && categorySchema != null && categorySchema.rankingOptions.isNotEmpty()) {
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        itemsIndexed(categorySchema.rankingOptions, key = { index, opt -> "${opt.value}_$index" }) { _, opt ->
-                            DiscoverSubTabChip(
-                                label = opt.label,
-                                selected = selectedRankingOption == opt.value,
-                                onClick = { selectedRankingOption = opt.value },
-                            )
+                AnimatedVisibility(
+                    visible = activeTabId == RANKING_TAB_ID && categorySchema != null && categorySchema.rankingOptions.isNotEmpty(),
+                    enter = Tokens.Motion.fadeOrExpandEnter(reduced),
+                    exit = Tokens.Motion.fadeOrShrinkExit(reduced),
+                ) {
+                    val schema = categorySchema
+                    if (schema != null && schema.rankingOptions.isNotEmpty()) {
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            itemsIndexed(schema.rankingOptions, key = { index, opt -> "${opt.value}_$index" }) { _, opt ->
+                                DiscoverSubTabChip(
+                                    label = opt.label,
+                                    selected = selectedRankingOption == opt.value,
+                                    onClick = { selectedRankingOption = opt.value },
+                                )
+                            }
                         }
                     }
                 }

@@ -607,15 +607,15 @@ private fun AboutEnvironmentCard(
         SettingsDivider()
         SettingsRow(
             title = "窗口渲染后端",
-            help = "默认 Direct3D 性能最好；若核显偶发卡死或驱动超时，可切到 OpenGL 或软件渲染（重启生效）。",
+            help = "默认自动选用 Direct3D 性能最好；若核显偶发卡死或驱动超时，可切到 OpenGL 兼容模式或软件渲染，重启后生效。",
         ) {
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 listOf(
-                    RenderBackend.MODE_AUTO to "自动（Direct3D）",
-                    RenderBackend.MODE_OPENGL to "OpenGL（兼容）",
+                    RenderBackend.MODE_AUTO to "自动",
+                    RenderBackend.MODE_OPENGL to "OpenGL",
                     RenderBackend.MODE_SOFTWARE to "软件渲染",
                 ).forEach { (mode, label) ->
                     SettingsSegmented(
@@ -633,9 +633,9 @@ private fun AboutEnvironmentCard(
         }
         SettingsDivider()
         SettingsRow(
-            title = "AI 推理引擎（GPU 熔断保护）",
+            title = "AI 推理引擎",
             desc = aiStatusText,
-            help = "OCR、擦除与超分共用本地推理引擎。若显卡驱动异常崩溃会自动回退 CPU，更新驱动后可在此恢复。",
+            help = "OCR、擦除与超分共用本地推理引擎。若显卡驱动异常崩溃会触发 GPU 熔断保护自动回退 CPU，更新驱动后可在此恢复。",
         ) {
             if (env.gpuSafeMode) {
                 SettingsButton(

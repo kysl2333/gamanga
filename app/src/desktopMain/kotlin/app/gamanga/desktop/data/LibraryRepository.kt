@@ -2557,6 +2557,17 @@ class LibraryRepository(private val db: GamangaDatabase) {
         markSyncDataDirty()
     }
 
+    fun reorderCategories(orderedIds: List<String>) {
+        val ids = orderedIds.distinct()
+        if (ids.isEmpty()) return
+        db.transaction {
+            ids.forEachIndexed { index, id ->
+                queries.updateCategorySortOrder(sortOrder = index.toLong(), id = id)
+            }
+        }
+        markSyncDataDirty()
+    }
+
     fun deleteCategory(id: String) {
         val now = System.currentTimeMillis()
         db.transaction {

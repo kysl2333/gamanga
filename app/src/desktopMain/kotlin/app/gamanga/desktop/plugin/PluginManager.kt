@@ -1661,11 +1661,12 @@ class PluginManagerEngine(
             val isDedicated = readBoolField(obj, "dedicated", "isDedicated", "gamangaNative", "native", "official")
                 ?: (formatRaw in setOf("gamanga", "dedicated", "native") ||
                     key.startsWith("g_") ||
+                    key.startsWith("g-") ||
                     fileName.lowercase().startsWith("g-") ||
                     lowerTags.any { it == "dedicated" || it == "gamanga" || it == "专用" || it == "专用插件" })
             val promotedTags = setOf(
                 "nsfw", "r18", "18+",
-                "dedicated", "gamanga", "专用", "专用插件",
+                "dedicated", "gamanga", "专用", "专用插件", "兼容", "compat", "venera",
                 "browser", "webview", "需浏览器",
                 "login", "需登录",
                 "manga", "comic", "comics", "漫画", "漫站",

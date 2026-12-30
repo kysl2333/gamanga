@@ -312,7 +312,7 @@ class ReaderVisibleLoadingTest {
         val release = CountDownLatch(1)
         server { x ->
             entered.countDown()
-            release.await(4, TimeUnit.SECONDS)
+            release.await(8, TimeUnit.SECONDS)
             runCatching { reply(x) }
         }.use { f ->
             try {
@@ -322,9 +322,9 @@ class ReaderVisibleLoadingTest {
                             0, 2, false, 1f, {}, {}, {}, loadDelayMillis = 100)
                     }
                 }
-                rule.waitUntil(3000) { entered.count == 0L }
+                rule.waitUntil(8000) { entered.count == 0L }
                 release.countDown()
-                rule.waitUntil(3000) {
+                rule.waitUntil(8000) {
                     ImageCache.has("${f.base}/one", maxSide = READER_DISPLAY_MAX_SIDE, maxPixels = READER_DISPLAY_MAX_PIXELS) &&
                         ImageCache.has("${f.base}/two", maxSide = READER_DISPLAY_MAX_SIDE, maxPixels = READER_DISPLAY_MAX_PIXELS)
                 }

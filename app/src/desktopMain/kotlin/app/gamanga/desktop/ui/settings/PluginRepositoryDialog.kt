@@ -546,17 +546,19 @@ internal fun PluginRepositoryDialog(
                                 val formBadges = remember(entry) {
                                     val seen = LinkedHashSet<String>()
                                     buildList {
-                                        if (entry.isDedicated && seen.add("专用")) add("专用" to "dedicated")
-                                        if (entry.category.isNotBlank() && seen.add(entry.category)) add(entry.category to "normal")
+                                        // 固定排位顺序：来源性质（专用/兼容）→ 网页类型 → 语言 → 需浏览器 → 需登录 → 其他标签 → NSFW（置末）
+                                        val originLabel = if (entry.isDedicated) "专用" else "兼容"
+                                        if (seen.add(originLabel)) add(originLabel)
+                                        if (entry.category.isNotBlank() && seen.add(entry.category)) add(entry.category)
                                         entry.languages.forEach { lang ->
-                                            if (seen.add(lang)) add(lang to "lang")
+                                            if (seen.add(lang)) add(lang)
                                         }
-                                        if (entry.requiresBrowser && seen.add("需浏览器")) add("需浏览器" to "warn")
-                                        if (entry.requiresLogin && seen.add("需登录")) add("需登录" to "warn")
-                                        if (entry.nsfw && seen.add("NSFW")) add("NSFW" to "danger")
+                                        if (entry.requiresBrowser && seen.add("需浏览器")) add("需浏览器")
+                                        if (entry.requiresLogin && seen.add("需登录")) add("需登录")
                                         entry.tags.forEach { rawTag ->
-                                            if (seen.add(rawTag)) add(rawTag to "normal")
+                                            if (seen.add(rawTag)) add(rawTag)
                                         }
+                                        if (entry.nsfw && seen.add("NSFW")) add("NSFW")
                                     }
                                 }
                                 if (formBadges.isNotEmpty()) {
@@ -565,27 +567,8 @@ internal fun PluginRepositoryDialog(
                                         verticalArrangement = Arrangement.spacedBy(4.dp),
                                         modifier = Modifier.padding(top = 2.dp),
                                     ) {
-                                        formBadges.forEach { (label, style) ->
-                                            when (style) {
-                                                "dedicated" -> PluginFormTagBox(
-                                                    label = label,
-                                                    borderColor = Tokens.Color.AccentText.copy(alpha = 0.45f),
-                                                    textColor = Tokens.Color.AccentText,
-                                                    bgColor = Tokens.Color.AccentSoft,
-                                                )
-                                                "danger" -> PluginFormTagBox(
-                                                    label = label,
-                                                    borderColor = Tokens.Color.Danger.copy(alpha = 0.55f),
-                                                    textColor = Tokens.Color.Danger,
-                                                    bgColor = Tokens.Color.DangerSoft,
-                                                )
-                                                "warn" -> PluginFormTagBox(
-                                                    label = label,
-                                                    borderColor = Tokens.Color.Warning.copy(alpha = 0.50f),
-                                                    textColor = Tokens.Color.Warning,
-                                                )
-                                                else -> PluginFormTagBox(label = label)
-                                            }
+                                        formBadges.forEach { label ->
+                                            PluginFormTagBox(label = label)
                                         }
                                     }
                                 }

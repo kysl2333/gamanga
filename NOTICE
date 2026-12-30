@@ -26,7 +26,6 @@ NOTICE — 第三方组件
   Compose Multiplatform            Apache License 2.0    https://github.com/JetBrains/compose-multiplatform
   Kotlin / kotlinx.coroutines      Apache License 2.0    https://github.com/JetBrains/kotlin
   kotlinx-serialization            Apache License 2.0    https://github.com/Kotlin/kotlinx.serialization
-  kotlinx-datetime                 Apache License 2.0    https://github.com/Kotlin/kotlinx-datetime
   AndroidX Lifecycle / SavedState  Apache License 2.0    https://developer.android.com/jetpack
   Skiko (Skia 绑定)                Apache License 2.0    https://github.com/JetBrains/skiko
   Skia                             BSD 3-Clause          https://skia.org
@@ -52,6 +51,9 @@ NOTICE — 第三方组件
   serde / serde_json / anyhow      MIT / Apache 2.0      https://serde.rs
   rquickjs (QuickJS-NG 绑定)       MIT License           https://github.com/DelSkayn/rquickjs
   wreq / wreq-util                 Apache License 2.0    https://github.com/0x676e67/wreq
+  BoringSSL（经 wreq 静态链接）     OpenSSL / ISC License https://boringssl.googlesource.com/boringssl
+  RustCrypto（aes/cbc/ecb/hmac/md-5/sha1/sha2）
+                                   MIT / Apache 2.0      https://github.com/RustCrypto
   hickory-resolver                 MIT / Apache 2.0      https://github.com/hickory-dns/hickory-dns
   scraper                          ISC License           https://github.com/rust-scraper/scraper
   tokio                            MIT License           https://github.com/tokio-rs/tokio
@@ -81,8 +83,9 @@ NOTICE — 第三方组件
   PaddleOCR (PP-OCRv6)             Apache License 2.0    https://github.com/PaddlePaddle/PaddleOCR
   LaMa 背景修复模型（按需下载）     Apache License 2.0    https://github.com/advimman/lama
   ArtCNN 2× 轻量超分辨率模型        MIT License           https://github.com/Artoriuz/ArtCNN
-  SPAN 2× 超分辨率模型             Apache License 2.0    https://github.com/hongyuanyu/SPAN
   Real-CUGAN v3 2× 超分辨率模型    MIT License           https://github.com/bilibili/ailab
+  realcugan-ncnn-vulkan（按需下载） MIT License（ncnn 为 BSD 3-Clause）
+                                                         https://github.com/nihui/realcugan-ncnn-vulkan
 
 ## 内嵌浏览器
 

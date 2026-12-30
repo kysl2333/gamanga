@@ -14,8 +14,6 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.unit.dp
 import app.gamanga.desktop.data.PageDiskCache
-import app.gamanga.desktop.model.READER_DISPLAY_MAX_PIXELS
-import app.gamanga.desktop.model.READER_DISPLAY_MAX_SIDE
 import app.gamanga.desktop.model.ReaderMode
 import app.gamanga.desktop.source.PageImage
 import app.gamanga.desktop.ui.reader.ReaderPrefetch
@@ -325,8 +323,8 @@ class ReaderVisibleLoadingTest {
                 rule.waitUntil(8000) { entered.count == 0L }
                 release.countDown()
                 rule.waitUntil(8000) {
-                    ImageCache.has("${f.base}/one", maxSide = READER_DISPLAY_MAX_SIDE, maxPixels = READER_DISPLAY_MAX_PIXELS) &&
-                        ImageCache.has("${f.base}/two", maxSide = READER_DISPLAY_MAX_SIDE, maxPixels = READER_DISPLAY_MAX_PIXELS)
+                    ImageCache.has("${f.base}/one", maxSide = ImageCache.readerDisplayMaxSide, maxPixels = ImageCache.readerDisplayMaxPixels) &&
+                        ImageCache.has("${f.base}/two", maxSide = ImageCache.readerDisplayMaxSide, maxPixels = ImageCache.readerDisplayMaxPixels)
                 }
             } finally { release.countDown() }
         }

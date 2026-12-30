@@ -185,7 +185,8 @@ class HttpProxyTest {
     }
 
     @Test
-    fun `getImageBytes retries once on transient 502 and never retries 403 429 503 or timeout`() = kotlinx.coroutines.runBlocking {
+    fun `getImageBytes retries once on transient 502 and short 429 and skips 403 or long 429`() = kotlinx.coroutines.runBlocking {
+        Http.clearImage429CooldownForTest()
         assertTrue(isTransientImageFailure(java.io.IOException("connection reset")))
         assertTrue(isTransientImageFailure(HttpException("http://x", 502, "bad gateway")))
         assertTrue(isTransientImageFailure(HttpException("http://x", 504, "gateway timeout")))
@@ -201,6 +202,7 @@ class HttpProxyTest {
         val flakyHits = java.util.concurrent.atomic.AtomicInteger(0)
         val forbiddenHits = java.util.concurrent.atomic.AtomicInteger(0)
         val rateLimitHits = java.util.concurrent.atomic.AtomicInteger(0)
+        val longRateLimitHits = java.util.concurrent.atomic.AtomicInteger(0)
         server.createContext("/flaky") { exchange ->
             if (flakyHits.incrementAndGet() == 1) {
                 exchange.sendResponseHeaders(502, -1)
@@ -218,6 +220,13 @@ class HttpProxyTest {
         }
         server.createContext("/deny429") { exchange ->
             rateLimitHits.incrementAndGet()
+            exchange.responseHeaders.add("Retry-After", "1")
+            exchange.sendResponseHeaders(429, -1)
+            exchange.close()
+        }
+        server.createContext("/deny429-long") { exchange ->
+            longRateLimitHits.incrementAndGet()
+            exchange.responseHeaders.add("Retry-After", "30")
             exchange.sendResponseHeaders(429, -1)
             exchange.close()
         }
@@ -232,8 +241,13 @@ class HttpProxyTest {
             assertEquals(1, forbiddenHits.get(), "403 绝不应自动重试")
 
             kotlin.test.assertFailsWith<HttpException> { Http.getImageBytes("$base/deny429", emptyMap()) }
-            assertEquals(1, rateLimitHits.get(), "429 绝不应自动重试")
+            assertEquals(2, rateLimitHits.get(), "短 Retry-After 429 应礼貌退避重试一次")
+
+            Http.clearImage429CooldownForTest()
+            kotlin.test.assertFailsWith<HttpException> { Http.getImageBytes("$base/deny429-long", emptyMap()) }
+            assertEquals(1, longRateLimitHits.get(), "长 Retry-After 429 应快速失败不重试")
         } finally {
+            Http.clearImage429CooldownForTest()
             server.stop(0)
         }
     }

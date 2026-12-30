@@ -28,8 +28,12 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
@@ -396,6 +400,10 @@ internal fun DetailPanel(
         ) {
             val onSearchBangumi = LocalBangumiSearch.current
             val pureLocalMode = app.gamanga.desktop.core.AppModeStore.settings.collectAsState().value.pureLocalMode
+            val detailScope = rememberCoroutineScope()
+            var pluginSettingsSnapshot by remember(sourceType) {
+                mutableStateOf<app.gamanga.desktop.plugin.PluginSettingsSnapshot?>(null)
+            }
             Row(Modifier.fillMaxWidth().height(48.dp), verticalAlignment = Alignment.CenterVertically) {
                 DetailBackButton(onClick = { state.close() })
                 Spacer(Modifier.width(12.dp))
@@ -445,6 +453,26 @@ internal fun DetailPanel(
                             },
                         )
                     }
+                    val pluginKey = sourceType.pluginKey
+                    if (!isLocal && !pureLocalMode && pluginKey != null) {
+                        DetailHeaderIconButton(
+                            icon = DockIcons.Sliders,
+                            tooltip = "插件配置",
+                            onClick = {
+                                detailScope.launch {
+                                    pluginSettingsSnapshot = try {
+                                        withContext(Dispatchers.IO) {
+                                            app.gamanga.desktop.plugin.PluginManager.getPluginSettings(pluginKey)
+                                        }
+                                    } catch (ce: kotlinx.coroutines.CancellationException) {
+                                        throw ce
+                                    } catch (_: Throwable) {
+                                        null
+                                    }
+                                }
+                            },
+                        )
+                    }
                     val webUrl = remember(sourceType, manga.sourceId, loading, chapters.size) {
                         browserUrl(sourceType, manga.sourceId)
                     }
@@ -459,6 +487,24 @@ internal fun DetailPanel(
                         )
                     }
                 }
+            }
+            pluginSettingsSnapshot?.let { snapshot ->
+                app.gamanga.desktop.ui.settings.PluginSettingsDialog(
+                    snapshot = snapshot,
+                    onSave = { customBaseUrl, values ->
+                        app.gamanga.desktop.plugin.PluginManager.updatePluginSettings(
+                            key = snapshot.key,
+                            customBaseUrl = customBaseUrl,
+                            values = values,
+                        )
+                        pluginSettingsSnapshot = null
+                        state.reload()
+                    },
+                    onInvokeCallback = { settingKey ->
+                        app.gamanga.desktop.plugin.PluginManager.invokePluginSettingCallback(snapshot.key, settingKey)
+                    },
+                    onDismiss = { pluginSettingsSnapshot = null },
+                )
             }
             Spacer(Modifier.height(12.dp))
 

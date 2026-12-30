@@ -138,7 +138,6 @@ fun GamangaApp(repository: LibraryRepository, onClose: () -> Unit) {
             target = target,
             originWindow = originWindow,
             onReturnToShelf = {
-                selected = NavItem.LIBRARY
                 ReaderWindows.activateWindow(mainWindow)
             },
         ) { url, domain ->

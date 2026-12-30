@@ -2692,7 +2692,8 @@ private fun ReaderSettingRow(
     helpTooltip: String? = null,
     content: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit,
 ) {
-    val trackBg = if (Tokens.Color.IsDark) Color(0x14FFFFFF) else Color(0x0A000000)
+    // CONSTRAINT: 暗色分段底槽必须压暗于卡片底色（#242428），否则半透白叠加后与选中态 Accent 几乎同色。
+    val trackBg = if (Tokens.Color.IsDark) Color(0xFF161619) else Color(0x0F000000)
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
@@ -2822,11 +2823,13 @@ private fun ReaderChoice(
         },
         durationMs = 200,
     )
+    val selectedBorder = if (selected && Tokens.Color.IsDark) Color(0x2EFFFFFF) else Color.Transparent
     Box(
         modifier
             .height(32.dp)
             .clip(shape)
             .drawBehind { drawRect(bgState.value) }
+            .then(if (selected && Tokens.Color.IsDark) Modifier.border(1.dp, selectedBorder, shape) else Modifier)
             .hoverable(interaction)
             .then(if (enabled) Modifier.primaryPress(onClick) else Modifier)
             .semantics { if (!enabled) disabled() },

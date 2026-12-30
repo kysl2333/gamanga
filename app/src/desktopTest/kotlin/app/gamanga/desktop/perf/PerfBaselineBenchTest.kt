@@ -7,6 +7,7 @@ import app.gamanga.desktop.model.DECODE_MAX_SIDE
 import app.gamanga.desktop.model.TILE_HEIGHT_PX
 import app.gamanga.desktop.model.planVerticalTiles
 import app.gamanga.desktop.source.LocalArchiveImageReader
+import app.gamanga.desktop.source.MediaAccess
 import app.gamanga.desktop.ui.ImageCache
 import kotlinx.coroutines.runBlocking
 import org.jetbrains.skia.Color
@@ -111,13 +112,21 @@ class PerfBaselineBenchTest {
                 repeat(5) {
                     ImageCache.clearAllForTest()
                     val t0 = System.nanoTime()
-                    val payload = ImageCache.loadTiles(url = tallUri, foreground = true)
+                    val payload = ImageCache.loadTiles(
+                        url = tallUri,
+                        foreground = true,
+                        mediaAccess = MediaAccess.TRUSTED_LOCAL,
+                    )
                     coldDecodeSamples += (System.nanoTime() - t0) / 1_000_000.0
                     assertNotNull(payload)
                     assertEquals(planned.size, payload.tiles.size)
 
                     val t1 = System.nanoTime()
-                    val cached = ImageCache.loadTiles(url = tallUri, foreground = true)
+                    val cached = ImageCache.loadTiles(
+                        url = tallUri,
+                        foreground = true,
+                        mediaAccess = MediaAccess.TRUSTED_LOCAL,
+                    )
                     warmDecodeSamples += (System.nanoTime() - t1) / 1_000_000.0
                     assertNotNull(cached)
                     assertEquals(planned.size, cached.tiles.size)

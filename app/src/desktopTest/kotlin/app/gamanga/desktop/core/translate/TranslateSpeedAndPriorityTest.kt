@@ -632,4 +632,39 @@ class TranslateSpeedAndPriorityTest {
         assertFalse("ヤバ" in originals)
         assertFalse("Hey" in originals)
     }
+
+    @Test
+    fun ocrParserRecoversNumberedLinesAndBlocksCollapsedSingleBubble() {
+        val valid = setOf(1, 2, 3)
+
+        // 1. 忽略 JSON 改输出编号行时，应精准还原至每个气泡而非全塞入 #1
+        val numbered = "1. 你好！\n2. 怎么了？\n3. 没事。"
+        val parsedNumbered = AiTranslateClient.parseOcrTranslationOnce(numbered, alreadySplitThink = true, validIndices = valid)
+        assertTrue(parsedNumbered.hasUsableMatch)
+        assertEquals(mapOf(1 to "你好！", 2 to "怎么了？", 3 to "没事。"), parsedNumbered.flatMap)
+
+        // 2. 模型把全部气泡按换行塞进 "1" 且行数恰好等于气泡数时，无损拆回各气泡
+        val collapsedRecoverable = """{"1":"第一句\n第二句\n第三句"}"""
+        val parsedRecovered = AiTranslateClient.parseOcrTranslationOnce(collapsedRecoverable, alreadySplitThink = true, validIndices = valid)
+        assertTrue(parsedRecovered.hasUsableMatch)
+        assertEquals(mapOf(1 to "第一句", 2 to "第二句", 3 to "第三句"), parsedRecovered.flatMap)
+
+        // 3. 模型把全部气泡塞进 "1" 且行数不匹配无法无损拆解时，拒绝落泡并标记 looksMalformed 以触发重试
+        val collapsedUnrecoverable = """{"1":"第一句\n第二句，把第三句也合在一起了"}"""
+        val parsedRejected = AiTranslateClient.parseOcrTranslationOnce(collapsedUnrecoverable, alreadySplitThink = true, validIndices = valid)
+        assertFalse(parsedRejected.hasUsableMatch)
+        assertTrue(parsedRejected.looksMalformed)
+        assertTrue(parsedRejected.flatMap.isEmpty())
+    }
+
+    @Test
+    fun visionPromptOmitsNamesFieldToPreserveCompactStructure() {
+        val prompt = AiTranslateRules.buildSystemPrompt(
+            targetLang = TranslateTargetLang.ZH_CN,
+            mode = AiTranslateMode.FULL_PAGE,
+            readingOrderRtl = true,
+            customRules = "",
+        )
+        assertFalse(prompt.contains("\"names\""), "系统提示词不应要求模型输出 names 字段干扰主翻译结构")
+    }
 }

@@ -1071,7 +1071,7 @@ object AiTranslateClient {
                 regions.forEach { r -> put(r.index.toString(), r.text) }
             }.toString()
             val glossaryEn = AiTranslateRules.formatGlossaryPrompt(matchedGlossary, english = true)
-            val prompt = "Translate every value in the following JSON object into natural, colloquial ${settings.targetLang.englishName} (${settings.targetLang.promptName}) manga dialogue. Keep all numeric keys strictly unchanged, wrap EVERY translated string value in standard ASCII double quotes \"...\" without escaping key/value separator quotes (use 「」 for quotes inside dialogue), and output ONLY valid JSON.$glossaryEn\n\n$flatJson"
+            val prompt = "Translate each numbered value in the JSON object into natural, colloquial ${settings.targetLang.englishName} (${settings.targetLang.promptName}) manga dialogue. Rules: keep every numeric key strictly 1:1 with the input (never merge multiple bubbles into one key, never omit or add keys), wrap EVERY string value in ASCII double quotes \"...\" without escaping key/value separator quotes (use 「」 for quotes inside dialogue), and output ONLY valid JSON.$glossaryEn\n\n$flatJson"
             buildJsonObject {
                 put("model", modelName)
                 put("stream", true)
@@ -1091,23 +1091,13 @@ object AiTranslateClient {
             }.toString()
         } else {
             val systemPrompt = buildString {
-                append("你是专业漫画对白翻译助手。用户已通过本地 OCR 提取了本页漫画的对白文本（按").append(orderHint).append("编号）。\n")
-                append("【目标语言绝对锁定】：必须将每一条原文准确、自然、口语化地翻译为「").append(settings.targetLang.promptName).append("（").append(settings.targetLang.englishName).append("）」，严禁保留原语言或混杂其他语种。\n")
-                append("请严格输出 JSON 对象，格式为：{\"items\":[{\"index\":1,\"translated\":\"译文\"}]}，保持 index 与输入一一对应，不要输出任何额外解释。\n")
-                append("若本页对白中出现疑似人名、角色称呼或专有名词，可在顶层追加可选数组 \"names\":[{\"original\":\"原文\",\"translated\":\"译名\"}]（每页最多 8 个，没有则省略）。")
+                append("你是专业漫画对白翻译助手。用户输入为本页按").append(orderHint).append("编号的扁平 JSON 对象，每个数字键对应一个独立气泡。\n")
+                append("【目标语言绝对锁定】：必须将每个键对应的原文准确、自然、口语化地翻译为「").append(settings.targetLang.promptName).append("（").append(settings.targetLang.englishName).append("）」，严禁保留原语言或混杂其他语种。\n")
+                append("【严格一一对应】：仅输出与输入键名完全一致的扁平 JSON 对象，例如 {\"1\":\"译文1\",\"2\":\"译文2\"}；每个键只放该气泡自己的译文，严禁把多条气泡合并塞进同一个键，严禁增删键名或输出任何额外解释，对白内引号请使用「」。")
                 append(glossary)
             }
             val userPayload = buildJsonObject {
-                put("target_lang", "${settings.targetLang.englishName} (${settings.targetLang.promptName})")
-                put("items", buildJsonArray {
-                    regions.forEach { r ->
-                        add(buildJsonObject {
-                            put("index", r.index)
-                            put("kind", r.kind)
-                            put("original", r.text)
-                        })
-                    }
-                })
+                regions.forEach { r -> put(r.index.toString(), r.text) }
             }.toString()
             buildJsonObject {
                 put("model", modelName)
@@ -1549,7 +1539,8 @@ object AiTranslateClient {
         val parsed = if (parsedOcr.items.isNotEmpty() || parsedOcr.looksMalformed) {
             parsedOcr.items
         } else {
-            parseTranslationItems(rawLlmText, preserveExplicitIndex = true, allowPlainLineFallback = true)
+            // CONSTRAINT: 多气泡页禁用纯文本整段兜底，避免未分段的整坨译文被全部塞进 #1 气泡。
+            parseTranslationItems(rawLlmText, preserveExplicitIndex = true, allowPlainLineFallback = regions.size == 1)
         }
         val byIndex = parsed.associateBy { it.index }
         val allowPositionalFallback = parsed.size == regions.size
@@ -1806,18 +1797,20 @@ object AiTranslateClient {
         val withoutThink = if (alreadySplitThink) raw else splitThinkTags(raw).second
         val candidate = stripFirstCodeFence(withoutThink)
         val flatResult = parseFlatNumberedJsonCandidate(candidate, validIndices)
-        val items = if (flatResult.map.isEmpty()) {
+        val recoveredFlat = recoverCollapsedSingleBubble(flatResult.map, validIndices)
+        val items = if (recoveredFlat.isEmpty()) {
             parseJsonItemsArray(candidate, cropRect = null, preserveExplicitIndex = true).orEmpty()
         } else {
             emptyList()
         }
-        val flatMatched = flatResult.map.isNotEmpty() && (validIndices == null || flatResult.map.keys.any { it in validIndices })
+        val collapsedSingle = isCollapsedSingleBubbleMap(recoveredFlat, validIndices)
+        val flatMatched = !collapsedSingle && recoveredFlat.isNotEmpty() && (validIndices == null || recoveredFlat.keys.any { it in validIndices })
         val itemsMatched = items.isNotEmpty() && (validIndices == null || items.any { it.index in validIndices })
         val hasUsable = flatMatched || itemsMatched
-        val looksMalformed = !hasUsable && isLikelyMalformedJsonCandidate(candidate)
-        val hasClosedObject = if (flatResult.map.isNotEmpty()) flatResult.hasClosedObject else (items.isNotEmpty())
+        val looksMalformed = !hasUsable && (collapsedSingle || isLikelyMalformedJsonCandidate(candidate))
+        val hasClosedObject = if (recoveredFlat.isNotEmpty()) flatResult.hasClosedObject else (items.isNotEmpty())
         return ParsedOcrTranslation(
-            flatMap = flatResult.map,
+            flatMap = if (collapsedSingle) emptyMap() else recoveredFlat,
             items = items,
             looksMalformed = looksMalformed,
             hasClosedObject = hasClosedObject,
@@ -1867,7 +1860,104 @@ object AiTranslateClient {
         }
         val tolerant = parseTolerantNumberedJsonMap(candidate)
         val hasClose = objStart >= 0 && objEnd > objStart
-        return FlatParseResult(recoverEmbeddedNumberedPairs(tolerant, validIndices), hasClosedObject = hasClose)
+        if (tolerant.isNotEmpty()) {
+            return FlatParseResult(recoverEmbeddedNumberedPairs(tolerant, validIndices), hasClosedObject = hasClose)
+        }
+        val numberedLines = parseNumberedLinesMap(candidate, validIndices)
+        return FlatParseResult(
+            numberedLines,
+            hasClosedObject = numberedLines.isNotEmpty() && (validIndices == null || numberedLines.size >= validIndices.size),
+        )
+    }
+
+    /** 线性解析 `1. ...` / `1: ...` / `[1] ...` / `【1】...` 编号行，供模型忽略 JSON 时按气泡精准还原。 */
+    internal fun parseNumberedLinesMap(text: String, validIndices: Set<Int>? = null): Map<Int, String> {
+        if (text.isBlank()) return emptyMap()
+        val out = LinkedHashMap<Int, String>()
+        var currentKey: Int? = null
+        val currentBuf = StringBuilder()
+        fun flush() {
+            val k = currentKey ?: return
+            val value = currentBuf.toString().trim()
+            if (k > 0 && value.isNotEmpty() && k !in out && (validIndices == null || k in validIndices)) {
+                out[k] = value
+            }
+            currentKey = null
+            currentBuf.setLength(0)
+        }
+        text.lineSequence().forEach { rawLine ->
+            val line = rawLine.trim()
+            if (line.isEmpty()) return@forEach
+            val parsed = parseNumberedLinePrefix(line)
+            if (parsed != null && (validIndices == null || parsed.first in validIndices)) {
+                flush()
+                currentKey = parsed.first
+                currentBuf.append(parsed.second)
+            } else if (currentKey != null) {
+                if (currentBuf.isNotEmpty()) currentBuf.append('\n')
+                currentBuf.append(line)
+            }
+        }
+        flush()
+        return out
+    }
+
+    private fun parseNumberedLinePrefix(line: String): Pair<Int, String>? {
+        val n = line.length
+        var i = 0
+        val bracketClose = when {
+            i < n && line[i] == '[' -> { i++; ']' }
+            i < n && line[i] == '【' -> { i++; '】' }
+            i < n && line[i] == '(' -> { i++; ')' }
+            i < n && line[i] == '（' -> { i++; '）' }
+            else -> null
+        }
+        val numStart = i
+        var acc = 0L
+        while (i < n && line[i] in '0'..'9') {
+            acc = acc * 10L + (line[i] - '0')
+            if (acc > Int.MAX_VALUE) return null
+            i++
+        }
+        if (i == numStart || acc <= 0L) return null
+        if (bracketClose != null) {
+            if (i >= n || line[i] != bracketClose) return null
+            i++
+            if (i < n && isNumberedPrefixSep(line[i])) i++
+        } else {
+            if (i >= n || !isNumberedPrefixSep(line[i])) return null
+            i++
+        }
+        val rest = line.substring(i).trim()
+        if (rest.isEmpty()) return null
+        return acc.toInt() to rest
+    }
+
+    private fun isNumberedPrefixSep(c: Char): Boolean =
+        c == '.' || c == '、' || c == ':' || c == '：' || c == ')' || c == '）'
+
+    /** 若多气泡请求被模型合并塞进单一键，先尝试按内嵌编号行或等量换行无损拆回各气泡。 */
+    private fun recoverCollapsedSingleBubble(map: Map<Int, String>, validIndices: Set<Int>?): Map<Int, String> {
+        if (validIndices == null || validIndices.size < 2 || map.size != 1) return map
+        val (onlyKey, rawValue) = map.entries.first()
+        if (onlyKey !in validIndices || !rawValue.contains('\n')) return map
+        val byNumbers = parseNumberedLinesMap(rawValue, validIndices)
+        if (byNumbers.size >= 2) return byNumbers
+        val lines = rawValue.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
+        if (lines.size == validIndices.size) {
+            val ordered = validIndices.sorted()
+            val out = LinkedHashMap<Int, String>(ordered.size)
+            ordered.forEachIndexed { idx, key -> out[key] = lines[idx] }
+            return out
+        }
+        return map
+    }
+
+    private fun isCollapsedSingleBubbleMap(map: Map<Int, String>, validIndices: Set<Int>?): Boolean {
+        if (validIndices == null || validIndices.size < 2 || map.size != 1) return false
+        val value = map.values.first()
+        val nonEmptyLines = value.lineSequence().count { it.isNotBlank() }
+        return nonEmptyLines >= 2
     }
 
     /**

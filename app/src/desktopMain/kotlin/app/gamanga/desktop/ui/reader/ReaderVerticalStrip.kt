@@ -965,7 +965,7 @@ internal fun ReaderVerticalStrip(
                                 )
                                 Spacer(Modifier.height(2.dp))
                                 Button(onClick = onReturnToShelf) {
-                                    Text("返回书架")
+                                    Text("返回主界面")
                                 }
                             }
                         }

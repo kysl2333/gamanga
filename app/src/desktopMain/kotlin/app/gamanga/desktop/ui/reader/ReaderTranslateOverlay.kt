@@ -2208,6 +2208,7 @@ private fun DualViewTab(
 ) {
     val reduceMotion = LocalReduceMotion.current
     val shape = RoundedCornerShape(8.dp)
+    val selectedBorder = if (selected && Tokens.Color.IsDark) Color(0x2EFFFFFF) else Color.Transparent
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val bgState = rememberPacedColorState(
@@ -2224,6 +2225,7 @@ private fun DualViewTab(
             .height(26.dp)
             .clip(shape)
             .drawBehind { drawRect(bgState.value) }
+            .then(if (selected && Tokens.Color.IsDark) Modifier.border(1.dp, selectedBorder, shape) else Modifier)
             .hoverable(interaction)
             .clickable(onClick = onClick)
             .padding(horizontal = 6.dp),
@@ -3348,6 +3350,7 @@ private fun AiSegmentOption(
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val shape = RoundedCornerShape(8.dp)
+    val selectedBorder = if (selected && Tokens.Color.IsDark) Color(0x2EFFFFFF) else Color.Transparent
     val bgState = rememberPacedColorState(
         targetValue = when {
             selected -> Tokens.Color.Accent
@@ -3371,6 +3374,7 @@ private fun AiSegmentOption(
             .height(28.dp)
             .clip(shape)
             .drawBehind { drawRect(bgState.value) }
+            .then(if (selected && Tokens.Color.IsDark) Modifier.border(1.dp, selectedBorder, shape) else Modifier)
             .hoverable(interaction)
             .primaryPress(onClick)
             .padding(horizontal = 4.dp),

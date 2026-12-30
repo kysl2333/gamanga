@@ -485,4 +485,37 @@ class ChapterRefreshPolicyTest {
         assertEquals(1, merged.size)
         assertEquals(2, merged.single().addedCount)
     }
+
+    @Test
+    fun `local only shelf reports no remote targets instead of empty shelf or protected source`() = runBlocking {
+        val r = repo()
+        r.importFromSource(SourceId.LOCAL, SourceManga("local-1", "本地漫画"), chapters(3))
+        withTimeout(2_000) { r.shelfItems.first { it.size == 1 } }
+
+        val pureLocalRes = ChapterRefresh.run(
+            repository = r,
+            reason = "纯本地模式局域网书架刷新",
+            onlySources = SourceId.SELF_HOSTED_IDS.toSet(),
+        )
+        assertTrue(pureLocalRes.noRemoteTargets)
+        assertEquals("当前书架暂无可刷新的在线或自建漫画", pureLocalRes.message)
+
+        val normalRes = ChapterRefresh.run(r, "书架手动刷新")
+        assertTrue(normalRes.noRemoteTargets)
+        assertEquals("当前书架暂无可刷新的在线或自建漫画", normalRes.message)
+    }
+
+    @Test
+    fun `mixed shelf does not count local comics as skipped protected sources`() = runBlocking {
+        val r = repo()
+        r.importFromSource(SourceId.LOCAL, SourceManga("local-1", "本地漫画"), chapters(3))
+        val komgaId = r.importFromSource(SourceId.KOMGA, SourceManga("kg-1", "自建漫画"), chapters(2))
+        withTimeout(2_000) { r.shelfItems.first { it.size == 2 } }
+        ChapterRefresh.clear(r, komgaId)
+
+        val res = ChapterRefresh.run(r, "书架手动刷新") { adapter(SourceId.KOMGA) { chapters(3) } }
+        assertEquals(0, res.skipped)
+        assertEquals(1, res.updated)
+        assertEquals("有 1 部漫画更新了章节", res.message)
+    }
 }

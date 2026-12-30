@@ -862,7 +862,11 @@ internal fun SettingsSegmented(label: String, selected: Boolean, onClick: () -> 
             .drawBehind { drawRect(bgState.value) }
             .border(
                 1.dp,
-                if (selected) Color.Transparent else Tokens.Color.BorderHairline,
+                when {
+                    selected && Tokens.Color.IsDark -> Color(0x2EFFFFFF)
+                    selected -> Color.Transparent
+                    else -> Tokens.Color.BorderHairline
+                },
                 shape,
             )
             .hoverable(interaction)

@@ -537,6 +537,13 @@ fun BookshelfScreen(
                     hasCategories = categories.isNotEmpty(),
                     inlineBarVisible = inlineCategoryBarVisible,
                 )
+                val canRefreshChapters = remember(all, pureLocalMode) {
+                    if (pureLocalMode) {
+                        all.any { it.entry.source in SourceId.SELF_HOSTED_IDS }
+                    } else {
+                        all.any { !it.entry.source.isLocal }
+                    }
+                }
                 Box(Modifier.fillMaxSize()) {
                     ShelfGrid(
                     gridState = gridState,
@@ -548,19 +555,23 @@ fun BookshelfScreen(
                     // 每本书的新章节数（卡片右上角绿点）+ 标题旁刷新按钮的状态
                     chapterUpdates = chapterUpdates,
                     refreshing = refreshing,
-                    onRefreshChapters = {
-                        scope.launch {
-                            val found = if (pureLocalMode) {
-                                ChapterRefresh.run(
-                                    repository = repository,
-                                    reason = "纯本地模式局域网书架刷新",
-                                    onlySources = SourceId.SELF_HOSTED_IDS.toSet(),
-                                )
-                            } else {
-                                ChapterRefresh.run(repository, "书架手动刷新")
+                    onRefreshChapters = if (canRefreshChapters) {
+                        {
+                            scope.launch {
+                                val found = if (pureLocalMode) {
+                                    ChapterRefresh.run(
+                                        repository = repository,
+                                        reason = "纯本地模式局域网书架刷新",
+                                        onlySources = SourceId.SELF_HOSTED_IDS.toSet(),
+                                    )
+                                } else {
+                                    ChapterRefresh.run(repository, "书架手动刷新")
+                                }
+                                coverHint = found.message
                             }
-                            coverHint = found.message
                         }
+                    } else {
+                        null
                     },
                     modifier = Modifier
                         .fillMaxSize()
@@ -1277,7 +1288,7 @@ private fun ShelfGrid(
     /** 本地漫画 id → 新章节数（0/缺省 = 没有更新）。 */
     chapterUpdates: Map<String, Int>,
     refreshing: Boolean,
-    onRefreshChapters: () -> Unit,
+    onRefreshChapters: (() -> Unit)?,
     modifier: Modifier = Modifier,
     fixedColumns: Int? = null,
     fixedEndPadding: Dp? = null,

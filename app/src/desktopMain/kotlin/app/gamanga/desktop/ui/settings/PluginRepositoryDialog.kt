@@ -1,9 +1,12 @@
 package app.gamanga.desktop.ui.settings
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -11,13 +14,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -25,6 +29,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -78,6 +83,43 @@ private fun openExternalDiscussionsUrl(url: String) {
     Desktop.getDesktop().browse(URI(url))
 }
 
+private enum class RepoFilterTab(val id: String, val label: String) {
+    ALL("all", "全部"),
+    DEDICATED("dedicated", "专用插件"),
+    MANGA("manga", "漫画"),
+    GALLERY("gallery", "图库"),
+    NSFW("nsfw", "NSFW"),
+}
+
+private val RepoTabChipShape = RoundedCornerShape(8.dp)
+private val FormTagBoxShape = RoundedCornerShape(6.dp)
+
+@Composable
+private fun PluginFormTagBox(
+    label: String,
+    borderColor: Color = Tokens.Color.BorderHairline,
+    textColor: Color = Tokens.Color.TextSecondary,
+    bgColor: Color = Color.Transparent,
+) {
+    Box(
+        Modifier
+            .clip(FormTagBoxShape)
+            .background(bgColor)
+            .border(1.dp, borderColor, FormTagBoxShape)
+            .padding(horizontal = 6.dp, vertical = 2.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        MixText(
+            text = label,
+            color = textColor,
+            fontSize = 10.5.sp,
+            style = Tokens.Type.Micro.copy(weight = FontWeight.Medium).toTextStyle(),
+            maxLines = 1,
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun PluginRepositoryDialog(
     installedVersions: Map<String, String>,
@@ -340,45 +382,127 @@ internal fun PluginRepositoryDialog(
                 }
             }
 
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 120.dp, max = 360.dp)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                if (loading && entries.isEmpty()) {
-                    Box(
-                        Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(Tokens.Radius.PanelCard))
-                            .background(Tokens.Color.PanelCard)
-                            .padding(horizontal = 16.dp, vertical = 24.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        SmoothLoadingArc(
-                            size = 20.dp,
-                            strokeWidth = 2.dp,
-                            color = Tokens.Color.Indicator,
-                        )
+            var selectedTab by remember(entries) { mutableStateOf(RepoFilterTab.ALL) }
+            val visibleTabs = remember(entries) {
+                var dedicatedCount = 0
+                var mangaCount = 0
+                var galleryCount = 0
+                var nsfwCount = 0
+                for (entry in entries) {
+                    if (entry.isDedicated) dedicatedCount++
+                    when (entry.category) {
+                        "漫画" -> mangaCount++
+                        "图库" -> galleryCount++
                     }
-                } else if (entries.isEmpty()) {
-                    Box(
-                        Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(Tokens.Radius.PanelCard))
-                            .background(Tokens.Color.PanelCard)
-                            .padding(horizontal = 16.dp, vertical = 20.dp),
-                    ) {
-                        MixText(
-                            text = if (hasFetched) "该索引未包含可安装的合法插件条目。" else "输入仓库索引地址并点击「拉取列表」查看可用插件。",
-                            color = Tokens.Color.TextTertiary,
-                            fontSize = 12.sp,
-                        )
+                    if (entry.nsfw) nsfwCount++
+                }
+                buildList {
+                    add(RepoFilterTab.ALL to entries.size)
+                    add(RepoFilterTab.DEDICATED to dedicatedCount)
+                    if (mangaCount > 0) add(RepoFilterTab.MANGA to mangaCount)
+                    if (galleryCount > 0) add(RepoFilterTab.GALLERY to galleryCount)
+                    if (nsfwCount > 0) add(RepoFilterTab.NSFW to nsfwCount)
+                }
+            }
+            val filteredEntries = remember(entries, selectedTab) {
+                when (selectedTab) {
+                    RepoFilterTab.ALL -> entries
+                    RepoFilterTab.DEDICATED -> entries.filter { it.isDedicated }
+                    RepoFilterTab.MANGA -> entries.filter { it.category == "漫画" }
+                    RepoFilterTab.GALLERY -> entries.filter { it.category == "图库" }
+                    RepoFilterTab.NSFW -> entries.filter { it.nsfw }
+                }
+            }
+
+            if (entries.isNotEmpty()) {
+                FlowRow(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    visibleTabs.forEach { (tab, count) ->
+                        val active = selectedTab == tab
+                        val chipBg = if (active) Tokens.Color.Accent else Tokens.Color.PanelCard
+                        val chipFg = if (active) Tokens.Color.OnAccent else Tokens.Color.TextSecondary
+                        val chipBorder = if (active && Tokens.Color.IsDark) Color(0x2EFFFFFF) else Tokens.Color.BorderHairline
+                        Box(
+                            Modifier
+                                .testTag("plugin-repo-tab-${tab.id}")
+                                .clip(RepoTabChipShape)
+                                .background(chipBg)
+                                .border(1.dp, chipBorder, RepoTabChipShape)
+                                .primaryPress { selectedTab = tab }
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            MixText(
+                                text = "${tab.label} ($count)",
+                                color = chipFg,
+                                fontSize = 11.5.sp,
+                                style = Tokens.Type.Micro.copy(
+                                    weight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                ).toTextStyle(),
+                                maxLines = 1,
+                            )
+                        }
                     }
-                } else {
-                    entries.forEach { entry ->
-                        key(entry.key) {
+                }
+            }
+
+            if (loading && entries.isEmpty()) {
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 120.dp)
+                        .clip(RoundedCornerShape(Tokens.Radius.PanelCard))
+                        .background(Tokens.Color.PanelCard)
+                        .padding(horizontal = 16.dp, vertical = 24.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    SmoothLoadingArc(
+                        size = 20.dp,
+                        strokeWidth = 2.dp,
+                        color = Tokens.Color.Indicator,
+                    )
+                }
+            } else if (entries.isEmpty()) {
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 120.dp)
+                        .clip(RoundedCornerShape(Tokens.Radius.PanelCard))
+                        .background(Tokens.Color.PanelCard)
+                        .padding(horizontal = 16.dp, vertical = 20.dp),
+                ) {
+                    MixText(
+                        text = if (hasFetched) "该索引未包含可安装的合法插件条目。" else "输入仓库索引地址并点击「拉取列表」查看可用插件。",
+                        color = Tokens.Color.TextTertiary,
+                        fontSize = 12.sp,
+                    )
+                }
+            } else if (filteredEntries.isEmpty()) {
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 120.dp)
+                        .clip(RoundedCornerShape(Tokens.Radius.PanelCard))
+                        .background(Tokens.Color.PanelCard)
+                        .padding(horizontal = 16.dp, vertical = 20.dp),
+                ) {
+                    MixText(
+                        text = "当前标签「${selectedTab.label}」下暂无插件条目。",
+                        color = Tokens.Color.TextTertiary,
+                        fontSize = 12.sp,
+                    )
+                }
+            } else {
+                LazyColumn(
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 120.dp, max = 360.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(filteredEntries, key = { it.key }) { entry ->
                         val installedVer = installedVersions[entry.key]
                         val isBusy = entry.key in installingKeys
                         Row(
@@ -418,6 +542,52 @@ internal fun PluginRepositoryDialog(
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
                                     )
+                                }
+                                val formBadges = remember(entry) {
+                                    val seen = LinkedHashSet<String>()
+                                    buildList {
+                                        if (entry.isDedicated && seen.add("专用")) add("专用" to "dedicated")
+                                        if (entry.category.isNotBlank() && seen.add(entry.category)) add(entry.category to "normal")
+                                        entry.languages.forEach { lang ->
+                                            if (seen.add(lang)) add(lang to "lang")
+                                        }
+                                        if (entry.requiresBrowser && seen.add("需浏览器")) add("需浏览器" to "warn")
+                                        if (entry.requiresLogin && seen.add("需登录")) add("需登录" to "warn")
+                                        if (entry.nsfw && seen.add("NSFW")) add("NSFW" to "danger")
+                                        entry.tags.forEach { rawTag ->
+                                            if (seen.add(rawTag)) add(rawTag to "normal")
+                                        }
+                                    }
+                                }
+                                if (formBadges.isNotEmpty()) {
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                        modifier = Modifier.padding(top = 2.dp),
+                                    ) {
+                                        formBadges.forEach { (label, style) ->
+                                            when (style) {
+                                                "dedicated" -> PluginFormTagBox(
+                                                    label = label,
+                                                    borderColor = Tokens.Color.AccentText.copy(alpha = 0.45f),
+                                                    textColor = Tokens.Color.AccentText,
+                                                    bgColor = Tokens.Color.AccentSoft,
+                                                )
+                                                "danger" -> PluginFormTagBox(
+                                                    label = label,
+                                                    borderColor = Tokens.Color.Danger.copy(alpha = 0.55f),
+                                                    textColor = Tokens.Color.Danger,
+                                                    bgColor = Tokens.Color.DangerSoft,
+                                                )
+                                                "warn" -> PluginFormTagBox(
+                                                    label = label,
+                                                    borderColor = Tokens.Color.Warning.copy(alpha = 0.50f),
+                                                    textColor = Tokens.Color.Warning,
+                                                )
+                                                else -> PluginFormTagBox(label = label)
+                                            }
+                                        }
+                                    }
                                 }
                                 val repoMeta = buildString {
                                     append("标识：${entry.key}")
@@ -467,7 +637,6 @@ internal fun PluginRepositoryDialog(
                                     fontSize = 12.sp,
                                 )
                             }
-                        }
                         }
                     }
                 }

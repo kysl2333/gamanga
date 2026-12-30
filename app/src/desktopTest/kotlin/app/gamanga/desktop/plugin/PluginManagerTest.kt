@@ -1049,4 +1049,51 @@ class PluginManagerTest {
             engine.closeAll()
         }
     }
+
+    @Test
+    fun `parseRepositoryIndex extracts dedicated flag and form metadata badges cleanly`() {
+        val rawIndex = """
+            [
+              {
+                "key": "g_sample_multi",
+                "name": "Sample Multi",
+                "version": "1.2.0",
+                "fileName": "g-sample-multi.js",
+                "category": "manga",
+                "languages": ["zh-cn", "en", "multi"],
+                "requiresBrowser": true,
+                "requiresLogin": false,
+                "nsfw": false,
+                "dedicated": true,
+                "tags": ["官方API", "多语言"]
+              },
+              {
+                "key": "legacy_gallery",
+                "name": "Legacy Gallery",
+                "version": "1.0.0",
+                "fileName": "legacy_gallery.js",
+                "type": "gallery",
+                "lang": "ja",
+                "tags": ["NSFW", "login"]
+              }
+            ]
+        """.trimIndent()
+        val parsed = PluginManagerEngine.parseRepositoryIndex(rawIndex, "https://example.com/index.json")
+        assertEquals(2, parsed.size)
+
+        val first = parsed[0]
+        assertTrue(first.isDedicated)
+        assertEquals("漫画", first.category)
+        assertEquals(listOf("CN", "EN", "多语言"), first.languages)
+        assertTrue(first.requiresBrowser)
+        assertFalse(first.requiresLogin)
+        assertFalse(first.nsfw)
+
+        val second = parsed[1]
+        assertFalse(second.isDedicated)
+        assertEquals("图库", second.category)
+        assertEquals(listOf("JP"), second.languages)
+        assertTrue(second.nsfw)
+        assertTrue(second.requiresLogin)
+    }
 }

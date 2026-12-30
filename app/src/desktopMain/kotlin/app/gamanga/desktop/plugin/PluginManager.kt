@@ -103,7 +103,7 @@ data class PluginSettingsSnapshot(
     val values: Map<String, String>,
 )
 
-/** 兼容 Venera 生态 `index.json` 的远程仓库插件条目。 */
+/** 兼容 Venera 生态 `index.json` 的远程仓库插件条目（支持扩展形态、语言、浏览器/登录与专用标识）。 */
 data class PluginRepositoryEntry(
     val key: String,
     val name: String,
@@ -113,6 +113,13 @@ data class PluginRepositoryEntry(
     val resolvedScriptUrl: String,
     val sha256: String? = null,
     val updatedAt: String? = null,
+    val category: String = "",
+    val languages: List<String> = emptyList(),
+    val nsfw: Boolean = false,
+    val requiresBrowser: Boolean = false,
+    val requiresLogin: Boolean = false,
+    val isDedicated: Boolean = false,
+    val tags: List<String> = emptyList(),
 )
 
 /** 远端文本下载响应（含最终落地 URL，用于解析相对脚本路径）。 */
@@ -1522,6 +1529,7 @@ class PluginManagerEngine(
                     AppLog.w("PluginManager", "仓库索引条目「$key」包含非法 sha256 格式，已忽略校验字段")
                 }
                 val updatedAt = extractEntryUpdatedDate(obj)
+                val meta = extractEntryFormMetadata(obj, key, fileName)
 
                 val ref = rawUrl.ifEmpty { fileName }
                 if (ref.isEmpty()) continue
@@ -1544,6 +1552,13 @@ class PluginManagerEngine(
                         resolvedScriptUrl = resolvedUri.toString(),
                         sha256 = sha256,
                         updatedAt = updatedAt,
+                        category = meta.category,
+                        languages = meta.languages,
+                        nsfw = meta.nsfw,
+                        requiresBrowser = meta.requiresBrowser,
+                        requiresLogin = meta.requiresLogin,
+                        isDedicated = meta.isDedicated,
+                        tags = meta.tags,
                     ),
                 )
             }
@@ -1563,6 +1578,108 @@ class PluginManagerEngine(
             if (y !in 1970..2100) return null
             val validated = runCatching { java.time.LocalDate.of(y, mo, d) }.getOrNull() ?: return null
             return validated.toString()
+        }
+
+        private data class EntryFormMeta(
+            val category: String,
+            val languages: List<String>,
+            val nsfw: Boolean,
+            val requiresBrowser: Boolean,
+            val requiresLogin: Boolean,
+            val isDedicated: Boolean,
+            val tags: List<String>,
+        )
+
+        private fun readBoolField(obj: JsonObject, vararg keys: String): Boolean? {
+            for (k in keys) {
+                val prim = obj[k] as? kotlinx.serialization.json.JsonPrimitive ?: continue
+                val raw = prim.contentOrNull?.trim()?.lowercase() ?: continue
+                if (raw == "true" || raw == "1" || raw == "yes") return true
+                if (raw == "false" || raw == "0" || raw == "no") return false
+            }
+            return null
+        }
+
+        private fun readStringListField(obj: JsonObject, vararg keys: String): List<String> {
+            for (k in keys) {
+                val el = obj[k] ?: continue
+                when (el) {
+                    is JsonArray -> {
+                        val list = el.mapNotNull { item ->
+                            (item as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                        }
+                        if (list.isNotEmpty()) return list
+                    }
+                    is kotlinx.serialization.json.JsonPrimitive -> {
+                        val raw = el.contentOrNull?.trim().orEmpty()
+                        if (raw.isNotEmpty()) {
+                            return raw.split(',', '|', ';', '、').map { it.trim() }.filter { it.isNotEmpty() }
+                        }
+                    }
+                    else -> Unit
+                }
+            }
+            return emptyList()
+        }
+
+        private fun normalizeLanguageBadge(raw: String): String = when (raw.trim().lowercase()) {
+            "zh", "zh-cn", "zh_cn", "zh-hans", "cn", "chs", "sc", "中文", "简中", "简体中文" -> "CN"
+            "zh-tw", "zh_tw", "zh-hk", "zh-hant", "tw", "hk", "cht", "tc", "繁中", "繁体中文" -> "TW"
+            "ja", "jp", "ja-jp", "日文", "日语" -> "JP"
+            "en", "en-us", "en-gb", "英文", "英语" -> "EN"
+            "ko", "kr", "ko-kr", "韩文", "韩语" -> "KR"
+            "multi", "all", "multilingual", "多语言", "多语" -> "多语言"
+            else -> raw.trim().uppercase().take(8)
+        }
+
+        private fun normalizeCategoryBadge(raw: String?): String = when (raw?.trim()?.lowercase().orEmpty()) {
+            "" -> ""
+            "manga", "comic", "comics", "漫画", "漫站" -> "漫画"
+            "gallery", "image", "images", "illust", "doujin", "图库", "画廊", "图站" -> "图库"
+            else -> raw?.trim()?.take(8).orEmpty()
+        }
+
+        private fun extractEntryFormMetadata(obj: JsonObject, key: String, fileName: String): EntryFormMeta {
+            val rawCategory = listOf("category", "type", "contentType", "content_type", "kind")
+                .firstNotNullOfOrNull { k -> (obj[k] as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() } }
+            val category = normalizeCategoryBadge(rawCategory)
+            val languages = readStringListField(obj, "languages", "lang", "language", "locales")
+                .map(::normalizeLanguageBadge)
+                .filter { it.isNotEmpty() }
+                .distinct()
+                .take(4)
+            val rawTags = readStringListField(obj, "tags", "badges", "labels").distinct().take(8)
+            val lowerTags = rawTags.map { it.lowercase() }.toSet()
+            val nsfw = readBoolField(obj, "nsfw", "isNsfw", "r18", "adult")
+                ?: (lowerTags.any { it == "nsfw" || it == "r18" || it == "18+" })
+            val requiresBrowser = readBoolField(obj, "requiresBrowser", "needBrowser", "browser", "webview", "requiresWebview")
+                ?: (lowerTags.any { it == "browser" || it == "webview" || it == "需浏览器" })
+            val requiresLogin = readBoolField(obj, "requiresLogin", "needLogin", "login", "requiresAccount", "account")
+                ?: (lowerTags.any { it == "login" || it == "需登录" })
+            val formatRaw = listOf("format", "spec", "edition", "tier")
+                .firstNotNullOfOrNull { k -> (obj[k] as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull?.trim()?.lowercase() }
+            val isDedicated = readBoolField(obj, "dedicated", "isDedicated", "gamangaNative", "native", "official")
+                ?: (formatRaw in setOf("gamanga", "dedicated", "native") ||
+                    key.startsWith("g_") ||
+                    fileName.lowercase().startsWith("g-") ||
+                    lowerTags.any { it == "dedicated" || it == "gamanga" || it == "专用" || it == "专用插件" })
+            val promotedTags = setOf(
+                "nsfw", "r18", "18+",
+                "dedicated", "gamanga", "专用", "专用插件",
+                "browser", "webview", "需浏览器",
+                "login", "需登录",
+                "manga", "comic", "comics", "漫画", "漫站",
+                "gallery", "image", "images", "illust", "doujin", "图库", "画廊", "图站",
+            )
+            return EntryFormMeta(
+                category = category,
+                languages = languages,
+                nsfw = nsfw,
+                requiresBrowser = requiresBrowser,
+                requiresLogin = requiresLogin,
+                isDedicated = isDedicated,
+                tags = rawTags.filter { it.lowercase() !in promotedTags },
+            )
         }
 
         private fun extractEntryUpdatedDate(obj: JsonObject): String? {

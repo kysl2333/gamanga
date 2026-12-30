@@ -149,6 +149,10 @@ internal object DiscoverSession {
     var lockedRandomWalkSeed: Int by mutableIntStateOf(0)
     var lockedRandomWalkEntries: List<RandomWalkEntry> by mutableStateOf(emptyList())
     val selectedTabBySource = mutableStateMapOf<SourceId, String>()
+    val selectedFiltersByTab = mutableStateMapOf<String, Map<String, String>>()
+    val selectedCategoryBySource = mutableStateMapOf<SourceId, Pair<String, String?>>()
+    val selectedCategoryOptionsBySource = mutableStateMapOf<SourceId, Map<Int, String>>()
+    val selectedRankingBySource = mutableStateMapOf<SourceId, String>()
     val overviewCache = mutableStateMapOf<SourceId, DiscoverLoadState>()
     val tabCache = mutableStateMapOf<String, DiscoverLoadState>()
     val overviewSeqBySource = mutableMapOf<SourceId, Int>()
@@ -199,6 +203,10 @@ internal object DiscoverSession {
         overviewSeqBySource[sourceId] == seq
     }
 
+    fun invalidateSource(sourceId: SourceId) {
+        clearSource(sourceId)
+    }
+
     fun finishOverviewSeq(sourceId: SourceId, seq: Int) {
         synchronized(overviewStateLock) {
             if (overviewSeqBySource[sourceId] == seq) {
@@ -245,12 +253,16 @@ internal object DiscoverSession {
     }
 
     fun clearSource(sourceId: SourceId) {
-        overviewSeqBySource[sourceId] = (overviewSeqBySource[sourceId] ?: 0) + 1
-        overviewCache.remove(sourceId)
+        synchronized(overviewStateLock) {
+            overviewSeqBySource[sourceId] = (overviewSeqBySource[sourceId] ?: 0) + 1
+            overviewCache.remove(sourceId)
+            overviewInFlight.remove(sourceId)
+        }
         val prefix = "${sourceId.raw}|"
         tabSeqByKey.keys.filter { it.startsWith(prefix) }.forEach { key ->
             tabSeqByKey[key] = (tabSeqByKey[key] ?: 0) + 1
         }
+        tabInFlight.removeAll { it.startsWith(prefix) }
         tabCache.keys.filter { it.startsWith(prefix) }.forEach { tabCache.remove(it) }
     }
 
@@ -2115,36 +2127,74 @@ private fun SingleSourceDiscoverContent(
         schema.tabs.firstOrNull { it.id == activeTabId }
     }
 
+    val filterSessionKey = "${adapter.id.raw}|$activeTabId"
     val filterValues = remember(adapter.id, activeTabId) {
+        val saved = DiscoverSession.selectedFiltersByTab[filterSessionKey].orEmpty()
         mutableStateMapOf<String, String>().apply {
             activeTab?.filters?.forEach { f ->
-                put(f.key, f.defaultValue.ifEmpty { f.options.firstOrNull()?.value.orEmpty() })
+                val savedVal = saved[f.key]?.takeIf { v -> f.options.any { it.value == v } }
+                put(f.key, savedVal ?: f.defaultValue.ifEmpty { f.options.firstOrNull()?.value.orEmpty() })
             }
         }
     }
 
     val categorySchema: SourceDiscoverCategorySchema? = schema.category
+    val initialCategorySelection = remember(adapter.id, categorySchema) {
+        val saved = DiscoverSession.selectedCategoryBySource[adapter.id]
+        val validSaved = saved?.takeIf { (name, param) ->
+            categorySchema?.parts?.any { part ->
+                part.categories.indices.any { idx ->
+                    part.categories[idx] == name &&
+                        part.categoryParams.getOrNull(idx)?.takeIf { it.isNotBlank() } == param
+                }
+            } == true
+        }
+        validSaved ?: (
+            categorySchema?.parts?.firstOrNull()?.categories?.firstOrNull().orEmpty() to
+                categorySchema?.parts?.firstOrNull()?.categoryParams?.firstOrNull()?.takeIf { it.isNotBlank() }
+            )
+    }
     var selectedCategoryName by remember(adapter.id) {
-        mutableStateOf(
-            categorySchema?.parts?.firstOrNull()?.categories?.firstOrNull().orEmpty(),
-        )
+        mutableStateOf(initialCategorySelection.first)
     }
     var selectedCategoryParam by remember(adapter.id) {
-        mutableStateOf(
-            categorySchema?.parts?.firstOrNull()?.categoryParams?.firstOrNull()?.takeIf { it.isNotBlank() },
-        )
+        mutableStateOf(initialCategorySelection.second)
     }
 
     val categoryOptionValues = remember(adapter.id) {
+        val saved = DiscoverSession.selectedCategoryOptionsBySource[adapter.id].orEmpty()
         mutableStateMapOf<Int, String>().apply {
             categorySchema?.optionGroups?.forEachIndexed { idx, g ->
-                put(idx, g.options.firstOrNull()?.value.orEmpty())
+                val savedVal = saved[idx]?.takeIf { v -> g.options.any { it.value == v } }
+                put(idx, savedVal ?: g.options.firstOrNull()?.value.orEmpty())
             }
         }
     }
 
     var selectedRankingOption by remember(adapter.id) {
-        mutableStateOf(categorySchema?.rankingOptions?.firstOrNull()?.value.orEmpty())
+        val saved = DiscoverSession.selectedRankingBySource[adapter.id]
+            ?.takeIf { v -> categorySchema?.rankingOptions?.any { it.value == v } == true }
+        mutableStateOf(saved ?: categorySchema?.rankingOptions?.firstOrNull()?.value.orEmpty())
+    }
+
+    LaunchedEffect(adapter.id, categorySchema) {
+        if (categorySchema == null) return@LaunchedEffect
+        if (selectedCategoryName.isBlank()) {
+            selectedCategoryName = initialCategorySelection.first
+            selectedCategoryParam = initialCategorySelection.second
+        }
+        if (categoryOptionValues.isEmpty() && categorySchema.optionGroups.isNotEmpty()) {
+            val saved = DiscoverSession.selectedCategoryOptionsBySource[adapter.id].orEmpty()
+            categorySchema.optionGroups.forEachIndexed { idx, g ->
+                val savedVal = saved[idx]?.takeIf { v -> g.options.any { it.value == v } }
+                categoryOptionValues[idx] = savedVal ?: g.options.firstOrNull()?.value.orEmpty()
+            }
+        }
+        if (selectedRankingOption.isBlank() && categorySchema.rankingOptions.isNotEmpty()) {
+            val saved = DiscoverSession.selectedRankingBySource[adapter.id]
+                ?.takeIf { v -> categorySchema.rankingOptions.any { it.value == v } }
+            selectedRankingOption = saved ?: categorySchema.rankingOptions.firstOrNull()?.value.orEmpty()
+        }
     }
 
     var reloadSeq by remember(adapter.id) { mutableIntStateOf(0) }
@@ -2374,10 +2424,35 @@ private fun SingleSourceDiscoverContent(
                         }
                     }
 
+                    var pluginSettingsSnapshot by remember(adapter.id) {
+                        mutableStateOf<app.gamanga.desktop.plugin.PluginSettingsSnapshot?>(null)
+                    }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
+                        if (adapter.id.isPlugin) {
+                            val pluginKey = adapter.id.pluginKey
+                            if (pluginKey != null) {
+                                SmallIconAction(
+                                    icon = DockIcons.Sliders,
+                                    contentDescription = "插件配置",
+                                    onClick = {
+                                        scope.launch {
+                                            pluginSettingsSnapshot = try {
+                                                withContext(Dispatchers.IO) {
+                                                    app.gamanga.desktop.plugin.PluginManager.getPluginSettings(pluginKey)
+                                                }
+                                            } catch (ce: kotlinx.coroutines.CancellationException) {
+                                                throw ce
+                                            } catch (_: Throwable) {
+                                                null
+                                            }
+                                        }
+                                    },
+                                )
+                            }
+                        }
                         SmallIconAction(
                             icon = DockIcons.Refresh,
                             contentDescription = "刷新当前频道",
@@ -2390,6 +2465,25 @@ private fun SingleSourceDiscoverContent(
                             icon = DockIcons.Globe,
                             contentDescription = "打开原站",
                             onClick = onOpenBrowser,
+                        )
+                    }
+                    pluginSettingsSnapshot?.let { snapshot ->
+                        app.gamanga.desktop.ui.settings.PluginSettingsDialog(
+                            snapshot = snapshot,
+                            onSave = { customBaseUrl, values ->
+                                app.gamanga.desktop.plugin.PluginManager.updatePluginSettings(
+                                    key = snapshot.key,
+                                    customBaseUrl = customBaseUrl,
+                                    values = values,
+                                )
+                                DiscoverSession.invalidateSource(adapter.id)
+                                pluginSettingsSnapshot = null
+                                reloadSeq++
+                            },
+                            onInvokeCallback = { settingKey ->
+                                app.gamanga.desktop.plugin.PluginManager.invokePluginSettingCallback(snapshot.key, settingKey)
+                            },
+                            onDismiss = { pluginSettingsSnapshot = null },
                         )
                     }
                 }
@@ -2407,7 +2501,10 @@ private fun SingleSourceDiscoverContent(
                             DiscoverFilterRow(
                                 filter = filter,
                                 selectedValue = filterValues[filter.key].orEmpty(),
-                                onSelect = { value -> filterValues[filter.key] = value },
+                                onSelect = { value ->
+                                    filterValues[filter.key] = value
+                                    DiscoverSession.selectedFiltersByTab[filterSessionKey] = filterValues.toMap()
+                                },
                             )
                         }
                     }
@@ -2447,6 +2544,7 @@ private fun SingleSourceDiscoverContent(
                                             onClick = {
                                                 selectedCategoryName = catName
                                                 selectedCategoryParam = param
+                                                DiscoverSession.selectedCategoryBySource[adapter.id] = catName to param
                                             },
                                         )
                                     }
@@ -2476,7 +2574,10 @@ private fun SingleSourceDiscoverContent(
                                             DiscoverSubTabChip(
                                                 label = opt.label,
                                                 selected = categoryOptionValues[groupIdx] == opt.value,
-                                                onClick = { categoryOptionValues[groupIdx] = opt.value },
+                                                onClick = {
+                                                    categoryOptionValues[groupIdx] = opt.value
+                                                    DiscoverSession.selectedCategoryOptionsBySource[adapter.id] = categoryOptionValues.toMap()
+                                                },
                                             )
                                         }
                                     }
@@ -2500,7 +2601,10 @@ private fun SingleSourceDiscoverContent(
                                 DiscoverSubTabChip(
                                     label = opt.label,
                                     selected = selectedRankingOption == opt.value,
-                                    onClick = { selectedRankingOption = opt.value },
+                                    onClick = {
+                                        selectedRankingOption = opt.value
+                                        DiscoverSession.selectedRankingBySource[adapter.id] = opt.value
+                                    },
                                 )
                             }
                         }

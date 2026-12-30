@@ -29,6 +29,7 @@ data class ChapterRefreshResult(
     val alreadyRunning: Boolean = false,
     val skipped: Int = 0,
     val skippedSourceNames: List<String> = emptyList(),
+    val noRemoteTargets: Boolean = false,
 ) {
     private val skippedLabel: String
         get() = if (skippedSourceNames.isNotEmpty()) skippedSourceNames.joinToString("/") else "受保护的源"
@@ -36,6 +37,7 @@ data class ChapterRefreshResult(
     val message: String get() {
         val base = when {
             alreadyRunning -> "正在刷新书架"
+            noRemoteTargets -> "当前书架暂无可刷新的在线或自建漫画"
             total == 0 -> "书架暂无漫画"
             skipped >= total -> "已跳过 $skipped 部$skippedLabel（防风控）"
             failed > 0 && updated > 0 -> "有 $updated 部漫画更新，$failed 部未完成刷新"
@@ -169,8 +171,10 @@ object ChapterRefresh {
         val started = currentTimeMillis()
         try {
             val allShelf = repository.shelfItems.value
-            val items = if (onlySources == null) allShelf else allShelf.filter { it.entry.source in onlySources }
-            if (items.isEmpty()) return ChapterRefreshResult(0)
+            if (allShelf.isEmpty()) return ChapterRefreshResult(0)
+            val scoped = if (onlySources == null) allShelf else allShelf.filter { it.entry.source in onlySources }
+            val items = scoped.filterNot { it.entry.source.isLocal }
+            if (items.isEmpty()) return ChapterRefreshResult(0, noRemoteTargets = true)
             val effectiveSkip = skipSources ?: defaultSkippedSources(items.map { it.entry.source })
             val skippedItems = items.filter { it.entry.source in effectiveSkip }
             val targets = items.filter { it.entry.source !in effectiveSkip }

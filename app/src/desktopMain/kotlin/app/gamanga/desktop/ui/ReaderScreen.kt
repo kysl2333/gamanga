@@ -3607,7 +3607,7 @@ fun ReaderScreen(
                         Spacer(Modifier.height(12.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(onClick = { showEndPanel = false; reloadKey++ }) { Text("重读本$endUnit") }
-                            Button(onClick = onReturnToShelf) { Text("返回书架") }
+                            Button(onClick = onReturnToShelf) { Text("返回主界面") }
                         }
                     }
                 }

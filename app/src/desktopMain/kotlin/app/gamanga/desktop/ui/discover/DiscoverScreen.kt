@@ -3085,7 +3085,6 @@ private fun DiscoverCoverImage(
         (coverUrl.startsWith("http://", ignoreCase = true) || coverUrl.startsWith("https://", ignoreCase = true))
     var retryNonce by remember(coverUrl, sourceId) { androidx.compose.runtime.mutableIntStateOf(0) }
     var imageReloadKey by remember(coverUrl, sourceId) { androidx.compose.runtime.mutableIntStateOf(0) }
-    var isRetrying by remember(coverUrl, sourceId) { mutableStateOf(false) }
     var resolvedCoverUrl by remember(coverUrl, sourceId) {
         mutableStateOf(
             if (isOnlineHttp) {
@@ -3095,21 +3094,54 @@ private fun DiscoverCoverImage(
             },
         )
     }
+    var isResolving by remember(coverUrl, sourceId) { mutableStateOf(isOnlineHttp && resolvedCoverUrl == null) }
+    var resolveFailed by remember(coverUrl, sourceId) { mutableStateOf(false) }
+    var showResolveSpinner by remember(coverUrl, sourceId) { mutableStateOf(false) }
+    LaunchedEffect(coverUrl, sourceId, isResolving) {
+        if (isResolving) {
+            kotlinx.coroutines.delay(120L)
+            showResolveSpinner = true
+        } else {
+            showResolveSpinner = false
+        }
+    }
     LaunchedEffect(coverUrl, sourceId, retryNonce) {
         if (retryNonce > 0) {
-            isRetrying = true
+            isResolving = true
+            resolveFailed = false
             try {
-                resolvedCoverUrl = if (isOnlineHttp) {
-                    CoverCache.resolve(coverUrl, sourceId, forceRefresh = true) ?: coverUrl
+                if (isOnlineHttp) {
+                    val resolved = CoverCache.resolve(
+                        coverUrl,
+                        sourceId,
+                        forceRefresh = true,
+                        fallbackToRawHttpOnFailure = false,
+                    )
+                    resolvedCoverUrl = resolved
+                    resolveFailed = resolved == null
                 } else {
-                    coverUrl
+                    resolvedCoverUrl = coverUrl
+                    resolveFailed = false
                 }
             } finally {
-                isRetrying = false
+                isResolving = false
                 imageReloadKey++
             }
         } else if (isOnlineHttp && resolvedCoverUrl == null) {
-            resolvedCoverUrl = CoverCache.resolve(coverUrl, sourceId) ?: coverUrl
+            isResolving = true
+            resolveFailed = false
+            try {
+                // CONSTRAINT: 在线封面禁止回落原始 HTTP URL 交由 RemoteImage 二次拉取，避免放大 429 限流并造成逐张转圈假象。
+                val resolved = CoverCache.resolve(
+                    coverUrl,
+                    sourceId,
+                    fallbackToRawHttpOnFailure = false,
+                )
+                resolvedCoverUrl = resolved
+                resolveFailed = resolved == null
+            } finally {
+                isResolving = false
+            }
         }
     }
     val effectiveUrl = resolvedCoverUrl
@@ -3127,19 +3159,27 @@ private fun DiscoverCoverImage(
                 maxDecodeSide = ImageCache.COVER_MAX_SIDE,
                 reloadKey = imageReloadKey,
                 mediaAccess = mediaAccess,
-                onRetryRequest = { if (!isRetrying) retryNonce++ },
+                onRetryRequest = { if (!isResolving) retryNonce++ },
+            )
+        } else if (resolveFailed && !isResolving) {
+            app.gamanga.desktop.ui.shell.TextAction(
+                text = "加载失败 · 点击重试",
+                onClick = { if (!isResolving) retryNonce++ },
+                modifier = Modifier.align(Alignment.Center),
             )
         }
-        if (isRetrying) {
+        if (showResolveSpinner && isResolving && effectiveUrl.isNullOrBlank()) {
             Box(
                 Modifier
                     .fillMaxSize()
                     .background(Tokens.Color.BgSunken),
                 contentAlignment = Alignment.Center,
             ) {
-                app.gamanga.desktop.ui.LoadingArc(
-                    Modifier.fillMaxSize(0.2f),
+                app.gamanga.desktop.ui.SmoothLoadingArc(
+                    modifier = Modifier.align(Alignment.Center),
+                    size = 22.dp,
                     color = Tokens.Color.CoverFallbackTint,
+                    strokeWidth = 2.dp,
                 )
             }
         }

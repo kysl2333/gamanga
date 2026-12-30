@@ -319,4 +319,55 @@ class CoverCacheTest {
             server.stop(0)
         }
     }
+
+    @Test
+    fun `http 429 retries politely once and resolve can skip raw fallback`(): Unit = runBlocking {
+        app.gamanga.desktop.source.Http.clearImage429CooldownForTest()
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        val validPng = pngBytes(256, 360)
+        val transient429Hits = java.util.concurrent.atomic.AtomicInteger(0)
+        val hard429Hits = java.util.concurrent.atomic.AtomicInteger(0)
+        server.createContext("/retry-429.png") { e ->
+            if (transient429Hits.incrementAndGet() == 1) {
+                e.responseHeaders.add("Retry-After", "1")
+                e.sendResponseHeaders(429, 0)
+                e.responseBody.close()
+            } else {
+                e.responseHeaders.add("Content-Type", "image/png")
+                e.sendResponseHeaders(200, validPng.size.toLong())
+                e.responseBody.use { it.write(validPng) }
+            }
+            e.close()
+        }
+        server.createContext("/hard-429.png") { e ->
+            hard429Hits.incrementAndGet()
+            e.responseHeaders.add("Retry-After", "30")
+            e.sendResponseHeaders(429, 0)
+            e.responseBody.close()
+            e.close()
+        }
+        server.start()
+        try {
+            val base = "http://127.0.0.1:${server.address.port}"
+            val recovered = CoverCache.resolve(
+                "$base/retry-429.png",
+                SourceId.plugin("demo"),
+                fallbackToRawHttpOnFailure = false,
+            )
+            assertNotNull("短 Retry-After 429 应礼貌退避重试一次并落盘成功", recovered)
+            assertTrue(recovered!!.startsWith("file:"))
+            assertEquals(2, transient429Hits.get())
+
+            app.gamanga.desktop.source.Http.clearImage429CooldownForTest()
+            val failed = CoverCache.resolve(
+                "$base/hard-429.png",
+                SourceId.plugin("demo"),
+                fallbackToRawHttpOnFailure = false,
+            )
+            assertNull("长 Retry-After 429 且关闭原始回退时应返回 null", failed)
+        } finally {
+            app.gamanga.desktop.source.Http.clearImage429CooldownForTest()
+            server.stop(0)
+        }
+    }
 }

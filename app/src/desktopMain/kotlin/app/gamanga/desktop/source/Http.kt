@@ -1571,7 +1571,7 @@ object Http {
                     SourceGuardRegistry.report(guardSourceId, kind, sec)
                 }
             }
-            throw HttpException(url, res.status, snippet, retryAfterMs = retryAfterSec?.let { it * 1000L })
+            throw HttpException(url, res.status, snippet, retryAfterMs = retryAfterSec?.coerceAtMost(86_400L)?.times(1000L))
         }
         return ConditionalTextResponse(res.status, text, res.etag)
     }
@@ -1633,6 +1633,42 @@ object Http {
 
     /** 图片请求瞬断/网关抖动时的礼貌单次重试间隔。 */
     private const val IMAGE_TRANSIENT_RETRY_DELAY_MS = 400L
+    private const val IMAGE_429_DEFAULT_RETRY_DELAY_MS = 1_500L
+    private const val IMAGE_429_MIN_RETRY_DELAY_MS = 800L
+    private const val IMAGE_429_MAX_RETRY_DELAY_MS = 4_000L
+    private const val IMAGE_429_SKIP_RETRY_THRESHOLD_MS = 10_000L
+
+    // CONSTRAINT: 同一图片宿主返回 HTTP 429 时短暂共享冷却窗口，避免并发封面继续撞击触发站点延长封禁。
+    private val imageHost429CooldownUntilMs = ConcurrentHashMap<String, Long>()
+
+    internal fun clearImage429CooldownForTest() {
+        imageHost429CooldownUntilMs.clear()
+    }
+
+    private fun imageHostKey(url: String): String? =
+        runCatching { URI(url).host?.lowercase()?.takeIf { it.isNotBlank() } }.getOrNull()
+
+    private suspend fun awaitImageHost429Cooldown(url: String) {
+        val host = imageHostKey(url) ?: return
+        val until = imageHost429CooldownUntilMs[host] ?: return
+        val remaining = until - System.currentTimeMillis()
+        if (remaining > 0L) {
+            delay(remaining.coerceAtMost(IMAGE_429_MAX_RETRY_DELAY_MS))
+        } else {
+            imageHost429CooldownUntilMs.remove(host, until)
+        }
+    }
+
+    private fun recordImageHost429Cooldown(url: String, waitMs: Long) {
+        val host = imageHostKey(url) ?: return
+        val now = System.currentTimeMillis()
+        if (imageHost429CooldownUntilMs.size >= 128 && !imageHost429CooldownUntilMs.containsKey(host)) {
+            imageHost429CooldownUntilMs.entries.removeIf { it.value <= now }
+            if (imageHost429CooldownUntilMs.size >= 128) imageHost429CooldownUntilMs.clear()
+        }
+        val targetUntil = now + waitMs.coerceIn(IMAGE_429_MIN_RETRY_DELAY_MS, IMAGE_429_MAX_RETRY_DELAY_MS)
+        imageHost429CooldownUntilMs.merge(host, targetUntil, ::maxOf)
+    }
 
     /** 可选的图片拉取回退处理器（例如在已装内嵌浏览器时按需复用过盾会话与 Cookie）。 */
     internal fun interface ImageFetchFallback {
@@ -1690,31 +1726,48 @@ object Http {
                 AuthHeaderPolicy.RuntimeDefault
             }
             try {
+                suspend fun fetchOnce(checkCooldown: Boolean = true): ByteArray {
+                    if (checkCooldown) awaitImageHost429Cooldown(currentUrl)
+                    return request(
+                        url = currentUrl,
+                        headers = currentHeaders,
+                        body = null,
+                        type = resolvedType,
+                        timeoutMillis = timeoutSeconds * 1000,
+                        isCover = isCover,
+                        isImage = !isCover,
+                        authPolicy = imageAuthPolicy,
+                    )
+                }
                 val raw = try {
                     try {
-                        request(
-                            url = currentUrl,
-                            headers = currentHeaders,
-                            body = null,
-                            type = resolvedType,
-                            timeoutMillis = timeoutSeconds * 1000,
-                            isCover = isCover,
-                            isImage = !isCover,
-                            authPolicy = imageAuthPolicy,
-                        )
+                        fetchOnce()
                     } catch (e: Throwable) {
-                        if (!retryTransient || e is CancellationException || !isTransientImageFailure(e)) throw e
-                        delay(IMAGE_TRANSIENT_RETRY_DELAY_MS)
-                        request(
-                            url = currentUrl,
-                            headers = currentHeaders,
-                            body = null,
-                            type = resolvedType,
-                            timeoutMillis = timeoutSeconds * 1000,
-                            isCover = isCover,
-                            isImage = !isCover,
-                            authPolicy = imageAuthPolicy,
-                        )
+                        if (e is HttpException && e.status == 429) {
+                            val rawRetryMs = e.retryAfterMs
+                            val cooldownMs = (rawRetryMs ?: IMAGE_429_DEFAULT_RETRY_DELAY_MS)
+                                .coerceIn(IMAGE_429_MIN_RETRY_DELAY_MS, IMAGE_429_MAX_RETRY_DELAY_MS)
+                            recordImageHost429Cooldown(currentUrl, cooldownMs)
+                            if (!retryTransient || (rawRetryMs != null && rawRetryMs > IMAGE_429_SKIP_RETRY_THRESHOLD_MS)) {
+                                throw e
+                            }
+                            val jitterMs = java.util.concurrent.ThreadLocalRandom.current().nextLong(0L, 250L)
+                            delay(cooldownMs + jitterMs)
+                            try {
+                                fetchOnce(checkCooldown = false)
+                            } catch (retryErr: HttpException) {
+                                if (retryErr.status == 429) {
+                                    val nextMs = (retryErr.retryAfterMs ?: IMAGE_429_DEFAULT_RETRY_DELAY_MS)
+                                        .coerceIn(IMAGE_429_MIN_RETRY_DELAY_MS, IMAGE_429_MAX_RETRY_DELAY_MS)
+                                    recordImageHost429Cooldown(currentUrl, nextMs)
+                                }
+                                throw retryErr
+                            }
+                        } else {
+                            if (!retryTransient || e is CancellationException || !isTransientImageFailure(e)) throw e
+                            delay(IMAGE_TRANSIENT_RETRY_DELAY_MS)
+                            fetchOnce()
+                        }
                     }
                 } catch (e: Throwable) {
                     if (e is CancellationException || !isBrowserFallbackEligibleImageFailure(e)) throw e
@@ -2067,12 +2120,13 @@ object Http {
                 decompressBodyIfNeeded(res.body, contentEncoding, maxBytes = 64L * 1024L)
             }.getOrElse { res.body }
             val snippet = snippetBytes.decodeToString().take(300)
+            val retryAfterSec = parseRetryAfterSeconds(res.headers)
             if (guardSourceId != null && caps != null && res.status in caps.download.nonRetryableStatuses) {
-                classifyHttpRestriction(res.status, parseRetryAfterSeconds(res.headers))?.let { (kind, sec) ->
+                classifyHttpRestriction(res.status, retryAfterSec)?.let { (kind, sec) ->
                     SourceGuardRegistry.report(guardSourceId, kind, sec)
                 }
             }
-            throw HttpException(url, res.status, snippet)
+            throw HttpException(url, res.status, snippet, retryAfterMs = retryAfterSec?.coerceAtMost(86_400L)?.times(1000L))
         }
         val decodedBody = decompressBodyIfNeeded(res.body, contentEncoding, maxBytes = maxBytes)
         if ((isImage || isCover)) {

@@ -178,6 +178,7 @@ object CoverCache {
         url: String?,
         sourceType: SourceId? = null,
         forceRefresh: Boolean = false,
+        fallbackToRawHttpOnFailure: Boolean = true,
     ): String? = withContext(Dispatchers.IO) {
         if (url.isNullOrBlank()) return@withContext url
         if (isInsideCacheDir(url)) return@withContext url
@@ -224,8 +225,8 @@ object CoverCache {
         if (created === active) {
             active.start()
         }
-        // CONSTRAINT: WebDAV 与本地归档封面失败时不得回落原始 URI，否则调用方会二次发起同样失败的读取并拉长加载转圈。
-        active.await() ?: if (route is MediaRoute.WebDavMedia || route is MediaRoute.LocalArchive) null else url
+        // CONSTRAINT: WebDAV/本地归档及关闭回退的在线封面失败时不得回落原始 URI，避免调用方重复发起请求放大 429 限流并拉长转圈。
+        active.await() ?: if (!fallbackToRawHttpOnFailure || route is MediaRoute.WebDavMedia || route is MediaRoute.LocalArchive) null else url
     }
 
     /** 判断封面缓存失败后是否允许回落到原始 URI（排除 WebDAV 与本地归档，避免二次失败读取）。 */
